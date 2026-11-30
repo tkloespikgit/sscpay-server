@@ -44,7 +44,9 @@ class QueueManager
     {
         $schedules[self::CRON_INTERVAL] = [
             'interval' => 5 * MINUTE_IN_SECONDS,
-            'display' => __('每5分钟（支付插件回调队列）', 'sscpay-gateway-aggregator'),
+            'display' => did_action('init')
+                ? __('每5分钟（支付插件回调队列）', 'sscpay-gateway-aggregator')
+                : '每5分钟（支付插件回调队列）',
         ];
         return $schedules;
     }

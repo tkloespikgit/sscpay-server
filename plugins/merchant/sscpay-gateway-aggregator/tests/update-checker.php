@@ -1,5 +1,7 @@
 <?php
 
+use PaymentGatewayAggregator\Core\LogManager;
+use PaymentGatewayAggregator\Core\QueueManager;
 use PaymentGatewayAggregator\Core\UpdateChecker;
 
 if (PHP_SAPI !== 'cli') {
@@ -10,9 +12,13 @@ define('ABSPATH', dirname(__DIR__) . '/');
 define('WP_PLUGIN_DIR', dirname(__DIR__, 2));
 define('WPMU_PLUGIN_DIR', WP_PLUGIN_DIR . '/mu-plugins');
 define('WP_DEBUG', false);
+define('MINUTE_IN_SECONDS', 60);
 require dirname(__DIR__) . '/vendor/autoload.php';
 
 $hooks = [];
+$actions = [];
+$translationDomains = [];
+$scheduledEvents = [QueueManager::CRON_HOOK => QueueManager::CRON_INTERVAL, LogManager::CRON_HOOK => 'daily'];
 $siteOptions = ['external_updates-sscpay-gateway-aggregator' => 'stale metadata'];
 $clearedTransients = [];
 $installedDbVersion = false;
@@ -39,7 +45,18 @@ function apply_filters($name, $value, ...$args)
 
     return $value;
 }
-function did_action($name) { return 0; }
+function do_action($name)
+{
+    $GLOBALS['actions'][$name] = did_action($name) + 1;
+    $priorities = $GLOBALS['hooks'][$name] ?? [];
+    ksort($priorities);
+    foreach ($priorities as $callbacks) {
+        foreach ($callbacks as [$callback]) {
+            $callback();
+        }
+    }
+}
+function did_action($name) { return $GLOBALS['actions'][$name] ?? 0; }
 function is_admin() { return false; }
 function is_multisite() { return $GLOBALS['multisite']; }
 function get_option($name, $default = false) { return $name === 'pga_db_version' ? $GLOBALS['installedDbVersion'] : $default; }
@@ -47,7 +64,32 @@ function current_user_can($capability) { return $capability === 'update_plugins'
 function wp_is_auto_update_enabled_for_type($type) { return $type === 'plugin' && $GLOBALS['autoUpdatesAllowed']; }
 function wp_parse_url($url, $component = -1) { return parse_url($url, $component); }
 function plugin_basename($path) { return basename(dirname($path)) . '/' . basename($path); }
-function wp_next_scheduled($name) { return 1; }
+function plugin_dir_path($file) { return dirname($file) . '/'; }
+function plugin_dir_url($file) { return 'https://gateway.example.test/wp-content/plugins/' . basename(dirname($file)) . '/'; }
+function add_rewrite_rule($regex, $query, $position) {}
+function get_locale() { return 'en_US'; }
+function load_textdomain($domain, $path) { return true; }
+function register_activation_hook($plugin, $callback) {}
+function __($text, $domain)
+{
+    $GLOBALS['translationDomains'][] = $domain;
+
+    return 'translated: ' . $text;
+}
+function wp_get_schedules()
+{
+    return apply_filters('cron_schedules', []) + ['twicedaily' => ['interval' => 43200, 'display' => 'Twice Daily']];
+}
+function wp_next_scheduled($name) { return isset($GLOBALS['scheduledEvents'][$name]) ? 1 : false; }
+function wp_schedule_event($timestamp, $recurrence, $name)
+{
+    if (!isset(wp_get_schedules()[$recurrence])) {
+        return false;
+    }
+    $GLOBALS['scheduledEvents'][$name] = $recurrence;
+
+    return true;
+}
 function register_deactivation_hook($plugin, $callback) {}
 function get_site_option($name, $default = false) { return $GLOBALS['siteOptions'][$name] ?? $default; }
 function update_site_option($name, $value) { $GLOBALS['siteOptions'][$name] = $value; }
@@ -79,8 +121,27 @@ UpdateChecker::enableAutoUpdatesOnFirstInstall($pluginFile);
 expect(get_site_option('auto_update_plugins') === $otherPlugins, 'Respect an existing site that disabled automatic installation.');
 
 expect(UpdateChecker::sourceUrl() === 'https://www.ssecurepay.com/plugins/gateway/updates/v1', 'Default update server.');
-UpdateChecker::init($pluginFile);
+// WooCommerce translates its own schedule names whenever any plugin requests the schedule list.
+add_filter('cron_schedules', static function (array $schedules): array {
+    $schedules['monthly'] = ['interval' => 30 * 86400, 'display' => __('Monthly', 'woocommerce')];
+
+    return $schedules;
+});
+require $pluginFile;
+$installedDbVersion = PGA_DB_VERSION;
+do_action('plugins_loaded');
+expect($translationDomains === [], 'Gateway bootstrap must not trigger either translation domain before init.');
+
+$earlySchedules = wp_get_schedules();
+expect($earlySchedules[QueueManager::CRON_INTERVAL]['interval'] === 300, 'The gateway interval remains available before init.');
+expect($translationDomains === ['woocommerce'], 'A third-party schedule lookup may translate WooCommerce, but must not translate the gateway before init.');
+
+$translationDomains = [];
+do_action('init');
 expect(UpdateChecker::instance() !== null, 'The default feed starts without credentials.');
+$updateHook = UpdateChecker::instance()->getUniqueName('cron_check_updates');
+expect(($scheduledEvents[$updateHook] ?? null) === 'twicedaily', 'The installed update checker schedules its missing task.');
+expect(in_array('woocommerce', $translationDomains, true) && in_array('sscpay-gateway-aggregator', $translationDomains, true), 'First-time update scheduling translates both schedule labels during init.');
 expect(!get_site_option('external_updates-sscpay-gateway-aggregator'), 'Old updater cache is cleared.');
 expect($clearedTransients === ['update_plugins'], 'WordPress clears the old update offer.');
 
