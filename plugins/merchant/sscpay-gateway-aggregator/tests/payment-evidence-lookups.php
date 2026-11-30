@@ -128,11 +128,19 @@ expectLookup($wpdb->get_var("SELECT status FROM test_payment_transactions WHERE 
 expectLookup(StripeGateway::evidenceLivemode(['secret_key' => 'rk_live_fixture']) === true, 'Legacy restricted keys support live evidence');
 
 $capture = ['id' => 'CAPTURE1', 'status' => 'COMPLETED', 'amount' => ['value' => '12.00', 'currency_code' => 'USD']];
-$rawOrder = json_encode(['id' => 'ORDER1', 'payment_source' => ['paypal' => ['account_id' => 'PAYER']],
+$rawOrder = json_encode(['id' => 'ORDER1', 'status' => 'COMPLETED', 'payer' => ['payer_id' => 'PAYER'],
     'purchase_units' => [['payments' => ['captures' => [$capture]]]]], JSON_PRETTY_PRINT);
-$paypalGet = static function ($url, $options) use (&$rawOrder) {
-    expectLookup($url === 'https://api-m.sandbox.paypal.com/v2/checkout/orders/ORDER1?fields=payment_source', 'Fetch payment_source with the frozen site credential');
-    return ['status' => 200, 'raw' => $rawOrder];
+$orderUrl = 'https://api-m.sandbox.paypal.com/v2/checkout/orders/ORDER1';
+$idOnlyOrder = '{"id":"ORDER1"}';
+$defaultOrderResponse = $idOnlyOrder;
+$paypalRequests = [];
+$paypalGet = static function ($url, $options) use ($orderUrl, $idOnlyOrder, &$defaultOrderResponse, &$paypalRequests) {
+    $paypalRequests[] = $url;
+    if ($url === $orderUrl . '?fields=payment_source') {
+        return ['status' => 200, 'raw' => $idOnlyOrder];
+    }
+    expectLookup($url === $orderUrl, 'Request the original sandbox order');
+    return ['status' => 200, 'raw' => $defaultOrderResponse];
 };
 foreach (['paypal_js','paypal_rest'] as $method) {
     $tx = array_merge($stripe, ['s_order_id' => $method, 'paid_at' => gmdate('Y-m-d H:i:s'), 'payment_method' => $method, 'payment_intent' => 'ORDER1',
@@ -142,10 +150,18 @@ foreach (['paypal_js','paypal_rest'] as $method) {
 $wpdb->insert('test_payment_transactions', array_merge($stripe, ['s_order_id' => 'legacy', 'paid_at' => '2024-01-01']));
 PaymentEvidenceLookup::processDue();
 expectLookup((int) $wpdb->get_var('SELECT COUNT(*) FROM test_payment_evidence_lookups') === 3, 'Recovery schedules missed confirmed payments for both PayPal methods and skips pre-upgrade payments');
-PaymentEvidenceLookup::processDue();
+expectLookup(count(receipts()) === 2, 'An ID-only PayPal order cannot be archived as confirmed evidence');
+foreach (['paypal_js', 'paypal_rest'] as $method) {
+    $job = jobFor($method);
+    expectLookup($job['status'] === 'pending' && $job['last_error'] === 'identity_unconfirmed', 'A missing Capture must leave the lookup retryable');
+}
+$defaultOrderResponse = $rawOrder;
+runRetry();
 $paypalRows = array_slice(receipts(), 2);
 expectLookup(count($paypalRows) === 2 && array_column($paypalRows, 'payment_method') === ['paypal_js','paypal_rest'], 'Both PayPal methods fetch payer evidence');
+expectLookup($paypalRequests === array_fill(0, 4, $orderUrl), 'Each PayPal attempt should request the full order once');
 foreach ($paypalRows as $row) {
+    expectLookup(jobFor($row['payment_method'])['status'] === 'complete', 'A pending PayPal lookup completes on retry');
     expectLookup($row['lookup_component'] === 'paypal_order' && $row['transaction_id'] === 'CAPTURE1' && base64_decode($row['raw_body_base64']) === $rawOrder, 'Record the verified capture and original PayPal response');
 }
 $mismatch = GatewayFactory::create('paypal_rest', ['client_id' => 'fixture']);

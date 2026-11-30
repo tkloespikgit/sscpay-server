@@ -436,7 +436,7 @@ abstract class AbstractPayPalGateway extends PaymentBase
         $currency = $transaction['currency'];
         $amount = RefundEvidence::principal($transaction['amount'], $currency);
         $rawBody = null;
-        $order = PayPalRestClient::getOrder($this->config, rawurlencode($orderId), $rawBody, true);
+        $order = PayPalRestClient::getOrder($this->config, rawurlencode($orderId), $rawBody);
         if (($order['id'] ?? null) !== $orderId || $amount === null || !is_string($rawBody) || $rawBody === '') {
             throw new \UnexpectedValueException('PayPal支付凭证的订单引用或金额无效');
         }

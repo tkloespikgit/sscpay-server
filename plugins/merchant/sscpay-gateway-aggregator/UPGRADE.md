@@ -3,6 +3,10 @@
 这份文档配合 `src/Core/Migrator.php`、`src/Core/UpdateChecker.php` 和
 `sscpay-gateway-aggregator.php` 一起看。
 
+## 1.18.1 修复 PayPal 首笔付款资料补查
+
+付款站使用 PayPal 的完整订单详情核对首笔成功 Capture。升级前因查询结果缺少 Capture 而记录 `identity_unconfirmed` 的待处理任务，会在下一次到期时由 WP-Cron 自动重试。可在平台订单详情的「付款人资料」查看归档结果。
+
 ## 1.18.0 PayPal / Stripe 原文归档与付款人资料补查
 
 先升级平台，再升级付款站。插件自动执行 DB 1.8.0 迁移，使用站点密钥加密暂存渠道原文。原有 WP-Cron 在后台处理首次成功付款的资料补查，平台使用 WooCommerce 读写凭据和归档签名领取；确认已经落库后清除付款站的暂存正文。保留站点安全盐、原有回调密钥及定时任务。上线与权限见[平台部署说明](../../../doc/deployment.md#网关插件的后台下载)。

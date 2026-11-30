@@ -290,7 +290,7 @@ payload本身不会额外标注"这是胜诉"）。
 
 | 来源 | 如何定位 | 付款人字段 |
 |---|---|---|
-| PayPal JS / REST | 用成功尝试的 PayPal Order ID 调用 Orders v2 `GET /v2/checkout/orders/{id}?fields=payment_source`，匹配购买单元中的成功 Capture ID、金额和币种 | 从 `payment_source.paypal` 取 `account_id`、`email_address`、姓名、账户地址、电话号码和类型，兼容 `payer` 下的旧字段。收货地址取对应购买单元的 `shipping.address`。若明确返回卡付款资料，则从 `payment_source.card.name` 和 `payment_source.card.billing_address` 取持卡人姓名和账单地址 |
+| PayPal JS / REST | 网关 `1.18.1` 起用成功尝试的 PayPal Order ID 调用 Orders v2 `GET /v2/checkout/orders/{id}`，从默认响应核对成功 Capture ID、金额和币种，并归档该次响应原文 | 从 `payment_source.paypal` 取 `account_id`、`email_address`、姓名、账户地址、电话号码和类型，兼容 `payer` 下的旧字段。收货地址取对应购买单元的 `shipping.address`。若明确返回卡付款资料，则从 `payment_source.card.name` 和 `payment_source.card.billing_address` 取持卡人姓名和账单地址 |
 | Stripe Checkout Session | 查询原 `cs_…`，校验 `payment_status=paid`、实收交易对应的 PaymentIntent、环境、金额和币种 | `customer` 是该 Stripe 账户下的客户编号。结账邮箱、姓名、电话、地址取 `customer_details`。收货地址取 `collected_information.shipping_details.address`，兼容旧版本 `shipping_details.address` |
 | Stripe Charge | 用原 PaymentIntent 的 `latest_charge` 查 Charge，核实 `payment_intent`、成功状态、已捕获金额、币种和环境 | 从 `billing_details` 取本次扣款的账单邮箱、姓名、电话和地址。有值时保存 `payment_method_details.card.fingerprint` |
 

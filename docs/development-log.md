@@ -2,6 +2,11 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
+## 2026-11-30 修复 PayPal 付款资料补查缺少 Capture（当前工作区，未部署）
+
+- 沙箱实测中，带 `fields=payment_source` 的查询仅返回订单 ID，默认查询返回同笔已完成的 Capture。[付款站网关](../plugins/merchant/sscpay-gateway-aggregator/src/Gateways/AbstractPayPalGateway.php) `1.18.1` 使用默认订单响应核对 Capture ID、金额和币种，并归档响应原文。已处于 `pending` 的任务在升级后到期重试。见[补查协议](../doc/wordpress/s-system-payment-status-notify.md#首次成功后的资料来源)。
+- 付款站回归覆盖 PayPal JS 和 REST、响应缺少 Capture 时保留任务，以及重试后逐字节归档。PHP 8.3 隔离 SQLite 环境的收件、同步和订单详情测试共 30 项、253 条断言通过。插件协议检查和安装包校验通过。该笔沙箱订单升级后的归档结果待实际付款站确认。
+
 ## 2026-11-30 后台按渠道归属展示订单付款人资料（当前工作区，未部署）
 
 - 平台与商户后台的[订单详情](../app/Filament/Resources/OrderResource/Pages/ViewOrder.php)新增「付款人资料」。按来源展示已归档的 PayPal 账户 ID、钱包邮箱、付款账户地址，以及 Stripe 客户 ID、结账邮箱、账单邮箱和渠道返回的账单地址。资料快照与渠道 webhook 可独立翻页，查看原文时读取选中投递的正文。
