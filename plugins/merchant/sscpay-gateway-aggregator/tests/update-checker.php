@@ -1,6 +1,7 @@
 <?php
 
 use PaymentGatewayAggregator\Core\LogManager;
+use PaymentGatewayAggregator\Core\PaymentEvidenceLookup;
 use PaymentGatewayAggregator\Core\QueueManager;
 use PaymentGatewayAggregator\Core\UpdateChecker;
 
@@ -90,7 +91,10 @@ function wp_schedule_event($timestamp, $recurrence, $name)
 
     return true;
 }
-function register_deactivation_hook($plugin, $callback) {}
+function register_deactivation_hook($plugin, $callback) { $GLOBALS['deactivateHooks'][$plugin][] = $callback; }
+function wp_clear_scheduled_hook($hook) { unset($GLOBALS['scheduledEvents'][$hook]); }
+function wp_unschedule_event($time, $hook) { wp_clear_scheduled_hook($hook); }
+function flush_rewrite_rules() {}
 function get_site_option($name, $default = false) { return $GLOBALS['siteOptions'][$name] ?? $default; }
 function update_site_option($name, $value) { $GLOBALS['siteOptions'][$name] = $value; }
 function delete_site_option($name) { unset($GLOBALS['siteOptions'][$name]); }
@@ -173,4 +177,7 @@ $release = (object) ['version' => '1.16.0', 'download_url' => $package];
 expect(apply_filters($releaseFilter, $release, []) === $release, 'Accept a version-specific package on the update host.');
 $release->download_url = 'https://other.example.test/gateway.zip';
 expect(apply_filters($releaseFilter, $release, []) === null, 'Reject a package on a different host.');
+$scheduledEvents[PaymentEvidenceLookup::CONTINUATION_HOOK] = 'single';
+foreach ($deactivateHooks[$pluginFile] as $deactivate) { $deactivate(); }
+expect(!isset($scheduledEvents[PaymentEvidenceLookup::CONTINUATION_HOOK]), 'Deactivate removes pending evidence continuations.');
 echo "PASS configurable public gateway updates without credentials\n";

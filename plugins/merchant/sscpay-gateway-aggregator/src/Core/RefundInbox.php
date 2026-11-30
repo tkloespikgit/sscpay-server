@@ -10,10 +10,11 @@ if (!defined('ABSPATH')) { exit; }
 /** Only verified refund notices enter this inbox. No signed HTTP headers or API keys are copied here. */
 final class RefundInbox
 {
-    public static function receive(string $method, string $body, array $headers): array
+    public static function receive(string $method, string $body, array $headers, ?PaymentEvidence $receipt = null): array
     {
         global $wpdb;
         if (!self::hasSignature($method, $headers)) {
+            if ($receipt) { $receipt->markInvalid(); }
             return ['success' => false, 'http_status' => 400, 'code' => WebhookRouter::CODE_SIGNATURE_INVALID, 'message' => 'Missing refund signature'];
         }
         RefundRecords::assertReady();
@@ -48,6 +49,21 @@ final class RefundInbox
         }
         if (!$source) {
             return ['success' => false, 'http_status' => 400, 'code' => WebhookRouter::CODE_SIGNATURE_INVALID, 'message' => 'Invalid refund signature'];
+        }
+        if ($receipt) {
+            $receipt->markVerified();
+            if ($transaction) {
+                try {
+                    foreach (RefundDriver::references($method, $body) as $ref) {
+                        if ($ref === ($transaction['transaction_id'] ?? null) || $ref === ($transaction['payment_intent'] ?? null)) {
+                            $receipt->associate($transaction, $config, $transaction['payment_intent'] ?? null);
+                            break;
+                        }
+                    }
+                } catch (\Throwable $error) {
+                    $receipt->deferMatch();
+                }
+            }
         }
         $hash = ConfigEncryptor::fingerprint($config);
         $key = hash('sha256', self::family($method) . '|' . $hash . '|' . $body);

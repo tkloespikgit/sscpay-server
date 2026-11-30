@@ -42,6 +42,7 @@ class Migrator
             '1.5.0' => [self::class, 'migrate_1_5_0'],
             '1.6.0' => [self::class, 'migrate_1_6_0'],
             '1.7.0' => [self::class, 'migrate_1_7_0'],
+            '1.8.0' => [self::class, 'migrate_1_8_0'],
         ];
     }
 
@@ -639,13 +640,10 @@ CREATE TABLE {$prefix}payment_transactions (
         );
     }
 
-    /** 1.6.0: Local provider-session deadlines and durable historical references. */
-    private static function migrate_1_6_0($wpdb)
+    private static function transactionTableSql(string $prefix, string $charsetCollate, bool $includePaidIndex = false): string
     {
-        require_once ABSPATH . 'wp-admin/includes/upgrade.php';
-        $prefix = $wpdb->prefix;
-        $charsetCollate = $wpdb->get_charset_collate();
-        $sql = "
+        $paidIndex = $includePaidIndex ? ",\n    KEY idx_evidence_paid_at (paid_at,id)" : '';
+        return "
 CREATE TABLE {$prefix}payment_transactions (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
     s_order_id VARCHAR(64) NOT NULL,
@@ -698,11 +696,18 @@ CREATE TABLE {$prefix}payment_transactions (
     KEY idx_wp_order_id (wp_order_id),
     KEY idx_status (status),
     KEY idx_created_at (created_at),
-    KEY idx_payment_intent (payment_intent)
+    KEY idx_payment_intent (payment_intent){$paidIndex}
 ) {$charsetCollate};
 ";
+    }
 
-        dbDelta($sql);
+    /** 1.6.0: Local provider-session deadlines and durable historical references. */
+    private static function migrate_1_6_0($wpdb)
+    {
+        require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+        $prefix = $wpdb->prefix;
+        $charsetCollate = $wpdb->get_charset_collate();
+        dbDelta(self::transactionTableSql($prefix, $charsetCollate));
 
         $transactionError = $wpdb->last_error;
         if ($transactionError !== '') {
@@ -788,6 +793,71 @@ CREATE TABLE {$table} (
                 throw new \RuntimeException('退款收件、凭证及回调队列表需要 InnoDB');
             }
         }
+    }
+
+    private static function migrate_1_8_0($wpdb)
+    {
+        require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+        $charset = $wpdb->get_charset_collate();
+        $receipts = $wpdb->prefix . 'payment_evidence';
+        $lookups = $wpdb->prefix . 'payment_evidence_lookups';
+        dbDelta("CREATE TABLE {$receipts} (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    delivery_id CHAR(36) NOT NULL,
+    query_key CHAR(64) DEFAULT NULL,
+    envelope LONGTEXT DEFAULT NULL,
+    quarantined TINYINT(1) NOT NULL DEFAULT 1,
+    state VARCHAR(16) NOT NULL,
+    available_at DATETIME NOT NULL,
+    created_at DATETIME NOT NULL,
+    PRIMARY KEY  (id),
+    UNIQUE KEY delivery_id (delivery_id),
+    UNIQUE KEY query_key (query_key),
+    KEY due (state,available_at,id),
+    KEY quarantine_window (quarantined,created_at,id)
+) ENGINE=InnoDB {$charset};");
+        dbDelta("CREATE TABLE {$lookups} (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    s_order_id VARCHAR(128) NOT NULL,
+    session_ref VARCHAR(255) NOT NULL,
+    payment_reference VARCHAR(255) DEFAULT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'pending',
+    session_archived TINYINT(1) NOT NULL DEFAULT 0,
+    attempt_count INT UNSIGNED NOT NULL DEFAULT 0,
+    last_error VARCHAR(64) DEFAULT NULL,
+    next_attempt_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL,
+    created_at DATETIME NOT NULL,
+    PRIMARY KEY  (id),
+    UNIQUE KEY s_order_id (s_order_id),
+    KEY due (status,next_attempt_at)
+) ENGINE=InnoDB {$charset};");
+        foreach ([[$receipts, 'delivery_id'], [$receipts, 'query_key'], [$lookups, 's_order_id']] as [$table, $key]) {
+            $index = $wpdb->get_results($wpdb->prepare("SHOW INDEX FROM `{$table}` WHERE Key_name = %s", $key), ARRAY_A);
+            if (count($index ?: []) !== 1 || (int) $index[0]['Non_unique'] !== 0 || $index[0]['Column_name'] !== $key) {
+                throw new \RuntimeException('付款证据幂等索引未完成升级');
+            }
+        }
+        foreach ([$receipts, $lookups] as $table) {
+            $row = $wpdb->get_row($wpdb->prepare('SHOW TABLE STATUS WHERE Name = %s', $table), ARRAY_A);
+            if (!$row || strcasecmp($row['Engine'], 'InnoDB') !== 0) {
+                throw new \RuntimeException('付款证据表需要 InnoDB');
+            }
+        }
+        $transactions = $wpdb->prefix . 'payment_transactions';
+        $readIndex = static function () use ($wpdb, $transactions) {
+            $index = $wpdb->get_results("SHOW INDEX FROM `{$transactions}` WHERE Key_name='idx_evidence_paid_at'", ARRAY_A);
+            $columns = array_column($index ?: [], 'Column_name', 'Seq_in_index');
+            ksort($columns);
+            return $columns;
+        };
+        if ($readIndex() !== [1 => 'paid_at', 2 => 'id']) {
+            dbDelta(self::transactionTableSql($wpdb->prefix, $charset, true));
+            if ($readIndex() !== [1 => 'paid_at', 2 => 'id']) {
+                throw new \RuntimeException('付款证据补查索引未完成升级');
+            }
+        }
+        add_option('pga_evidence_enabled_at', gmdate('Y-m-d H:i:s'), '', false);
     }
 
     /**

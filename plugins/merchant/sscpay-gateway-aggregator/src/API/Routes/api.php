@@ -15,6 +15,7 @@ use PaymentGatewayAggregator\API\Controllers\HealthController;
 use PaymentGatewayAggregator\API\Controllers\OrderLogController;
 use PaymentGatewayAggregator\API\Controllers\OrderQueryController;
 use PaymentGatewayAggregator\API\Controllers\PayController;
+use PaymentGatewayAggregator\API\Controllers\PaymentEvidenceController;
 use PaymentGatewayAggregator\API\Controllers\PayPalJsController;
 use PaymentGatewayAggregator\API\Controllers\PayPalRestController;
 use PaymentGatewayAggregator\API\Controllers\SyncTrackingController;
@@ -63,6 +64,14 @@ function pga_register_routes()
         'callback' => [OrderQueryController::class, 'handle'],
         'permission_callback' => AuthMiddleware::requireLevel(AuthMiddleware::LEVEL_ORDERS),
     ]);
+
+    foreach (['claim', 'ack'] as $action) {
+        register_rest_route($namespace, '/payment-evidence/' . $action, [
+            'methods' => 'POST',
+            'callback' => [PaymentEvidenceController::class, $action],
+            'permission_callback' => PaymentEvidenceController::permission($action),
+        ]);
+    }
 
     // ---- 配置接口权限（最敏感：需配置capability，或WC API key的读写权限）----
     register_rest_route($namespace, '/gateway-config', [

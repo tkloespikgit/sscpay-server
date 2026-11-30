@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Events\OrderStatusChanged;
 use App\Exceptions\BalanceOperationException;
+use App\Models\GatewayWebhookReceipt;
 use App\Models\Merchant;
 use App\Models\MerchantBalanceTransaction;
 use App\Models\MerchantFundFreeze;
@@ -12,8 +13,11 @@ use App\Models\Order;
 use App\Models\OrderDisputeEvent;
 use App\Models\OrderDisputeEventReply;
 use App\Models\OrderSettlement;
+use App\Models\PaymentMethod;
+use App\Models\PaymentPayerSnapshot;
 use App\Models\User;
 use App\Services\BalanceService;
+use App\Services\GatewayPayerReceiptService;
 use App\Services\GatewayRefundService;
 use App\Services\OrderDisputeService;
 use Closure;
@@ -22,6 +26,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\TestWith;
 use RuntimeException;
 use Tests\Concerns\CreatesTestOrders;
@@ -100,6 +105,66 @@ class MySqlSettlementConcurrencyTest extends TestCase
         $this->assertSame('-4.00', $this->merchant->refresh()->balance);
         $this->assertDatabaseCount('order_refunds', 2);
         $this->assertSame(2, $order->balanceTransactions()->where('type', 'refund_fee')->count());
+    }
+
+    public function test_concurrent_payer_receipts_and_redelivery_keep_two_source_snapshots_and_one_credit(): void
+    {
+        $this->createMerchantAndApplication();
+        $method = $this->makePaymentMethod('stripe');
+        $order = $this->paidOrder('payer-receipts');
+        $order->update(['payment_method_id' => $method->id, 'payment_method' => $method->method_code,
+            'transaction_id' => 'pi_concurrent', 'pay_url' => $method->domain.'/payment/'.$order->gatewayOrderReference()]);
+        app(BalanceService::class)->creditForPaidOrder($order);
+        $settlementId = OrderSettlement::where('order_id', $order->id)->sole()->id;
+        $creditId = $order->balanceTransactions()->sole()->id;
+        $balances = $this->merchant->refresh()->only(['balance', 'pending_settlement_balance', 'frozen_balance']);
+        $status = $order->refresh()->status;
+
+        $session = ['id' => 'evt_concurrent', 'type' => 'checkout.session.completed', 'livemode' => true,
+            'data' => ['object' => ['object' => 'checkout.session', 'id' => 'cs_live_concurrent', 'livemode' => true,
+                'payment_intent' => 'pi_concurrent', 'payment_status' => 'paid', 'customer_details' => ['email' => 'checkout@example.test']]]];
+        $charge = ['object' => 'charge', 'id' => 'ch_concurrent', 'payment_intent' => 'pi_concurrent', 'livemode' => true,
+            'paid' => true, 'captured' => true, 'status' => 'succeeded', 'billing_details' => ['email' => 'billing@example.test']];
+        $wire = ['provider' => 'stripe', 's_order_id' => $order->gatewayOrderReference(), 'payment_method' => 'stripe',
+            'payment_confirmed' => true, 'livemode' => true, 'transaction_id' => 'pi_concurrent',
+            'provider_order_id' => 'cs_live_concurrent', 'captured_at' => now()->toIso8601String()];
+        $packets = [];
+        foreach ([
+            [$session, ['source' => 'webhook', 'verification' => 'verified', 'event_id' => 'evt_concurrent', 'event_type' => 'checkout.session.completed']],
+            [$charge, ['source' => 'query', 'verification' => 'authenticated', 'lookup_component' => 'stripe_charge']],
+        ] as [$object, $source]) {
+            $body = json_encode($object, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);
+            $packets[] = $wire + $source + ['delivery_id' => (string) Str::uuid(),
+                'raw_body_base64' => base64_encode($body), 'body_sha256' => hash('sha256', $body)];
+        }
+        $calls = [];
+        foreach ([$packets[0], $packets[1], $packets[0]] as $packet) {
+            $calls[] = static function () use ($method, $packet): void {
+                app(GatewayPayerReceiptService::class)->receive(PaymentMethod::findOrFail($method->id), $packet);
+            };
+        }
+
+        $results = $this->concurrently($calls);
+
+        $this->assertSame(['completed', 'completed', 'completed'], array_column($results, 'status'));
+        $this->assertDatabaseCount('gateway_webhook_receipts', 2);
+        $this->assertDatabaseCount('payment_payer_snapshots', 2);
+        foreach ($packets as $packet) {
+            $receipt = GatewayWebhookReceipt::where('delivery_id', $packet['delivery_id'])->sole();
+            $this->assertSame(base64_decode($packet['raw_body_base64'], true), $receipt->body_encrypted);
+            $this->assertSame('extracted', $receipt->extraction_status);
+            $snapshot = PaymentPayerSnapshot::where('receipt_id', $receipt->id)->sole();
+            $this->assertSame($order->id, $snapshot->order_id);
+            if ($packet['source'] === 'webhook') {
+                $this->assertSame('checkout@example.test', $snapshot->checkout_email);
+            } else {
+                $this->assertSame('billing@example.test', $snapshot->billing_email);
+            }
+        }
+        $this->assertSame($status, $order->refresh()->status);
+        $this->assertSame($balances, $this->merchant->refresh()->only(array_keys($balances)));
+        $this->assertSame($creditId, $order->balanceTransactions()->sole()->id);
+        $this->assertSame($settlementId, OrderSettlement::where('order_id', $order->id)->sole()->id);
     }
 
     public function test_concurrent_withdrawals_cannot_exceed_the_merchants_available_balance(): void

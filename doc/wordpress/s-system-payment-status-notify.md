@@ -279,3 +279,31 @@ payload本身不会额外标注"这是胜诉"）。
 认证查单 `POST /order-query` 支持 `include_refunds: true`。返回的 `data.refunds` 使用相同格式，每条依据同一退款号处理。`refunds_complete` 表示是否已取得完整清单；为 false 时仅处理已经确认的明细。仅有支付总额、累计退款额或订单级退款状态时，等待逐笔明细或财务核实。
 
 渠道在已确认成功后又报告同一退款失败时，付款站保留变更供财务核对。平台已入账的本金及手续费需按复核结果处理。已支付的历史订单若从未收到过退款提示，可从订单详情发起认证查单获取渠道明细。
+
+## 付款用户资料归档
+
+付款站插件 `1.18.0` 起接收 PayPal 和 Stripe 的 webhook 时，直接读取 HTTP 请求正文的原始字节。每次渠道投递有独立 UUID，连同渠道事件号、接收时间、请求路径、内容类型和渠道签名头加密暂存。重复事件也可据此还原各次投递。原支付成功通知仍向订单的 `callback_url` 发送，付款资料通过独立接口归档。
+
+### 首次成功后的资料来源
+
+付款站以首次确认成功的支付尝试排队。付款结果页的主动查单和 webhook 先后确认时，同一笔付款只建一个补查任务。任务依据交易中保存的渠道配置、会话、币种、金额和成功交易号核对渠道响应。只对归档启用后首次付款成功的订单补查。
+
+| 来源 | 如何定位 | 付款人字段 |
+|---|---|---|
+| PayPal JS / REST | 用成功尝试的 PayPal Order ID 调用 Orders v2 `GET /v2/checkout/orders/{id}?fields=payment_source`，匹配购买单元中的成功 Capture ID、金额和币种 | 从 `payment_source.paypal` 取 `account_id`、`email_address`、姓名、账户地址、电话号码和类型，兼容 `payer` 下的旧字段。收货地址取对应购买单元的 `shipping.address`。若明确返回卡付款资料，则从 `payment_source.card.name` 和 `payment_source.card.billing_address` 取持卡人姓名和账单地址 |
+| Stripe Checkout Session | 查询原 `cs_…`，校验 `payment_status=paid`、实收交易对应的 PaymentIntent、环境、金额和币种 | `customer` 是该 Stripe 账户下的客户编号。结账邮箱、姓名、电话、地址取 `customer_details`。收货地址取 `collected_information.shipping_details.address`，兼容旧版本 `shipping_details.address` |
+| Stripe Charge | 用原 PaymentIntent 的 `latest_charge` 查 Charge，核实 `payment_intent`、成功状态、已捕获金额、币种和环境 | 从 `billing_details` 取本次扣款的账单邮箱、姓名、电话和地址。有值时保存 `payment_method_details.card.fingerprint` |
+
+字段定义见 [PayPal 订单详情](https://developer.paypal.com/api/orders/v2/orders-get)、[Stripe Checkout Session](https://docs.stripe.com/api/checkout/sessions/object) 和 [Stripe Charge](https://docs.stripe.com/api/charges/object)。
+
+两张平台表的分工见[数据库说明](../../docs/database.md#付款网关原文与付款人快照)。`gateway_webhook_receipts` 保存 webhook 原文和成功核对的 API 响应原文，以来源类型区分。`payment_payer_snapshots` 记录所属商户、订单、原交易、付款时间、实际观察时间和每个值的来源路径。支付事件和补查响应可各自提供快照；缺失字段留空。付款账户地址、账单地址、收货地址，以及钱包邮箱、结账邮箱、账单邮箱均分别保存。
+
+### 领取、确认和重试
+
+平台的 `gateway:sync-payer-receipts` 每分钟访问已配置的 HTTPS 付款站。付款站的 `POST /wp-json/payment-plugin/v1/payment-evidence/claim` 接受 `{"limit":10}`，返回 `data.deliveries`。每条记录携带 `delivery_id`、`raw_body_base64`、`body_sha256` 和来源信息。平台核对摘要、持久化后，通过同路径下的 `ack` 提交 `{"delivery_ids":[…]}`。只有确认过的记录才清除付款站暂存正文。领取租约为五分钟，确认丢失时，同一 UUID 可安全重投。
+
+两次请求均使用付款站现有 WooCommerce 读写 query 凭据，密钥所属用户须有 `pga_manage_gateway_config` 权限。`X-PGA-Archive-Time` 为 Unix 秒数，允许五分钟时差。`X-PGA-Archive-Signature` 为 HMAC-SHA256 十六进制值，密钥使用原出站签名密钥，签名串由 `pga-archive-v1`、动作名、时间戳、原始请求正文 SHA-256、consumer key 的 SHA-256 依次用换行拼接。
+
+首次收款后，插件登记独立的 WP-Cron 单次事件，有到期积压时分批续跑。实际执行时间取决于付款站的 WP-Cron 驱动频率。已有的五分钟定时任务恢复漏排和失败任务，补查失败按退避时间重试，最长间隔六小时。平台先收到资料、后收到成功通知时，先保存原文，再重试关联。未验签、交易引用冲突或无法确认归属的收件保留验证结果，仅已核实的成功交易可写入付款人快照。平台同步异常时检查付款站 HTTPS、双方系统时间、Woo 密钥权限、回调签名密钥及两端定时任务。
+
+公网入口只对携带渠道签名头的疑似通知分配暂存空间。已通过渠道验签的投递可完整入库。未验证投递分为两个独立的 60 秒窗口，普通正文最多约 120 件，大于 1 MiB 的正文最多约 2 件。窗口满时，对原本可返回成功但尚未归档的请求返回 HTTP 503，提示渠道稍后重投。首次付款、成功通知及账务以原流程的幂等结果为准。

@@ -93,11 +93,15 @@ class WooCommerceAuthorizationTest extends TestCase
     {
         $admin = $this->administrator();
         $method = $this->makePaymentMethod('existing-channel');
+        $authorize = TestAction::make('authorizeWooCommerce')->schemaComponent('domain');
         $page = Livewire::actingAs($admin)->test(EditPaymentMethod::class, ['record' => $method->id])
-            ->assertSeeText(__('admin.payment_method.fields.domain_client_id'))
-            ->assertSeeText(__('admin.payment_method.fields.domain_client_sk'))
+            ->assertFormFieldExists('domain', fn (TextInput $field): bool => isset($field->getSuffixActions()['authorizeWooCommerce']))
+            ->assertActionHasLabel($authorize, __('admin.payment_method.woocommerce.reauthorize'))
+            ->assertSeeText(__('admin.payment_method.woocommerce.authorized'))
+            ->assertDontSeeText(__('admin.payment_method.fields.domain_client_id'))
+            ->assertDontSeeText(__('admin.payment_method.fields.domain_client_sk'))
             ->fillForm(['method_name' => 'Unsaved name'])
-            ->mountAction(TestAction::make('authorizeWooCommerce')->schemaComponent('domain'));
+            ->mountAction($authorize)->assertActionMounted($authorize);
         $parameters = $this->parameters($page->get('wooCommerceAuthorizationUrl'));
 
         $this->postJson($parameters['callback_url'], $this->payload($parameters))->assertOk();
@@ -106,6 +110,52 @@ class WooCommerceAuthorizationTest extends TestCase
 
         $this->assertSame('cs_test', $method->fresh()->domain_client_sk);
         $this->assertSame('EXISTING-CHANNEL', $method->fresh()->method_name);
+
+        Http::preventStrayRequests();
+        $query = http_build_query(['consumer_key' => self::KEY, 'consumer_secret' => self::SECRET]);
+        Http::fake([
+            self::DOMAIN.'/wp-json/payment-plugin/v1/gateway-config?'.$query => Http::response([
+                'code' => 0, 'data' => ['config_id' => 'updated-config'],
+            ]),
+        ]);
+        $page->call('save')->assertHasNoFormErrors();
+        $this->assertDatabaseHas('payment_methods', [
+            'id' => $method->id, 'method_name' => 'Unsaved name', 'domain_client_id' => self::KEY,
+            'domain_client_sk' => self::SECRET, 'payment_config_id' => 'updated-config',
+        ]);
+    }
+
+    #[TestWith(['domain_client_id'])]
+    #[TestWith(['domain_client_sk'])]
+    public function test_edit_form_offers_authorization_for_a_partially_configured_website(string $missingCredential): void
+    {
+        $admin = $this->administrator();
+        $method = $this->makePaymentMethod('incomplete');
+        $method->update([$missingCredential => null]);
+
+        Livewire::actingAs($admin)->test(EditPaymentMethod::class, ['record' => $method->id])
+            ->assertActionHasLabel(TestAction::make('authorizeWooCommerce')->schemaComponent('domain'), __('admin.payment_method.woocommerce.bind_website'))
+            ->assertDontSeeText(__('admin.payment_method.woocommerce.authorized'));
+    }
+
+    public function test_editing_the_domain_requires_fresh_authorization_before_saving(): void
+    {
+        $admin = $this->administrator();
+        $method = $this->makePaymentMethod('existing');
+        Http::preventStrayRequests();
+
+        Livewire::actingAs($admin)->test(EditPaymentMethod::class, ['record' => $method->id])
+            ->set('data.domain', 'https://replacement.example.com')
+            ->assertActionHasLabel(TestAction::make('authorizeWooCommerce')->schemaComponent('domain'), __('admin.payment_method.woocommerce.bind_website'))
+            ->assertSet('data.domain_client_id', null)->assertSet('data.domain_client_sk', null)
+            ->assertDontSeeText(__('admin.payment_method.woocommerce.authorized'))
+            ->call('save')->assertHasFormErrors(['domain'])
+            ->assertSeeText(__('admin.payment_method.woocommerce.binding_required'));
+
+        $this->assertDatabaseHas('payment_methods', [
+            'id' => $method->id, 'domain' => self::DOMAIN, 'domain_client_id' => 'ck_test', 'domain_client_sk' => 'cs_test',
+        ]);
+        Http::assertNothingSent();
     }
 
     public function test_create_form_offers_binding_beside_the_domain_and_requests_it_when_missing(): void
@@ -115,7 +165,8 @@ class WooCommerceAuthorizationTest extends TestCase
 
         Livewire::actingAs($admin)->test(CreatePaymentMethod::class)
             ->assertFormFieldExists('domain', fn (TextInput $field): bool => isset($field->getSuffixActions()['authorizeWooCommerce']))
-            ->assertSeeText(__('admin.payment_method.woocommerce.bind_website'))
+            ->assertActionHasLabel(TestAction::make('authorizeWooCommerce')->schemaComponent('domain'), __('admin.payment_method.woocommerce.bind_website'))
+            ->assertDontSeeText(__('admin.payment_method.woocommerce.authorized'))
             ->assertDontSeeText(__('admin.payment_method.fields.domain_client_id'))
             ->assertDontSeeText(__('admin.payment_method.fields.domain_client_sk'))
             ->fillForm(['method_name' => 'Unbound website', 'method_code' => 'unbound_website', 'domain' => self::DOMAIN])
@@ -130,14 +181,19 @@ class WooCommerceAuthorizationTest extends TestCase
     public function test_changing_a_bound_domain_on_creation_clears_its_keys(): void
     {
         $admin = $this->administrator();
+        $authorize = TestAction::make('authorizeWooCommerce')->schemaComponent('domain');
         $page = Livewire::actingAs($admin)->test(CreatePaymentMethod::class)->fillForm(['domain' => self::DOMAIN])
-            ->mountAction(TestAction::make('authorizeWooCommerce')->schemaComponent('domain'));
+            ->mountAction($authorize);
         $parameters = $this->parameters($page->get('wooCommerceAuthorizationUrl'));
         $this->postJson($parameters['callback_url'], $this->payload($parameters))->assertOk();
         $page->call('refreshWooCommerceAuthorization')
+            ->assertActionHasLabel($authorize, __('admin.payment_method.woocommerce.reauthorize'))
+            ->assertSeeText(__('admin.payment_method.woocommerce.authorized'))
             ->assertSet('data.domain_client_id', self::KEY)->assertSet('data.domain_client_sk', self::SECRET);
 
         $page->set('data.domain', 'https://replacement.example.com')
+            ->assertActionHasLabel($authorize, __('admin.payment_method.woocommerce.bind_website'))
+            ->assertDontSeeText(__('admin.payment_method.woocommerce.authorized'))
             ->assertSet('data.domain_client_id', null)->assertSet('data.domain_client_sk', null);
     }
 

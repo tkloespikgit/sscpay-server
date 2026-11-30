@@ -428,6 +428,39 @@ abstract class AbstractPayPalGateway extends PaymentBase
             $refund['amount']['currency_code'] ?? null, $refs, $refund['update_time'] ?? $time, $status, $extra);
     }
 
+    /** Read the complete authenticated Orders v2 response for the winning capture. */
+    public function queryPaymentEvidence(array $transaction): \Generator
+    {
+        $orderId = $transaction['payment_intent'];
+        $expectedCapture = $transaction['transaction_id'] ?? '';
+        $currency = $transaction['currency'];
+        $amount = RefundEvidence::principal($transaction['amount'], $currency);
+        $rawBody = null;
+        $order = PayPalRestClient::getOrder($this->config, rawurlencode($orderId), $rawBody, true);
+        if (($order['id'] ?? null) !== $orderId || $amount === null || !is_string($rawBody) || $rawBody === '') {
+            throw new \UnexpectedValueException('PayPal支付凭证的订单引用或金额无效');
+        }
+
+        $matches = [];
+        foreach ($order['purchase_units'] ?? [] as $unit) {
+            foreach ($unit['payments']['captures'] ?? [] as $capture) {
+                $id = $capture['id'] ?? null;
+                if (!is_string($id) || $id === '' || ($expectedCapture !== '' && $id !== $expectedCapture)) {
+                    continue;
+                }
+                if (in_array($capture['status'] ?? null, ['COMPLETED', 'PARTIALLY_REFUNDED', 'REFUNDED'], true)
+                    && ($capture['amount']['currency_code'] ?? null) === $currency
+                    && RefundEvidence::principal($capture['amount']['value'] ?? null, $currency) === $amount) {
+                    $matches[] = $id;
+                }
+            }
+        }
+        if (count($matches) !== 1) {
+            throw new \UnexpectedValueException('PayPal订单缺少唯一已成功收款的Capture');
+        }
+        yield 'paypal_order' => ['raw_body' => $rawBody, 'transaction_id' => $matches[0]];
+    }
+
     /**
      * 主动核实：GET Order（payment_intent字段落库的是PayPal Order id，
      * 见 PayPalJsGateway/PayPalRestGateway::preparePayment()里的external_ref）。

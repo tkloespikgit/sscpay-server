@@ -503,8 +503,9 @@ return [
         ],
         'woocommerce' => [
             'bind_website' => '授权绑定',
+            'reauthorize' => '重新授权',
+            'authorized' => '网站已授权',
             'binding_required' => '请点击「授权绑定」并完成 WordPress 授权。',
-            'action' => 'WordPress 授权获取 CK / CS',
             'heading' => '连接 WordPress / WooCommerce',
             'description' => '打开网站，用 WordPress 管理员账号登录并批准 WooCommerce 读写授权。',
             'open' => '前往 WordPress 授权',

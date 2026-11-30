@@ -237,6 +237,12 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 `order_refunds.amount` 是原币退款额，`amount_usd` 是该笔退款折合美元的金额，`principal_deducted_usd` 是实际扣除的美元本金，`fee` 是另扣的手续费。历史记录新列为 NULL，旧扣款按原退款记录及本金流水核对。实际入账以该订单的 `order_paid` 台账为准。
 
 
+### 付款网关原文与付款人快照
+
+`gateway_webhook_receipts` 保存来源付款站、投递 UUID、渠道事件或补查对象、来源时间及平台接收时间。原始正文和允许归档的请求头加密，正文保留 SHA-256。平台按付款插件的投递 UUID 幂等；渠道重新投递同一事件会产生另一份收件。未核实归属的收件保留为空，对应订单的商户取自本地实际付款子单。
+
+`payment_payer_snapshots` 按来源收件唯一，每次来源独立留存。渠道身份、邮箱、电话、地址和卡指纹使用加密列；`field_sources` 记录实际字段路径。PayPal 钱包邮箱、Stripe Checkout 联系邮箱和 Charge 账单邮箱分列。付款账户地址、账单地址、收货地址也分列；未返回的字段为 NULL。入账金额继续取既有账务记录。见[字段和接收边界](../doc/wordpress/s-system-payment-status-notify.md#付款用户资料归档)。
+
 ### 拒付预警
 
 迁移增加以下独立记录及两项可分配权限。原订单状态、结算和退款台账沿用现有表。

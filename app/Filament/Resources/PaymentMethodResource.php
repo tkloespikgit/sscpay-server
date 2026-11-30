@@ -36,6 +36,7 @@ use Filament\Notifications\Notification;
 use Filament\Resources\Resource;
 use Filament\Schemas\Components\FusedGroup;
 use Filament\Schemas\Components\Grid;
+use Filament\Schemas\Components\Icon;
 use Filament\Schemas\Components\Section;
 use Filament\Schemas\Components\Utilities\Get;
 use Filament\Schemas\Components\Utilities\Set;
@@ -95,7 +96,6 @@ class PaymentMethodResource extends Resource
         $isViewerSuperAdmin = (bool) $viewer?->is_super_admin;
         $isViewerMerchantManager = (bool) $viewer?->isMerchantManager();
         $canPickMerchant = $isViewerSuperAdmin || $isViewerMerchantManager;
-        $isCreating = $schema->getOperation() === 'create';
 
         return $schema->components([
             // 两栏布局：基本信息占左侧 2/3，网关配置 / 风控阈值 / 手续费堆叠在右侧 1/3。
@@ -235,22 +235,14 @@ class PaymentMethodResource extends Resource
                         ->state(new HtmlString('<h3 class="fi-section-header-heading">电商网站配置</h3>'))
                         ->columnSpanFull(),
 
-                    static::websiteDomainInput($isCreating),
+                    static::websiteDomainInput(),
                     TextInput::make('domain_client_id')
-                        ->hidden($isCreating)
-                        ->visible(fn (Get $get): bool => $get('payment_type') !== 'crypto')
-                        ->dehydratedWhenHidden(fn (Get $get): bool => $isCreating && $get('payment_type') !== 'crypto')
-                        ->label(__('admin.payment_method.fields.domain_client_id'))
-                        ->placeholder('ck_xxxxxxxx')
-                        ->required(! $isCreating)
+                        ->hidden()
+                        ->dehydratedWhenHidden(fn (Get $get): bool => $get('payment_type') !== 'crypto')
                         ->maxLength(255),
                     TextInput::make('domain_client_sk')
-                        ->hidden($isCreating)
-                        ->visible(fn (Get $get): bool => $get('payment_type') !== 'crypto')
-                        ->dehydratedWhenHidden(fn (Get $get): bool => $isCreating && $get('payment_type') !== 'crypto')
-                        ->label(__('admin.payment_method.fields.domain_client_sk'))
-                        ->placeholder('cs_xxxxxxxx')
-                        ->required(! $isCreating)
+                        ->hidden()
+                        ->dehydratedWhenHidden(fn (Get $get): bool => $get('payment_type') !== 'crypto')
                         ->maxLength(255),
                     // 支付插件的所有接口（/pay /sync-tracking /gateway-config /order-logs 等）
                     // 统一用上面这对 WooCommerce REST API 密钥做 Basic Auth；
@@ -264,7 +256,7 @@ class PaymentMethodResource extends Resource
                         // 选项来自系统配置 payment.product_match_modes（见 PaymentMethod::supportedProductMatchModes()）
                         ->options(fn () => static::matchModeOptions())
                         ->default('MATCH')
-                        ->columnSpan(['default' => $isCreating ? 1 : 'full'])
+                        ->columnSpan(1)
                         ->required(),
                     TextInput::make('invoice_prefix')
                         ->visible(fn (Get $get): bool => $get('payment_type') !== 'crypto')
@@ -654,10 +646,15 @@ class PaymentMethodResource extends Resource
         return $override?->{$field} ?? $record->{$field};
     }
 
-    protected static function websiteDomainInput(bool $isCreating): TextInput
+    protected static function websiteDomainInput(): TextInput
     {
+        $isWebsiteAuthorized = fn (Get $get): bool => $get->filled('domain')
+            && $get->filled('domain_client_id') && $get->filled('domain_client_sk');
+
         $authorize = Action::make('authorizeWooCommerce')
-            ->label(__($isCreating ? 'admin.payment_method.woocommerce.bind_website' : 'admin.payment_method.woocommerce.action'))
+            ->label(fn (Get $schemaGet): string => $isWebsiteAuthorized($schemaGet)
+                ? __('admin.payment_method.woocommerce.reauthorize')
+                : __('admin.payment_method.woocommerce.bind_website'))
             ->icon(Heroicon::Key)
             ->modalHeading(__('admin.payment_method.woocommerce.heading'))
             ->modalDescription(__('admin.payment_method.woocommerce.description'))
@@ -666,9 +663,16 @@ class PaymentMethodResource extends Resource
             ->modalSubmitAction(false)
             ->modalCancelActionLabel(__('admin.payment_method.modals.close'));
 
-        $domain = TextInput::make('domain')
+        return TextInput::make('domain')
             ->visible(fn (Get $get): bool => $get('payment_type') !== 'crypto')
             ->label(__('admin.payment_method.fields.domain'))
+            ->afterLabel(fn (Get $get): ?Schema => $isWebsiteAuthorized($get)
+                ? Schema::start([
+                    Icon::make(Heroicon::CheckCircle)
+                        ->color('success')
+                        ->tooltip(__('admin.payment_method.woocommerce.authorized')),
+                ])
+                : null)
             ->placeholder('https://example.com')
             ->required()
             ->url()
@@ -677,13 +681,7 @@ class PaymentMethodResource extends Resource
             ->validationMessages([
                 'regex' => __('admin.payment_method.validation.domain_format'),
                 'url' => __('admin.payment_method.validation.domain_format'),
-            ]);
-
-        if (! $isCreating) {
-            return $domain->belowContent($authorize)->columnSpanFull();
-        }
-
-        return $domain
+            ])
             ->extraAttributes(['class' => 'payment-method-domain-binding'])
             ->suffixAction($authorize->button())
             ->columnSpan(1)
@@ -691,8 +689,8 @@ class PaymentMethodResource extends Resource
                 $set('domain_client_id', null);
                 $set('domain_client_sk', null);
             })
-            ->rule(fn (Get $get): Closure => function (string $attribute, mixed $value, Closure $fail) use ($get): void {
-                if ($get->blank('domain_client_id') || $get->blank('domain_client_sk')) {
+            ->rule(fn (Get $get): Closure => function (string $attribute, mixed $value, Closure $fail) use ($get, $isWebsiteAuthorized): void {
+                if (! $isWebsiteAuthorized($get)) {
                     $fail(__('admin.payment_method.woocommerce.binding_required'));
                 }
             });

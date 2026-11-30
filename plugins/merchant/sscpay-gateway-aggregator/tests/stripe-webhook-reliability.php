@@ -21,6 +21,9 @@ namespace PaymentGatewayAggregator\Tests\StripeReliability {
         public static $orders = [];
         public static $callbacks = [];
         public static $deferredDeliveries = [];
+        public static $lookupObservations = [];
+        public static $failLookup = false;
+        public static $callbackWakes = 0;
         public static $logs = [];
         public static $failOrder = false;
         public static $orderAttempts = 0;
@@ -41,6 +44,9 @@ namespace PaymentGatewayAggregator\Tests\StripeReliability {
             $wpdb = new MemoryWpdb();
             self::$orders = self::$callbacks = self::$logs = [];
             self::$deferredDeliveries = [];
+            self::$lookupObservations = [];
+            self::$failLookup = false;
+            self::$callbackWakes = 0;
             self::$failOrder = false;
             self::$orderAttempts = self::$decrypts = 0;
             self::$remoteDispute = null;
@@ -81,6 +87,7 @@ namespace PaymentGatewayAggregator\Tests\StripeReliability {
         public $last_error = '';
         public $lookups = [];
         public $failEventInsert = false;
+        public $failCommit = false;
         public $failTransactionUpdate = false;
         public $failReadAfterUpdate = false;
         public $failNextTransactionRead = false;
@@ -88,6 +95,7 @@ namespace PaymentGatewayAggregator\Tests\StripeReliability {
         public $insert_id = 0;
         private $snapshot;
 
+        public function inTransaction(): bool { return $this->snapshot !== null; }
         public function prepare($sql, ...$args) { return [$sql, $args]; }
         public function esc_like($value) { return addcslashes($value, '_%\\'); }
 
@@ -180,12 +188,18 @@ namespace PaymentGatewayAggregator\Tests\StripeReliability {
             [$sql, $args] = is_array($prepared) ? $prepared : [$prepared, []];
             $this->last_error = '';
             if (preg_match('/^(START TRANSACTION|BEGIN)/i', $sql)) {
-                $this->snapshot = [$this->transactions, $this->references, $this->events];
+                $this->snapshot = [$this->transactions, $this->references, $this->events, Fixture::$orders, Fixture::$callbacks, Fixture::$deferredDeliveries];
                 return 1;
             }
-            if (strtoupper($sql) === 'COMMIT') { $this->snapshot = null; return 1; }
+            if (strtoupper($sql) === 'COMMIT') {
+                if ($this->failCommit) { return false; }
+                $this->snapshot = null;
+                return 1;
+            }
             if (strtoupper($sql) === 'ROLLBACK') {
-                if ($this->snapshot) { [$this->transactions, $this->references, $this->events] = $this->snapshot; }
+                if ($this->snapshot) {
+                    [$this->transactions, $this->references, $this->events, Fixture::$orders, Fixture::$callbacks, Fixture::$deferredDeliveries] = $this->snapshot;
+                }
                 $this->snapshot = null;
                 return 1;
             }
@@ -348,6 +362,16 @@ namespace {
     use PaymentGatewayAggregator\Tests\StripeReliability\Fixture;
     require dirname(__DIR__) . '/vendor/autoload.php';
 
+    function wp_next_scheduled($hook) { return true; }
+    function spawn_cron() { Fixture::$callbackWakes++; }
+    function do_action($hook, $transaction)
+    {
+        if ($hook !== 'pga_first_paid_evidence') { return; }
+        global $wpdb;
+        Fixture::$lookupObservations[] = [$wpdb->inTransaction(), Fixture::$callbackWakes, count(Fixture::$callbacks), $transaction['transaction_id']];
+        if (Fixture::$failLookup) { throw new \RuntimeException('Injected lookup queue failure'); }
+    }
+
     set_error_handler(function ($severity, $message, $file, $line) {
         if (error_reporting() & $severity) { throw new \ErrorException($message, 0, $severity, $file, $line); }
         return false;
@@ -470,6 +494,28 @@ namespace {
         $wpdb->failEventInsert = false;
         same(200, send(paidEvent())['http_status'], 'Retry acknowledgment'); paidOnce();
         same(200, send(paidEvent())['http_status'], 'Duplicate acknowledgment'); paidOnce();
+    };
+    $tests['first paid lookup runs after commit and callback wake and survives scheduling failure'] = function () {
+        Fixture::reset();
+        Fixture::$failLookup = true;
+        $result = send(paidEvent());
+        same(200, $result['http_status'], 'Lookup outage leaves successful response');
+        same(false, array_key_exists('first_paid_transaction', $result), 'Internal transaction does not enter webhook response');
+        paidOnce();
+        same(200, send(paidEvent())['http_status'], 'Duplicate acknowledgment'); paidOnce();
+        same([[false, 1, 1, 'pi_regression']], Fixture::$lookupObservations, 'Single postcommit registration after callback wake');
+    };
+    $tests['failed commit never schedules a lookup and the successful retry schedules it once'] = function () {
+        global $wpdb;
+        Fixture::reset();
+        $wpdb->failCommit = true;
+        same(500, send(paidEvent())['http_status'], 'Commit failure remains retryable');
+        same('pending', Fixture::row()['status'], 'Failed commit rolls back paid state'); noEffects();
+        same([], Fixture::$lookupObservations, 'Uncommitted payment never schedules lookup');
+        same(0, Fixture::$callbackWakes, 'Uncommitted callbacks are not delivered');
+        $wpdb->failCommit = false;
+        same(200, send(paidEvent())['http_status'], 'Retry after commit recovery'); paidOnce();
+        same([[false, 1, 1, 'pi_regression']], Fixture::$lookupObservations, 'Successful replay schedules the lookup once');
     };
     $tests['failed transaction write can replay the same event after storage recovers'] = function () {
         global $wpdb;

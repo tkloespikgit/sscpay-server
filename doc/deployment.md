@@ -358,11 +358,11 @@ php artisan queue:restart --no-interaction
 
 ### 3.3 法币渠道 WordPress 授权
 
-创建法币支付方式时，填写 WordPress 网站的 HTTPS 地址，点击域名输入框右侧的「授权绑定」，在新标签页用该站管理员账号批准 WooCommerce 读写授权。回到原窗口看到授权成功提示后，保存支付方式。若更改域名，请重新绑定。编辑已有支付方式时，可以重新授权或手工填写 CK / CS。
+创建或编辑法币支付方式时，填写 WordPress 网站的 HTTPS 地址，点击域名输入框右侧的「授权绑定」，在新标签页用该站管理员账号批准 WooCommerce 读写授权。原窗口收到 CK 和 CS 后，域名标签旁会显示绿色勾选，按钮变为「重新授权」，此时可保存支付方式。编辑已有两项凭据的网站时，会直接显示勾选和「重新授权」。更改域名后，按钮恢复为「授权绑定」，完成新站点授权后即可保存。
 
 网站需已启用 WooCommerce。`APP_URL` 必须是 WordPress 服务器可访问的公网 HTTPS 地址，并允许向 `/integrations/woocommerce/authorization/{token}` 投递 JSON POST；此入口不使用商户 API 签名或后台会话，而使用本次授权的随机令牌和请求标识。多实例部署须沿用共享缓存，回调与后台页面才能读取同一份授权状态。不要给此路径加交互式登录或浏览器挑战。
 
-授权链接 10 分钟有效。请保留原弹窗；过期、取消授权、关闭弹窗后未回填时，可重新发起。授权期间修改网站、支付类型或手工密钥会取消本次回填。新版本无需新增迁移、WordPress 插件或部署命令，沿用 `deploy.sh` 的代码、视图及路由缓存更新；真实站点回调连通性仍需在公网环境验收。
+授权链接 10 分钟有效。请保留原弹窗；过期、取消授权、关闭弹窗后未回填时，可重新发起。授权期间修改网站或支付类型会取消本次回填。新版本无需新增迁移、WordPress 插件或部署命令，沿用 `deploy.sh` 的代码、视图及路由缓存更新；真实站点回调连通性仍需在公网环境验收。
 
 ### 3.4 WeTech 拒付预警配置
 
@@ -411,6 +411,7 @@ sudo crontab -u www-data -e
 | `exchange:fetch` | 每小时 | 拉取汇率更新 `exchange_rates`，向 `exchange_rate_histories` 追加快照并按保留期清理 |
 | `db:backup:upload` | 每 6 小时 | `mysqldump` 导出 → gzip → 上传阿里云 OSS `backups/` → 清理本地临时文件 |
 | `order-events:sync` | 每分钟（`withoutOverlapping`） | 逐笔拉取插件 `/order-logs` 归档订单日志，实际间隔由 `order_event.sync_interval` 动态控制 |
+| `gateway:sync-payer-receipts` | 每分钟，单节点后台执行 | 从 PayPal / Stripe 付款站领取加密暂存的原文，逐笔落库后确认，同时重试待关联的付款人快照 |
 | `orders:sync-pending-status` | 每分钟扫描（`withoutOverlapping`） | 最近 48 小时创建、`pending` 且 `paid_at` 为空的订单按创建满 30/90 分钟各补查一次，每单最多两次，失败也计次；单笔失败继续，整轮有失败时返回非零 |
 | `order-notifications:process-due` | 每分钟（`withoutOverlapping`） | 扫描到期的失败通知记录并发起下一次尝试 |
 | `ad-conversions:process-due` | 每分钟（`withoutOverlapping`） | 扫描到期的广告转化通知重试记录并发起下一次尝试 |
@@ -768,6 +769,8 @@ php artisan plugins:build sscpay-gateway-aggregator --no-interaction
 `deploy.sh` 从 `plugins/merchant/sscpay-gateway-aggregator/composer.lock` 安装生产依赖，随后由 `plugins:sync` 预检并发布网关 ZIP。`1.17.0` 起只分发这一份公开包。构建使用源码、静态资源和运行依赖，所有环境共用相同的 ZIP，回调密钥与支付账号凭证均单独配置。网关版本取自主文件，修改发布内容后同步递增插件头部 `Version` 和 `PGA_VERSION`。使用固定的 Composer 根包版本避免无关的 Git 提交改变同一网关版本的打包内容。
 
 平台和商户后台的「创建支付方式」及「编辑支付方式」页面保留「下载网关插件」。从 `1.15.2` 起，免登录的 HTTPS 地址 `GET /plugins/gateway/download` 也提供最新安装包。文件仍存放在私有发布磁盘；不要把整个历史发布目录设为公开。商城下载中心不混入收款站插件。
+
+**付款资料归档（网关 1.18.0）。** 先通过现有 `deploy.sh` 部署平台。其增量迁移创建两张归档表，`plugins:sync` 发布网关包。各付款站升级后自动运行插件 DB 1.8.0 迁移。Laravel Scheduler 每分钟执行 `gateway:sync-payer-receipts`，付款站沿用 WP-Cron 执行查单、重试及漏排恢复。归档连接使用现有 HTTPS 站点地址、WooCommerce 读写密钥及两端一致的回调签名密钥。Woo 密钥所属用户须有付款站的网关配置管理权限。保留 Laravel `APP_KEY` 和付款站用于加密的密钥。旧插件未提供归档接口时继续处理原支付流程，升级启用后开始采集。协议和排障见[付款用户资料归档](wordpress/s-system-payment-status-notify.md#付款用户资料归档)。
 
 **在线更新。** WordPress 默认从 `https://www.ssecurepay.com/plugins/gateway/updates/v1` 查版本，从同源的 `GET /plugins/gateway/updates/v1/{version}/download` 匿名下载 ZIP。反向代理须正确传递 HTTPS 信息。自建更新服务时，由具备更新权限的管理员在「支付网关聚合 → 设置 → 修改更新域名」填写提供相同接口的可信 HTTPS 域名。公开接口只提供标记为可公开更新且版本至少为 `1.15.2` 的包。
 

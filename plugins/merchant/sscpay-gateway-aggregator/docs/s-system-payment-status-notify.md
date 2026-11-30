@@ -305,3 +305,9 @@ payload本身不会额外标注"这是胜诉"）。
 持久接收成功回执为 `{"code":0,"received":true,"refund_id":"re_example"}`。签名错误返回 401，协议字段错误或订单无法定位返回 422。只有带相同退款号的成功回执才能结束该笔投递。账务待处理或需人工核实时，平台继续从保存的凭证处理。
 
 认证查单 `POST /order-query` 支持 `include_refunds: true`。返回的 `data.refunds` 使用相同格式，每条依据同一退款号处理。`refunds_complete` 表示是否已取得完整清单；为 false 时仅处理已经确认的明细。仅有支付总额、累计退款额或订单级退款状态时，等待逐笔明细或财务核实。
+
+## 付款用户资料归档
+
+从 `1.18.0` 起，插件单独加密暂存 PayPal / Stripe 的渠道 webhook 原文。首次确认收款后，WP-Cron 按原交易号补查 PayPal Order 或 Stripe Checkout Session 和成功 Charge。失败后自动重试。原有 `callback_url` 继续接收支付状态和逐笔退款通知。
+
+平台通过 HTTPS 的 `POST /payment-evidence/claim` 领取资料，验证摘要并落库后调用 `POST /payment-evidence/ack`。两者位于 `/wp-json/payment-plugin/v1` 命名空间下，要求 WooCommerce 读写凭据、网关配置管理权限和平台请求签名。部署时保留站点加密密钥、出站签名密钥及 WP-Cron。重复投递和确认不会重复执行资金操作。

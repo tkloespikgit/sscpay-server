@@ -304,12 +304,12 @@ class PayPalRestClient
      * @throws PayPalOrderNotFoundException PayPal明确返回该订单不存在，是否轮换由会话管理器决定
      * @throws \RuntimeException
      */
-    public static function getOrder(array $config, $orderId)
+    public static function getOrder(array $config, $orderId, ?string &$rawBody = null, bool $includePaymentSource = false)
     {
         $token = self::getAccessToken($config);
 
         $result = HttpClient::getJson(
-            self::baseUrl($config)."/v2/checkout/orders/{$orderId}",
+            self::baseUrl($config)."/v2/checkout/orders/{$orderId}".($includePaymentSource ? '?fields=payment_source' : ''),
             ['Authorization' => 'Bearer '.$token],
             HttpClient::DEFAULT_TIMEOUT,
             $config['proxy'] ?? null
@@ -330,6 +330,7 @@ class PayPalRestClient
             throw new \RuntimeException($message);
         }
 
+        $rawBody = $result['raw'] ?? null;
         return $result['body'];
     }
 

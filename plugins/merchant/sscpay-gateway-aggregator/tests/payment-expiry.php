@@ -17,6 +17,13 @@ namespace {
         return gmdate('Y-m-d H:i:s');
     }
 
+    function do_action($name, $transaction)
+    {
+        if ($name === 'pga_first_paid_evidence' && isset($GLOBALS['onFirstPaidEvidence'])) {
+            ($GLOBALS['onFirstPaidEvidence'])($transaction);
+        }
+    }
+
     function get_option($name, $default = false)
     {
         return array_key_exists($name, \PaymentGatewayAggregator\Tests\Expiry\Fixture::$options)
@@ -855,6 +862,23 @@ namespace {
         Fixture::reset();
         same('paid', OrderStatusReconciler::reconcileForResultPage(Fixture::row())['status'], 'Expired result is reconciled');
         paidOnce();
+    };
+
+    $tests['active query schedules the first paid lookup once and survives an unavailable lookup queue'] = function () {
+        Fixture::reset('pending');
+        $captures = [];
+        $GLOBALS['onFirstPaidEvidence'] = static function ($transaction) use (&$captures) {
+            $captures[] = $transaction['transaction_id'];
+            throw new \RuntimeException('Synthetic evidence queue failure');
+        };
+        try {
+            same('paid', OrderStatusReconciler::reconcileForResultPage(Fixture::row())['status'], 'Payment remains confirmed');
+            same(200, webhook()['http_status'], 'Later authentic webhook still acknowledged');
+            same(['CAPTURE-001'], $captures, 'Schedule evidence only on original success');
+            paidOnce();
+        } finally {
+            unset($GLOBALS['onFirstPaidEvidence']);
+        }
     };
 
     foreach (['reconcile', 'reconcileForResultPage'] as $queryMethod) {

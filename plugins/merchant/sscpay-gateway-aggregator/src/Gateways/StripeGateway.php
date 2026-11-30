@@ -607,8 +607,90 @@ class StripeGateway extends PaymentBase
 
     protected function refundClient()
     {
+        return $this->stripeClient();
+    }
+
+    protected function stripeClient()
+    {
         self::configureStripeProxy($this->config['proxy'] ?? null);
         return new \Stripe\StripeClient($this->config['secret_key']);
+    }
+
+    /** Historical Stripe configurations may have only Stripe keys and no separate environment setting. */
+    public static function evidenceLivemode(array $config): ?bool
+    {
+        $mode = strtolower(trim((string) ($config['mode'] ?? $config['env'] ?? '')));
+        if ($mode === 'live') { return true; }
+        if (in_array($mode, ['test', 'sandbox'], true)) { return false; }
+        foreach (['secret_key', 'publishable_key'] as $field) {
+            if (preg_match('/\A(?:sk|rk|pk)_(live|test)_/', (string) ($config[$field] ?? ''), $match)) {
+                return $match[1] === 'live';
+            }
+        }
+        return null;
+    }
+
+    /** Archive the two original API responses. The intermediate PI is only used to locate its successful Charge. */
+    public function queryPaymentEvidence(array $transaction): \Generator
+    {
+        $client = $this->stripeClient();
+        $sessionId = $transaction['payment_intent'];
+        $expectedIntent = $transaction['transaction_id'] ?? '';
+        $currency = $transaction['currency'];
+        $amount = RefundEvidence::principal($transaction['amount'], $currency);
+        $configuredLive = self::evidenceLivemode($this->config);
+        if ($amount === null || !preg_match('/\Acs_[A-Za-z0-9_]+\z/', $sessionId)) {
+            throw new \UnexpectedValueException('Stripe支付凭证的原始Session或金额无效');
+        }
+
+        $intentId = $expectedIntent;
+        $live = $configuredLive;
+        if (empty($transaction['_evidence_session_archived'])) {
+            $sessionResponse = $client->checkout->sessions->retrieve($sessionId)->getLastResponse();
+            $session = $sessionResponse->json ?? [];
+            $intentId = self::stripeObjectId($session['payment_intent'] ?? null);
+            $live = $session['livemode'] ?? null;
+            if (($session['object'] ?? null) !== 'checkout.session' || ($session['id'] ?? null) !== $sessionId
+                || !is_bool($live) || ($configuredLive !== null && $configuredLive !== $live) || ($session['payment_status'] ?? null) !== 'paid'
+                || $intentId === null || !preg_match('/\Api_[A-Za-z0-9_]+\z/', $intentId)
+                || ($expectedIntent !== '' && $intentId !== $expectedIntent)
+                || strtoupper($session['currency'] ?? '') !== $currency
+                || RefundEvidence::principal($session['amount_total'] ?? null, $currency, 'stripe') !== $amount
+                || empty($sessionResponse->body)) {
+                throw new \UnexpectedValueException('Stripe Session与成功收款不匹配');
+            }
+            yield 'stripe_session' => [
+                'raw_body' => $sessionResponse->body, 'transaction_id' => $intentId,
+                'api_version' => $sessionResponse->headers['Stripe-Version'] ?? null,
+            ];
+        }
+        if (!is_string($intentId) || !preg_match('/\Api_[A-Za-z0-9_]+\z/', $intentId)) {
+            throw new \UnexpectedValueException('Stripe支付凭证缺少已核实的PaymentIntent');
+        }
+
+        $intent = $client->paymentIntents->retrieve($intentId)->toArray();
+        $chargeId = self::stripeObjectId($intent['latest_charge'] ?? null);
+        $intentLive = $intent['livemode'] ?? null;
+        if (($intent['id'] ?? null) !== $intentId || !is_bool($intentLive) || ($live !== null && $intentLive !== $live)
+            || ($intent['status'] ?? null) !== 'succeeded' || $chargeId === null
+            || !preg_match('/\A(?:ch|py)_[A-Za-z0-9_]+\z/', $chargeId)) {
+            throw new \UnexpectedValueException('Stripe PaymentIntent缺少已成功的Charge');
+        }
+        $chargeResponse = $client->charges->retrieve($chargeId)->getLastResponse();
+        $charge = $chargeResponse->json ?? [];
+        if (($charge['object'] ?? null) !== 'charge' || ($charge['id'] ?? null) !== $chargeId
+            || ($charge['livemode'] ?? null) !== $intentLive || ($charge['status'] ?? null) !== 'succeeded'
+            || ($charge['paid'] ?? null) !== true || ($charge['captured'] ?? null) !== true
+            || self::stripeObjectId($charge['payment_intent'] ?? null) !== $intentId
+            || strtoupper($charge['currency'] ?? '') !== $currency
+            || RefundEvidence::principal($charge['amount_captured'] ?? null, $currency, 'stripe') !== $amount
+            || empty($chargeResponse->body)) {
+            throw new \UnexpectedValueException('Stripe Charge与成功收款不匹配');
+        }
+        yield 'stripe_charge' => [
+            'raw_body' => $chargeResponse->body, 'transaction_id' => $intentId,
+            'api_version' => $chargeResponse->headers['Stripe-Version'] ?? null,
+        ];
     }
 
     public function queryRefunds(array $transaction): array

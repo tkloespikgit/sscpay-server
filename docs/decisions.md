@@ -860,3 +860,9 @@ WeTech 预警和 Ethoca 处理反馈独立保存。已退款反馈需要支付�
 WordPress 继续从匿名 HTTPS 更新源取得清单和同源版本包。允许自动更新的新装单站首次由具备更新权限的管理员激活时默认开启。已有安装尊重原更新选择，多站点由网络管理员控制。低于 `1.15.2` 的未迁移网关在旧代码仍加载时运行公开 ZIP 附带的 WP-CLI 脚本，先封存本站可用的旧密钥，再覆盖安装。
 
 实现见[更新器](../plugins/merchant/sscpay-gateway-aggregator/src/Core/UpdateChecker.php)、[出站签名](../plugins/merchant/sscpay-gateway-aggregator/src/Core/OutboundSigner.php)、[公开分发回归](../tests/Feature/PluginDistributionTest.php)及[部署步骤](../doc/deployment.md#网关插件的后台下载)。
+
+## D-82 PayPal 和 Stripe 的原文与付款人快照独立归档
+
+**当前工作区，未部署。** 为保留交易发生时可取得的付款人资料，付款站按每次渠道投递保留原文，首次确认收款后异步补查。平台按来源记录快照和字段路径，分别保存付款账户、联系、账单和收货资料，以便解释不同来源的取值。首期只采集和存储。
+
+付款站先加密暂存，平台通过已注册的 HTTPS 连接认证领取，原文持久化后才确认清理。渠道重投产生新的原文收件，平台重领同一投递只存一份。付款状态、商户通知和记账继续使用既有入口。实现见[付款站收件](../plugins/merchant/sscpay-gateway-aggregator/src/Core/PaymentEvidence.php)、[补查工作器](../plugins/merchant/sscpay-gateway-aggregator/src/Core/PaymentEvidenceLookup.php)和[平台接收协议](../doc/wordpress/s-system-payment-status-notify.md#付款用户资料归档)。

@@ -8,6 +8,7 @@
 namespace PaymentGatewayAggregator\API\Controllers;
 
 use PaymentGatewayAggregator\Core\WebhookRouter;
+use PaymentGatewayAggregator\Core\PaymentEvidence;
 
 if (!defined('ABSPATH')) {
     exit;
@@ -30,7 +31,30 @@ class WebhookController
         $headers['x-pga-http-path'] = isset($_SERVER['REQUEST_URI'])
             ? (string) wp_unslash($_SERVER['REQUEST_URI']) : $request->get_route();
 
-        $result = WebhookRouter::handle($paymentMethod, $rawBody, $headers);
+        if (PaymentEvidence::looksLikeDelivery($paymentMethod, $headers)) {
+            $receipt = null;
+            try {
+                $receipt = PaymentEvidence::receive($paymentMethod, $rawBody, $headers, $headers['x-pga-http-path']);
+            } catch (\Throwable $error) {
+                // A storage fault must not prevent the payment and its normal callback from being processed.
+            }
+            $result = WebhookRouter::handle($paymentMethod, $rawBody, PaymentEvidence::safeHeaders($paymentMethod, $headers), $receipt);
+            $retained = false;
+            if ($receipt !== null) {
+                try {
+                    $retained = $receipt->finish($result['http_status'] < 300);
+                } catch (\Throwable $error) {
+                    // Locally committed payments stay intact; ask the provider to redeliver the evidence.
+                }
+            }
+            if (!$retained && $result['success']) {
+                $retry = new \WP_REST_Response(['code' => WebhookRouter::CODE_PROCESSING_FAILED, 'message' => 'Retry required', 'data' => null], 503);
+                $retry->header('Retry-After', '60');
+                return $retry;
+            }
+        } else {
+            $result = WebhookRouter::handle($paymentMethod, $rawBody, $headers);
+        }
 
         if ($paymentMethod === 'antom' && $result['success'] && (json_decode($rawBody, true)['notifyType'] ?? '') === 'REFUND_RESULT') {
             return new \WP_REST_Response(['result' => [

@@ -73,7 +73,13 @@ jobs:
           php plugins/merchant/sscpay-gateway-aggregator/tests/refund-drivers.php
           php plugins/merchant/sscpay-gateway-aggregator/tests/refund-delivery.php
           php plugins/merchant/sscpay-gateway-aggregator/tests/callback-queue-recovery.php
-      - name: Test concurrent duplicate refunds on MySQL
+      - name: Test payer evidence delivery and independent lookup retries
+        run: |
+          php plugins/merchant/sscpay-gateway-aggregator/tests/payment-evidence.php
+          php plugins/merchant/sscpay-gateway-aggregator/tests/payment-evidence-lookups.php
+          php plugins/merchant/sscpay-gateway-aggregator/tests/payment-expiry.php
+          php plugins/merchant/sscpay-gateway-aggregator/tests/stripe-webhook-reliability.php
+      - name: Test concurrent refund and payer evidence deliveries on MySQL
         env:
           DB_CONNECTION: mysql
           DB_HOST: 127.0.0.1
@@ -85,6 +91,8 @@ jobs:
           export SSCPAY_CONCURRENCY_DATABASE="$DB_DATABASE"
           MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -u "$DB_USERNAME" -e "CREATE DATABASE $DB_DATABASE"
           php vendor/bin/phpunit tests/Feature/MySqlSettlementConcurrencyTest.php --filter=test_concurrent_refund_redeliveries
+          php vendor/bin/phpunit tests/Feature/MySqlSettlementConcurrencyTest.php --filter=test_concurrent_payer_receipts_and_redelivery
+          php vendor/bin/phpunit tests/Feature/GatewayPayerReceiptTest.php tests/Feature/GatewayPayerReceiptSyncTest.php
       - name: Test receiving-site product API
         run: php plugins/merchant/sscpay-gateway-aggregator/tests/product-catalog.php
       - name: Test receiving-site settings, logs and updates

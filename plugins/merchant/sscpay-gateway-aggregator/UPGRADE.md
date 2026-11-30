@@ -3,6 +3,10 @@
 这份文档配合 `src/Core/Migrator.php`、`src/Core/UpdateChecker.php` 和
 `sscpay-gateway-aggregator.php` 一起看。
 
+## 1.18.0 PayPal / Stripe 原文归档与付款人资料补查
+
+先升级平台，再升级付款站。插件自动执行 DB 1.8.0 迁移，使用站点密钥加密暂存渠道原文。原有 WP-Cron 在后台处理首次成功付款的资料补查，平台使用 WooCommerce 读写凭据和归档签名领取；确认已经落库后清除付款站的暂存正文。保留站点安全盐、原有回调密钥及定时任务。上线与权限见[平台部署说明](../../../doc/deployment.md#网关插件的后台下载)。
+
 ## 1.17.1 修复 WordPress 启动时的翻译提示
 
 更新器在 WordPress `init` 时注册定时检查。其他插件若更早读取定时计划，仍可取得网关的五分钟回调间隔，显示名称从 `init` 起提供翻译。已安装 `1.17.0` 的站点可通过原更新入口升级。

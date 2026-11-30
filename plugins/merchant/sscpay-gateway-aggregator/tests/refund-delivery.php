@@ -4,6 +4,7 @@ if (PHP_SAPI !== 'cli') { exit(1); }
 define('ABSPATH', dirname(__DIR__) . '/');
 define('ARRAY_A', 'ARRAY_A');
 define('PGA_ENCRYPTION_KEY', base64_encode(random_bytes(32)));
+function wp_generate_uuid4() { static $id = 0; return sprintf('20000000-0000-4000-b000-%012d', ++$id); }
 function wp_json_encode($value) { return json_encode($value); }
 function current_time($format, $gmt = false) { return gmdate('Y-m-d H:i:s'); }
 function wp_next_scheduled($hook) { return true; }
@@ -13,6 +14,7 @@ function wp_unslash($value) { return $value; }
 function get_option($key, $default = false) { return $key === 'pga_db_version' ? ($GLOBALS['refundSchemaVersion'] ?? '1.7.0') : $default; }
 
 use PaymentGatewayAggregator\Core\ConfigEncryptor;
+use PaymentGatewayAggregator\Core\PaymentEvidence;
 use PaymentGatewayAggregator\Core\RefundInbox;
 use PaymentGatewayAggregator\Core\RefundRecords;
 use PaymentGatewayAggregator\Core\WebhookRouter;
@@ -59,67 +61,7 @@ $gateways = new ReflectionProperty(\PaymentGatewayAggregator\Core\GatewayFactory
 $gateways->setAccessible(true);
 $gateways->setValue(null, array_merge($gateways->getValue(), ['stripe' => FixtureStripeGateway::class, 'antom' => FixtureAntomGateway::class]));
 
-final class RefundTestDatabase
-{
-    public $prefix = 'test_';
-    public $last_error = '';
-    public $insert_id;
-    public $pdo;
-    public function __construct()
-    {
-        $this->pdo = new PDO('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
-        $this->pdo->sqliteCreateFunction('UTC_TIMESTAMP', static function () { return gmdate('Y-m-d H:i:s'); });
-        $this->pdo->sqliteCreateFunction('GET_LOCK', static function () { return 1; }, 2);
-        $this->pdo->sqliteCreateFunction('RELEASE_LOCK', static function () { return 1; }, 1);
-        foreach ([
-            'payment_transactions' => 'id INTEGER PRIMARY KEY, s_order_id TEXT, payment_method TEXT, amount TEXT, currency TEXT, paid_at TEXT, status TEXT, payment_intent TEXT, transaction_id TEXT, gateway_config TEXT, updated_at TEXT',
-            'payment_refund_inbox' => "id INTEGER PRIMARY KEY, receipt_key TEXT UNIQUE, failed_source TEXT, payment_method TEXT, config_source TEXT, config_id INTEGER, config_hash TEXT, s_order_id TEXT, verified_body TEXT, status TEXT, attempts INTEGER DEFAULT 0, lookup_cursor INTEGER DEFAULT 0, next_attempt_at TEXT, created_at TEXT,last_error TEXT DEFAULT ''",
-            'payment_refunds' => 'id INTEGER PRIMARY KEY, refund_key TEXT UNIQUE, source_hash TEXT UNIQUE, amount NUMERIC, s_order_id TEXT, payload TEXT',
-            'payment_callback_queue' => 'id INTEGER PRIMARY KEY, s_order_id TEXT, event_type TEXT, payload TEXT, retry_count INTEGER, max_retries INTEGER, next_retry_at TEXT, status TEXT, created_at TEXT, updated_at TEXT',
-            'payment_gateway_configs' => 'id INTEGER PRIMARY KEY, payment_method TEXT, config_encrypted TEXT, status TEXT',
-            'payment_session_references' => 'id INTEGER PRIMARY KEY, ref_hash TEXT',
-            'payment_logs' => 'id INTEGER PRIMARY KEY, s_order_id TEXT, wp_order_id INTEGER, payment_method TEXT, level TEXT, message TEXT, request_data TEXT, response_data TEXT, callback_data TEXT, ip TEXT, user_agent TEXT, created_at TEXT'
-        ] as $suffix => $columns) { $this->pdo->exec("CREATE TABLE test_{$suffix} ({$columns})"); }
-    }
-    public function prepare($sql, ...$args)
-    {
-        return preg_replace_callback('/%[sd]/', function () use (&$args) { return $this->pdo->quote((string) array_shift($args)); }, $sql);
-    }
-    public function query($sql)
-    {
-        if ($sql === 'START TRANSACTION') { return $this->pdo->beginTransaction(); }
-        if ($sql === 'COMMIT') { return $this->pdo->commit(); }
-        if ($sql === 'ROLLBACK') { return $this->pdo->rollBack(); }
-        if (strpos($sql, 'ON DUPLICATE KEY UPDATE id=LAST_INSERT_ID(id)') !== false) {
-            $sql = str_replace('ON DUPLICATE KEY UPDATE id=LAST_INSERT_ID(id)', 'ON CONFLICT(receipt_key) DO UPDATE SET receipt_key=excluded.receipt_key RETURNING id', $sql);
-            $this->insert_id = $this->pdo->query($sql)->fetchColumn();
-            return 1;
-        }
-        return $this->pdo->exec(str_replace('DATE_ADD(UTC_TIMESTAMP(),INTERVAL 10 MINUTE)', "datetime('now','+10 minutes')", $sql));
-    }
-    public function get_col($sql) { return $this->pdo->query($sql)->fetchAll(PDO::FETCH_COLUMN); }
-    public function get_row($sql, $format) { return $this->pdo->query($sql)->fetch(PDO::FETCH_ASSOC) ?: null; }
-    public function get_results($sql, $format) { return $this->pdo->query($sql)->fetchAll(PDO::FETCH_ASSOC); }
-    public function get_var($sql)
-    {
-        $value = $this->pdo->query(str_replace(' FOR UPDATE', '', $sql))->fetchColumn();
-        return $value === false ? null : $value;
-    }
-    public function insert($table, array $data, $format = null)
-    {
-        $sql = 'INSERT INTO ' . $table . ' (' . implode(',', array_keys($data)) . ') VALUES (' . implode(',', array_fill(0, count($data), '?')) . ')';
-        $this->pdo->prepare($sql)->execute(array_values($data));
-        $this->insert_id = (int) $this->pdo->lastInsertId();
-        return 1;
-    }
-    public function update($table, $values, $where)
-    {
-        $pairs = static function ($keys, $separator) { return implode($separator, array_map(static function ($key) { return $key . '=?'; }, $keys)); };
-        $query = $this->pdo->prepare('UPDATE ' . $table . ' SET ' . $pairs(array_keys($values), ',') . ' WHERE ' . $pairs(array_keys($where), ' AND '));
-        $query->execute(array_merge(array_values($values), array_values($where)));
-        return $query->rowCount();
-    }
-}
+require __DIR__ . '/PluginTestDatabase.php';
 function sameRefund($wanted, $actual, $label)
 {
     if ($wanted !== $actual) { throw new RuntimeException($label . ': ' . json_encode($actual)); }
@@ -135,9 +77,22 @@ function signedRefundBody(string $body, bool $signed = true)
 {
     $now = time();
     $signature = hash_hmac('sha256', $now . '.' . $body, $signed ? 'fixture_webhook' : 'wrong');
-    return WebhookRouter::handle('stripe', $body, ['stripe-signature' => "t={$now},v1={$signature}"]);
+    $headers = ['stripe-signature' => "t={$now},v1={$signature}"];
+    $receipt = PaymentEvidence::receive('stripe', $body, $headers, '/notify/stripe');
+    $result = WebhookRouter::handle('stripe', $body, $headers, $receipt);
+    $receipt->finish($result['http_status'] < 300);
+    return $result;
 }
-$wpdb = new RefundTestDatabase();
+$wpdb = new PluginTestDatabase([
+    'payment_evidence' => 'id INTEGER PRIMARY KEY,delivery_id TEXT UNIQUE,query_key TEXT UNIQUE,envelope TEXT,quarantined INTEGER DEFAULT 1,state TEXT,available_at TEXT,created_at TEXT',
+    'payment_transactions' => 'id INTEGER PRIMARY KEY, s_order_id TEXT, payment_method TEXT, amount TEXT, currency TEXT, paid_at TEXT, status TEXT, payment_intent TEXT, transaction_id TEXT, gateway_config TEXT, updated_at TEXT',
+    'payment_refund_inbox' => "id INTEGER PRIMARY KEY, receipt_key TEXT UNIQUE, failed_source TEXT, payment_method TEXT, config_source TEXT, config_id INTEGER, config_hash TEXT, s_order_id TEXT, verified_body TEXT, status TEXT, attempts INTEGER DEFAULT 0, lookup_cursor INTEGER DEFAULT 0, next_attempt_at TEXT, created_at TEXT,last_error TEXT DEFAULT ''",
+    'payment_refunds' => 'id INTEGER PRIMARY KEY, refund_key TEXT UNIQUE, source_hash TEXT UNIQUE, amount NUMERIC, s_order_id TEXT, payload TEXT',
+    'payment_callback_queue' => 'id INTEGER PRIMARY KEY, s_order_id TEXT, event_type TEXT, payload TEXT, retry_count INTEGER, max_retries INTEGER, next_retry_at TEXT, status TEXT, created_at TEXT, updated_at TEXT',
+    'payment_gateway_configs' => 'id INTEGER PRIMARY KEY, payment_method TEXT, config_encrypted TEXT, status TEXT',
+    'payment_session_references' => 'id INTEGER PRIMARY KEY, ref_hash TEXT',
+    'payment_logs' => 'id INTEGER PRIMARY KEY, s_order_id TEXT, wp_order_id INTEGER, payment_method TEXT, level TEXT, message TEXT, request_data TEXT, response_data TEXT, callback_data TEXT, ip TEXT, user_agent TEXT, created_at TEXT'
+]);
 $config = ConfigEncryptor::encrypt(['mode' => 'sandbox', 'webhook_secret' => 'fixture_webhook']);
 $wpdb->insert('test_payment_transactions', ['s_order_id' => 'S1', 'payment_method' => 'stripe', 'currency' => 'USD',
     'amount' => '100.00', 'status' => 'paid', 'paid_at' => gmdate('Y-m-d H:i:s'),
@@ -151,6 +106,15 @@ sameRefund([], RefundRecords::forOrder('S1'), 'Rejected refund has no effect');
 sameRefund(200, stripeRefundNotice('evt_one', 're_one', 2000)['http_status'], 'First partial refund accepted');
 sameRefund(200, stripeRefundNotice('evt_one', 're_one', 2000)['http_status'], 'Delivery replay');
 sameRefund(200, stripeRefundNotice('evt_two', 're_one', 2000)['http_status'], 'Distinct event, same refund');
+$rawDeliveries = PaymentEvidence::claim(10);
+$verified = array_values(array_filter($rawDeliveries, static function ($packet) { return $packet['verification'] === 'verified'; }));
+sameRefund(3, count($verified), 'Each valid refund HTTP delivery archived independently');
+foreach ($verified as $packet) {
+    sameRefund('S1', $packet['s_order_id'], 'Verified refund retains original order mapping');
+    sameRefund(false, $packet['payment_confirmed'], 'Refund cannot supply a successful payer snapshot');
+}
+sameRefund(null, $rawDeliveries[1]['s_order_id'], 'Invalid refund delivery isolated');
+PaymentEvidence::acknowledge(array_column($rawDeliveries, 'delivery_id'));
 $first = RefundRecords::forOrder('S1');
 sameRefund(1, count($first), 'Exactly one refund');
 sameRefund('20.00', $first[0]['amount'], 'Principal is actual PSP amount');

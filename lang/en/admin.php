@@ -507,8 +507,9 @@ return [
         ],
         'woocommerce' => [
             'bind_website' => 'Authorize connection',
+            'reauthorize' => 'Reauthorize',
+            'authorized' => 'Website authorized',
             'binding_required' => 'Select “Authorize connection” and complete WordPress authorization.',
-            'action' => 'Get CK / CS via WordPress',
             'heading' => 'Connect WordPress / WooCommerce',
             'description' => 'Open the website, sign in as a WordPress administrator and approve read/write access to WooCommerce.',
             'open' => 'Authorize in WordPress',

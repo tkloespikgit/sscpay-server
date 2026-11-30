@@ -11,6 +11,9 @@ Schedule::command('db:backup:upload')->everySixHours();
 
 Schedule::command('order-events:sync')->everyMinute()->withoutOverlapping();
 
+Schedule::command('gateway:sync-payer-receipts')->everyMinute()->runInBackground()->withoutOverlapping(30)->onOneServer()
+    ->onFailure(fn () => Log::warning('付款站原文或付款人资料尚未同步，将在下轮重试。'));
+
 Schedule::command('orders:sync-pending-status')
     ->everyMinute()
     ->withoutOverlapping()

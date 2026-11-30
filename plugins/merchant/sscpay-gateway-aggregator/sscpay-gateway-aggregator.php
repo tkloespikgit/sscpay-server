@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SSCPay Gateway Aggregator
  * Description: 接收Laravel系统S的API请求，创建WordPress订单，提供WooCommerce商品与变体同步，并聚合多个支付网关。
- * Version: 1.17.1
+ * Version: 1.18.0
  * Update URI: false
  * Requires PHP: 7.4
  * Requires at least: 5.6
@@ -22,6 +22,7 @@ use PaymentGatewayAggregator\API\Controllers\ProductCatalogController;
 use PaymentGatewayAggregator\Core\LogManager;
 use PaymentGatewayAggregator\Core\Migrator;
 use PaymentGatewayAggregator\Core\QueueManager;
+use PaymentGatewayAggregator\Core\PaymentEvidenceLookup;
 use PaymentGatewayAggregator\Core\RefundInbox;
 use PaymentGatewayAggregator\Core\Roles;
 use PaymentGatewayAggregator\Core\UpdateChecker;
@@ -36,9 +37,9 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('PGA_VERSION', '1.17.1');
-// 1.7.0 新增退款收件及逐笔退款凭证。
-define('PGA_DB_VERSION', '1.7.0');
+define('PGA_VERSION', '1.18.0');
+// 1.8.0 新增付款证据收件及主动补查任务。
+define('PGA_DB_VERSION', '1.8.0');
 define('PGA_PLUGIN_FILE', __FILE__);
 define('PGA_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('PGA_PLUGIN_URL', plugin_dir_url(__FILE__));
@@ -86,6 +87,7 @@ register_activation_hook(__FILE__, function () {
 
 register_deactivation_hook(__FILE__, function () {
     QueueManager::unschedule();
+    wp_clear_scheduled_hook(PaymentEvidenceLookup::CONTINUATION_HOOK);
     LogManager::unschedulePurge();
     flush_rewrite_rules();
 });
@@ -126,6 +128,9 @@ add_action('init', function () {
 add_filter('cron_schedules', [QueueManager::class, 'registerCronSchedule']);
 add_action(QueueManager::CRON_HOOK, [QueueManager::class, 'processDueBatch']);
 add_action(QueueManager::CRON_HOOK, [RefundInbox::class, 'retryDue']);
+add_action(QueueManager::CRON_HOOK, [PaymentEvidenceLookup::class, 'processDue']);
+add_action(PaymentEvidenceLookup::CONTINUATION_HOOK, [PaymentEvidenceLookup::class, 'continueDue']);
+add_action('pga_first_paid_evidence', [PaymentEvidenceLookup::class, 'schedule']);
 add_action(QueueManager::CRON_HOOK_IMMEDIATE, [QueueManager::class, 'processDueBatch']);
 add_action(LogManager::CRON_HOOK, [LogManager::class, 'purgeOldLogs']);
 

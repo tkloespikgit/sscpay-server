@@ -2,6 +2,12 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
+## 2026-11-30 PayPal 和 Stripe 付款资料归档（当前工作区，未部署）
+
+- 付款站插件 `1.18.0` 逐次加密暂存 webhook 原文。首次确认付款后独立排队补查 PayPal Order 或 Stripe Checkout Session、Charge。Stripe 支付事务提交并唤醒原通知队列后才登记补查。失败可退避重试，漏排可从已付交易恢复。见[付款站升级说明](../plugins/merchant/sscpay-gateway-aggregator/UPGRADE.md)。
+- 平台每分钟认证领取并校验原文，写入 `gateway_webhook_receipts` 后确认。已核实归属的付款资料分来源写入 `payment_payer_snapshots`，字段保留实际提取路径。本次覆盖数据采集与持久化。见[字段及接收协议](../doc/wordpress/s-system-payment-status-notify.md#付款用户资料归档)、[表结构](database.md#付款网关原文与付款人快照)及 [D-82](decisions.md#d-82-paypal-和-stripe-的原文与付款人快照独立归档)。
+- PHP 8.3 隔离 SQLite 环境运行 161 项相关平台回归，1,173 条断言通过。独立 MySQL 8.0.33 上通过 22 项收件、退款测试及一项三进程重复投递测试，验证两份原文、两份来源快照和一笔既有入账。WordPress 7.1.5 核心配合同一隔离实例验证了 DB 1.8.0 升级保留既有已付记录、原文逐字节还原及重复确认。付款站 22 个测试脚本、Pint 和插件协议检查通过。本地已构建并校验公开 ZIP，真实渠道联调待部署验收。
+
 ## 2026-11-30 付款侧网关延后注册更新检查（当前工作区，未部署）
 
 - 网关 `1.17.1` 将更新器的启动从 `plugins_loaded` 移到 `init`。此前更新检查任务缺失时，更新器会提前枚举 WP-Cron 计划，网关和 WooCommerce 都会尝试翻译计划名称。网关仍在加载时注册五分钟回调间隔，从 `init` 开始翻译显示名称。见[插件升级说明](../plugins/merchant/sscpay-gateway-aggregator/UPGRADE.md)。
