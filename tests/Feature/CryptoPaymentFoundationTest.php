@@ -363,7 +363,7 @@ class CryptoPaymentFoundationTest extends TestCase
 
         $this->assertSame($fiat->id, $selected->id);
         $this->assertNull($snapshot[$crypto->id]['rank']);
-        $this->assertFalse($snapshot[$crypto->id]['in_top3']);
+        $this->assertFalse($snapshot[$crypto->id]['is_first']);
         Http::assertNothingSent();
     }
 

@@ -48,7 +48,7 @@ use Illuminate\Validation\ValidationException;
  *   3. 商品明细小计校验（3.8 节：subtotal 必须等于所有明细 total_price 之和）。
  *   4. 普通下单的应用域名校验当前关闭；指定渠道仍校验三个回跳地址与渠道域名一致。
  *   5. 汇率 + 汇损快照计算（2.3 节），换算出 USD 金额。
- *   6. 默认按支付组做风控筛选，从负载排序前三的渠道中随机选择；
+ *   6. 默认按支付组做风控筛选，选择当前负载最低的渠道；
  *      商户传了 payment_method_key 时直接使用该渠道
  *      （跳过组内路由与限额风控），代价是强制校验三个回跳地址都落在该渠道绑定的
  *      电商网站域名上。
@@ -353,7 +353,7 @@ class OrderCreationService
             ->firstOrFail(); // 找不到组本身就是配置错误，直接抛 404 类异常由上层处理
 
         // 传了 payment_method_key 就直接用该渠道（不走组内路由、不查限额风控）；
-        // 没传则在风控通过的渠道中按负载排序，从前三个随机抽取。
+        // 没传则在风控通过的渠道中按负载排序，选择第一名。
         // 7. 按渠道和商户费率保存财务快照；普通路由跳过手续费超过金额的候选。
         if ($parent === null && ! filled($data['payment_method_key'] ?? null)
             && $group->is_combine_payment_enabled && $this->combinedRouter->required(
@@ -718,7 +718,7 @@ class OrderCreationService
      * API 下单显式指定支付渠道（payment_method_key 取 payment_methods.method_code，全局唯一）。
      *
      * 与支付组路由（PaymentService::resolvePaymentMethod）的区别：
-     *   1. 不做组内加权均匀分配，也不查单笔/当日金额/当日笔数/当月金额这些风控阈值——
+     *   1. 跳过组内负载排序和单笔/当日金额/当日笔数/当月金额这些风控阈值——
      *      商户点名用哪个渠道就用哪个；
      *   2. 作为跳过风控的对价，强制要求 notify_url / return_url / cancel_url 三个地址
      *      都存在，且域名都与该渠道绑定的电商网站域名（payment_methods.domain）一致，

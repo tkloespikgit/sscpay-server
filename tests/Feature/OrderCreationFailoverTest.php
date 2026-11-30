@@ -22,8 +22,6 @@ use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\DataProvider;
-use Random\Engine\Mt19937;
-use Random\Randomizer;
 use Tests\Concerns\CreatesTestOrders;
 use Tests\TestCase;
 
@@ -37,7 +35,6 @@ class OrderCreationFailoverTest extends TestCase
         parent::setUp();
 
         config(['payment_gateway.retry_times' => 1]);
-        $this->app->instance(Randomizer::class, new Randomizer(new Mt19937(0)));
     }
 
     public function test_retry_reuses_the_original_channel_reference_and_successful_link_even_if_another_channel_is_available(): void

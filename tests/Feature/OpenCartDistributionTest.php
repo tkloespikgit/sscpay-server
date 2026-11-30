@@ -40,7 +40,7 @@ class OpenCartDistributionTest extends TestCase
         Storage::fake('oc-release-test');
         $releases = app(PluginReleaseService::class);
         $slug = 'sscpay-opencart'.$major;
-        $version = '1.1.0';
+        $version = '1.1.1';
         $build = $releases->build($slug, 'plugins/'.$slug.'/v'.$version);
         $this->assertSame($filename, basename($build['zip']));
         $zip = new ZipArchive;

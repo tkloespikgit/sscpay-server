@@ -74,7 +74,7 @@ class PaymentGroup extends Model
 
     /**
      * 组内支付方式及路由权重，包含启用和停用记录。
-     * 实际下单由 PaymentService 筛选并按负载排序，从前三个候选中随机选择。
+     * 实际下单由 PaymentService 选择通过风控且负载排序第一的渠道。
      */
     public function paymentMethods(): BelongsToMany
     {

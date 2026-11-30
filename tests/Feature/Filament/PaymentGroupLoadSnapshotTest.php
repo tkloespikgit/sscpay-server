@@ -59,7 +59,8 @@ class PaymentGroupLoadSnapshotTest extends TestCase
             ->assertCanSeeTableRecords([$light, $heavy])
             ->assertSee(__('admin.payment_group.relation_manager.load_ratio'))
             ->assertSee(__('admin.payment_group.relation_manager.candidate_rank'))
-            ->assertSee(__('admin.payment_group.relation_manager.candidate_rank_top3', ['rank' => 1]))
+            ->assertSee(__('admin.payment_group.relation_manager.candidate_rank_first', ['rank' => 1]))
+            ->assertSee(__('admin.payment_group.relation_manager.candidate_rank_value', ['rank' => 2]))
             ->assertSee('0.00')
             ->assertSee('2.00');
     }

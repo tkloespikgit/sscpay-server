@@ -2,6 +2,13 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
+## 2026-11-30 普通支付组按最低成交负载选路（当前工作区，未部署）
+
+- 普通新单按负载确定首选渠道。系统先从组内筛出本单可用且通过风控的支付方式，计算“当天已成交金额 ÷ 组内权重”，选择比值最低的一条。比值相同先选权重较大的渠道，再选 ID 较小的渠道。详见 [D-84](decisions.md#d-84-普通支付组按最低成交负载选取渠道) 和[选路实现](../app/Services/PaymentService.php)。
+- 支付组后台展示候选排名和首选渠道；相同排名可连续命中同一条渠道。[支付组成员表](../app/Filament/Resources/PaymentGroupResource/RelationManagers/PaymentMethodsRelationManager.php) 和[商户 API 手册](../doc/api.md) 使用相同的排序说明。
+- 商城客户端继续提交支付组和可选指定渠道，选路由服务端完成。按 API 手册指纹同步 WordPress PayPal、信用卡包至 `1.2.1`，OpenCart 3、4 至 `1.1.1`；四个安装包已在本地构建并核对版本、结构及 SHA-256。
+- 在隔离的 SQLite 内存库运行路由、后台、下单、收款链接、组合付款和插件契约／分发相关测试，388 项、3898 个断言全部通过。`plugins:check --base=HEAD`、Pint 和 `git diff --check` 通过，尚未上线。
+
 ## 2026-11-30 修复 PayPal 付款资料补查缺少 Capture（当前工作区，未部署）
 
 - 沙箱实测中，带 `fields=payment_source` 的查询仅返回订单 ID，默认查询返回同笔已完成的 Capture。[付款站网关](../plugins/merchant/sscpay-gateway-aggregator/src/Gateways/AbstractPayPalGateway.php) `1.18.1` 使用默认订单响应核对 Capture ID、金额和币种，并归档响应原文。已处于 `pending` 的任务在升级后到期重试。见[补查协议](../doc/wordpress/s-system-payment-status-notify.md#首次成功后的资料来源)。

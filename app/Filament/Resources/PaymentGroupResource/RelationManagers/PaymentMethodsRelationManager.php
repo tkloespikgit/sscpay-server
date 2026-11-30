@@ -18,9 +18,9 @@ use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\On;
 
 /**
- * 支付组内的支付方式 + 组内进单占比权重（priority，数值越大分配占比越高）。
+ * 支付组内的支付方式及分流权重（priority）。
  * 列表同时展示当天负载快照（成交额 / 笔数 / 负载率 / 候选序），口径见
- * PaymentService::routingLoadSnapshot()；下单时按负载排序后从前三等概率随机。
+ * PaymentService::routingLoadSnapshot()。普通下单选择本单合格渠道中排名最靠前的一条。
  * 直接展示双栏面板，加入、移出和权重调整均逐项保存，不使用弹窗。
  */
 class PaymentMethodsRelationManager extends RelationManager
@@ -28,7 +28,7 @@ class PaymentMethodsRelationManager extends RelationManager
     protected static string $relationship = 'paymentMethods';
 
     /**
-     * @var array<int, array{weight: int, amount: float, count: int, load_ratio: float, rank: int|null, in_top3: bool}>|null
+     * @var array<int, array{weight: int, amount: float, count: int, load_ratio: float, rank: int|null, is_first: bool}>|null
      */
     private ?array $routingLoadSnapshotCache = null;
 
@@ -150,21 +150,17 @@ class PaymentMethodsRelationManager extends RelationManager
                             return __('admin.payment_group.relation_manager.candidate_rank_inactive');
                         }
 
-                        return $this->snapshotFor($record)['in_top3']
-                            ? __('admin.payment_group.relation_manager.candidate_rank_top3', ['rank' => $state])
+                        return $this->snapshotFor($record)['is_first']
+                            ? __('admin.payment_group.relation_manager.candidate_rank_first', ['rank' => $state])
                             : __('admin.payment_group.relation_manager.candidate_rank_value', ['rank' => $state]);
                     })
-                    ->color(fn (?int $state, PaymentMethod $record): string => match (true) {
-                        $state === null => 'gray',
-                        $this->snapshotFor($record)['in_top3'] => 'success',
-                        default => 'gray',
-                    }),
+                    ->color(fn (PaymentMethod $record): string => $this->snapshotFor($record)['is_first'] ? 'success' : 'gray'),
             ])
             ->defaultSort('pivot_priority', 'desc');
     }
 
     /**
-     * @return array{weight: int, amount: float, count: int, load_ratio: float, rank: int|null, in_top3: bool}
+     * @return array{weight: int, amount: float, count: int, load_ratio: float, rank: int|null, is_first: bool}
      */
     private function snapshotFor(PaymentMethod $record): array
     {
@@ -176,12 +172,12 @@ class PaymentMethodsRelationManager extends RelationManager
             'count' => 0,
             'load_ratio' => 0.0,
             'rank' => null,
-            'in_top3' => false,
+            'is_first' => false,
         ];
     }
 
     /**
-     * @return array<int, array{weight: int, amount: float, count: int, load_ratio: float, rank: int|null, in_top3: bool}>
+     * @return array<int, array{weight: int, amount: float, count: int, load_ratio: float, rank: int|null, is_first: bool}>
      */
     private function routingLoadSnapshot(): array
     {

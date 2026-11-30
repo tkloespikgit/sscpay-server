@@ -10,13 +10,12 @@ use App\Support\CryptoCheckoutGuard;
 use App\Support\TelegramNotificationKind;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
-use Random\Randomizer;
 
 /**
- * 支付路由服务（分散流量防打满策略）。
+ * 支付组按成交负载选择渠道。
  *
  * 组内启用且商户可用的支付方式先通过风控，再按"当天已成交金额 / 权重"
- * 升序排列，从前三个通道中等概率随机选择一个；不足三个时全部参与。
+ * 升序排列，选择排名第一的渠道；负载相同时先取权重较大、再取 ID 较小的渠道。
  * 首次选择时可排除手续费不满足金额要求的通道；补建只检查原渠道，不自动切换。
  * 全部候选都不通过风控则抛 NoAvailablePaymentMethodException。
  *
@@ -39,7 +38,6 @@ class PaymentService
 {
     public function __construct(
         private readonly TelegramNotificationRouter $telegramRoutes,
-        private readonly Randomizer $randomizer = new Randomizer,
         private readonly PaymentCapacityService $capacity = new PaymentCapacityService,
     ) {}
 
@@ -78,7 +76,9 @@ class PaymentService
             throw new NoAvailablePaymentMethodException($group->group_key);
         }
 
-        return $this->pickAmongLeastLoaded($passing, $dailyStats);
+        $this->sortByLoadAscending($passing, $dailyStats);
+
+        return $passing[0];
     }
 
     /**
@@ -89,7 +89,7 @@ class PaymentService
      * 候选序只对「启用且商户可用」的通道按负载排序；不套用依赖下单金额的
      * 单笔/日/月限额拦截（那些要等真实金额才能判定），后台仅作分流对照。
      *
-     * @return array<int, array{weight: int, amount: float, count: int, load_ratio: float, rank: int|null, in_top3: bool}>
+     * @return array<int, array{weight: int, amount: float, count: int, load_ratio: float, rank: int|null, is_first: bool}>
      */
     public function routingLoadSnapshot(PaymentGroup $group): array
     {
@@ -133,7 +133,7 @@ class PaymentService
                 'count' => $count,
                 'load_ratio' => $amount / $weight,
                 'rank' => $rank,
-                'in_top3' => $rank !== null && $rank <= 3,
+                'is_first' => $rank === 1,
             ];
         }
 
@@ -175,20 +175,6 @@ class PaymentService
     }
 
     /**
-     * 在通过风控的通道里，按"当天已成交金额 / 权重"排列后，从前三个随机选择。
-     * 排名相同时权重大的优先，再按 id 升序确定候选范围。
-     *
-     * @param  PaymentMethod[]  $methods
-     * @param  array<int, array{amount: float, count: int}>  $dailyStats
-     */
-    private function pickAmongLeastLoaded(array $methods, array $dailyStats): PaymentMethod
-    {
-        $this->sortByLoadAscending($methods, $dailyStats);
-
-        return $methods[$this->randomizer->getInt(0, min(3, count($methods)) - 1)];
-    }
-
-    /**
      * @param  PaymentMethod[]  $methods
      * @param  array<int, array{amount: float, count: int}>  $dailyStats
      */
@@ -220,7 +206,7 @@ class PaymentService
     }
 
     /**
-     * 权重取组内 pivot 的 priority（数值越大占比越高），至少为 1 防止除零。
+     * 组内权重是负载率的分母，最小取 1。
      */
     private function weightOf(PaymentMethod $method): int
     {

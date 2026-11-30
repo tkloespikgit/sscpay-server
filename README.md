@@ -152,9 +152,9 @@
 | 模块 | 说明 |
 |---|---|
 | **支付方式** | 每个支付方式对应一个 WordPress 收款站点，配置项包括：<br>· 基本：`method_code` / `method_name` / 启用 / 排序权重<br>· 站点凭证：`domain`、WooCommerce REST 密钥（`domain_client_id` / `domain_client_sk`）<br>· 网关认证：所有插件接口（下单 / 物流 / 网关配置 / 查询 / 日志）**统一用 WooCommerce REST 密钥认证**（`Authorization: ck:cs` 明文格式，注意站点侧插件不认标准 Basic Auth，见 `PaymentGatewayService::client()`；原 `order_account` / `order_password` / `config_account` / `config_password` 四个应用密码字段已弃用）、`payment_config_id`<br>· 商品策略：`product_match_mode`（MATCH / CREATE / VIRTUAL）、`invoice_prefix`、`virtual_product_prefix`<br>· 行为开关：`sync_logistics`（是否回传物流）、`allow_returned_source`（是否允许返回源站）<br>· **风控阈值**：单笔金额上限、当日金额上限、当日笔数上限、当月金额上限（`0` = 不限制）<br>· **手续费**：退款手续费 `refund_fee`、拒付手续费 `chargeback_fee`<br>表单采用左右分栏（左：基本信息；右：网关配置 / 风控阈值 / 手续费），列表支持复制 |
-| **支付组** | `group_key`（下单时商户传入）+ **统计时区**（决定"当日 / 当月"窗口，与风控阈值共用同一时区口径）+ 组内支付方式及各自的**进单占比**（pivot `priority`，数值越大占比越高） |
+| **支付组** | `group_key` 标识下单使用的支付组。每个成员可设置**组内权重**（`payment_group_methods.priority`）。路由负载与风控限额均使用系统时区。 |
 
-**路由策略**：下单时**直接锁定唯一支付方式**，不返回候选列表。算法为**加权均匀分配**——在通过风控的候选中，选择「当日已成交金额 ÷ 权重」最小的通道（平局时权重大者优先，再按 id 升序保证确定性），长期收敛到配置的占比，避免单通道先打满日限额后流量断崖切换。全部候选被风控拦截则整单失败（`NO_AVAILABLE_PAYMENT_METHOD`，不创建订单）。
+**普通订单自动选路**时，系统在商户可用且通过风控的组内渠道中，选择「当日已成交金额 ÷ 组内权重」最小的一条。比值相同先选权重较大的渠道，仍相同则选 ID 较小的渠道。未付款订单的预占参与限额检查，只有已成交金额进入负载排序。候选、成交额和权重均相同时，连续多笔订单会选中同一渠道。全部候选被风控拦截时返回 `NO_AVAILABLE_PAYMENT_METHOD`，此时尚未创建订单。
 
 ### 4.4 订单
 
