@@ -61,6 +61,8 @@ flowchart TD
 
 PayPal 和 Stripe 付款站在原入站 webhook 上保留原始字节。首次确认实际收款后，付款站另行排队获取 PayPal Order 或 Stripe Session 与成功 Charge。平台调度 [GatewayPayerReceiptSync](../app/Services/GatewayPayerReceiptSync.php) 从已配置付款站分批领取，逐条提交后确认；[GatewayPayerReceiptService](../app/Services/GatewayPayerReceiptService.php) 核对订单归属及本次收款引用后保存独立来源快照。原成功通知、退款凭证和商户入账继续由各自入口处理。详见[归档协议](../doc/wordpress/s-system-payment-status-notify.md#付款用户资料归档)。
 
+平台和商户后台的订单详情在「付款人资料」中展示渠道返回的资料，订单原有的「客户信息」继续展示建单资料。查看已关联的 webhook 原文时，服务端重新核对订单范围与渠道归属。访问边界见 [D-83](decisions.md#d-83-订单付款人资料按渠道归属授权)。
+
 法币退款走独立的逐笔通知。付款侧网关插件保存已验签的渠道退款凭证和投递任务，向同一签名入口发送 `payment_refund`。本系统 [GatewayRefundService](../app/Services/GatewayRefundService.php) 绑定原交易、查验重复及冲突，随后通过 [BalanceService](../app/Services/BalanceService.php) 扣款。原币累计决定部分或全额退款，定时任务 `orders:settle-due` 同时重试未完成凭证。旧版整单退款状态只触发核对。见[逐笔退款协议](../doc/wordpress/s-system-payment-status-notify.md#逐笔退款通知)。
 
 OpenCart 两代入口分别保留 MVC 类与命名空间结构，复用 `plugins/opencart/shared/` 的签名、十进制计算、v1/v2 状态处理与注册表适配。打包时注入共享代码和模板：3.x 使用 `upload/`，4.x 根目录直接部署到 `extension/sscpay/`，公开下载保留文件名 `sscpay.ocmod.zip`。商城独立保存支付引用、支付进度、事件及物流去重，以 MySQL 同单命名锁串行处理建单、回跳及通知；只有签名通知或主动查询确认收齐全额才调用商城核心历史接口。插件设置提供中英文配置、只读支付查询、物流发送和版本检查；退款/拒付按远端查询映射，不发起扣款或退款。边界与验收范围见 [D-64](decisions.md#d-64-opencart-两代独立安装包与共享协议客户端)。

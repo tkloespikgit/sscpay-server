@@ -2,6 +2,12 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
+## 2026-11-30 后台按渠道归属展示订单付款人资料（当前工作区，未部署）
+
+- 平台与商户后台的[订单详情](../app/Filament/Resources/OrderResource/Pages/ViewOrder.php)新增「付款人资料」。按来源展示已归档的 PayPal 账户 ID、钱包邮箱、付款账户地址，以及 Stripe 客户 ID、结账邮箱、账单邮箱和渠道返回的账单地址。资料快照与渠道 webhook 可独立翻页，查看原文时读取选中投递的正文。
+- [读取服务](../app/Services/OrderPayerDetails.php)在展示资料和打开原文时均核对当前订单范围、渠道归属及已核实的收件关系。系统超级管理员、商户自有渠道的本商户账号、系统渠道的归属管理员按 [D-83](decisions.md#d-83-订单付款人资料按渠道归属授权) 访问。页面使用已有归档数据，无需新增数据库迁移。
+- PHP 8.3 的 SQLite 隔离环境运行订单详情、渠道归属、观察者、付款收件等 118 项回归，1,055 条断言通过。独立 MySQL 8.0 实例运行[付款人资料专项测试](../tests/Feature/Filament/OrderPayerDetailsTest.php)，17 项、114 条断言通过，覆盖渠道转移、大小写不同的交易引用、原文按需读取和分页。Pint 和差异检查通过。
+
 ## 2026-11-30 PayPal 和 Stripe 付款资料归档（当前工作区，未部署）
 
 - 付款站插件 `1.18.0` 逐次加密暂存 webhook 原文。首次确认付款后独立排队补查 PayPal Order 或 Stripe Checkout Session、Charge。Stripe 支付事务提交并唤醒原通知队列后才登记补查。失败可退避重试，漏排可从已付交易恢复。见[付款站升级说明](../plugins/merchant/sscpay-gateway-aggregator/UPGRADE.md)。

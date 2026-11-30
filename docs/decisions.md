@@ -866,3 +866,9 @@ WordPress 继续从匿名 HTTPS 更新源取得清单和同源版本包。允许
 **当前工作区，未部署。** 为保留交易发生时可取得的付款人资料，付款站按每次渠道投递保留原文，首次确认收款后异步补查。平台按来源记录快照和字段路径，分别保存付款账户、联系、账单和收货资料，以便解释不同来源的取值。首期只采集和存储。
 
 付款站先加密暂存，平台通过已注册的 HTTPS 连接认证领取，原文持久化后才确认清理。渠道重投产生新的原文收件，平台重领同一投递只存一份。付款状态、商户通知和记账继续使用既有入口。实现见[付款站收件](../plugins/merchant/sscpay-gateway-aggregator/src/Core/PaymentEvidence.php)、[补查工作器](../plugins/merchant/sscpay-gateway-aggregator/src/Core/PaymentEvidenceLookup.php)和[平台接收协议](../doc/wordpress/s-system-payment-status-notify.md#付款用户资料归档)。
+
+## D-83 订单付款人资料按渠道归属授权
+
+**当前工作区，未部署。** 付款人账户、邮箱、地址和渠道原文使用相同的可见范围。用户须能查看当前订单，并且是系统超级管理员或实际支付渠道的归属方。商户自有渠道按 `payment_methods.merchant_id` 匹配登录账号所属商户，系统渠道按 `payment_methods.owner_id` 匹配归属管理员本人。共享渠道使用权、上级管理员代管商户的权限和观察者的渠道分配均不授予付款资料读取权。
+
+查看原文时，按当前订单、商户、渠道和已核实的 webhook 收件重新授权并读取正文。付款人资料保留各渠道字段的角色和来源，组合付款按实际付款子单查看。实现见[订单详情](../app/Filament/Resources/OrderResource/Pages/ViewOrder.php)和[付款人资料读取服务](../app/Services/OrderPayerDetails.php)。

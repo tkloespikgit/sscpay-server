@@ -75,6 +75,7 @@ jobs:
           php plugins/merchant/sscpay-gateway-aggregator/tests/callback-queue-recovery.php
       - name: Test payer evidence delivery and independent lookup retries
         run: |
+          php vendor/bin/phpunit tests/Feature/Filament/OrderPayerDetailsTest.php
           php plugins/merchant/sscpay-gateway-aggregator/tests/payment-evidence.php
           php plugins/merchant/sscpay-gateway-aggregator/tests/payment-evidence-lookups.php
           php plugins/merchant/sscpay-gateway-aggregator/tests/payment-expiry.php

@@ -34,6 +34,7 @@ use App\Services\MerchantShipmentSyncService;
 use App\Services\OrderAfterSaleService;
 use App\Services\OrderDisputeService;
 use App\Services\OrderEventSyncService;
+use App\Services\OrderPayerDetails;
 use App\Services\OrderShippingService;
 use App\Support\OrderStatusColor;
 use App\Support\Permissions;
@@ -52,6 +53,7 @@ use Filament\Resources\Pages\ViewRecord;
 use Filament\Schemas\Components\Grid;
 use Filament\Schemas\Components\Section;
 use Filament\Schemas\Components\Utilities\Get;
+use Filament\Schemas\Components\View;
 use Filament\Schemas\Schema;
 use Filament\Support\Enums\FontWeight;
 use Filament\Support\Enums\Size;
@@ -60,9 +62,12 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\HtmlString;
 use Illuminate\Support\Js;
+use Livewire\WithPagination;
 
 class ViewOrder extends ViewRecord
 {
+    use WithPagination;
+
     protected static string $resource = OrderResource::class;
 
     private ?Order $afterSaleSummary = null;
@@ -532,7 +537,32 @@ class ViewOrder extends ViewRecord
                     $this->pushMerchantShipmentAction()->size(Size::ExtraSmall),
                 ])
                 ->columnSpanFull(),
+            Section::make(__('admin.order.payer_details.section'))
+                ->visible(fn (Order $record, OrderPayerDetails $details): bool => $details->canView($record))
+                ->schema([
+                    View::make('filament.resources.order-resource.payer-details')
+                        ->viewData(fn (Order $record, OrderPayerDetails $details): array => $details->details($record))
+                        ->columnSpanFull(),
+                ])
+                ->columnSpanFull(),
         ]);
+    }
+
+    protected function viewPayerWebhookAction(): Action
+    {
+        return Action::make('viewPayerWebhook')
+            ->label(__('admin.order.payer_details.view_webhook'))
+            ->authorize(fn (OrderPayerDetails $details): bool => $details->canView($this->getRecord()))
+            ->modalHeading(__('admin.order.payer_details.webhook_body'))
+            ->modalContent(function (array $arguments, OrderPayerDetails $details): HtmlString {
+                $receiptId = filter_var($arguments['receiptId'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+                abort_if($receiptId === false, 404);
+                $receipt = $details->webhook($this->getRecord(), $receiptId);
+
+                return new HtmlString('<pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:65vh;overflow:auto"><code>'.e($receipt->body_encrypted).'</code></pre>');
+            })
+            ->modalSubmitAction(false)
+            ->modalCancelAction(fn (Action $action): Action => $action->label(__('admin.order.modals.close')));
     }
 
     private static function fulfillmentHeadingEntry(string $name, string $label): TextEntry

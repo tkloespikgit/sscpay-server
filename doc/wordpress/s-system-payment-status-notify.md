@@ -298,6 +298,8 @@ payload本身不会额外标注"这是胜诉"）。
 
 两张平台表的分工见[数据库说明](../../docs/database.md#付款网关原文与付款人快照)。`gateway_webhook_receipts` 保存 webhook 原文和成功核对的 API 响应原文，以来源类型区分。`payment_payer_snapshots` 记录所属商户、订单、原交易、付款时间、实际观察时间和每个值的来源路径。支付事件和补查响应可各自提供快照；缺失字段留空。付款账户地址、账单地址、收货地址，以及钱包邮箱、结账邮箱、账单邮箱均分别保存。
 
+在平台或商户后台打开「订单列表 → 订单详情 → 付款人资料」，可以按来源查看渠道实际返回的账户、邮箱和地址。点击已关联 webhook 的「查看原文」会打开该次投递的原始正文。只有能查看该订单的支付方式归属方和系统超级管理员可见此区域，具体归属规则见 [D-83](../../docs/decisions.md#d-83-订单付款人资料按渠道归属授权)。
+
 ### 领取、确认和重试
 
 平台的 `gateway:sync-payer-receipts` 每分钟访问已配置的 HTTPS 付款站。付款站的 `POST /wp-json/payment-plugin/v1/payment-evidence/claim` 接受 `{"limit":10}`，返回 `data.deliveries`。每条记录携带 `delivery_id`、`raw_body_base64`、`body_sha256` 和来源信息。平台核对摘要、持久化后，通过同路径下的 `ack` 提交 `{"delivery_ids":[…]}`。只有确认过的记录才清除付款站暂存正文。领取租约为五分钟，确认丢失时，同一 UUID 可安全重投。
