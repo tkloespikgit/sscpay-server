@@ -16,6 +16,8 @@ Tatum 回调、按地址历史线索及 EVM／UTXO／TRON 核验复用既有链�
 
 第八批增加四个共享后台入口：`CryptoAssetBalanceResource`（总额／占用／可申请）、`CryptoLedgerEntryResource`（实收／服务费／净额凭证）、`CryptoChainEventResource`（链上事件及确认／重组状态）、`CryptoWithdrawalResource`（申请／审核／人工核销）。`CryptoFinanceAccess` 按当前账号、权限及商户归属显式过滤，观察者和匿名请求不能读取；`CryptoBalanceService` 是全部加密余额变动入口。申请占用本金与同币种费用上限，审批不扣总额，人工核销扣本金与实际费用并释放余款；每次资金操作复用 TOTP，独立追加 `crypto_withdrawal_events`。本期只记录未经链上验证的线下凭证，不签名、不广播、不实际出款；见[方案第 9.3 节](blockchain-payment-plan.md#93-当前后台实现第八批仅人工账务核销)。
 
+加密订单详情直接展示该订单已有的入账凭证、历史报价与地址、链上转账。凭证沿用 `crypto_ledger_entries` 的原始实收、服务费和净额；变动前后余额和欠额仍只对 `crypto_finance.view` 显示。链上转账按发现顺序列出，其中与原始实收相符的前缀标为已计入，之后的转账保留为未计入。订单列表不增加链上列。`CryptoLedgerEntryResource` 不再进入导航，加密资产余额页仍可按账户打开凭证列表。
+
 第九批增加 `CryptoOrderDisplay` 和 `CryptoOrderStatisticsService`：订单保留原币价格与 USD 参考成交额，链上净入账、资产／网络、报价汇率及服务费读取独立账本和最新人工处理记录。筛选汇总按网络＋资产分别计算，不把币数量合并到美元或法币余额。`CryptoPaymentReviewResource` 是异常处理入口，`CryptoPaymentEvidenceService` 汇总整单所有历史地址的证据，`CryptoBalanceService::reconcileOrder()` 完成人工接受和冲正。原收入凭证保持不变，`crypto_payment_resolutions` 追加证据快照、操作人、理由与账务前后值；已支出或占用造成的冲正差额记 `debt_units`，后续收入／释放占用抵扣。取款与人工处理均检查当前商户归属、独立权限及 TOTP，仍无签名或出款。详细流程见[方案第 9.4 节](blockchain-payment-plan.md#94-订单展示费用汇总与异常款处理第九批)。
 
 系统连接商户应用、WordPress/WooCommerce 支付站点和管理后台，负责下单路由、支付状态、商户账务、物流、通知、统计与公开收款链接。

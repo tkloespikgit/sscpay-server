@@ -2,6 +2,7 @@
 
 namespace App\Filament\Support;
 
+use App\Models\CryptoChainEvent;
 use App\Models\Order;
 use App\Support\CryptoAmount;
 use App\Support\CryptoAssetRegistry;
@@ -66,5 +67,45 @@ final class CryptoOrderDisplay
         }
 
         return $order->cryptoIncome ? __('crypto.finance.request_states.credited') : __('crypto.order.uncredited');
+    }
+
+    /**
+     * Confirmed transfers on the voucher's quote whose running total matches the original gross.
+     * Later transfers stay visible and are not marked as part of that voucher.
+     *
+     * @return list<int>
+     */
+    public static function includedEventIds(Order $order): array
+    {
+        $income = $order->cryptoIncome;
+        if ($income === null) {
+            return [];
+        }
+
+        $gross = CryptoAmount::units($income->gross_units);
+        $events = $order->cryptoRequests
+            ->flatMap(fn ($request) => $request->chainEvents)
+            ->filter(fn (CryptoChainEvent $event): bool => (int) $event->crypto_payment_request_id === (int) $income->crypto_payment_request_id
+                && $event->orphaned_at === null
+                && $event->confirmed_at !== null
+                && $event->network === $income->network
+                && $event->asset === $income->asset)
+            ->sortBy('id')
+            ->values();
+        $sum = '0';
+        $ids = [];
+        foreach ($events as $event) {
+            if (bccomp($sum, $gross, 0) === 0) {
+                break;
+            }
+            $next = bcadd($sum, CryptoAmount::units($event->amount_units), 0);
+            if (bccomp($next, $gross, 0) === 1) {
+                return [];
+            }
+            $sum = $next;
+            $ids[] = (int) $event->id;
+        }
+
+        return bccomp($sum, $gross, 0) === 0 ? $ids : [];
     }
 }

@@ -19,6 +19,8 @@ class CryptoLedgerEntryResource extends CryptoFinanceResource
 {
     protected static ?string $model = CryptoLedgerEntry::class;
 
+    protected static bool $shouldRegisterNavigation = false;
+
     protected static string $cryptoLabel = 'income';
 
     public static function getEloquentQuery(): Builder
