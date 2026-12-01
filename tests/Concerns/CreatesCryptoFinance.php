@@ -124,7 +124,7 @@ trait CreatesCryptoFinance
         }
     }
 
-    protected function newReviewPayment(string $gross, bool $late = false): CryptoPaymentRequest
+    protected function newReviewPayment(string $gross, bool $late = false, bool $withEvent = true): CryptoPaymentRequest
     {
         $order = $this->makeOrder((string) Str::uuid(), (string) Str::uuid(), [
             'payment_type' => 'crypto', 'payment_method_id' => $this->creditedRequest->payment_method_id,
@@ -141,10 +141,12 @@ trait CreatesCryptoFinance
             'status' => 'review', 'review_reason' => $late ? 'late_or_mismatched_transfer' : 'overpayment',
             'created_at' => now()->subMinutes(10), 'expires_at' => $late ? now()->subMinutes(5) : now()->addMinutes(5),
         ]);
-        CryptoChainEvent::factory()->create([
-            'merchant_id' => $this->merchant->id, 'crypto_payment_request_id' => $request->id,
-            'amount_units' => $gross, 'verified_at' => now(), 'confirmed_at' => now(), 'block_height' => 150,
-        ]);
+        if ($withEvent) {
+            CryptoChainEvent::factory()->create([
+                'merchant_id' => $this->merchant->id, 'crypto_payment_request_id' => $request->id,
+                'amount_units' => $gross, 'verified_at' => now(), 'confirmed_at' => now(), 'block_height' => 150,
+            ]);
+        }
         $this->refreshCryptoHistory();
 
         return $request;

@@ -39,6 +39,9 @@ class ObserverResource extends Resource
 
     protected static string|\BackedEnum|null $navigationIcon = 'heroicon-o-eye';
 
+    // 未指定排序的菜单是 -1，虚拟币资金是 1–3，因此 4 排在资金管理下面、虚拟币资金后面。
+    protected static ?int $navigationSort = 4;
+
     protected static string|\UnitEnum|null $navigationGroup = null;
 
     public static function getNavigationGroup(): ?string

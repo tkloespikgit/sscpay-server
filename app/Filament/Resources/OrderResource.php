@@ -145,7 +145,8 @@ class OrderResource extends Resource
                     ->sortable(),
                 TextColumn::make('settlement_amount')->label(__('admin.order.columns.amount_settled'))
                     ->state(fn (Order $record): ?string => $record->payment_type === 'crypto'
-                        ? CryptoOrderDisplay::amount($record) : ($record->settlement_amount === null ? null : '$'.number_format((float) $record->settlement_amount, 2)))
+                        ? (CryptoOrderDisplay::totals($record) === null ? null : CryptoOrderDisplay::amount($record))
+                        : ($record->settlement_amount === null ? null : '$'.number_format((float) $record->settlement_amount, 2)))
                     ->placeholder(__('admin.order.placeholders.none'))
                     ->description(fn (Order $record): ?string => $record->payment_type === 'crypto' ? CryptoOrderDisplay::state($record) : null)
                     ->sortable(query: fn (Builder $query, string $direction): Builder => $query

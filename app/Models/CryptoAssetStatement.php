@@ -35,19 +35,26 @@ class CryptoAssetStatement extends Model
                 'crypto_ledger_entries.asset',
                 'crypto_ledger_entries.amount_units',
             ])
+            ->selectRaw('crypto_ledger_entries.balance_before_units as balance_before_units')
+            ->selectRaw('crypto_ledger_entries.balance_after_units as balance_after_units')
             ->selectRaw('crypto_ledger_entries.order_id as order_id')
             ->selectRaw('orders.order_no as reference')
             ->selectRaw("'credited' as status")
-            ->addSelect('crypto_ledger_entries.created_at');
+            ->selectRaw('crypto_ledger_entries.created_at as created_at');
 
         $withdrawals = DB::table('crypto_withdrawals')
             ->selectRaw(self::key('crypto_withdrawals', 'withdrawal').' as statement_key')
             ->selectRaw("'withdrawal' as kind")
-            ->addSelect(['merchant_id', 'network', 'asset', 'amount_units'])
+            ->selectRaw('crypto_withdrawals.merchant_id as merchant_id')
+            ->selectRaw('crypto_withdrawals.network as network')
+            ->selectRaw('crypto_withdrawals.asset as asset')
+            ->selectRaw('crypto_withdrawals.amount_units as amount_units')
+            ->selectRaw(self::withdrawalBalance('balance_before_units'))
+            ->selectRaw(self::withdrawalBalance('balance_after_units'))
             ->selectRaw('NULL as order_id')
-            ->selectRaw('destination_address as reference')
-            ->addSelect('status')
-            ->addSelect('created_at');
+            ->selectRaw('crypto_withdrawals.destination_address as reference')
+            ->selectRaw('crypto_withdrawals.status as status')
+            ->selectRaw('crypto_withdrawals.created_at as created_at');
 
         return $income->unionAll($withdrawals);
     }
@@ -62,6 +69,12 @@ class CryptoAssetStatement extends Model
         return [
             'created_at' => 'datetime',
         ];
+    }
+
+    private static function withdrawalBalance(string $column): string
+    {
+        return '(select '.$column.' from crypto_withdrawal_events'
+            .' where crypto_withdrawal_id = crypto_withdrawals.id order by id desc limit 1) as '.$column;
     }
 
     private static function key(string $table, string $prefix): string

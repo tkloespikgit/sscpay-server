@@ -38,10 +38,12 @@ class CryptoAssetStatementResource extends CryptoFinanceResource
             Display::network(),
             TextColumn::make('asset')->label(__('crypto.config.asset')),
             Display::column('amount_units'),
+            Display::column('balance_before_units', 'statement_balance_before'),
+            Display::column('balance_after_units', 'statement_balance_after'),
             TextColumn::make('reference')->label(__('crypto.finance.statement_reference'))->searchable()->placeholder('—')
                 ->url(fn (CryptoAssetStatement $record): ?string => $record->kind === 'income' && $record->order_id
                     ? OrderResource::getUrl('view', ['record' => $record->order_id]) : null),
-            TextColumn::make('status')->label(__('crypto.finance.fields.status'))->badge()
+            TextColumn::make('status')->label(__('crypto.finance.fields.statement_status'))->badge()
                 ->formatStateUsing(fn (CryptoAssetStatement $record, string $state): string => $record->kind === 'withdrawal'
                     ? __('crypto.finance.states.'.$state) : __('crypto.finance.request_states.credited')),
         ])->filters([

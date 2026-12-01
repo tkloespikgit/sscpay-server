@@ -12,6 +12,7 @@ use App\Filament\Resources\CryptoLedgerEntryResource;
 use App\Filament\Resources\CryptoLedgerEntryResource\Pages\ManageCryptoLedgerEntries;
 use App\Filament\Resources\CryptoWithdrawalResource;
 use App\Filament\Resources\CryptoWithdrawalResource\Pages\ManageCryptoWithdrawals;
+use App\Filament\Resources\ObserverResource;
 use App\Models\CryptoAssetBalance;
 use App\Models\CryptoWithdrawal;
 use App\Models\Merchant;
@@ -93,6 +94,12 @@ class CryptoFinanceTest extends TestCase
                 'manual_confirmation' => true, 'mfa_code' => $this->cryptoCode($this->reviewer),
             ])->assertHasNoActionErrors()->assertNotified();
         $this->assertSame('completed', $withdrawal->refresh()->status);
+        Livewire::test(ManageCryptoAssetStatements::class)
+            ->assertSee(__('crypto.finance.fields.statement_balance_before'))
+            ->assertSee(__('crypto.finance.fields.statement_balance_after'))
+            ->assertSee('0.02939200 ETH')
+            ->assertSee(__('crypto.finance.fields.statement_status'))
+            ->assertDontSee(__('crypto.finance.fields.status'));
         Livewire::test(ManageCryptoWithdrawals::class)
             ->mountAction(TestAction::make('view')->table($withdrawal))
             ->assertMountedActionModalSee('OFFLINE-001')->assertMountedActionModalSee('0.02939200 ETH')
@@ -281,11 +288,26 @@ class CryptoFinanceTest extends TestCase
         Livewire::test(ManageCryptoAssetStatements::class)->assertOk()
             ->assertSee($this->creditedRequest->order->order_no)
             ->assertSee(__('crypto.finance.statement_kinds.income'))
+            ->assertSee('0.00000000 ETH')->assertSee('0.04039200 ETH')
             ->assertSee($withdrawal->destination_address)
             ->assertSee(__('crypto.finance.statement_kinds.withdrawal'))
             ->assertSee(__('crypto.finance.states.pending'))
+            ->assertSee(__('crypto.finance.fields.statement_status'))
+            ->assertDontSee(__('crypto.finance.fields.status'))
             ->filterTable('kind', 'income')
             ->assertDontSee($withdrawal->destination_address);
+        $this->actingAs($this->cryptoUser(null, superAdmin: true));
+        Filament::setCurrentPanel('admin');
+        $groups = collect(Filament::getCurrentPanel()->getNavigation())->map(fn ($group) => $group->getLabel())->values();
+        $finance = $groups->search(__('admin.nav.finance'));
+        $crypto = $groups->search(__('admin.nav.crypto_finance'));
+        $observer = $groups->search(__('admin.nav.observer'));
+        $this->assertNotFalse($finance);
+        $this->assertNotFalse($crypto);
+        $this->assertNotFalse($observer);
+        $this->assertLessThan($crypto, $finance);
+        $this->assertLessThan($observer, $crypto);
+        $this->assertSame(4, ObserverResource::getNavigationSort());
         $this->assertTrue(CryptoAssetStatementResource::shouldRegisterNavigation());
         $this->assertFalse(CryptoLedgerEntryResource::shouldRegisterNavigation());
         $this->assertSame($balance, $this->assetBalance->fresh()->only(['balance_units', 'reserved_units', 'debt_units']));

@@ -8,8 +8,6 @@ use App\Filament\Resources\CryptoPaymentReviewResource;
 use App\Filament\Resources\CryptoPaymentReviewResource\Pages\ManageCryptoPaymentReviews;
 use App\Filament\Resources\OrderResource\Pages\ListOrders;
 use App\Filament\Resources\OrderResource\Pages\ViewOrder;
-use App\Filament\Resources\OrderResource\RelationManagers\CryptoChainEventsRelationManager;
-use App\Filament\Resources\OrderResource\RelationManagers\CryptoQuotesRelationManager;
 use App\Filament\Support\CryptoFinanceDisplay;
 use App\Filament\Support\CryptoOrderDisplay;
 use App\Jobs\QueryCryptoAddressCheck;
@@ -78,70 +76,167 @@ class CryptoOrderPresentationTest extends TestCase
             ->assertDontSee(__('crypto.finance.fields.request_id'))
             ->assertDontSee(__('crypto.finance.fields.gross_units'))
             ->assertDontSee(__('crypto.finance.fields.net_units'))
-            ->assertSee(__('crypto.review.requests'))
-            ->assertSee(__('crypto.order.transfers'))
+            ->assertDontSee(__('crypto.review.requests'))
+            ->assertDontSee(__('crypto.order.transfers'))
             ->assertSee($this->creditedRequest->cryptoAddress->address)
             ->assertSee(__('crypto.order.quoted_amount'))
             ->assertSee(__('crypto.order.received_amount'))
             ->assertSee(CryptoFinanceDisplay::amount($this->creditedRequest, $this->creditedRequest->due_units))
             ->assertSee(__('crypto.finance.request_states.credited'))
             ->assertSee($this->chainEvent->transaction_hash)
-            ->assertDontSee($extra->transaction_hash)
-            ->assertSee(__('crypto.finance.fields.balance_before_units'))
+            ->assertSee($extra->transaction_hash)
+            ->assertSee(__('crypto.finance.chain_states.confirmed'))
+            ->assertDontSee(__('crypto.finance.fields.review_reason'))
+            ->assertDontSee(__('crypto.finance.fields.balance_before_units'))
+            ->assertDontSee(__('crypto.finance.fields.balance_after_units'))
+            ->assertDontSee(__('crypto.finance.fields.debt_before_units'))
+            ->assertDontSee(__('crypto.finance.fields.debt_after_units'))
             ->assertActionVisible(TestAction::make('reconcile'))
             ->assertActionVisible(TestAction::make('recheck'))
             ->mountAction('reconcile')
             ->assertMountedActionModalSee(__('crypto.review.acknowledge'));
-        $order = Order::query()->findOrFail($this->creditedRequest->order_id);
-        Livewire::test(CryptoQuotesRelationManager::class, ['ownerRecord' => $order, 'pageClass' => ViewOrder::class])
-            ->assertOk()->assertCanSeeTableRecords([$this->creditedRequest])
-            ->assertSee($this->creditedRequest->cryptoAddress->address);
-        Livewire::test(CryptoChainEventsRelationManager::class, ['ownerRecord' => $order, 'pageClass' => ViewOrder::class])
-            ->assertOk()->assertCanSeeTableRecords([$this->chainEvent, $extra])
-            ->assertSee($extra->transaction_hash);
         $this->assertFalse(CryptoLedgerEntryResource::shouldRegisterNavigation());
         $this->assertFalse(CryptoChainEventResource::shouldRegisterNavigation());
         $this->assertFalse(CryptoPaymentReviewResource::shouldRegisterNavigation());
     }
 
-    public function test_order_viewer_without_crypto_finance_permission_does_not_see_balance_snapshots(): void
-    {
-        $this->reviewer->revokePermissionTo(Permissions::CRYPTO_FINANCE_VIEW);
-
-        Livewire::test(ViewOrder::class, ['record' => $this->creditedRequest->order_id])->assertOk()
-            ->assertSee(__('crypto.order.voucher'))
-            ->assertSee($this->chainEvent->transaction_hash)
-            ->assertSee(__('crypto.order.quoted_amount'))
-            ->assertDontSee(__('crypto.finance.fields.balance_before_units'))
-            ->assertDontSee(__('crypto.finance.fields.debt_before_units'));
-    }
-
-    public function test_uncredited_crypto_order_shows_transfers_without_a_voucher(): void
+    public function test_uncredited_crypto_order_shows_transfers_in_blockchain_details(): void
     {
         $request = $this->newReviewPayment('20000000000000000');
         $event = CryptoChainEvent::query()->where('crypto_payment_request_id', $request->id)->sole();
 
         Livewire::test(ViewOrder::class, ['record' => $request->order_id])->assertOk()
-            ->assertSee(__('crypto.order.no_voucher'))
+            ->assertDontSee(__('crypto.order.no_voucher'))
             ->assertDontSee(__('crypto.review.accounting_state'))
             ->assertDontSee(__('crypto.order.review'))
-            ->assertSee(__('crypto.review.requests'))
-            ->assertSee(__('crypto.order.transfers'))
-            ->assertDontSee($event->transaction_hash);
-        $reviewOrder = Order::query()->findOrFail($request->order_id);
-        Livewire::test(CryptoQuotesRelationManager::class, ['ownerRecord' => $reviewOrder, 'pageClass' => ViewOrder::class])
-            ->assertOk()->assertSee(CryptoFinanceDisplay::amount($request, $request->due_units))
-            ->assertSee(__('crypto.finance.request_states.review'));
-        Livewire::test(CryptoChainEventsRelationManager::class, ['ownerRecord' => $reviewOrder, 'pageClass' => ViewOrder::class])
-            ->assertOk()->assertSee($event->transaction_hash)
-            ->assertSee(CryptoFinanceDisplay::amount($event, $event->amount_units));
+            ->assertSee(__('crypto.order.uncredited'))
+            ->assertSee(__('crypto.finance.request_states.review'))
+            ->assertSee(__('crypto.finance.fields.review_reason'))
+            ->assertSee('overpayment')
+            ->assertDontSee(__('crypto.review.requests'))
+            ->assertDontSee(__('crypto.order.transfers'))
+            ->assertSee($event->transaction_hash)
+            ->assertSee(CryptoFinanceDisplay::amount($event, $event->amount_units))
+            ->assertSee(__('crypto.finance.chain_states.confirmed'))
+            ->assertSee('#047857')
+            ->assertSee('#b91c1c');
+        CryptoChainEvent::factory()->create([
+            'merchant_id' => $this->merchant->id, 'crypto_payment_request_id' => $request->id,
+            'amount_units' => '5000000000000000', 'event_position' => 'native:1', 'block_height' => 151,
+            'verified_at' => now(), 'confirmed_at' => null,
+        ]);
+        $received = CryptoFinanceDisplay::amount($event, $event->amount_units);
+        $withPending = CryptoFinanceDisplay::amount($event, bcadd($event->amount_units, '5000000000000000', 0));
+
+        Livewire::test(ViewOrder::class, ['record' => $request->order_id])->assertOk()
+            ->assertSee(__('crypto.finance.chain_states.confirming'))
+            ->assertSee('oklch(0.828 0.189 84.429)')
+            ->assertSee($received)
+            ->assertDontSee($withPending);
+    }
+
+    public function test_crypto_order_without_a_transfer_shows_the_quote_in_blockchain_details(): void
+    {
+        $request = $this->newReviewPayment('20000000000000000', withEvent: false);
+
+        $component = Livewire::test(ViewOrder::class, ['record' => $request->order_id])->assertOk()
+            ->assertDontSee(__('crypto.finance.fields.receive_address'))
+            ->assertSee($request->cryptoAddress->address)
+            ->assertSee(CryptoFinanceDisplay::amount($request, $request->due_units));
+        $blockchain = $this->blockchainHtml($component->html());
+        $this->assertAppearsBefore($blockchain, $request->cryptoAddress->address, __('crypto.order.uncredited'));
+        $this->assertAppearsBefore($blockchain, CryptoFinanceDisplay::amount($request, $request->due_units), __('crypto.order.uncredited'));
+        $component
+            ->assertSee(__('crypto.finance.request_states.review'))
+            ->assertSee(__('crypto.review.expires_at'))
+            ->assertSee(__('crypto.order.uncredited'))
+            ->assertSee(CryptoFinanceDisplay::amount($request, '0'))
+            ->assertDontSee(__('crypto.order.no_voucher'))
+            ->assertDontSee(__('crypto.order.transfer_amount'));
+    }
+
+    public function test_blockchain_details_place_each_quotes_transfers_beside_it(): void
+    {
+        $first = $this->newReviewPayment('20000000000000000');
+        $firstEvent = CryptoChainEvent::query()->where('crypto_payment_request_id', $first->id)->sole();
+        $secondEvent = CryptoChainEvent::factory()->create([
+            'merchant_id' => $this->merchant->id, 'crypto_payment_request_id' => $first->id,
+            'amount_units' => '1000000000000000', 'event_position' => 'native:1', 'block_height' => 151,
+        ]);
+        $secondAddress = CryptoAddress::factory()->create([
+            'merchant_id' => $this->merchant->id, 'order_id' => $first->order_id,
+            'payment_method_id' => $first->payment_method_id, 'address' => '0x'.str_repeat('2', 40),
+        ]);
+        $second = CryptoPaymentRequest::factory()->create([
+            ...$first->only(['merchant_id', 'payment_method_id', 'network', 'asset', 'decimals', 'quote_snapshot', 'fee_units', 'net_units']),
+            'order_id' => $first->order_id, 'crypto_address_id' => $secondAddress->id,
+            'due_units' => '5000000000000000', 'status' => 'expired', 'review_reason' => null,
+        ]);
+
+        $component = Livewire::test(ViewOrder::class, ['record' => $first->order_id])->assertOk()
+            ->assertSeeInOrder([
+                __('crypto.order.uncredited'),
+                $first->cryptoAddress->address,
+                $firstEvent->transaction_hash,
+                $secondEvent->transaction_hash,
+                $secondAddress->address,
+            ])
+            ->assertSeeInOrder([
+                __('crypto.finance.fields.review_reason'),
+                'overpayment',
+                __('crypto.finance.request_states.expired'),
+            ])
+            ->assertDontSee(__('crypto.finance.fields.receive_address'));
+        $blockchain = $this->blockchainHtml($component->html());
+        $this->assertAppearsAfter($blockchain, __('crypto.order.uncredited'), $first->cryptoAddress->address);
+        $this->assertAppearsAfter($blockchain, __('crypto.order.uncredited'), CryptoFinanceDisplay::amount($first, $first->due_units));
+        $this->assertAppearsAfter($blockchain, __('crypto.order.uncredited'), $secondAddress->address);
+        $this->assertAppearsAfter($blockchain, __('crypto.order.uncredited'), CryptoFinanceDisplay::amount($second, $second->due_units));
+        $component
+            ->assertSee(__('crypto.order.quote_status'))
+            ->assertSee(__('crypto.order.trade_amount'))
+            ->assertSee(__('crypto.finance.request_states.expired'));
+    }
+
+    public function test_multiple_quotes_show_the_credited_quote_in_the_summary(): void
+    {
+        $address = CryptoAddress::factory()->create([
+            'merchant_id' => $this->merchant->id, 'order_id' => $this->creditedRequest->order_id,
+            'payment_method_id' => $this->creditedRequest->payment_method_id,
+            'address' => '0x'.str_repeat('9', 40),
+        ]);
+        $latest = CryptoPaymentRequest::factory()->create([
+            ...$this->creditedRequest->only(['merchant_id', 'payment_method_id', 'network', 'asset', 'decimals', 'quote_snapshot', 'fee_units', 'net_units']),
+            'order_id' => $this->creditedRequest->order_id, 'crypto_address_id' => $address->id,
+            'due_units' => '1000000000000000', 'status' => 'ready', 'review_reason' => null,
+        ]);
+        $creditedAmount = CryptoFinanceDisplay::amount($this->creditedRequest, $this->creditedRequest->due_units);
+
+        $component = Livewire::test(ViewOrder::class, ['record' => $this->creditedRequest->order_id])->assertOk()
+            ->assertSee(__('crypto.order.receive_address'))
+            ->assertDontSee(__('crypto.finance.fields.receive_address'))
+            ->assertSeeInOrder([
+                $this->creditedRequest->cryptoAddress->address,
+                $creditedAmount,
+                $address->address,
+            ])
+            ->assertSee($this->chainEvent->transaction_hash)
+            ->assertSee(CryptoFinanceDisplay::amount($this->income, $this->income->gross_units))
+            ->assertSee(__('crypto.finance.request_states.credited'));
+        $blockchain = $this->blockchainHtml($component->html());
+        $this->assertAppearsBefore($blockchain, $creditedAmount, __('crypto.finance.request_states.credited'));
+        $this->assertAppearsAfter($blockchain, __('crypto.finance.request_states.credited'), CryptoFinanceDisplay::amount($latest, $latest->due_units));
     }
 
     public function test_uncredited_order_does_not_display_zero_usd_as_crypto_income(): void
     {
         $request = $this->newReviewPayment('20000000000000000');
         $this->assertSame(__('crypto.order.uncredited'), CryptoOrderDisplay::amount($request->order));
-        Livewire::test(ListOrders::class)->assertOk()->assertSee(__('crypto.order.uncredited'));
+        Livewire::test(ListOrders::class)->assertOk()
+            ->assertTableColumnStateSet('settlement_amount', null, $request->order)
+            ->assertDontSee(__('crypto.order.uncredited'));
+        Livewire::test(ViewOrder::class, ['record' => $request->order_id])->assertOk()
+            ->assertSee(__('crypto.order.uncredited'));
     }
 
     public function test_reviewer_action_credits_actual_amount_and_exposes_immutable_audit(): void
@@ -304,5 +399,27 @@ class CryptoOrderPresentationTest extends TestCase
         $this->assertSame(['ethereum-sepolia', 'tron-shasta'], array_column($usdt, 'network'));
         $this->assertSame(['0.000001 USDT', '0.000001 USDT'], array_column($usdt, 'fee'));
         $this->assertSame(['0.999999 USDT', '0.999999 USDT'], array_column($usdt, 'net'));
+    }
+
+    private function blockchainHtml(string $html): string
+    {
+        $start = strpos($html, __('crypto.order.voucher'));
+        $this->assertNotFalse($start);
+
+        return substr($html, $start);
+    }
+
+    private function assertAppearsBefore(string $html, string $value, string $marker): void
+    {
+        $this->assertAppearsAfter($html, $value, $marker);
+    }
+
+    private function assertAppearsAfter(string $html, string $marker, string $value): void
+    {
+        $markerAt = strpos($html, $marker);
+        $valueAt = strpos($html, $value);
+        $this->assertNotFalse($markerAt);
+        $this->assertNotFalse($valueAt);
+        $this->assertGreaterThan($markerAt, $valueAt);
     }
 }
