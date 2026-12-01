@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasManyThrough;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Database\QueryException;
@@ -224,6 +225,11 @@ class Order extends Model
     public function cryptoRequests(): HasMany
     {
         return $this->hasMany(CryptoPaymentRequest::class);
+    }
+
+    public function cryptoChainEvents(): HasManyThrough
+    {
+        return $this->hasManyThrough(CryptoChainEvent::class, CryptoPaymentRequest::class, 'order_id', 'crypto_payment_request_id');
     }
 
     public function cryptoIncome(): HasOne

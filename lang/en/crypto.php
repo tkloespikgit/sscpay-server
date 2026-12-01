@@ -2,7 +2,7 @@
 
 return [
     'address_check' => [
-        'action' => 'Check on-chain payment', 'section' => 'Address query', 'status' => 'Address query status',
+        'action' => 'Query order', 'section' => 'Address query', 'status' => 'Address query status',
         'started_at' => 'Query started', 'completed_at' => 'Query completed', 'error' => 'Query error',
         'queued' => 'The address query is queued immediately. Refresh shortly for results; exceptions still require review.',
         'recent' => 'A query completed within the last minute. Its result is reused.',
@@ -26,14 +26,16 @@ return [
         'adjusted' => 'Manually reconciled',
         'summary' => 'Crypto receipts and service fees',
         'summary_help' => 'Current recognized amounts for the filtered orders, including corrections; networks and assets are separate. Fiat turnover is a reference, not fiat cash income.',
-        'voucher' => 'Income voucher',
+        'voucher' => 'Blockchain details',
         'no_voucher' => 'Not credited yet. There is no income voucher.',
-        'transfers' => 'Chain transfers for this order',
-        'no_transfers' => 'No chain transfer has been found.',
+        'payment_lines' => 'Actual credit',
+        'transfers' => 'On-chain transfers',
+        'no_transfers' => 'No on-chain transfer yet.',
+        'transfer_amount' => 'Transfer amount',
         'no_requests' => 'No quote or receive address yet.',
-        'included_in_voucher' => 'Counted in the voucher',
-        'included' => 'Counted',
-        'excluded' => 'Not counted',
+        'receive_address' => 'Receiving address',
+        'quoted_amount' => 'Quoted amount',
+        'received_amount' => 'Received amount',
     ],
     'review' => [
         'help' => 'Review all payment addresses of an order. After history and confirmations are complete, platform staff can accept late, short or excess payments, or reverse reorg losses while preserving original vouchers and payment history.',
@@ -77,6 +79,10 @@ return [
     'finance' => [
         'reviews' => 'Crypto payment reconciliation',
         'balances' => 'Crypto asset balances',
+        'statement' => 'Crypto asset statement',
+        'statement_help' => 'Income and withdrawals in time order. Income is each order’s original net credit. Withdrawals are requests; review and write-off stay on the withdrawal page.',
+        'statement_kinds' => ['income' => 'Income', 'withdrawal' => 'Withdrawal'],
+        'statement_reference' => 'Reference',
         'income' => 'Crypto credit ledger',
         'transactions' => 'On-chain transactions',
         'withdrawals' => 'Crypto withdrawals',

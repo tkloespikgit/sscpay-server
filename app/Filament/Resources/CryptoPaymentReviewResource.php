@@ -37,6 +37,8 @@ class CryptoPaymentReviewResource extends CryptoFinanceResource
 {
     protected static ?string $model = Order::class;
 
+    protected static bool $shouldRegisterNavigation = false;
+
     protected static string $cryptoLabel = 'reviews';
 
     public static function getEloquentQuery(): Builder
@@ -90,10 +92,11 @@ class CryptoPaymentReviewResource extends CryptoFinanceResource
 
     private static function allowed(Order $order): bool
     {
-        return CryptoFinanceAccess::allowed(CryptoFinanceAccess::user(), Permissions::CRYPTO_PAYMENTS_RECONCILE, $order->merchant, platformOnly: true);
+        return $order->payment_type === 'crypto'
+            && CryptoFinanceAccess::allowed(CryptoFinanceAccess::user(), Permissions::CRYPTO_PAYMENTS_RECONCILE, $order->merchant, platformOnly: true);
     }
 
-    private static function reconcileAction(): Action
+    public static function reconcileAction(): Action
     {
         return Action::make('reconcile')->label(__('crypto.review.reconcile'))->color('warning')
             ->visible(fn (Order $record): bool => self::allowed($record))->modalDescription(__('crypto.review.confirm_help'))
@@ -131,7 +134,7 @@ class CryptoPaymentReviewResource extends CryptoFinanceResource
             });
     }
 
-    private static function recheckAction(): Action
+    public static function recheckAction(): Action
     {
         return Action::make('recheck')->label(__('crypto.review.actions.recheck'))->visible(fn (Order $record): bool => self::allowed($record))
             ->modalDescription(__('crypto.review.recheck_help'))->schema([

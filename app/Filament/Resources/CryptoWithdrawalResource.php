@@ -13,13 +13,14 @@ use Filament\Infolists\Components\RepeatableEntry;
 use Filament\Infolists\Components\TextEntry;
 use Filament\Schemas\Schema;
 use Filament\Tables\Columns\TextColumn;
-use Filament\Tables\Filters\SelectFilter;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
 
 class CryptoWithdrawalResource extends CryptoFinanceResource
 {
     protected static ?string $model = CryptoWithdrawal::class;
+
+    protected static ?int $navigationSort = 3;
 
     protected static string $cryptoLabel = 'withdrawals';
 
@@ -43,8 +44,9 @@ class CryptoWithdrawalResource extends CryptoFinanceResource
             TextColumn::make('requestedBy.name')->label(__('crypto.finance.fields.requested_by')),
             TextColumn::make('created_at')->label(__('admin.finance.fields.created_at'))->dateTime()->sortable(),
         ])->filters([
+            Display::merchantFilter(),
             ...Display::filters(),
-            SelectFilter::make('status')->label(__('crypto.finance.fields.status'))->options(__('crypto.finance.states')),
+            Display::withdrawalStatusFilter(),
         ])->recordActions([ViewAction::make(), ...CryptoWithdrawalActions::review()])->defaultSort('id', 'desc');
     }
 

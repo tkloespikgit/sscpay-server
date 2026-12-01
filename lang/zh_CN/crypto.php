@@ -2,7 +2,7 @@
 
 return [
     'address_check' => [
-        'action' => '查询链上到账', 'section' => '地址查询', 'status' => '地址查询状态',
+        'action' => '查询订单', 'section' => '地址查询', 'status' => '地址查询状态',
         'started_at' => '查询开始时间', 'completed_at' => '查询完成时间', 'error' => '查询异常',
         'queued' => '已提交地址查询，不等待三小时调度。请稍后刷新查看结果；查询不会强制接受异常款。',
         'recent' => '最近一分钟内已完成查询，复用该次结果。',
@@ -26,14 +26,16 @@ return [
         'adjusted' => '已人工确认／调整',
         'summary' => '区块链收款与服务费汇总',
         'summary_help' => '按当前筛选订单统计，包含人工调整后的已记账金额；不同网络和资产分别汇总。法币成交额为交易参考，不代表法币入账。',
-        'voucher' => '入账凭证',
+        'voucher' => '区块链信息',
         'no_voucher' => '尚未入账，没有入账凭证。',
-        'transfers' => '这个订单的链上转账',
-        'no_transfers' => '还没有发现链上转账。',
+        'payment_lines' => '实际入账',
+        'transfers' => '链上转账记录',
+        'no_transfers' => '还没有链上转账。',
+        'transfer_amount' => '转账金额',
         'no_requests' => '还没有报价和收款地址。',
-        'included_in_voucher' => '是否计入凭证',
-        'included' => '已计入',
-        'excluded' => '未计入',
+        'receive_address' => '收款地址',
+        'quoted_amount' => '报价金额',
+        'received_amount' => '已收金额',
     ],
     'review' => [
         'help' => '按订单核对全部历史付款地址。补查与确认完成后，平台侧可接受迟到／少付／多付，并按实际收款调整入账；重组冲正保留原凭证和曾支付事实。',
@@ -77,6 +79,10 @@ return [
     'finance' => [
         'reviews' => '区块链异常款处理',
         'balances' => '加密资产余额',
+        'statement' => '加密资产流水',
+        'statement_help' => '按时间列出加密资产入账和取款。入账是每个订单的原始净入账；取款是申请记录，审核和核销仍在取款页操作。',
+        'statement_kinds' => ['income' => '入账', 'withdrawal' => '取款'],
+        'statement_reference' => '关联',
         'income' => '加密入账凭证',
         'transactions' => '链上交易明细',
         'withdrawals' => '加密资产取款',

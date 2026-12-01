@@ -4,6 +4,8 @@ namespace Tests\Feature\Filament;
 
 use App\Filament\Resources\CryptoAssetBalanceResource;
 use App\Filament\Resources\CryptoAssetBalanceResource\Pages\ManageCryptoAssetBalances;
+use App\Filament\Resources\CryptoAssetStatementResource;
+use App\Filament\Resources\CryptoAssetStatementResource\Pages\ManageCryptoAssetStatements;
 use App\Filament\Resources\CryptoChainEventResource;
 use App\Filament\Resources\CryptoChainEventResource\Pages\ManageCryptoChainEvents;
 use App\Filament\Resources\CryptoLedgerEntryResource;
@@ -53,7 +55,7 @@ class CryptoFinanceTest extends TestCase
             ->assertMountedActionModalSee($this->chainEvent->transaction_hash)
             ->assertMountedActionModalSee($this->creditedRequest->cryptoAddress->address);
         Livewire::test(ManageCryptoWithdrawals::class)->assertOk();
-        foreach ([CryptoAssetBalanceResource::class, CryptoLedgerEntryResource::class, CryptoChainEventResource::class, CryptoWithdrawalResource::class] as $resource) {
+        foreach ([CryptoAssetBalanceResource::class, CryptoAssetStatementResource::class, CryptoLedgerEntryResource::class, CryptoChainEventResource::class, CryptoWithdrawalResource::class] as $resource) {
             $this->assertFalse($resource::canCreate());
             $this->assertFalse($resource::canEdit($this->assetBalance));
             $this->assertFalse($resource::canDelete($this->assetBalance));
@@ -157,7 +159,7 @@ class CryptoFinanceTest extends TestCase
     public function test_fiat_finance_permission_does_not_implicitly_grant_crypto_access(): void
     {
         $this->requester->syncPermissions([Permissions::FINANCE_VIEW, Permissions::WITHDRAWALS_REQUEST, Permissions::WITHDRAWALS_REVIEW]);
-        foreach ([ManageCryptoAssetBalances::class, ManageCryptoLedgerEntries::class, ManageCryptoChainEvents::class, ManageCryptoWithdrawals::class] as $page) {
+        foreach ([ManageCryptoAssetBalances::class, ManageCryptoAssetStatements::class, ManageCryptoLedgerEntries::class, ManageCryptoChainEvents::class, ManageCryptoWithdrawals::class] as $page) {
             Livewire::test($page)->assertForbidden();
         }
     }
@@ -222,8 +224,71 @@ class CryptoFinanceTest extends TestCase
         Livewire::test(ManageCryptoChainEvents::class)->assertCanNotSeeTableRecords([$this->chainEvent]);
         Livewire::test(ManageCryptoLedgerEntries::class)->assertCanNotSeeTableRecords([$this->income]);
         Livewire::test(ManageCryptoWithdrawals::class)->assertCanNotSeeTableRecords([$withdrawal]);
+        $this->assertSame(0, CryptoAssetStatementResource::getEloquentQuery()->count());
         $this->assertFalse(CryptoChainEventResource::canView($this->chainEvent));
         $this->assertFalse(CryptoLedgerEntryResource::canView($this->income));
+    }
+
+    public function test_crypto_fund_lists_filter_by_merchant_network_asset_and_withdrawal_status(): void
+    {
+        $this->actingAs($this->reviewer);
+        $pending = $this->requestCrypto();
+        $other = Merchant::create(['name' => 'Second crypto merchant', 'owner_id' => $this->reviewer->id, 'status' => true]);
+        $otherBalance = CryptoAssetBalance::factory()->create([
+            'merchant_id' => $other->id, 'network' => 'tron-mainnet', 'asset' => 'USDT', 'balance_units' => '1000000',
+        ]);
+        $completed = CryptoWithdrawal::factory()->create([
+            'crypto_asset_balance_id' => $otherBalance->id, 'network' => 'tron-mainnet', 'asset' => 'USDT',
+            'status' => 'completed', 'requested_by' => $this->reviewer->id, 'destination_address' => 'TCompletedAddress',
+        ]);
+
+        Livewire::test(ManageCryptoAssetBalances::class)->filterTable('merchant_id', (string) $this->merchant->id)
+            ->assertCanSeeTableRecords([$this->assetBalance])->assertCanNotSeeTableRecords([$otherBalance]);
+        Livewire::test(ManageCryptoAssetBalances::class)->filterTable('network', 'tron-mainnet')
+            ->assertCanSeeTableRecords([$otherBalance])->assertCanNotSeeTableRecords([$this->assetBalance]);
+        Livewire::test(ManageCryptoAssetBalances::class)->filterTable('asset', 'USDT')
+            ->assertCanSeeTableRecords([$otherBalance])->assertCanNotSeeTableRecords([$this->assetBalance]);
+        $this->assertNull(Livewire::test(ManageCryptoAssetBalances::class)->instance()->getTable()->getFilter('status'));
+
+        Livewire::test(ManageCryptoWithdrawals::class)->filterTable('merchant_id', (string) $other->id)
+            ->assertCanSeeTableRecords([$completed])->assertCanNotSeeTableRecords([$pending]);
+        Livewire::test(ManageCryptoWithdrawals::class)->filterTable('network', 'ethereum-sepolia')
+            ->assertCanSeeTableRecords([$pending])->assertCanNotSeeTableRecords([$completed]);
+        Livewire::test(ManageCryptoWithdrawals::class)->filterTable('asset', 'ETH')
+            ->assertCanSeeTableRecords([$pending])->assertCanNotSeeTableRecords([$completed]);
+        Livewire::test(ManageCryptoWithdrawals::class)->filterTable('status', 'completed')
+            ->assertCanSeeTableRecords([$completed])->assertCanNotSeeTableRecords([$pending]);
+
+        Livewire::test(ManageCryptoAssetStatements::class)->filterTable('merchant_id', (string) $other->id)
+            ->assertSee('TCompletedAddress')->assertDontSee($pending->destination_address);
+        Livewire::test(ManageCryptoAssetStatements::class)->filterTable('network', 'ethereum-sepolia')
+            ->assertSee($pending->destination_address)->assertDontSee('TCompletedAddress');
+        Livewire::test(ManageCryptoAssetStatements::class)->filterTable('asset', 'USDT')
+            ->assertSee('TCompletedAddress')->assertDontSee($pending->destination_address);
+        $this->assertNull(Livewire::test(ManageCryptoAssetStatements::class)->instance()->getTable()->getFilter('status'));
+
+        $this->actingAs($this->requester);
+        Livewire::test(ManageCryptoAssetBalances::class)->assertTableFilterHidden('merchant_id');
+        Livewire::test(ManageCryptoWithdrawals::class)->assertTableFilterHidden('merchant_id');
+        Livewire::test(ManageCryptoAssetStatements::class)->assertTableFilterHidden('merchant_id');
+    }
+
+    public function test_statement_lists_income_and_withdrawals_without_changing_balances(): void
+    {
+        $withdrawal = $this->requestCrypto();
+        $balance = $this->assetBalance->fresh()->only(['balance_units', 'reserved_units', 'debt_units']);
+
+        Livewire::test(ManageCryptoAssetStatements::class)->assertOk()
+            ->assertSee($this->creditedRequest->order->order_no)
+            ->assertSee(__('crypto.finance.statement_kinds.income'))
+            ->assertSee($withdrawal->destination_address)
+            ->assertSee(__('crypto.finance.statement_kinds.withdrawal'))
+            ->assertSee(__('crypto.finance.states.pending'))
+            ->filterTable('kind', 'income')
+            ->assertDontSee($withdrawal->destination_address);
+        $this->assertTrue(CryptoAssetStatementResource::shouldRegisterNavigation());
+        $this->assertFalse(CryptoLedgerEntryResource::shouldRegisterNavigation());
+        $this->assertSame($balance, $this->assetBalance->fresh()->only(['balance_units', 'reserved_units', 'debt_units']));
     }
 
     public function test_request_permission_is_rechecked_after_the_action_modal_was_opened(): void

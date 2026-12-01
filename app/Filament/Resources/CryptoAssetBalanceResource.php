@@ -18,6 +18,8 @@ class CryptoAssetBalanceResource extends CryptoFinanceResource
 {
     protected static ?string $model = CryptoAssetBalance::class;
 
+    protected static ?int $navigationSort = 1;
+
     protected static string $cryptoLabel = 'balances';
 
     public static function table(Table $table): Table
@@ -32,7 +34,10 @@ class CryptoAssetBalanceResource extends CryptoFinanceResource
             TextColumn::make('available')->label(__('crypto.finance.fields.available_units'))
                 ->state(fn (CryptoAssetBalance $record): string => Display::amount($record, $record->availableUnits())),
             TextColumn::make('updated_at')->label(__('crypto.finance.fields.updated_at'))->dateTime(),
-        ])->filters(Display::filters())->recordActions([
+        ])->filters([
+            Display::merchantFilter(),
+            ...Display::filters(),
+        ])->recordActions([
             ViewAction::make(),
             CryptoWithdrawalActions::request(),
             Action::make('income')->label(__('crypto.finance.income'))

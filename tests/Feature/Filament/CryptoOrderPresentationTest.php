@@ -8,6 +8,9 @@ use App\Filament\Resources\CryptoPaymentReviewResource;
 use App\Filament\Resources\CryptoPaymentReviewResource\Pages\ManageCryptoPaymentReviews;
 use App\Filament\Resources\OrderResource\Pages\ListOrders;
 use App\Filament\Resources\OrderResource\Pages\ViewOrder;
+use App\Filament\Resources\OrderResource\RelationManagers\CryptoChainEventsRelationManager;
+use App\Filament\Resources\OrderResource\RelationManagers\CryptoQuotesRelationManager;
+use App\Filament\Support\CryptoFinanceDisplay;
 use App\Filament\Support\CryptoOrderDisplay;
 use App\Jobs\QueryCryptoAddressCheck;
 use App\Models\CryptoAddress;
@@ -67,22 +70,38 @@ class CryptoOrderPresentationTest extends TestCase
             'merchant_id' => $this->merchant->id, 'crypto_payment_request_id' => $this->creditedRequest->id,
             'amount_units' => '1', 'verified_at' => now(), 'confirmed_at' => now(), 'block_height' => 101,
         ]);
-        $order = $this->creditedRequest->order->fresh();
-        $order->load(['cryptoIncome', 'cryptoRequests.chainEvents']);
-
-        $this->assertSame([(int) $this->chainEvent->id], CryptoOrderDisplay::includedEventIds($order));
         Livewire::test(ListOrders::class)->assertOk()->assertDontSee($extra->transaction_hash);
-        Livewire::test(ViewOrder::class, ['record' => $order->id])->assertOk()
+        Livewire::test(ViewOrder::class, ['record' => $this->creditedRequest->order_id])->assertOk()
             ->assertSee(__('crypto.order.voucher'))
+            ->assertDontSee(__('crypto.review.accounting_state'))
+            ->assertDontSee(__('crypto.order.payment_lines'))
+            ->assertDontSee(__('crypto.finance.fields.request_id'))
+            ->assertDontSee(__('crypto.finance.fields.gross_units'))
+            ->assertDontSee(__('crypto.finance.fields.net_units'))
             ->assertSee(__('crypto.review.requests'))
+            ->assertSee(__('crypto.order.transfers'))
             ->assertSee($this->creditedRequest->cryptoAddress->address)
+            ->assertSee(__('crypto.order.quoted_amount'))
+            ->assertSee(__('crypto.order.received_amount'))
+            ->assertSee(CryptoFinanceDisplay::amount($this->creditedRequest, $this->creditedRequest->due_units))
+            ->assertSee(__('crypto.finance.request_states.credited'))
             ->assertSee($this->chainEvent->transaction_hash)
-            ->assertSee($extra->transaction_hash)
-            ->assertSee(__('crypto.order.included'))
-            ->assertSee(__('crypto.order.excluded'))
-            ->assertSee(__('crypto.finance.fields.balance_before_units'));
+            ->assertDontSee($extra->transaction_hash)
+            ->assertSee(__('crypto.finance.fields.balance_before_units'))
+            ->assertActionVisible(TestAction::make('reconcile'))
+            ->assertActionVisible(TestAction::make('recheck'))
+            ->mountAction('reconcile')
+            ->assertMountedActionModalSee(__('crypto.review.acknowledge'));
+        $order = Order::query()->findOrFail($this->creditedRequest->order_id);
+        Livewire::test(CryptoQuotesRelationManager::class, ['ownerRecord' => $order, 'pageClass' => ViewOrder::class])
+            ->assertOk()->assertCanSeeTableRecords([$this->creditedRequest])
+            ->assertSee($this->creditedRequest->cryptoAddress->address);
+        Livewire::test(CryptoChainEventsRelationManager::class, ['ownerRecord' => $order, 'pageClass' => ViewOrder::class])
+            ->assertOk()->assertCanSeeTableRecords([$this->chainEvent, $extra])
+            ->assertSee($extra->transaction_hash);
         $this->assertFalse(CryptoLedgerEntryResource::shouldRegisterNavigation());
-        $this->assertTrue(CryptoChainEventResource::shouldRegisterNavigation());
+        $this->assertFalse(CryptoChainEventResource::shouldRegisterNavigation());
+        $this->assertFalse(CryptoPaymentReviewResource::shouldRegisterNavigation());
     }
 
     public function test_order_viewer_without_crypto_finance_permission_does_not_see_balance_snapshots(): void
@@ -90,8 +109,9 @@ class CryptoOrderPresentationTest extends TestCase
         $this->reviewer->revokePermissionTo(Permissions::CRYPTO_FINANCE_VIEW);
 
         Livewire::test(ViewOrder::class, ['record' => $this->creditedRequest->order_id])->assertOk()
+            ->assertSee(__('crypto.order.voucher'))
             ->assertSee($this->chainEvent->transaction_hash)
-            ->assertSee(__('crypto.order.included'))
+            ->assertSee(__('crypto.order.quoted_amount'))
             ->assertDontSee(__('crypto.finance.fields.balance_before_units'))
             ->assertDontSee(__('crypto.finance.fields.debt_before_units'));
     }
@@ -103,9 +123,18 @@ class CryptoOrderPresentationTest extends TestCase
 
         Livewire::test(ViewOrder::class, ['record' => $request->order_id])->assertOk()
             ->assertSee(__('crypto.order.no_voucher'))
-            ->assertSee($event->transaction_hash)
-            ->assertSee(__('crypto.order.excluded'))
-            ->assertDontSee(__('crypto.order.included'));
+            ->assertDontSee(__('crypto.review.accounting_state'))
+            ->assertDontSee(__('crypto.order.review'))
+            ->assertSee(__('crypto.review.requests'))
+            ->assertSee(__('crypto.order.transfers'))
+            ->assertDontSee($event->transaction_hash);
+        $reviewOrder = Order::query()->findOrFail($request->order_id);
+        Livewire::test(CryptoQuotesRelationManager::class, ['ownerRecord' => $reviewOrder, 'pageClass' => ViewOrder::class])
+            ->assertOk()->assertSee(CryptoFinanceDisplay::amount($request, $request->due_units))
+            ->assertSee(__('crypto.finance.request_states.review'));
+        Livewire::test(CryptoChainEventsRelationManager::class, ['ownerRecord' => $reviewOrder, 'pageClass' => ViewOrder::class])
+            ->assertOk()->assertSee($event->transaction_hash)
+            ->assertSee(CryptoFinanceDisplay::amount($event, $event->amount_units));
     }
 
     public function test_uncredited_order_does_not_display_zero_usd_as_crypto_income(): void
@@ -138,6 +167,10 @@ class CryptoOrderPresentationTest extends TestCase
         Filament::setCurrentPanel('merchant');
         $this->actingAs($this->requester);
         $order = $this->creditedRequest->order;
+        Livewire::test(ViewOrder::class, ['record' => $order->id])->assertOk()
+            ->assertSee($this->creditedRequest->cryptoAddress->address)
+            ->assertActionHidden(TestAction::make('reconcile'))
+            ->assertActionHidden(TestAction::make('recheck'));
         Livewire::test(ManageCryptoPaymentReviews::class)->assertOk()->assertCanSeeTableRecords([$order])
             ->assertActionHidden(TestAction::make('reconcile')->table($order))
             ->assertActionHidden(TestAction::make('recheck')->table($order))
@@ -229,7 +262,12 @@ class CryptoOrderPresentationTest extends TestCase
         Livewire::test(ListOrders::class)->assertActionHidden(TestAction::make('queryCryptoAddress')->table($order))
             ->assertActionVisible(TestAction::make('queryOrderStatus')->table($order));
         Livewire::test(ViewOrder::class, ['record' => $order->id])->assertOk()
-            ->assertDontSee(__('crypto.order.voucher'));
+            ->assertDontSee(__('crypto.order.voucher'))
+            ->assertDontSee(__('crypto.order.payment_lines'))
+            ->assertDontSee(__('crypto.review.requests'))
+            ->assertDontSee(__('crypto.order.transfers'))
+            ->assertActionHidden(TestAction::make('reconcile'))
+            ->assertActionHidden(TestAction::make('recheck'));
         Queue::assertNotPushed(QueryCryptoAddressCheck::class);
     }
 

@@ -18,6 +18,8 @@ class CryptoChainEventResource extends CryptoFinanceResource
 {
     protected static ?string $model = CryptoChainEvent::class;
 
+    protected static bool $shouldRegisterNavigation = false;
+
     protected static string $cryptoLabel = 'transactions';
 
     public static function getEloquentQuery(): Builder
