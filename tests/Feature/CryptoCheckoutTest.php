@@ -250,6 +250,7 @@ class CryptoCheckoutTest extends TestCase
         $this->artisan('crypto:settle-payments')->assertSuccessful();
         $this->get('/payment/'.$order->payment_link_token)->assertOk();
         $this->getJson($this->endpoint($order))->assertJsonPath('state', 'paid')->assertJsonPath('address', null);
+        $this->assertNull($order->fresh()->risk_reservation_status);
         $this->assertDatabaseCount('crypto_ledger_entries', 1);
         $this->assertDatabaseCount('crypto_address_monitors', 1);
         Http::assertNotSent(fn ($request) => str_contains($request->url(), '/v4/subscription'));

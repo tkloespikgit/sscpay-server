@@ -47,7 +47,7 @@ class PaymentService
      *
      * @throws NoAvailablePaymentMethodException
      */
-    public function resolvePaymentMethod(PaymentGroup $group, string|float $amountUsd, array $excludedMethodIds = [], array $orderDetails = [], ?int $excludingOrderId = null): PaymentMethod
+    public function resolvePaymentMethod(PaymentGroup $group, string|float $amountUsd, array $excludedMethodIds = [], array $orderDetails = []): PaymentMethod
     {
         $candidates = $group->activePaymentMethods()
             ->forMerchant((int) $group->merchant_id)
@@ -55,7 +55,7 @@ class PaymentService
             ->whereNotIn('payment_methods.id', $excludedMethodIds)
             ->get();
 
-        // 负载排序批量读取；额度使用锁定读检查已成交和未决占用。
+        // 批量读取当天成交额用于排序，额度校验单独使用锁定读。
         [$dayStart, $dayEnd] = $this->dayRange();
         $dailyStats = $this->dailyStatsForMethods($candidates->pluck('id')->all(), $dayStart, $dayEnd);
 
@@ -63,7 +63,7 @@ class PaymentService
 
         foreach ($candidates as $method) {
             $riskAmount = (string) ($method->payment_type === 'crypto' ? ($orderDetails['crypto_amount_usd'] ?? $amountUsd) : $amountUsd);
-            if ($this->capacity->permits($method, $riskAmount, $excludingOrderId)) {
+            if ($this->capacity->permits($method, $riskAmount)) {
                 $passing[] = $method;
             }
         }
@@ -265,7 +265,7 @@ class PaymentService
         $rows = Order::query()
             ->withoutGlobalScopes()
             ->whereIn('payment_method_id', $methodIds)
-            ->whereNotIn('status', Order::NEVER_PAID_STATUSES)
+            ->paidEver()
             ->where(function ($query) use ($start, $end) {
                 $query->whereBetween('paid_at', [$start, $end])
                     // paid_at 上线前的历史已成交订单没有支付时间，保留旧口径兜底。

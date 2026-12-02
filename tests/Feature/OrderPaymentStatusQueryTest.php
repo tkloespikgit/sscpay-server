@@ -420,18 +420,20 @@ class OrderPaymentStatusQueryTest extends TestCase
     public function test_unpaid_terminal_then_paid_webhooks_query_and_credit_only_once(string $terminalStatus): void
     {
         $this->freezeTime();
-        $order = $this->queryableOrder('pending', ['gateway_order_no' => 'GW-RECOVERY']);
+        $order = $this->queryableOrder('pending', ['gateway_order_no' => 'GW-RECOVERY', 'risk_reservation_status' => 'held']);
         Event::fake([OrderStatusChanged::class]);
         Bus::fake([SendOrderNotificationJob::class, NotifyAdConversionJob::class]);
         $this->fakeQuery('paid');
         $service = app(OrderPaymentStatusService::class);
         $service->handle(['s_order_id' => 'GW-RECOVERY', 'status' => $terminalStatus]);
         $failedAt = $order->refresh()->failed_at;
+        $this->assertSame($terminalStatus === 'failed' ? 'held' : 'released', $order->risk_reservation_status);
 
         $service->handle(['s_order_id' => 'GW-RECOVERY', 'status' => 'paid', 'transaction_id' => 'webhook-txn']);
         $service->handle(['s_order_id' => 'GW-RECOVERY', 'status' => 'paid']);
 
         $this->assertSame('paid', $order->refresh()->status);
+        $this->assertSame('consumed', $order->risk_reservation_status);
         $this->assertSame($failedAt?->toIso8601String(), $order->failed_at?->toIso8601String());
         $this->assertSame('txn-queried-paid', $order->transaction_id);
         $this->assertSame('121.50', (string) $this->merchant->refresh()->balance);

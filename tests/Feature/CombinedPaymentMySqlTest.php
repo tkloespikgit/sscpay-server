@@ -48,22 +48,22 @@ class CombinedPaymentMySqlTest extends TestCase
         }
     }
 
-    public function test_capacity_reads_committed_reservations_after_a_repeatable_read_snapshot_has_started(): void
+    public function test_capacity_reads_committed_payments_after_a_repeatable_read_snapshot_has_started(): void
     {
         $this->setupCombinedPayments();
         $method = $this->combinedMethod('shared', '800.00', ['max_amount_per_day' => '1000.00']);
         $other = $this->makeOrder('OTHER', 'OTHER', [
             'payment_method_id' => $method->id, 'status' => 'pending',
-            'converted_amount' => '600.00', 'risk_reservation_status' => null,
+            'converted_amount' => '600.00', 'risk_reservation_status' => 'held',
         ]);
         config(['database.connections.combined_competitor' => config('database.connections.mysql')]);
         $competitor = DB::connection('combined_competitor');
         DB::statement('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
         DB::beginTransaction();
         try {
-            $this->assertNull(DB::table('orders')->where('id', $other->id)->value('risk_reservation_status'));
-            $competitor->table('orders')->where('id', $other->id)->update(['risk_reservation_status' => 'held']);
-            $this->assertNull(DB::table('orders')->where('id', $other->id)->value('risk_reservation_status'));
+            $this->assertSame('pending', DB::table('orders')->where('id', $other->id)->value('status'));
+            $competitor->table('orders')->where('id', $other->id)->update(['status' => 'paid', 'paid_at' => now()]);
+            $this->assertSame('pending', DB::table('orders')->where('id', $other->id)->value('status'));
             DB::table('payment_methods')->where('id', $method->id)->lockForUpdate()->first();
             $this->assertFalse(app(PaymentCapacityService::class)->permits($method, '800.00'));
             $this->assertSame('400.00', app(PaymentCapacityService::class)->remaining($method)['day']);

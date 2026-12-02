@@ -1,14 +1,14 @@
 {
     "slug": "sscpay-opencart4",
     "name": "SSCPay for OpenCart 4.x — PayPal & Credit Card",
-    "version": "1.1.1",
+    "version": "1.1.2",
     "platform": "opencart",
     "api_version": "2.0",
-    "protocol_hash": "daf2f11e040deecac92b54ec9d09dd2975a72b0745c49d2fe054d64ca4e70fef",
+    "protocol_hash": "79ed2c69c2450fc0906e16deb01b471fbc04ce9e2ad5d7882dea502b56609dd1",
     "requires": "4.0.x / 4.1.x",
     "requires_php": "8.0",
     "tested": "",
     "archive_name": "sscpay.ocmod.zip",
     "description": "OpenCart 4.x PayPal 与信用卡支付，支持 API v2、组合付款与物流同步。",
-    "changelog": "普通订单留空「指定支付渠道」时，服务端选择当天成交额除以组内权重最低的合格渠道。填写渠道代码仍走指定渠道。兼容现有 API v1/v2。"
+    "changelog": "服务端按已付款订单计算渠道日、月累计金额和每日笔数。待付款的普通订单和组合付款子单不占用这些限额。兼容现有 API v1/v2 和支付渠道配置。"
 }

@@ -18,6 +18,7 @@ use App\Services\BalanceService;
 use App\Services\CombinedOrderService;
 use App\Services\OrderNotificationService;
 use App\Services\OrderPaymentStatusService;
+use App\Services\PaymentCapacityService;
 use App\Support\SignatureCanonicalizer;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Factory;
@@ -542,7 +543,7 @@ class CombinedPaymentTest extends TestCase
     public function test_expiry_preserves_unresolved_payment_and_late_confirmation_without_reopening_checkout(): void
     {
         $this->freezeTime();
-        $this->combinedMethod();
+        $method = $this->combinedMethod(overrides: ['max_count_per_day' => 1]);
         $this->fakeCombinedGateway();
         $this->createCombined()->assertOk();
         $parent = CombinedOrder::sole();
@@ -551,12 +552,13 @@ class CombinedPaymentTest extends TestCase
         $this->travelTo($parent->expires_at->addSecond());
         $this->artisan('combined-orders:expire')->assertSuccessful();
         $this->assertSame('expired', $parent->fresh()->status);
-        $this->assertSame('held', $child->fresh()->risk_reservation_status);
+        $this->assertSame(1, app(PaymentCapacityService::class)->remaining($method)['count']);
         $this->postJson($parent->pay_url.'/pay', [])->assertStatus(409);
         $this->paid($child);
         $this->assertSame('expired', $parent->fresh()->status);
         $this->assertSame($child->amount, $parent->fresh()->paid_amount);
-        $this->assertSame('consumed', $child->fresh()->risk_reservation_status);
+        $this->assertSame(0, app(PaymentCapacityService::class)->remaining($method)['count']);
+        $this->assertNull($child->fresh()->risk_reservation_status);
         $this->assertSame('expired', OrderNotificationAttempt::sole()->request_payload['status']);
     }
 

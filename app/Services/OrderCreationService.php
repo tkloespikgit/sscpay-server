@@ -60,7 +60,7 @@ use Illuminate\Validation\ValidationException;
  *   8. 事务内创建订单 + 商品明细。
  *   9. 调支付网关插件 /pay 远程创建支付订单，拿到收银台支付链接（pay_url）回填订单。
  *
- * 初选与汇率读取在事务外，真实建单在商户及渠道锁内重新检查额度并写入未决占用。
+ * 初选与汇率读取在事务外，真实建单在商户及渠道锁内按最新成交复查额度。
  * 支付组允许组合、总额未超过组上限且所有单笔限额不足时只保存父单；每次付款另建一个真实子单。
  * 第 9 步同样在事务外（HTTP 调用不占事务）：网关失败后立即返回失败，不切换渠道。
  * 本地订单保留，后续幂等请求沿用原渠道及远端引用补建，不切换其他渠道。
@@ -439,8 +439,6 @@ class OrderCreationService
                 'checkout_link_id' => $data['checkout_link_id'] ?? null,
                 'combined_order_id' => $parent?->id,
                 'combined_sequence' => $parent?->next_sequence,
-                'risk_reservation_status' => 'held',
-                'risk_reserved_at' => now(),
                 'merchant_order_no' => $data['merchant_order_no'],
                 'source' => $source,
                 // 电商网站平台类型（API 下单必传；手工建单可选，没传就是 null）
@@ -620,7 +618,6 @@ class OrderCreationService
                 (string) $order->converted_amount,
                 $otherMethodIds,
                 OrderTelegramSummary::details($order),
-                $order->id,
             );
 
             if ($method->id !== (int) $previousMethodId) {

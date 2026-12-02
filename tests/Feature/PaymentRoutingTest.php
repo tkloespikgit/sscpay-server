@@ -57,10 +57,12 @@ class PaymentRoutingTest extends TestCase
         $this->attachMethod($group, 'first', 100);
         $second = $this->attachMethod($group, 'second', 200);
         $this->attachMethod($group, 'third', 200);
+        $second->update(['max_count_per_day' => 1]);
         $this->makeOrder('PENDING-SECOND', 'pending-second', [
             'payment_method_id' => $second->id,
             'payment_method' => $second->method_code,
             'status' => 'pending',
+            'risk_reservation_status' => 'held',
         ]);
         $service = $this->routingService();
 

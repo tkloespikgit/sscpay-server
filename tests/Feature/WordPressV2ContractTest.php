@@ -134,8 +134,10 @@ class WordPressV2ContractTest extends TestCase
     public function test_actual_server_create_notifications_query_and_shipping_match_the_shipped_plugin(string $channel): void
     {
         $this->setupCombinedPayments();
-        $this->combinedMethod();
+        $this->combinedMethod(overrides: ['max_amount_per_day' => '4000.00']);
         $this->fakeCombinedGateway();
+        $this->createCombined(['merchant_order_no' => 'OTHER-UNPAID', 'subtotal' => '800.00', 'amount' => '800.00'])
+            ->assertOk()->assertJsonPath('data.status', 'pending');
         $created = $this->createCombined()->assertOk()->json('data');
         $parent = CombinedOrder::sole();
         require_once dirname(__DIR__).'/Support/WordPressRuntime.php';

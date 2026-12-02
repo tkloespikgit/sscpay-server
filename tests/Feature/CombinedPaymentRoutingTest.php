@@ -292,25 +292,35 @@ class CombinedPaymentRoutingTest extends TestCase
         return ['create' => [PaymentMethod::MODE_CREATE], 'copy' => [PaymentMethod::MODE_COPY]];
     }
 
-    public function test_shared_channel_pending_reservations_reduce_daily_monthly_and_count_capacity(): void
+    public function test_shared_channel_daily_monthly_and_count_capacity_change_only_when_an_order_is_paid(): void
     {
+        $this->freezeTime();
         $method = $this->combinedMethod('shared', '800.00', [
+            'merchant_id' => null,
             'max_amount_per_day' => '1600.00', 'max_amount_per_month' => '2400.00', 'max_count_per_day' => 2,
         ]);
         $otherMerchant = Merchant::create(['name' => 'Other']);
+        $method->assignedMerchants()->attach([$this->merchant->id, $otherMerchant->id]);
         $this->makeOrder('OTHER-PAID', 'OTHER-PAID', [
             'merchant_id' => $otherMerchant->id, 'payment_method_id' => $method->id,
             'status' => 'paid', 'paid_at' => now(), 'converted_amount' => '500.00',
         ]);
-        $hold = $this->makeOrder('OTHER-HOLD', 'OTHER-HOLD', [
+        $pending = $this->makeOrder('OTHER-PENDING', 'OTHER-PENDING', [
             'merchant_id' => $otherMerchant->id, 'payment_method_id' => $method->id,
             'status' => 'pending', 'risk_reservation_status' => 'held', 'converted_amount' => '400.00',
         ]);
         $capacity = app(PaymentCapacityService::class);
+        $parent = $this->combinedParent();
+        $router = app(CombinedPaymentRouter::class);
+
+        $this->assertSame(['day' => '1100.00', 'month' => '1900.00', 'count' => 1], $capacity->remaining($method));
+        $this->assertSame($method->id, $router->quote($parent)['payment_method_id']);
+
+        $pending->update(['status' => 'paid', 'paid_at' => now()]);
+
         $this->assertSame(['day' => '700.00', 'month' => '1500.00', 'count' => 0], $capacity->remaining($method));
-        $this->assertTrue($capacity->permits($method, '400.00', $hold->id));
         $this->expectException(CombinedPaymentException::class);
-        app(CombinedPaymentRouter::class)->quote($this->combinedParent());
+        $router->quote($parent);
     }
 
     public function test_having_enough_for_the_random_amount_but_not_the_full_cap_is_ineligible(): void
@@ -343,9 +353,9 @@ class CombinedPaymentRoutingTest extends TestCase
         $this->createCombined()->assertOk();
         $parent = CombinedOrder::sole();
         $quote = app(CombinedOrderService::class)->quote($parent);
-        $this->makeOrder('HELD', 'HELD', [
-            'payment_method_id' => $method->id, 'status' => 'pending',
-            'risk_reservation_status' => 'held', 'converted_amount' => '300.00',
+        $this->makeOrder('PAID', 'PAID', [
+            'payment_method_id' => $method->id, 'status' => 'paid',
+            'paid_at' => now(), 'converted_amount' => '300.00',
         ]);
         $this->postJson($parent->pay_url.'/pay', ['quote_id' => $quote['id']])
             ->assertStatus(409)->assertJsonPath('error_code', 'QUOTE_EXPIRED');

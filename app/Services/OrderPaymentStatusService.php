@@ -289,7 +289,9 @@ class OrderPaymentStatusService
         }
         $old = $order->status;
         $order->paid_at = $lastTransfer->block_time;
-        $order->risk_reservation_status = 'consumed';
+        if ($order->risk_reservation_status !== null) {
+            $order->risk_reservation_status = 'consumed';
+        }
         $order->transaction_id = $lastTransfer->transaction_hash;
         $order->normal_status = $this->lifecycle->normalStatus($order);
         $order->status = $this->lifecycle->resolve($order);
@@ -424,10 +426,12 @@ class OrderPaymentStatusService
             }
 
             $locked->status = $this->lifecycle->resolve($locked, $targetStatus);
-            if ($locked->paid_at !== null) {
-                $locked->risk_reservation_status = 'consumed';
-            } elseif (in_array($targetStatus, ['cancelled', 'expired'], true)) {
-                $locked->risk_reservation_status = 'released';
+            if ($locked->risk_reservation_status !== null) {
+                if ($locked->paid_at !== null) {
+                    $locked->risk_reservation_status = 'consumed';
+                } elseif (in_array($targetStatus, ['cancelled', 'expired'], true)) {
+                    $locked->risk_reservation_status = 'released';
+                }
             }
             $locked->save();
             $parent = $this->combinedPayments->apply($locked, $firstPayment);

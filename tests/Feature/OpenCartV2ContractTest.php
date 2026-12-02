@@ -40,8 +40,10 @@ class OpenCartV2ContractTest extends TestCase
     {
         $this->setupCombinedPayments();
         URL::forceScheme('https');
-        $this->combinedMethod();
+        $this->combinedMethod(overrides: ['max_amount_per_day' => '4000.00']);
         $this->fakeCombinedGateway();
+        $this->createCombined(['merchant_order_no' => 'OTHER-UNPAID', 'subtotal' => '800.00', 'amount' => '800.00'])
+            ->assertOk()->assertJsonPath('data.status', 'pending');
         $registry = OpenCartRuntime::registry($channel, $major);
         $customerIp = $major === 3 ? '198.51.100.25' : '2001:db8::25';
         $registry->get('request')->server += ['REMOTE_ADDR' => $customerIp, 'HTTP_X_FORWARDED_FOR' => '203.0.113.25'];

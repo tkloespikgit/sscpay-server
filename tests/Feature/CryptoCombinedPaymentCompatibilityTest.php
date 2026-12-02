@@ -72,21 +72,29 @@ class CryptoCombinedPaymentCompatibilityTest extends TestCase
         return ['ordinary group' => [false, 1], 'combined group' => [true, 2]];
     }
 
-    public function test_unpaid_crypto_orders_reserve_the_raw_usd_amount_without_using_combination_to_bypass_capacity(): void
+    public function test_crypto_daily_capacity_uses_the_raw_usd_amount_only_after_payment(): void
     {
+        $this->freezeTime();
         $this->cryptoMethod(['max_amount_per_transaction' => '80.00', 'max_amount_per_day' => '100.00']);
         ExchangeRate::create(['base_currency' => 'USD', 'target_currency' => 'AUD', 'rate' => '0.650000', 'fetched_at' => now()]);
         SystemConfig::set('exchange.surcharge_type', 'percent');
         SystemConfig::set('exchange.surcharge_percent', '-5');
 
         $this->createCombined(['amount' => '100.00', 'subtotal' => '100.00', 'currency' => 'AUD'])->assertOk();
-        $this->createCombined(['merchant_order_no' => 'CRYPTO-SECOND', 'amount' => '60.00', 'subtotal' => '60.00', 'currency' => 'AUD'])
+        $first = Order::sole();
+        $this->assertSame('65.00', $first->converted_amount);
+        $this->assertNull($first->risk_reservation_status);
+        $this->assertNull($first->risk_reserved_at);
+        $smallerOrder = ['amount' => '60.00', 'subtotal' => '60.00', 'currency' => 'AUD'];
+        $this->createCombined(['merchant_order_no' => 'CRYPTO-SECOND'] + $smallerOrder)
+            ->assertOk()->assertJsonPath('data.converted_amount', '39.00');
+
+        $first->update(['status' => 'paid', 'paid_at' => now()]);
+        $this->createCombined(['merchant_order_no' => 'CRYPTO-THIRD'] + $smallerOrder)
             ->assertStatus(409)->assertJsonPath('error_code', 'NO_AVAILABLE_PAYMENT_METHOD');
 
-        $this->assertSame('65.00', Order::sole()->converted_amount);
-        $this->assertSame('held', Order::sole()->risk_reservation_status);
         $this->assertDatabaseCount('combined_orders', 0);
-        $this->assertDatabaseCount('crypto_checkouts', 1);
+        $this->assertDatabaseCount('crypto_checkouts', 2);
         Http::assertNothingSent();
     }
 
