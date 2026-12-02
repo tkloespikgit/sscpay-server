@@ -37,6 +37,8 @@ return [
         'quoted_amount' => 'Quoted amount',
         'quote_status' => 'Quote status',
         'trade_amount' => 'Transaction amount',
+        'chain_verified_at' => 'Verification time',
+        'chain_confirmed_at' => 'Confirmation time',
         'received_amount' => 'Received amount',
     ],
     'review' => [

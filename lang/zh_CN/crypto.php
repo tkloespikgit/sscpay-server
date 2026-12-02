@@ -37,6 +37,8 @@ return [
         'quoted_amount' => '报价金额',
         'quote_status' => '报价状态',
         'trade_amount' => '交易金额',
+        'chain_verified_at' => '核验时间',
+        'chain_confirmed_at' => '确认时间',
         'received_amount' => '已收金额',
     ],
     'review' => [

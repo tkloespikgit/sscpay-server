@@ -27,6 +27,7 @@ use App\Services\OrderStatsAggregator;
 use App\Support\Permissions;
 use Filament\Actions\Testing\TestAction;
 use Filament\Facades\Filament;
+use Filament\Support\Facades\FilamentTimezone;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
@@ -86,6 +87,10 @@ class CryptoOrderPresentationTest extends TestCase
             ->assertSee($this->chainEvent->transaction_hash)
             ->assertSee($extra->transaction_hash)
             ->assertSee(__('crypto.finance.chain_states.confirmed'))
+            ->assertSee(__('crypto.order.chain_verified_at'))
+            ->assertSee(__('crypto.order.chain_confirmed_at'))
+            ->assertSee($this->chainEvent->verified_at->timezone(FilamentTimezone::get())->format('Y/m/d H:i:s'))
+            ->assertSee($this->chainEvent->confirmed_at->timezone(FilamentTimezone::get())->format('Y/m/d H:i:s'))
             ->assertDontSee(__('crypto.finance.fields.review_reason'))
             ->assertDontSee(__('crypto.finance.fields.balance_before_units'))
             ->assertDontSee(__('crypto.finance.fields.balance_after_units'))

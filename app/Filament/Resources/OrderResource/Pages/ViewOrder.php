@@ -43,6 +43,7 @@ use App\Services\OrderShippingService;
 use App\Support\CryptoAmount;
 use App\Support\OrderStatusColor;
 use App\Support\Permissions;
+use Carbon\CarbonInterface;
 use Filament\Actions\Action;
 use Filament\Forms\Components\DateTimePicker;
 use Filament\Forms\Components\FileUpload;
@@ -625,7 +626,7 @@ class ViewOrder extends ViewRecord
     }
 
     /**
-     * @return array{groups: list<array{address: ?string, quoted: string, expires: string, status: string, status_color: ?string, reason: ?string, events: list<array{hash: string, amount: string, status: string, status_color: ?string}>}>, showReviewReason: bool}
+     * @return array{groups: list<array{address: ?string, quoted: string, expires: string, status: string, status_color: ?string, reason: ?string, events: list<array{hash: string, amount: string, status: string, status_color: ?string, verified: string, confirmed: string}>}>, showReviewReason: bool}
      */
     private function cryptoTable(Order $record): array
     {
@@ -651,11 +652,18 @@ class ViewOrder extends ViewRecord
                             'amount' => CryptoFinanceDisplay::amount($event, $event->amount_units),
                             'status' => __('crypto.finance.chain_states.'.$status),
                             'status_color' => $this->chainStatusColor($status),
+                            'verified' => $this->chainTime($event->verified_at),
+                            'confirmed' => $this->chainTime($event->confirmed_at),
                         ];
                     })->all(),
                 ];
             })->all(),
         ];
+    }
+
+    private function chainTime(?CarbonInterface $time): string
+    {
+        return $time?->timezone(FilamentTimezone::get())->format('Y/m/d H:i:s') ?? '—';
     }
 
     private function quoteStatusColor(?string $status): ?string

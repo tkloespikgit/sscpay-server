@@ -9,7 +9,7 @@
     };
 @endphp
 <div style="overflow-x:auto">
-    <table style="width:100%;border-collapse:collapse;min-width:64rem">
+    <table style="width:100%;border-collapse:collapse;min-width:80rem">
         <thead>
             <tr>
                 @foreach ([
@@ -27,6 +27,8 @@
                     __('crypto.finance.fields.transaction_hash'),
                     __('crypto.order.trade_amount'),
                     __('crypto.finance.fields.chain_status'),
+                    __('crypto.order.chain_verified_at'),
+                    __('crypto.order.chain_confirmed_at'),
                 ] as $heading)
                     <th style="padding:.75rem;border:1px solid #e5e7eb;background:#f9fafb;text-align:left;font-size:.75rem;font-weight:600;color:#6b7280;white-space:nowrap">{{ $heading }}</th>
                 @endforeach
@@ -49,6 +51,8 @@
                         <td style="padding:.75rem;border:1px solid #e5e7eb;vertical-align:middle;overflow-wrap:anywhere">{{ $group['events'][$index]['hash'] ?? '—' }}</td>
                         <td style="padding:.75rem;border:1px solid #e5e7eb;vertical-align:middle;white-space:nowrap">{{ $group['events'][$index]['amount'] ?? '—' }}</td>
                         <td style="padding:.75rem;border:1px solid #e5e7eb;vertical-align:middle;white-space:nowrap">{!! $cryptoColor($group['events'][$index]['status_color'] ?? null, $group['events'][$index]['status'] ?? '—') !!}</td>
+                        <td style="padding:.75rem;border:1px solid #e5e7eb;vertical-align:middle;white-space:nowrap">{{ $group['events'][$index]['verified'] ?? '—' }}</td>
+                        <td style="padding:.75rem;border:1px solid #e5e7eb;vertical-align:middle;white-space:nowrap">{{ $group['events'][$index]['confirmed'] ?? '—' }}</td>
                     </tr>
                 @endfor
             @endforeach
