@@ -236,7 +236,7 @@ class OrderLifecycleActionsTest extends TestCase
         $this->assertDatabaseCount('order_refunds', 1);
     }
 
-    public function test_actual_settlement_filter_is_independent_of_order_status_and_reversal_accounting(): void
+    public function test_settlement_column_shows_record_status_without_a_list_filter(): void
     {
         $settled = $this->makeOrder('SETTLED-PARTIAL', 'M-SETTLED-PARTIAL', ['status' => 'partially_refunded']);
         $pending = $this->makeOrder('MANUAL-COMPLETED', 'M-MANUAL-COMPLETED', ['status' => 'completed']);
@@ -245,16 +245,10 @@ class OrderLifecycleActionsTest extends TestCase
         $this->settlement($pending, 'pending');
 
         Livewire::test(ListOrders::class)
-            ->filterTable('settlement_status', 'settled')
-            ->assertCanSeeTableRecords([$settled])
-            ->assertCanNotSeeTableRecords([$pending, $legacy])
+            ->assertCanSeeTableRecords([$settled, $pending, $legacy])
             ->assertTableColumnFormattedStateSet('settlement.status', __('settlement.statuses.settled'), $settled)
-            ->filterTable('settlement_status', 'pending')
-            ->assertCanSeeTableRecords([$pending])
-            ->assertCanNotSeeTableRecords([$settled, $legacy])
-            ->filterTable('settlement_status', 'none')
-            ->assertCanSeeTableRecords([$legacy])
-            ->assertCanNotSeeTableRecords([$settled, $pending]);
+            ->assertTableColumnFormattedStateSet('settlement.status', __('settlement.statuses.pending'), $pending)
+            ->assertTableColumnFormattedStateNotSet('settlement.status', __('settlement.statuses.settled'), $legacy);
     }
 
     public function test_query_action_cannot_run_after_order_view_permission_is_revoked(): void

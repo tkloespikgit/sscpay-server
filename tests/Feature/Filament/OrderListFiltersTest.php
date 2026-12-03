@@ -478,4 +478,69 @@ class OrderListFiltersTest extends TestCase
 
         $this->assertSame(__('admin.order.placeholders.none'), $page->instance()->getTable()->getColumn('settlement_amount')->getPlaceholder());
     }
+
+    public function test_agent_and_merchant_filters_are_last_and_limited_to_platform_staff(): void
+    {
+        $agent = User::factory()->create(['name' => 'Agent One', 'merchant_id' => null, 'is_super_admin' => false]);
+        $otherAgent = User::factory()->create(['name' => 'Agent Two', 'merchant_id' => null, 'is_super_admin' => false]);
+        $agentMerchant = Merchant::create([
+            'name' => 'Agent Shop', 'owner_id' => $agent->id,
+            'contact_person' => 'Agent', 'contact_phone' => '123456', 'contact_email' => 'agent@example.com',
+        ]);
+        $otherMerchant = Merchant::create([
+            'name' => 'Other Shop', 'owner_id' => $otherAgent->id,
+            'contact_person' => 'Other', 'contact_phone' => '123456', 'contact_email' => 'other-agent@example.com',
+        ]);
+        $platformOrder = $this->makeOrder('SSC-PLATFORM', 'M-PLATFORM');
+        $agentOrder = $this->makeOrder('SSC-AGENT', 'M-AGENT', ['merchant_id' => $agentMerchant->id]);
+        $otherOrder = $this->makeOrder('SSC-OTHER-AGENT', 'M-OTHER-AGENT', ['merchant_id' => $otherMerchant->id]);
+
+        $page = Livewire::test(ListOrders::class)
+            ->assertTableFilterVisible('agent_id')
+            ->assertTableFilterVisible('merchant_id');
+        $names = array_map(
+            fn ($filter) => $filter->getName(),
+            array_values($page->instance()->getTable()->getFilters()),
+        );
+        $this->assertSame(['agent_id', 'merchant_id'], array_slice($names, -2));
+        $this->assertSame('Agent One', $page->instance()->getTable()->getFilter('agent_id')->getOptions()[$agent->id]);
+        $this->assertSame(
+            __('admin.merchant.placeholders.owner_platform'),
+            $page->instance()->getTable()->getFilter('agent_id')->getOptions()['platform'],
+        );
+
+        $page->filterTable('agent_id', $agent->id)
+            ->assertCanSeeTableRecords([$agentOrder])
+            ->assertCanNotSeeTableRecords([$platformOrder, $otherOrder])
+            ->filterTable('agent_id', 'platform')
+            ->assertCanSeeTableRecords([$platformOrder])
+            ->assertCanNotSeeTableRecords([$agentOrder, $otherOrder])
+            ->removeTableFilter('agent_id')
+            ->filterTable('merchant_id', $otherMerchant->id)
+            ->assertCanSeeTableRecords([$otherOrder])
+            ->assertCanNotSeeTableRecords([$platformOrder, $agentOrder]);
+
+        $agent->givePermissionTo(Permissions::ORDERS_VIEW);
+        $this->actingAs($agent);
+        Filament::setCurrentPanel('admin');
+        $managerPage = Livewire::test(ListOrders::class)->assertTableFilterVisible('agent_id');
+        $this->assertSame(
+            [$agent->id => 'Agent One'],
+            $managerPage->instance()->getTable()->getFilter('agent_id')->getOptions(),
+        );
+        $this->assertSame(
+            [$agentMerchant->id => 'Agent Shop'],
+            $managerPage->instance()->getTable()->getFilter('merchant_id')->getOptions(),
+        );
+        $managerPage->filterTable('agent_id', $otherAgent->id)->assertCanNotSeeTableRecords([$agentOrder, $otherOrder, $platformOrder]);
+
+        $merchantUser = User::factory()->create(['merchant_id' => $this->merchant->id]);
+        $merchantUser->givePermissionTo(Permissions::ORDERS_VIEW);
+        $this->actingAs($merchantUser);
+        Filament::setCurrentPanel('merchant');
+
+        Livewire::test(ListOrders::class)
+            ->assertTableFilterHidden('agent_id')
+            ->assertTableFilterHidden('merchant_id');
+    }
 }

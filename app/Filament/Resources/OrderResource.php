@@ -188,9 +188,9 @@ class OrderResource extends Resource
             // TablesRenderHook::TOOLBAR_AFTER（见 AdminPanelProvider），不是 header()/
             // contentFooter()——Table 自带的这两个扩展点只能落在"筛选栏上方"或
             // "表格 <tfoot>"，没有"搜索栏下方"这个位置。
-            // 筛选项按「订单信息 → 归属维度 → 状态维度 → 时间范围」分组排列。
+            // 筛选项按「订单信息 → 归属维度 → 状态维度 → 时间范围」排列，
+            // 代理和商户放在最后，只给超级管理员和商户管理员。
             ->filters([
-                SelectFilter::make('payment_type')->label(__('crypto.order.payment_type'))->options(['fiat' => __('crypto.fiat'), 'crypto' => __('crypto.crypto')]),
                 Filter::make('order_no')
                     ->label(__('admin.order.filters.order_no'))
                     ->schema([
@@ -260,23 +260,6 @@ class OrderResource extends Resource
                         $data['customer_email'] ?? null,
                         fn ($q, $email) => $q->where('customer_email', 'like', '%'.$email.'%')
                     )),
-
-                // 商户筛选仅平台侧账号（超管、商户级管理员）可见；商户用户的数据本身已被 MerchantScope 限制。
-                // Merchant 模型本身不挂 MerchantScope（它就是"商户"，不隶属于商户），
-                // 这里手动把选项收窄到商户级管理员名下的商户，避免筛出自己管不到的商户。
-                SelectFilter::make('merchant_id')
-                    ->label(__('admin.order.filters.merchant'))
-                    ->visible(fn () => (bool) auth()->user()?->isPlatformStaff())
-                    ->options(function () {
-                        $user = auth()->user();
-
-                        if ($user->isMerchantManager()) {
-                            return $user->ownedMerchants()->orderBy('name')->pluck('name', 'id');
-                        }
-
-                        return Merchant::orderBy('name')->pluck('name', 'id');
-                    })
-                    ->searchable(),
 
                 // Application 自带 MerchantScope，商户用户只会看到自己名下的应用；
                 // 超级管理员可看到全平台应用。选项展示为 "app_id - 名称"。
@@ -351,68 +334,6 @@ class OrderResource extends Resource
                             ->when(($data['value'] ?? null) === 'unshipped', fn ($q) => $q->doesntHave('shipping'));
                     }),
 
-                SelectFilter::make('settlement_status')
-                    ->label(__('admin.order.filters.settlement_status'))
-                    ->options([
-                        OrderSettlement::STATUS_WAITING_SHIPMENT => __('settlement.statuses.waiting_shipment'),
-                        OrderSettlement::STATUS_PENDING => __('settlement.statuses.pending'),
-                        OrderSettlement::STATUS_SETTLED => __('settlement.statuses.settled'),
-                        OrderSettlement::STATUS_CANCELLED => __('settlement.statuses.cancelled'),
-                        'none' => __('settlement.no_record'),
-                    ])
-                    ->query(function (Builder $query, array $data): Builder {
-                        $status = $data['value'] ?? null;
-
-                        return $query
-                            ->when($status === 'none', fn (Builder $query): Builder => $query->doesntHave('settlement'))
-                            ->when(filled($status) && $status !== 'none', fn (Builder $query): Builder => $query->whereHas('settlement', fn (Builder $query): Builder => $query->where('status', $status)));
-                    }),
-
-                // 待入账：状态已是退款/拒付、但钱还没从商户余额扣掉的订单。
-                // 主要用来捞出历史遗留的那一批（网关回调早期只改状态不扣款，
-                // 见 Order::scopePendingReversalSettlement()），供财务逐单补录。
-                SelectFilter::make('pending_reversal_settlement')
-                    ->label(__('admin.order.filters.reversal_accounting_status'))
-                    ->options([
-                        'pending' => __('admin.order.filters.settlement_pending'),
-                    ])
-                    ->query(fn (Builder $query, array $data): Builder => $query->when(
-                        ($data['value'] ?? null) === 'pending',
-                        fn (Builder $q) => $q->pendingReversalSettlement()
-                    )),
-
-                // 物流同步状态：支持多选（比如同时勾选"待同步"+"同步失败"找出所有需要处理的记录）。
-                SelectFilter::make('sync_status')
-                    ->label(__('admin.order.filters.sync_status'))
-                    ->multiple()
-                    ->options([
-                        OrderShipping::SYNC_STATUS_PENDING => __('admin.order.sync_statuses.pending'),
-                        OrderShipping::SYNC_STATUS_SYNCED => __('admin.order.sync_statuses.synced'),
-                        OrderShipping::SYNC_STATUS_FAILED => __('admin.order.sync_statuses.failed'),
-                    ])
-                    ->query(function (Builder $query, array $data): Builder {
-                        $values = $data['values'] ?? [];
-
-                        return empty($values)
-                            ? $query
-                            : $query->whereHas('shipping', fn ($q) => $q->whereIn('sync_status', $values));
-                    }),
-
-                SelectFilter::make('logistics_anomaly')
-                    ->label(__('admin.order.filters.logistics_anomaly'))
-                    ->options([
-                        '1' => __('admin.order.filters.logistics_anomaly_yes'),
-                        '0' => __('admin.order.filters.logistics_anomaly_no'),
-                    ])
-                    ->query(function (Builder $query, array $data): Builder {
-                        return $query
-                            ->when(($data['value'] ?? null) === '1', fn ($q) => $q->whereHas('shipping', fn ($s) => $s->where('logistics_anomaly', true)))
-                            ->when(($data['value'] ?? null) === '0', fn ($q) => $q->where(function ($inner) {
-                                $inner->doesntHave('shipping')
-                                    ->orWhereHas('shipping', fn ($s) => $s->where('logistics_anomaly', false));
-                            }));
-                    }),
-
                 // 创建时间拆成“开始时间 / 结束时间”两个独立筛选框，
                 // 各自占一格，避免两个日期控件堆叠在同一个单元格里造成换行。
                 Filter::make('created_from')
@@ -461,6 +382,30 @@ class OrderResource extends Resource
                         $data['created_to'] ?? null,
                         fn ($q, $date) => $q->where('created_at', '<=', $date)
                     )),
+
+                // 代理是商户的 owner。选项按当前账号能管理的商户收窄；
+                // 「平台直管」对应 owner_id 为空的商户。
+                SelectFilter::make('agent_id')
+                    ->label(__('admin.order.filters.agent'))
+                    ->visible(fn (): bool => (bool) auth()->user()?->isPlatformStaff())
+                    ->options(fn (): array => static::agentFilterOptions())
+                    ->searchable()
+                    ->query(fn (Builder $query, array $data): Builder => $query->when(
+                        filled($data['value'] ?? null),
+                        fn (Builder $q): Builder => $q->whereHas(
+                            'merchant',
+                            fn (Builder $merchantQuery): Builder => $data['value'] === 'platform'
+                                ? $merchantQuery->whereNull('owner_id')
+                                : $merchantQuery->where('owner_id', $data['value']),
+                        ),
+                    )),
+
+                // Merchant 不挂 MerchantScope，选项要按账号收窄，避免列出管不到的商户。
+                SelectFilter::make('merchant_id')
+                    ->label(__('admin.order.filters.merchant'))
+                    ->visible(fn (): bool => (bool) auth()->user()?->isPlatformStaff())
+                    ->options(fn (): array => static::merchantFilterOptions())
+                    ->searchable(),
                 // AboveContentCollapsible：筛选区默认收起，表格上方只留一个带
                 // "已启用筛选数量"徽标的展开按钮，展开后才铺开筛选项。
             ], layout: FiltersLayout::AboveContentCollapsible)
@@ -933,6 +878,49 @@ class OrderResource extends Resource
             .' SUM('.sprintf($paidOnly, 'converted_amount').') as paid_converted_amount',
             [...$neverPaid, ...$neverPaid],
         ];
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    private static function agentFilterOptions(): array
+    {
+        $merchants = static::filterableMerchants();
+        $options = User::query()
+            ->whereIn('id', (clone $merchants)->select('owner_id'))
+            ->orderBy('name')
+            ->pluck('name', 'id')
+            ->all();
+
+        if ((clone $merchants)->whereNull('owner_id')->exists()) {
+            $options = ['platform' => __('admin.merchant.placeholders.owner_platform')] + $options;
+        }
+
+        return $options;
+    }
+
+    /**
+     * @return array<int|string, string>
+     */
+    private static function merchantFilterOptions(): array
+    {
+        return static::filterableMerchants()->orderBy('name')->pluck('name', 'id')->all();
+    }
+
+    private static function filterableMerchants(): Builder
+    {
+        $user = auth()->user();
+        $merchants = Merchant::query();
+
+        if (! $user instanceof User || ! $user->isPlatformStaff()) {
+            return $merchants->whereKey([]);
+        }
+
+        if ($user->isMerchantManager()) {
+            $merchants->where('owner_id', $user->id);
+        }
+
+        return $merchants;
     }
 
     public static function getPages(): array
