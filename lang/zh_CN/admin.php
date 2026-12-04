@@ -1030,6 +1030,7 @@ return [
         ],
         'filters' => [
             'merchant' => '商户',
+            'agent' => '代理',
             'application' => '应用',
             'payment_method' => '支付方式',
             'platform' => '平台',

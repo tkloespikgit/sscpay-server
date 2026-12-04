@@ -1032,6 +1032,7 @@ return [
         ],
         'filters' => [
             'merchant' => 'Merchant',
+            'agent' => 'Agent',
             'application' => 'Application',
             'payment_method' => 'Payment Method',
             'platform' => 'Platform',
