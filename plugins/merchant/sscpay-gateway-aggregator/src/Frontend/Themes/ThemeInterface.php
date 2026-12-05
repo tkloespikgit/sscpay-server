@@ -9,11 +9,6 @@
  *
  * 安全相关的部分（防嵌套响应头/meta、Referrer-Policy、html骨架）不在这个
  * 契约里，由PaymentPage统一处理，任何主题都不能绕过或忘记实现。
- *
- * renderLoadingBody() 返回的HTML里必须包含：
- * - id="pga-jump-link" 的<a>标签（倒计时结束后被脚本以.click()触发跳转）；
- * - id="pga-countdown-num" 的元素（脚本会实时改写它的文本为剩余秒数）。
- * 这两个id是PaymentPage::renderLoadingShell()里倒计时脚本的硬编码依赖。
  */
 
 namespace PaymentGatewayAggregator\Frontend\Themes;
@@ -47,11 +42,8 @@ interface ThemeInterface
      */
     public function renderInvoiceCard(array $viewModel);
 
-    /**
-     * loading页的主体内容（logo+倒计时文案+跳转链接），不含<html>/<head>/脚本。
-     * @param array $viewModel 见 PaymentPage::renderLoadingShell()
-     */
-    public function renderLoadingBody(array $viewModel);
+    /** 付款链接跳转前显示的文字提示。 */
+    public function renderLoadingBody(): string;
 
     /**
      * 通用的主操作/次操作按钮（"Return to Store"/"Retry Payment"共用）。

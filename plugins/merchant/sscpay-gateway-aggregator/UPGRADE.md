@@ -3,6 +3,10 @@
 这份文档配合 `src/Core/Migrator.php`、`src/Core/UpdateChecker.php` 和
 `sscpay-gateway-aggregator.php` 一起看。
 
+## 1.18.2 简化付款链接加载页
+
+打开付款链接后，页面居中显示 `Loading...`，停留两秒后自动进入结账页或渠道收银台。
+
 ## 1.18.1 修复 PayPal 首笔付款资料补查
 
 付款站使用 PayPal 的完整订单详情核对首笔成功 Capture。升级前因查询结果缺少 Capture 而记录 `identity_unconfirmed` 的待处理任务，会在下一次到期时由 WP-Cron 自动重试。可在平台订单详情的「付款人资料」查看归档结果。

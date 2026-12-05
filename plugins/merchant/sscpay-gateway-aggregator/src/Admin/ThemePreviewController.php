@@ -96,7 +96,7 @@ class ThemePreviewController
             </div>
             <div id="pga-preview-spacer"></div>
             <?php if ($view === 'loading') : ?>
-                <?php echo $theme->renderLoadingBody(self::fakeLoadingViewModel()); // phpcs:ignore -- 内部生成的可信HTML ?>
+                <?php echo $theme->renderLoadingBody(); // phpcs:ignore -- 内部生成的可信HTML ?>
             <?php else : ?>
                 <main class="pga-payment-container pga-payment-container--wide">
                     <?php echo $theme->renderInvoiceCard(self::fakeInvoiceViewModel()); // phpcs:ignore -- 内部生成的可信HTML ?>
@@ -137,20 +137,6 @@ class ThemePreviewController
                 'body' => __('Complete payment to confirm your order.', 'sscpay-gateway-aggregator'),
             ],
             'actions_html' => $actionsHtml,
-        ];
-    }
-
-    private static function fakeLoadingViewModel()
-    {
-        $logoPath = 'assets/images/logos/creditcard.png';
-        $logoUrl = (defined('PGA_PLUGIN_URL') && defined('PGA_PLUGIN_DIR') && is_file(PGA_PLUGIN_DIR . $logoPath))
-            ? PGA_PLUGIN_URL . $logoPath
-            : '';
-
-        return [
-            'logo_url' => $logoUrl,
-            'countdown_seconds' => 2,
-            'target_url' => '#',
         ];
     }
 }

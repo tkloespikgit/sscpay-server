@@ -210,14 +210,10 @@
   align-items: center; justify-content: center; padding: 24px; text-align: center;
   background: var(--pga-accent); color: var(--pga-dark);
 }
-.pga-loading-logo { width: 120px; height: 120px; border-radius: 20px; box-shadow: 0 2px 12px rgba(30, 27, 24, .2); background: var(--pga-paper); }
 .pga-loading-spinner {
   width: 28px; height: 28px; margin-top: 24px; border: 3px solid rgba(30, 27, 24, .25);
   border-top-color: var(--pga-dark); border-radius: 50%; animation: pga-spin .8s linear infinite;
 }
-.pga-loading-text { margin-top: 16px; font-size: 14px; color: var(--pga-dark); }
-.pga-loading-text #pga-countdown-num { font-weight: 700; }
-.pga-jump-link { margin-top: 20px; font-size: 13px; color: var(--pga-dark); font-weight: 600; }
 @keyframes pga-spin { to { transform: rotate(360deg); } }
 
 /* paypal_js Smart Buttons结账页 */

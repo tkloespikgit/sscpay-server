@@ -10,9 +10,7 @@
  * 都各自重写了 renderInvoiceCard()，没有直接复用这份默认实现的例子。
  *
  * 如果某个主题需要彻底不同的DOM结构（不只是换CSS），直接在子类里重写
- * renderInvoiceCard()/renderLoadingBody()/renderActionButton()三个方法即可，
- * ThemeInterface契约不限制具体标签结构，只要求 renderLoadingBody() 里
- * 保留 #pga-jump-link / #pga-countdown-num 这两个id（见ThemeInterface注释）。
+ * renderInvoiceCard()/renderLoadingBody()/renderActionButton() 即可。
  */
 
 namespace PaymentGatewayAggregator\Frontend\Themes;
@@ -106,30 +104,10 @@ abstract class AbstractTheme implements ThemeInterface
         return ob_get_clean();
     }
 
-    public function renderLoadingBody(array $viewModel)
+    public function renderLoadingBody(): string
     {
-        ob_start();
-        ?>
-        <main class="pga-loading-page">
-            <?php if ($viewModel['logo_url']) : ?>
-                <img class="pga-loading-logo" src="<?php echo esc_url($viewModel['logo_url']); ?>" alt="">
-            <?php endif; ?>
-            <div class="pga-loading-spinner" aria-hidden="true"></div>
-            <p class="pga-loading-text">
-                <?php
-                printf(
-                    /* translators: %s: 包裹剩余秒数的span（主题自己生成的可信HTML） */
-                    esc_html__('Redirecting you to the payment page in %s seconds…', 'sscpay-gateway-aggregator'),
-                    '<span id="pga-countdown-num">' . esc_html((string) $viewModel['countdown_seconds']) . '</span>' // phpcs:ignore -- 内部生成的可信HTML
-                );
-                ?>
-            </p>
-            <a id="pga-jump-link" class="pga-jump-link" href="<?php echo esc_url($viewModel['target_url']); ?>" rel="noopener">
-                <?php esc_html_e('If you are not redirected automatically, click here to continue.', 'sscpay-gateway-aggregator'); ?>
-            </a>
-        </main>
-        <?php
-        return ob_get_clean();
+        return '<main class="pga-loading-page">'
+            . esc_html__('Loading...', 'sscpay-gateway-aggregator') . '</main>';
     }
 
     public function renderActionButton(array $viewModel)

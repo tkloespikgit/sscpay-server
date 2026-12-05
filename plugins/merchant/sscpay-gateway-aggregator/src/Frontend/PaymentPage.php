@@ -4,8 +4,7 @@
  * 支付结果页需求 + 取消页需求）。
  *
  * - /payment/{s_order_id}?token=xxx
- *   loading页：只显示当前支付方式的logo + 2秒倒计时，倒计时结束后通过真实
- *   页面导航跳转离开。
+ *   loading页：显示 Loading...，停留 2 秒后跳转到结账页或三方收银台。
  * - /payment/{s_order_id}/checkout?token=xxx
  *   结账页：渲染真正的支付界面（paypal_js 加载 PayPal JS SDK 渲染
  *   Smart Buttons，其余网关是跳转三方收银台的按钮）。
@@ -159,7 +158,7 @@ class PaymentPage
             exit;
         }
 
-        self::renderLoadingShell($transaction, $targetUrl);
+        self::renderLoadingShell($targetUrl);
         exit;
     }
 
@@ -880,37 +879,7 @@ class PaymentPage
         return ob_get_clean();
     }
 
-    /**
-     * 每种支付方式内置的默认1:1 logo（占位设计）。
-     * 图片放在 assets/images/logos/ 下，直接替换同名文件即可更换品牌图。
-     */
-    private static function gatewayLogoUrl($paymentMethod)
-    {
-        if ($paymentMethod === 'paypal_js' || $paymentMethod === 'paypal_rest') {
-            $path = 'assets/images/logos/paypal.png';
-        } else {
-            $path = 'assets/images/logos/creditcard.png';
-        }
-
-        if (!is_file(PGA_PLUGIN_DIR . $path)) {
-            return '';
-        }
-
-        if (!defined('PGA_PLUGIN_URL')) {
-            return '';
-        }
-
-        return PGA_PLUGIN_URL . $path;
-    }
-
-    /**
-     * loading页：全屏显示支付方式logo + 倒计时，倒计时结束后真实跳转。
-     *
-     * 跳转通过程序化点击一个真实的 <a> 完成——是真实页面导航（目标地址是
-     * 另一条路由/三方收银台），不是同页关遮罩的伪跳转；页面级
-     * Referrer-Policy: origin 保证跳转时只发送本站域名。
-     */
-    private static function renderLoadingShell(array $transaction, $targetUrl)
+    private static function renderLoadingShell(string $targetUrl): void
     {
         status_header(200);
         nocache_headers();
@@ -921,7 +890,6 @@ class PaymentPage
 
         $theme = ThemeManager::getActive();
         $cssUrl = $theme->getStylesheetUrl();
-        $logoUrl = self::gatewayLogoUrl($transaction['payment_method']);
         $countdownSeconds = (int) ceil(self::LOADING_DELAY_MS / 1000);
 
         header('Content-Type: text/html; charset=utf-8');
@@ -934,41 +902,22 @@ class PaymentPage
             <meta name="viewport" content="width=device-width, initial-scale=1">
             <meta name="referrer" content="origin">
             <meta name="robots" content="noindex, nofollow">
-            <title><?php echo esc_html__('Redirecting…', 'sscpay-gateway-aggregator'); ?></title>
+            <title><?php echo esc_html__('Loading...', 'sscpay-gateway-aggregator'); ?></title>
             <?php if ($cssUrl) : ?>
                 <link rel="stylesheet" href="<?php echo esc_url($cssUrl); ?>">
             <?php endif; ?>
             <noscript><meta http-equiv="refresh" content="<?php echo esc_attr($countdownSeconds); ?>; url=<?php echo esc_url($targetUrl); ?>"></noscript>
         </head>
         <body class="pga-payment-page">
-            <?php
-            echo $theme->renderLoadingBody([
-                'logo_url' => $logoUrl,
-                'countdown_seconds' => $countdownSeconds,
-                'target_url' => $targetUrl,
-            ]); // phpcs:ignore -- 主题内部已各自转义
-            ?>
+            <?php echo $theme->renderLoadingBody(); // phpcs:ignore -- 主题内部已转义 ?>
+            <a id="pga-jump-link" href="<?php echo esc_url($targetUrl); ?>" rel="noopener" hidden></a>
             <script>
-            (function () {
-                var DELAY_MS = <?php echo (int) self::LOADING_DELAY_MS; ?>;
+            setTimeout(function () {
                 var link = document.getElementById('pga-jump-link');
-                if (!link) { return; }
-
-                var countEl = document.getElementById('pga-countdown-num');
-                var deadline = Date.now() + DELAY_MS;
-                var timer = setInterval(function () {
-                    if (countEl) {
-                        countEl.textContent = String(Math.max(0, Math.ceil((deadline - Date.now()) / 1000)));
-                    }
-                }, 250);
-
-                // 倒计时结束后点击真实锚点跳转：目标（结账页/三方收银台）与
-                // loading页是不同地址，这里是真实页面导航，不是关遮罩的伪跳转。
-                setTimeout(function () {
-                    clearInterval(timer);
+                if (link) {
                     link.click();
-                }, DELAY_MS);
-            })();
+                }
+            }, <?php echo (int) self::LOADING_DELAY_MS; ?>);
             </script>
         </body>
         </html>
