@@ -4,6 +4,7 @@ namespace App\Filament\Resources;
 
 use App\Filament\Resources\PaymentMethodResource\Pages;
 use App\Filament\Resources\PaymentMethodResource\RelationManagers\PurchaseOrdersRelationManager;
+use App\Filament\Support\GeneratePurchaseOrderAction;
 use App\Jobs\SyncSiteProductsJob;
 use App\Models\Merchant;
 use App\Models\MerchantPaymentSetting;
@@ -16,6 +17,7 @@ use App\Services\CryptoPaymentConfigurationService;
 use App\Services\PaymentGateway\Exceptions\PaymentGatewayException;
 use App\Services\PaymentGateway\PaymentGatewayService;
 use App\Services\PaymentMethodMerchantAssignmentService;
+use App\Services\PaymentMethodOwnershipService;
 use App\Services\WooCommerceAuthorizationService;
 use App\Support\Permissions;
 use Closure;
@@ -57,6 +59,7 @@ use Illuminate\Support\HtmlString;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\Rules\Unique;
+use Illuminate\Validation\ValidationException;
 
 /**
  * 支付方式 + 风控阈值配置（3.6 节）。四个阈值字段填 0 表示不限制，
@@ -113,6 +116,7 @@ class PaymentMethodResource extends Resource
                                 : ($record->merchant?->owner?->name ?? __('admin.payment_method.authorization.platform'))))
                         ->badge()
                         ->color('primary')
+                        ->suffixAction(static::changeOwnerAction())
                         ->columnSpanFull(),
                     TextEntry::make('sub_title')
                         ->hiddenLabel()
@@ -460,6 +464,49 @@ class PaymentMethodResource extends Resource
             ])->columnSpan(1),
 
         ]);
+    }
+
+    private static function changeOwnerAction(): Action
+    {
+        return Action::make('changeOwner')
+            ->label(__('admin.payment_method.actions.change_owner'))
+            ->button()
+            ->icon(Heroicon::UserCircle)
+            ->authorize(function (?PaymentMethod $record): bool {
+                $actor = auth()->user();
+
+                return $actor instanceof User && $actor->is_super_admin && $actor->status
+                    && $record?->isSystemLevel() && ! $record->trashed();
+            })
+            ->modalDescription(fn (PaymentMethod $record): string => __('admin.payment_method.actions.change_owner_desc', [
+                'owner' => $record->owner?->name ?? __('admin.payment_method.authorization.unowned'),
+            ]))
+            ->modalSubmitActionLabel(__('admin.payment_method.actions.confirm_change_owner'))
+            ->fillForm(fn (PaymentMethod $record): array => [
+                'owner_id' => $record->owner?->status ? $record->owner_id : null,
+            ])
+            ->schema([
+                Select::make('owner_id')
+                    ->label(__('admin.payment_method.fields.new_owner'))
+                    ->options(fn (): array => User::query()->whereNull('merchant_id')->where('status', true)
+                        ->orderBy('name')->orderBy('id')->pluck('name', 'id')->all())
+                    ->searchable()
+                    ->required(),
+            ])
+            ->action(function (array $data, PaymentMethod $record, PaymentMethodOwnershipService $service, Schema $schema): void {
+                try {
+                    $service->changeOwner($record, auth()->user(), (int) $data['owner_id']);
+                } catch (ValidationException $exception) {
+                    GeneratePurchaseOrderAction::throwSchemaValidationException($exception, $schema);
+                }
+
+                $record->refresh();
+
+                Notification::make()
+                    ->success()
+                    ->title(__('admin.payment_method.actions.change_owner_success'))
+                    ->send();
+            });
     }
 
     private static function identifierFromName(?string $name): string

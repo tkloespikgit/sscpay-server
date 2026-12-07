@@ -432,6 +432,7 @@ return [
             'assigned_merchants' => 'Assigned to Merchants',
             'merchant_or_owner' => 'Merchant / Administrator',
             'owner' => 'Managing Administrator',
+            'new_owner' => 'New managing administrator',
             'method_code' => 'Identifier',
             'method_name' => 'Name',
             'display_name' => 'Display Name',
@@ -504,6 +505,7 @@ return [
             'method_code_format' => 'The identifier may contain only uppercase and lowercase English letters, digits and underscores, e.g. PayPal_2026.',
             'method_code_duplicate' => 'This identifier is already in use: identifiers are globally unique across all merchant-level and system-level payment methods.',
             'owner_invalid' => 'Choose an active platform administrator account that has not been deleted.',
+            'owner_assignment_conflict' => 'The managing administrator could not be changed. The following assigned merchants are outside the new administrator’s scope: :merchants.',
         ],
         'woocommerce' => [
             'bind_website' => 'Authorize connection',
@@ -558,7 +560,8 @@ return [
         ],
         'actions' => [
             'change_owner' => 'Change Managing Administrator',
-            'change_owner_desc' => 'Choose a platform administrator (including super administrators) to manage this system-level payment method. Existing merchant assignments and payment groups will be preserved.',
+            'change_owner_desc' => 'Current managing administrator: :owner. The new administrator must be eligible to authorize every merchant currently assigned to this payment method.',
+            'confirm_change_owner' => 'Confirm change',
             'change_owner_success' => 'Managing administrator updated',
             'duplicate' => 'Duplicate',
             'duplicate_heading' => 'Duplicate Payment Method',

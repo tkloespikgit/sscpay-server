@@ -428,6 +428,7 @@ return [
             'assigned_merchants' => '分配给以下商户使用',
             'merchant_or_owner' => '所属商户 / 管理员',
             'owner' => '归属管理员',
+            'new_owner' => '新归属管理员',
             'method_code' => '标识',
             'method_name' => '名称',
             'display_name' => '展示名称',
@@ -500,6 +501,7 @@ return [
             'method_code_format' => '标识仅支持大小写英文字母、数字和下划线，例如 PayPal_2026。',
             'method_code_duplicate' => '该标识已被占用：标识全局唯一，不区分商户级与系统级，请换一个',
             'owner_invalid' => '请选择启用且未删除的平台管理员账号',
+            'owner_assignment_conflict' => '无法更改归属管理员。以下已授权商户超出新管理员的授权范围：:merchants。',
         ],
         'woocommerce' => [
             'bind_website' => '授权绑定',
@@ -554,7 +556,8 @@ return [
         ],
         'actions' => [
             'change_owner' => '更改归属管理员',
-            'change_owner_desc' => '选择接管此系统级支付方式的平台管理员（包括超级管理员）。保存后该管理员可维护此支付方式，已分配商户及支付组保持不变。',
+            'change_owner_desc' => '当前归属管理员为 :owner。只有全部已授权商户都在新管理员的授权范围内，才能完成转交。',
+            'confirm_change_owner' => '确认更改',
             'change_owner_success' => '归属管理员已更新',
             'duplicate' => '复制',
             'duplicate_heading' => '复制支付方式',

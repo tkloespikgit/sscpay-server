@@ -5,12 +5,14 @@ namespace Tests\Feature\Filament;
 use App\Filament\Resources\PaymentMethodResource;
 use App\Filament\Resources\PaymentMethodResource\Pages\EditPaymentMethod;
 use App\Filament\Resources\PaymentMethodResource\Pages\ListPaymentMethods;
+use App\Models\Merchant;
 use App\Models\MerchantPaymentMethod;
 use App\Models\PaymentGroup;
 use App\Models\PaymentMethod;
 use App\Models\User;
 use App\Services\PaymentMethodOwnershipService;
 use App\Support\Permissions;
+use Filament\Actions\Testing\TestAction;
 use Filament\Facades\Filament;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -67,17 +69,17 @@ class PaymentMethodOwnershipTest extends TestCase
         $this->assertTrue($listedSystemMethod->relationLoaded('owner'));
     }
 
-    public function test_super_admin_has_no_transfer_action_and_cannot_change_configuration_or_assignments_through_it(): void
+    public function test_super_admin_transfers_a_channel_without_saving_the_form_or_changing_compatible_assignments(): void
     {
         Http::preventStrayRequests();
         $admin = User::factory()->create(['is_super_admin' => true, 'status' => true]);
-        $previousOwner = User::factory()->create(['merchant_id' => null, 'is_super_admin' => false, 'status' => true]);
-        $newOwner = User::factory()->create(['merchant_id' => null, 'is_super_admin' => false, 'status' => true]);
-        $paymentMethod = $this->systemPaymentMethod($previousOwner);
-        $previousOwner->givePermissionTo(Permissions::PAYMENT_METHODS_MANAGE);
-        $newOwner->givePermissionTo(Permissions::PAYMENT_METHODS_MANAGE);
-        $this->merchant->update(['owner_id' => $previousOwner->id]);
+        $newOwner = User::factory()->create(['merchant_id' => null, 'is_super_admin' => true, 'status' => true]);
+        $paymentMethod = $this->systemPaymentMethod($admin);
+        $previousMerchant = Merchant::create(['name' => 'Previous owner merchant', 'owner_id' => $admin->id, 'status' => true]);
+        $nextMerchant = Merchant::create(['name' => 'New owner merchant', 'owner_id' => $newOwner->id, 'status' => true]);
+        $this->merchant->update(['default_fee_percent' => '2.5']);
         $paymentMethod->assignedMerchants()->attach($this->merchant);
+        $this->merchant->update(['default_fee_percent' => '4']);
         $group = PaymentGroup::create([
             'merchant_id' => $this->merchant->id,
             'group_key' => 'ownership-group',
@@ -89,41 +91,44 @@ class PaymentMethodOwnershipTest extends TestCase
 
         Livewire::actingAs($admin)
             ->test(EditPaymentMethod::class, ['record' => $paymentMethod->id])
-            ->assertActionDoesNotExist('changeOwner')
+            ->assertSeeHtml("setMerchantAuthorization({$previousMerchant->id}, true)")
+            ->assertDontSeeHtml("setMerchantAuthorization({$nextMerchant->id}, true)")
             ->fillForm(['method_name' => 'Unsaved configuration'])
-            ->mountAction('changeOwner')
-            ->assertActionNotMounted()
-            ->call('callMountedAction');
+            ->callAction($this->changeOwnerAction(), ['owner_id' => $newOwner->id])
+            ->assertHasNoActionErrors()
+            ->assertNotified(__('admin.payment_method.actions.change_owner_success'))
+            ->assertSee($newOwner->name)
+            ->assertDontSeeHtml("setMerchantAuthorization({$previousMerchant->id}, true)")
+            ->assertSeeHtml("setMerchantAuthorization({$nextMerchant->id}, true)")
+            ->assertSet('data.method_name', 'Unsaved configuration');
 
         $paymentMethod->refresh();
-        $this->assertSame($previousOwner->id, $paymentMethod->owner_id);
+        $this->assertSame($newOwner->id, $paymentMethod->owner_id);
         $this->assertSame($originalConfiguration, Arr::except($paymentMethod->getAttributes(), ['owner_id', 'updated_at']));
         $this->assertSame([$this->merchant->id], $paymentMethod->assignedMerchants()->pluck('merchants.id')->all());
         $this->assertDatabaseHas('payment_group_methods', ['group_id' => $group->id, 'method_id' => $paymentMethod->id, 'priority' => 8]);
-        Http::assertNothingSent();
-
-        $this->actingAs($previousOwner);
-        $this->assertTrue(PaymentMethod::query()->whereKey($paymentMethod)->exists());
-        $this->assertTrue(PaymentMethodResource::canEdit($paymentMethod));
+        $this->assertDatabaseHas('merchant_payment_settings', ['merchant_id' => $this->merchant->id, 'payment_method_id' => $paymentMethod->id, 'fee_percent' => '2.5']);
         $this->assertTrue(PaymentMethod::forMerchant($this->merchant->id)->whereKey($paymentMethod)->exists());
-
-        $this->actingAs($newOwner);
-        $this->assertFalse(PaymentMethod::query()->whereKey($paymentMethod)->exists());
-        $this->assertFalse(PaymentMethodResource::canEdit($paymentMethod));
+        Http::assertNothingSent();
     }
 
-    public function test_previous_owner_loses_visibility_of_an_unassigned_system_payment_method_after_transfer(): void
+    public function test_transfer_moves_channel_visibility_and_management_to_the_new_administrator(): void
     {
         $admin = User::factory()->create(['is_super_admin' => true, 'status' => true]);
         $previousOwner = User::factory()->create(['merchant_id' => null, 'is_super_admin' => false, 'status' => true]);
+        $newOwner = User::factory()->create(['merchant_id' => null, 'is_super_admin' => false, 'status' => true]);
         $paymentMethod = $this->systemPaymentMethod($previousOwner);
+        $previousOwner->givePermissionTo(Permissions::PAYMENT_METHODS_MANAGE);
+        $newOwner->givePermissionTo(Permissions::PAYMENT_METHODS_MANAGE);
 
-        $paymentMethod = app(PaymentMethodOwnershipService::class)->changeOwner($paymentMethod, $admin, $admin->id);
+        $paymentMethod = app(PaymentMethodOwnershipService::class)->changeOwner($paymentMethod, $admin, $newOwner->id);
 
-        $this->assertSame($admin->id, $paymentMethod->owner_id);
         $this->actingAs($previousOwner);
         $this->assertFalse(PaymentMethod::query()->whereKey($paymentMethod)->exists());
-        $this->assertFalse(PaymentMethodResource::canManageRecord($paymentMethod));
+        $this->assertFalse(PaymentMethodResource::canEdit($paymentMethod));
+        $this->actingAs($newOwner);
+        $this->assertTrue(PaymentMethod::query()->whereKey($paymentMethod)->exists());
+        $this->assertTrue(PaymentMethodResource::canEdit($paymentMethod));
     }
 
     public function test_system_administrator_cannot_mount_or_execute_the_transfer_action(): void
@@ -135,8 +140,8 @@ class PaymentMethodOwnershipTest extends TestCase
         Livewire::actingAs($owner)
             ->test(EditPaymentMethod::class, ['record' => $paymentMethod->id])
             ->assertOk()
-            ->assertActionDoesNotExist('changeOwner')
-            ->mountAction('changeOwner')
+            ->assertDontSee(__('admin.payment_method.actions.change_owner'))
+            ->mountAction($this->changeOwnerAction())
             ->assertActionNotMounted()
             ->call('callMountedAction');
 
@@ -151,8 +156,8 @@ class PaymentMethodOwnershipTest extends TestCase
 
         Livewire::actingAs($admin)
             ->test(EditPaymentMethod::class, ['record' => $paymentMethod->id])
-            ->assertActionDoesNotExist('changeOwner')
-            ->mountAction('changeOwner')
+            ->assertDontSee(__('admin.payment_method.actions.change_owner'))
+            ->mountAction($this->changeOwnerAction())
             ->assertActionNotMounted();
 
         $this->assertNull($paymentMethod->fresh()->owner_id);
@@ -165,8 +170,8 @@ class PaymentMethodOwnershipTest extends TestCase
 
         Livewire::actingAs($admin)
             ->test(EditPaymentMethod::class, ['record' => $paymentMethod->id])
-            ->assertActionDoesNotExist('changeOwner')
-            ->mountAction('changeOwner')->assertActionNotMounted();
+            ->callAction($this->changeOwnerAction(), ['owner_id' => null])
+            ->assertHasActionErrors(['owner_id' => 'required']);
 
         $this->assertSame($admin->id, $paymentMethod->fresh()->owner_id);
     }
@@ -179,8 +184,8 @@ class PaymentMethodOwnershipTest extends TestCase
 
         Livewire::actingAs($admin)
             ->test(EditPaymentMethod::class, ['record' => $paymentMethod->id])
-            ->assertActionDoesNotExist('changeOwner')
-            ->mountAction('changeOwner')->assertActionNotMounted();
+            ->callAction($this->changeOwnerAction(), ['owner_id' => $merchantUser->id])
+            ->assertHasActionErrors(['owner_id']);
 
         $this->assertSame($admin->id, $paymentMethod->fresh()->owner_id);
     }
@@ -198,8 +203,9 @@ class PaymentMethodOwnershipTest extends TestCase
         $newOwner = User::factory()->create(['merchant_id' => null, 'is_super_admin' => false, 'status' => true]);
         $page = Livewire::actingAs($admin)
             ->test(EditPaymentMethod::class, ['record' => $paymentMethod->id])
-            ->mountAction('changeOwner')
-            ->assertActionNotMounted();
+            ->mountAction($this->changeOwnerAction())
+            ->assertActionMounted($this->changeOwnerAction())
+            ->setActionData(['owner_id' => $newOwner->id]);
 
         User::query()->whereKey($admin)->update($changes);
         $this->actingAs($admin->fresh());
@@ -277,6 +283,11 @@ class PaymentMethodOwnershipTest extends TestCase
                 'owner_id' => null,
             ]);
         }
+    }
+
+    private function changeOwnerAction(): TestAction
+    {
+        return TestAction::make('changeOwner')->schemaComponent('administrator_name');
     }
 
     private function systemPaymentMethod(User $owner): PaymentMethod

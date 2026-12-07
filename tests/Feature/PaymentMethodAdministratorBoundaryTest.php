@@ -9,9 +9,9 @@ use App\Models\Merchant;
 use App\Models\PaymentGroup;
 use App\Models\PaymentMethod;
 use App\Models\User;
-use App\Services\PaymentMethodOwnershipService;
 use App\Support\Permissions;
 use Database\Seeders\PermissionSeeder;
+use Filament\Actions\Testing\TestAction;
 use Filament\Facades\Filament;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -256,7 +256,7 @@ class PaymentMethodAdministratorBoundaryTest extends TestCase
 
     #[TestWith([false])]
     #[TestWith([true])]
-    public function test_editor_shows_fixed_administrator_and_saves_remark_without_ownership_changes(bool $super): void
+    public function test_saving_channel_configuration_cannot_change_the_owner_or_merchant(bool $super): void
     {
         Http::preventStrayRequests();
         $owner = $this->administrator();
@@ -267,7 +267,6 @@ class PaymentMethodAdministratorBoundaryTest extends TestCase
 
         Livewire::actingAs($actor)->test(EditPaymentMethod::class, ['record' => $method->id])
             ->assertSee($owner->name)
-            ->assertActionDoesNotExist('changeOwner')
             ->fillForm(['owner_id' => $other->id, 'merchant_id' => $merchant->id, 'remark' => 'Financial note'])
             ->call('save')->assertHasNoFormErrors();
         $this->assertSame($owner->id, $method->fresh()->owner_id);
@@ -324,21 +323,29 @@ class PaymentMethodAdministratorBoundaryTest extends TestCase
             ->assertDontSeeHtml($merchant->name);
     }
 
-    public function test_transferring_an_assigned_channel_cannot_create_cross_administrator_authorization(): void
+    public function test_transfer_lists_all_conflicting_merchants_and_preserves_their_assignments(): void
     {
         $owner = $this->administrator();
-        $merchant = $this->merchant($owner);
+        $active = $this->merchant($owner, ['name' => 'Active merchant']);
+        $disabled = $this->merchant($owner, ['name' => 'Disabled merchant', 'status' => false]);
+        $deleted = $this->merchant($owner, ['name' => 'Deleted merchant']);
         $method = $this->method($owner, 'transfer-boundary');
-        $method->assignedMerchants()->attach($merchant);
+        $method->assignedMerchants()->attach([$active->id, $disabled->id, $deleted->id]);
+        $deleted->delete();
         $target = $this->administrator();
 
-        try {
-            app(PaymentMethodOwnershipService::class)->changeOwner($method, $this->administrator(true), $target->id);
-            $this->fail('Transfer must preserve the assignment ownership boundary.');
-        } catch (AuthorizationException) {
-            $this->assertSame($owner->id, $method->fresh()->owner_id);
+        $page = Livewire::actingAs($this->administrator(true))
+            ->test(EditPaymentMethod::class, ['record' => $method->id])
+            ->callAction(TestAction::make('changeOwner')->schemaComponent('administrator_name'), ['owner_id' => $target->id])
+            ->assertHasActionErrors(['owner_id']);
+
+        $message = implode(' ', $page->errors()->all());
+        foreach ([$active, $disabled, $deleted] as $merchant) {
+            $this->assertStringContainsString($merchant->name, $message);
+            $this->assertStringContainsString((string) $merchant->id, $message);
             $this->assertDatabaseHas('merchant_payment_methods', ['merchant_id' => $merchant->id, 'payment_method_id' => $method->id]);
         }
+        $this->assertSame($owner->id, $method->fresh()->owner_id);
     }
 
     private function administrator(bool $super = false): User
