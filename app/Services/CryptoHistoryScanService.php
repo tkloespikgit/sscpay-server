@@ -43,15 +43,23 @@ final class CryptoHistoryScanService
             $request = CryptoPaymentRequest::query()->forMerchant($merchantId)->where('network', $network)
                 ->with(['cryptoAddress' => fn ($query) => $query->withoutGlobalScopes()])->findOrFail($requestId);
             $this->validate($request);
-            if ($request->history_query_state === null) {
+            if ($request->history_query_state === null || isset($request->history_query_state['restart'])) {
                 $this->begin($request);
                 $request->refresh();
             }
             $state = $request->history_query_state;
+            if (! isset($state['id'])) {
+                throw new DomainException('Address query was superseded before reading history.');
+            }
             $page = $this->history->page($request, $state);
             $finished = $page['next'] === null && ($request->asset !== 'ETH' || $state['stage'] === 1);
             if ($finished && $this->blocks->header($network, $state['to'])['hash'] !== $state['to_hash']) {
-                $request->update(['history_query_state' => null]);
+                DB::transaction(function () use ($request, $state): void {
+                    $fresh = $this->locked($request);
+                    if ($fresh->history_query_state === $state) {
+                        $fresh->update(['history_query_state' => null]);
+                    }
+                }, 3);
                 throw new DomainException('Address query chain anchor changed.');
             }
             DB::transaction(function () use ($request, $state, $page, $finished): void {
@@ -70,7 +78,7 @@ final class CryptoHistoryScanService
                 $changes = ['history_error_code' => null, 'history_next_attempt_at' => null,
                     'history_query_state' => $finished ? null : $next, 'settlement_next_attempt_at' => now()];
                 if ($finished) {
-                    $changes += ['history_to_block' => $state['to'], 'history_to_hash' => $state['to_hash'],
+                    $changes += ['history_from_block' => $state['from'], 'history_to_block' => $state['to'], 'history_to_hash' => $state['to_hash'],
                         'history_to_time' => CarbonImmutable::createFromTimestamp($state['to_time'], config('app.timezone')),
                         'history_checked_at' => CarbonImmutable::parse($state['started_at']), 'history_recent_blocks' => []];
                 }
@@ -106,10 +114,18 @@ final class CryptoHistoryScanService
             throw new DomainException('Address query head is stale.');
         }
         $from = $request->cryptoAddress->scan_from_block;
-        $reorg = false;
-        if ($request->history_to_block !== null && $request->history_to_hash !== null) {
-            $reorg = $request->history_to_block > $head['height']
-                || $this->blocks->header($request->network, $request->history_to_block)['hash'] !== $request->history_to_hash;
+        $derivationHash = $request->asset === 'BTC' ? ($request->quote_snapshot['derivation_block_hash'] ?? null) : null;
+        $anchorHeight = $request->history_to_block;
+        $anchorHash = $request->history_to_hash;
+        if ($anchorHeight === null || $anchorHash === null) {
+            $anchorHeight = $from;
+            $anchorHash = $derivationHash;
+        }
+        $reorg = $anchorHash !== null && ($anchorHeight > $head['height']
+            || $this->blocks->header($request->network, $anchorHeight)['hash'] !== $anchorHash);
+        if ($derivationHash !== null && ($reorg || $request->history_from_block === 0)) {
+            // A replacement branch can include a payment below the original derivation height.
+            $from = 0;
         }
         if ($from < 0 || $from > $head['height']) {
             throw new DomainException('Address history start height is out of range.');
@@ -122,7 +138,7 @@ final class CryptoHistoryScanService
         }
         DB::transaction(function () use ($request, $state, $reorg): void {
             $fresh = $this->locked($request);
-            if ($fresh->history_query_state !== null) {
+            if ($fresh->history_query_state !== $request->history_query_state) {
                 throw new DomainException('Another address query has started.');
             }
             $changes = ['history_query_state' => $state, 'history_checked_at' => null, 'history_error_code' => null];

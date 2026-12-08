@@ -14,6 +14,7 @@ use Carbon\CarbonInterface;
 use DomainException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 
 /** Durable public checkout work. External reads run only in the bounded background consumer. */
 final class CryptoCheckoutService
@@ -144,7 +145,8 @@ final class CryptoCheckoutService
 
                 return;
             }
-            if (CryptoCheckoutGuard::requests($order)->contains(fn ($request) => CryptoCheckoutGuard::hasEvidence($request))) {
+            $needsFirstHandoff = $waitingForSubscription && isset($current->quote_snapshot['derivation_block_hash']);
+            if (! $needsFirstHandoff && CryptoCheckoutGuard::requests($order)->contains(fn ($request) => CryptoCheckoutGuard::hasEvidence($request))) {
                 return;
             }
             if (! $current->expires_at->isFuture()) {
@@ -227,7 +229,7 @@ final class CryptoCheckoutService
         DB::transaction(function () use ($order, $phase): void {
             [$lockedOrder, $checkout] = $this->locked($order->merchant_id, $order->id);
             $checkout->update(['phase' => $phase, 'handoff_at' => $phase === 'handoff' ? now() : null, 'next_attempt_at' => now()]);
-            $this->requireCoverage($lockedOrder);
+            $this->requireCoverage($lockedOrder, restart: $phase === 'handoff');
         }, 3);
     }
 
@@ -242,10 +244,13 @@ final class CryptoCheckoutService
             $this->blocks->assertNetwork($config['network'], $policy['genesis_hash'] ?? null);
             $head = $this->blocks->head($config['network']);
             $request = $this->requests->prepareAllocated($order->merchant_id, $order->id, $method->id,
-                hash('sha256', 'checkout:'.$order->id.':'.($predecessorId ?? 'initial')), $head['height'], $predecessorId);
+                hash('sha256', 'checkout:'.$order->id.':'.($predecessorId ?? 'initial')), $head['height'], $predecessorId, $config['asset'] === 'BTC' ? $head['hash'] : null);
         }
         DB::transaction(function () use ($order, $request): void {
             [, $checkout] = $this->locked($order->merchant_id, $order->id);
+            if ($checkout->current_request_id === $request->id) {
+                return;
+            }
             $checkout->update(['current_request_id' => $request->id, 'action' => 'open', 'phase' => 'backfill',
                 'handoff_at' => null, 'ready_at' => null, 'next_attempt_at' => now()]);
         }, 3);
@@ -282,9 +287,14 @@ final class CryptoCheckoutService
         return [$order, $checkout];
     }
 
-    private function requireCoverage(Order $order): void
+    private function requireCoverage(Order $order, bool $restart = false): void
     {
+        $changes = ['history_checked_at' => null, 'history_next_attempt_at' => now()];
+        if ($restart) {
+            // A scan already in flight may have pinned its chain head before subscription activation.
+            $changes['history_query_state'] = json_encode(['restart' => (string) Str::uuid()], JSON_THROW_ON_ERROR);
+        }
         CryptoPaymentRequest::query()->forMerchant($order->merchant_id)->where('order_id', $order->id)
-            ->update(['history_checked_at' => null, 'history_next_attempt_at' => now()]);
+            ->update($changes);
     }
 }

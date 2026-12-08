@@ -17,6 +17,7 @@ use App\Support\CryptoVerificationPolicy;
 use Carbon\CarbonImmutable;
 use DomainException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 
 /** Persists prepared requests only. Address derivation and monitor readiness belong to the chain integration. */
 final class CryptoPaymentRequestService
@@ -29,7 +30,7 @@ final class CryptoPaymentRequestService
         private readonly CryptoPaymentConfigurationService $configuration,
     ) {}
 
-    public function prepareAllocated(int $merchantId, int $orderId, int $methodId, string $allocationKey, int $scanFromBlock, ?int $replacesRequestId = null): CryptoPaymentRequest
+    public function prepareAllocated(int $merchantId, int $orderId, int $methodId, string $allocationKey, int $scanFromBlock, ?int $replacesRequestId = null, ?string $derivationBlockHash = null): CryptoPaymentRequest
     {
         $order = Order::query()->forMerchant($merchantId)->findOrFail($orderId);
         if ($order->payment_type !== 'crypto' || (int) $order->payment_method_id !== $methodId) {
@@ -44,7 +45,11 @@ final class CryptoPaymentRequestService
 
             return $existing;
         }
-        $allocation = $this->allocations->allocate($merchantId, $orderId, $methodId, $allocationKey);
+        $allocation = $this->allocations->allocate($merchantId, $orderId, $methodId, $allocationKey, $scanFromBlock, $derivationBlockHash);
+        if ($derivationBlockHash !== null && $allocation->derivation_block_hash === null) {
+            // Older allocations may already have received funds before this quote retry.
+            $scanFromBlock = 0;
+        }
         $price = $this->prices->usdPrice($allocation->network.':'.$allocation->asset);
 
         return $this->prepare($merchantId, $orderId, $methodId, $allocation->address, $allocation->publicAccount->fingerprint,
@@ -86,6 +91,7 @@ final class CryptoPaymentRequestService
             }
 
             $config = $method->config ?? [];
+            $derivationAnchor = [];
             if ($allocationId !== null) {
                 $allocation = CryptoAddressAllocation::query()->forMerchant($merchantId)->where('order_id', $orderId)
                     ->where('payment_method_id', $methodId)->lockForUpdate()->findOrFail($allocationId);
@@ -94,6 +100,10 @@ final class CryptoPaymentRequestService
                 $currentConfig = $config;
                 ksort($snapshot);
                 ksort($currentConfig);
+                if ($allocation->derivation_block_hash !== null) {
+                    $scanFromBlock = $allocation->derivation_block_height;
+                    $derivationAnchor = ['derivation_block_hash' => $allocation->derivation_block_hash];
+                }
                 if ($allocation->status !== 'derived' || $snapshot !== $currentConfig
                     || $allocation->address !== $verifiedAddress || $allocation->derivation_index !== $derivationIndex
                     || $allocation->publicAccount->fingerprint !== $sourceFingerprint) {
@@ -137,14 +147,15 @@ final class CryptoPaymentRequestService
                 'replaces_request_id' => $replacesRequestId,
                 'merchant_id' => $merchantId, 'order_id' => $orderId, 'payment_method_id' => $methodId,
                 'crypto_address_id' => $address->id, ...$asset, 'status' => 'preparing',
+                'history_query_state' => $derivationAnchor ? ['restart' => (string) Str::uuid()] : null,
                 'due_units' => $quote['due_units'], 'fee_units' => $quote['fee_units'], 'net_units' => $quote['net_units'],
-                'quote_snapshot' => [...$quote, 'price_at' => $priceAt->toIso8601String(), 'price_source' => $priceSource,
+                'quote_snapshot' => [...$quote, ...$derivationAnchor, 'price_at' => $priceAt->toIso8601String(), 'price_source' => $priceSource,
                     'payment_config_snapshot' => $config,
                     'verification_policy' => CryptoVerificationPolicy::snapshot($asset['network']),
                 ],
                 'expires_at' => now()->addSeconds($ttl), 'settlement_next_attempt_at' => now()->addSeconds($ttl),
             ]);
-            $checkout?->update(['current_request_id' => $request->id, 'action' => 'open', 'phase' => 'backfill',
+            $checkout?->update(['current_request_id' => $request->id, 'action' => 'open', 'phase' => $derivationAnchor ? 'subscribing' : 'backfill',
                 'handoff_at' => null, 'ready_at' => null, 'next_attempt_at' => now()]);
 
             return $request;

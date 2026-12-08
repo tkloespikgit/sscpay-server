@@ -13,6 +13,7 @@ use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use PHPUnit\Framework\Attributes\TestWith;
+use Psr\Http\Message\RequestInterface;
 use Tests\Concerns\CreatesCryptoHistory;
 use Tests\TestCase;
 
@@ -35,16 +36,7 @@ class CryptoHistoryScanTest extends TestCase
         $this->setCryptoSettings(['crypto.history_max_head_age_seconds' => '300']);
         Http::preventStrayRequests();
         Http::fake([
-            'https://'.$network.'.gateway.tatum.io/' => function (Request $request) use ($hashes, $chain) {
-                $result = match ($request['method']) {
-                    'getblockchaininfo' => ['chain' => $chain, 'blocks' => 102, 'bestblockhash' => $hashes[102], 'initialblockdownload' => false],
-                    'getblockhash' => $hashes[$request['params'][0]],
-                    'getblock' => ['height' => array_search($request['params'][0], $hashes, true), 'hash' => $request['params'][0],
-                        'previousblockhash' => str_repeat('f', 64), 'time' => now()->timestamp],
-                };
-
-                return Http::response(['id' => 1, 'result' => $result]);
-            },
+            'https://'.$network.'.gateway.tatum.io/' => fn (Request $request) => Http::response($this->bitcoinBlockResponse($request, $hashes, $chain, 102)),
             'https://api.tatum.io/v4/data/blockchains/transaction/history/utxos?*' => Http::response([]),
         ]);
 
@@ -54,6 +46,44 @@ class CryptoHistoryScanTest extends TestCase
             && (int) $request['blockFrom'] === 100 && (int) $request['blockTo'] === 102);
         $this->assertDatabaseHas('crypto_payment_requests', ['id' => $payment->id, 'status' => 'review',
             'review_reason' => 'credited_chain_reorg', 'history_to_block' => 102, 'history_to_hash' => $hashes[102]]);
+    }
+
+    #[TestWith([102, false], 'derivation block replaced')]
+    #[TestWith([99, false], 'chain shorter than derivation height')]
+    #[TestWith([102, true], 'previously covered block replaced')]
+    public function test_bitcoin_reorg_expands_this_and_later_checks_to_find_payments_below_the_derivation_height(int $head, bool $previouslyCovered): void
+    {
+        $hashes = [0 => str_repeat('a', 64), 99 => str_repeat('9', 64), 100 => str_repeat('b', 64),
+            101 => str_repeat('c', 64), 102 => str_repeat('d', 64)];
+        $address = 'mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn';
+        $network = 'bitcoin-testnet';
+        $payment = $this->createCryptoMonitor([
+            'network' => $network, 'asset' => 'BTC', 'decimals' => 8,
+            'quote_snapshot' => ['payment_config_snapshot' => ['network' => $network, 'asset' => 'BTC'],
+                'derivation_block_hash' => $previouslyCovered ? $hashes[100] : str_repeat('e', 64),
+                'verification_policy' => ['version' => 'utxo-canonical-v1', 'minimum_confirmations' => 3, 'genesis_hash' => $hashes[0]]],
+        ], ['network' => $network, 'address' => $address, 'scan_from_block' => 100])->paymentRequest;
+        if ($previouslyCovered) {
+            $payment->update(['history_from_block' => 100, 'history_to_block' => 101, 'history_to_hash' => str_repeat('f', 64)]);
+        }
+        $this->setCryptoSettings(['crypto.history_max_head_age_seconds' => '300']);
+        $txid = str_repeat('1', 64);
+        $from = [];
+        Http::preventStrayRequests();
+        Http::fake([
+            'https://bitcoin-testnet.gateway.tatum.io/' => fn (Request $request) => Http::response($this->bitcoinBlockResponse($request, $hashes, 'test', $head)),
+            'https://api.tatum.io/v4/data/blockchains/transaction/history/utxos?*' => function (Request $request) use (&$from, $txid, $address) {
+                $from[] = (int) $request['blockFrom'];
+
+                return Http::response($request['blockFrom'] <= 99 ? [['hash' => $txid, 'blockNumber' => 99, 'outputs' => [['address' => $address]]]] : []);
+            },
+        ]);
+
+        $this->query($payment);
+        $this->assertDatabaseHas('crypto_webhook_receipts', ['crypto_payment_request_id' => $payment->id, 'transaction_hash' => $txid, 'status' => 'pending']);
+        $this->assertSame(0, $payment->fresh()->history_from_block);
+        $this->query($payment);
+        $this->assertSame([0, 0], $from);
     }
 
     public function test_targeted_history_completes_native_and_internal_pages_without_walking_blocks(): void
@@ -100,6 +130,32 @@ class CryptoHistoryScanTest extends TestCase
         $this->assertSame(102, $request->fresh()->history_to_block);
         $this->assertDatabaseCount('crypto_webhook_receipts', 1);
         $this->assertNull($request->fresh()->history_error_code);
+    }
+
+    #[TestWith(['/'], 'capturing a fixed head')]
+    #[TestWith(['/v4/data/transaction/history'], 'reading history pages')]
+    public function test_a_scan_started_before_subscription_handoff_cannot_finish_its_coverage(string $restartDuring): void
+    {
+        [$monitor, $rpc] = $this->historyFixture('USDT', ['history_query_state' => ['restart' => 'initial']]);
+        $payment = $monitor->paymentRequest;
+        $restart = ['restart' => 'handoff'];
+        $arm = true;
+        Http::globalRequestMiddleware(function (RequestInterface $http) use ($payment, $restartDuring, $restart, &$arm): RequestInterface {
+            if ($arm && $http->getUri()->getPath() === $restartDuring) {
+                $payment->update(['history_query_state' => $restart]);
+                $arm = false;
+            }
+
+            return $http;
+        });
+        $this->fakeHistoryRpc($rpc);
+
+        $this->artisan('crypto:scan-history', ['network' => $payment->network, '--merchant' => $payment->merchant_id, '--request' => $payment->id])->assertFailed();
+        $this->assertSame($restart, $payment->fresh()->history_query_state);
+        $this->assertFalse(CryptoCheckoutGuard::covered($payment->fresh()));
+        $this->query($payment);
+        $this->assertTrue(CryptoCheckoutGuard::covered($payment->fresh()));
+        $this->assertDatabaseCount('crypto_webhook_receipts', 1);
     }
 
     public function test_full_page_uses_offset_before_completing_the_round(): void
@@ -211,6 +267,19 @@ class CryptoHistoryScanTest extends TestCase
         $this->artisan('crypto:scan-history', [...$args, '--limit' => 1])->assertSuccessful();
         $this->assertNull($request->fresh()->history_query_state);
         $this->artisan('crypto:scan-history', [...$args, '--limit' => 201])->assertExitCode(2);
+    }
+
+    /** @param array<int, string> $hashes */
+    private function bitcoinBlockResponse(Request $request, array $hashes, string $chain, int $head): array
+    {
+        $result = match ($request['method']) {
+            'getblockchaininfo' => ['chain' => $chain, 'blocks' => $head, 'bestblockhash' => $hashes[$head], 'initialblockdownload' => false],
+            'getblockhash' => $hashes[$request['params'][0]],
+            'getblock' => ['height' => array_search($request['params'][0], $hashes, true), 'hash' => $request['params'][0],
+                'previousblockhash' => str_repeat('f', 64), 'time' => now()->timestamp],
+        };
+
+        return ['id' => 1, 'result' => $result];
     }
 
     private function query(CryptoPaymentRequest $request): void

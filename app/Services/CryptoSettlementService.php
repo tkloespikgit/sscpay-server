@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\CryptoAddressCheck;
 use App\Models\CryptoChainEvent;
+use App\Models\CryptoCheckout;
 use App\Models\CryptoPaymentRequest;
 use App\Models\CryptoPaymentResolution;
 use App\Models\CryptoWebhookReceipt;
@@ -85,6 +86,7 @@ final class CryptoSettlementService
                 return $this->review($request, 'order_not_payable');
             }
             if ($request->history_query_state !== null || (clone $receipts)->whereIn('status', ['pending', 'confirming'])->exists() || $unconfirmed
+                || ($gross === $request->due_units && $this->awaitingHandoff($request))
                 || CryptoAddressCheck::query()->forMerchant($merchantId)->where('order_id', $order->id)->where('status', 'running')->exists()) {
                 $request->update(['settlement_next_attempt_at' => now()->addMinute()]);
                 if ($gross !== '0') {
@@ -128,5 +130,19 @@ final class CryptoSettlementService
         $request->update(['status' => 'review', 'review_reason' => $reason, 'settlement_next_attempt_at' => null]);
 
         return 'review';
+    }
+
+    private function awaitingHandoff(CryptoPaymentRequest $request): bool
+    {
+        if (! isset($request->quote_snapshot['derivation_block_hash'])) {
+            return false;
+        }
+        if ($request->history_checked_at === null || $request->history_error_code !== null) {
+            return true;
+        }
+
+        return $request->history_checked_at->lt($request->expires_at)
+            && CryptoCheckout::query()->forMerchant($request->merchant_id)->where('order_id', $request->order_id)
+                ->where('current_request_id', $request->id)->where('status', 'checking')->where('phase', 'subscribing')->exists();
     }
 }

@@ -898,3 +898,9 @@ WordPress 继续从匿名 HTTPS 更新源取得清单和同源版本包。允许
 用户已确认，2026-12-08 在当前工作区实现。为避免未访问的订单消耗 Tatum credits，统一建单只冻结服务费并返回本地付款链接。顾客打开页面后，页面自动发出带 CSRF 校验的 `open` 请求。服务端在订单锁内安排首次准备，有效期从实际生成报价时起算。商户可以立即把 `payment_url` 给顾客，单独查单或预览链接不会启动准备。
 
 已有地址、报价和订阅沿用原进度，迟到款按第 3、7 天的整单计划补查。详见[付款准备服务](../app/Services/CryptoCheckoutService.php)、[旧待办迁移](../database/migrations/2026_12_08_101500_defer_unopened_crypto_checkouts_until_first_visit.php)及[首次打开回归](../tests/Feature/CryptoOrderCreationTest.php)。
+
+## D-88 新 BTC 地址先订阅再按派生高度补查
+
+2026-12-08 在当前工作区实现。首次开页或显式重新报价产生的新 BTC 地址，在预留索引时冻结链头高度和哈希。订阅身份核实后只做一次完整地址补查，起点包含派生高度。交接窗口内的来款进入原核验流程，发布地址前再次确认订阅健康。已有地址恢复订阅前仍补查原空档，新报价仍需核对旧地址。
+
+履行一次交接比订阅前后各查一次少读一页 BTC 历史和六次标准 RPC。报价或订阅重试使用冻结的起点。出现重组时扩大历史范围，派生高度以下的来款保留证据并进入人工复核。退订后第 3、7 天仍按整单补查。[派生预留](../app/Services/CryptoAddressAllocationService.php) · [付款准备](../app/Services/CryptoCheckoutService.php) · [地址补查](../app/Services/CryptoHistoryScanService.php)

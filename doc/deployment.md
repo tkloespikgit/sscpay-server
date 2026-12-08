@@ -320,7 +320,7 @@ php artisan crypto:settle-payments --limit=100 --no-interaction
 
 `checking` 且 `0 failed` 只代表本轮没有抛异常，地址仍未发布；订阅未通过核对也会正常返回并持久化错误。若地址预留已是 `derived`、付款请求已生成，而监控记录为 `remote_identity_mismatch`，应检查订阅身份，而非重建地址。Tatum 可能返回顶层 `chain=bitcoin-testnet`、`attr.chain=BTC`；代码仅在顶层网络与当前监控完全一致时接受所属网络的旧币种代码（BTC／LTC／ETH／TRON），同时继续核对订阅 ID、地址、回调和启用状态。缺少明确网络的币种代码、主／测试网冲突仍拒绝，接口兼容依据见 [Tatum 网络字段说明](https://docs.tatum.io/reference/getsupportedalertchains)。已有报错订阅可在后续准备中原地核对恢复，保留当前地址、付款请求和订阅 ID。
 
-`checking (subscribing)` 表示订阅前的地址补查已完成。订阅失败时，付款准备和订阅维护共用监控记录上的 `next_attempt_at`。订阅恢复后再补查交接窗口，若先到报价期限，则补查等待期间的付款。旧的 `quote_not_payable` 记录会在维护任务到期时核对远端，确认没有该订阅或成功退订后进入 `cold`，并沿用整单第 3、7 天的补查计划。
+`checking (subscribing)` 表示正在核对订阅。标准部署的增量迁移为新 BTC 地址保存派生前的区块高度与哈希。新地址在订阅核实后从该高度做一次完整交接补查；旧地址恢复时先补查空档。若旧 BTC 预留缺少派生锚且尚未生成报价，则从高度 0 开始补查。订阅失败时，付款准备和订阅维护共用监控记录上的 `next_attempt_at`。订阅恢复后再补查交接窗口，若先到报价期限，则补查等待期间的付款。旧的 `quote_not_payable` 记录会在维护任务到期时核对远端，确认没有该订阅或成功退订后进入 `cold`，并沿用整单第 3、7 天的补查计划。
 
 首轮成功后再做异常测试：
 

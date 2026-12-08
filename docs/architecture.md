@@ -4,7 +4,7 @@
 
 ## 1. 系统职责与技术栈
 
-新版区块链收款已接入统一下单和付款页，新下单由系统配置 `crypto.checkout_enabled` 控制（新安装默认关闭）。新的 ETH 报价在 1 wei 之后再向上取整到 8 位并按 8 位显示，账本仍是 wei，见 [D-78](decisions.md#d-78-eth-报价与显示使用-8-位小数)。API、手工下单和公开收款链接共用 `OrderCreationService`：法币渠道继续插件流程，链上渠道保存原始汇率 USD 参考值、独立收款附表及本地付款链接。顾客首次打开付款页后，页面自动提交 `open`，`CryptoCheckoutService` 才在后台派生地址、报价、补查历史并建立订阅。未打开的订单不调用 Tatum。报价有效时复用原地址，失效后须显式重新报价，新地址与旧地址永久分别绑定。
+新版区块链收款已接入统一下单和付款页，新下单由系统配置 `crypto.checkout_enabled` 控制（新安装默认关闭）。新的 ETH 报价在 1 wei 之后再向上取整到 8 位并按 8 位显示，账本仍是 wei，见 [D-78](decisions.md#d-78-eth-报价与显示使用-8-位小数)。API、手工下单和公开收款链接共用 `OrderCreationService`：法币渠道继续插件流程，链上渠道保存原始汇率 USD 参考值、独立收款附表及本地付款链接。顾客首次打开付款页后，页面自动提交 `open`，`CryptoCheckoutService` 才在后台准备地址和报价，完成订阅与历史补查。未打开的订单不调用 Tatum。报价有效时复用原地址，失效后须显式重新报价，新地址与旧地址永久分别绑定。
 
 付款二维码由 `CryptoCheckoutPresenter` 按冻结报价生成：BTC／LTC 使用带十进制数量的支付 URI，ETH／ERC20 使用 EIP-681 的网络 ID、最小单位整数及冻结合约。TRC20 显示收款地址、纯地址二维码和应付数量，并提供分别复制地址与金额；用户在钱包内填写金额、核对后转账。页面不连接 TRON 钱包或发起签名、广播。ERC20 缺少合约快照时也保留地址二维码；非 ready 状态不下发地址、支付 URI 或二维码。到账仍由原服务端链上核验与入账流程确认。真实钱包扫码仍待验收，见 [D-68](decisions.md#d-68-带金额付款二维码与-trc20-地址展示)。
 
@@ -213,7 +213,7 @@ API 文档页覆盖创建订单、查询订单、上传物流、商户网站物�
 
 链上渠道使用同一选路与幂等入口，只有全部链上运行开关开启时才加入候选。指定链上渠道仍限定商户授权，三个回跳地址改与订单应用 `website` 比对；指定法币渠道继续比对渠道 `domain`。组内不同资产不会在付款页再切换，建议按网络／资产配置独立支付组。链上订单 `exchange_rate = original_exchange_rate`，汇损字段为零，`converted_amount` 为原汇率 USD 参考值；法币手续费／净额字段为零且 `settlement_mode=NULL`，真正费用和净额在链上请求与账本。
 
-`/payment/{token}` 的链上页面验证平台 Host 与链接有效期，已付款仍可显示结果。`GET /payment/{token}/crypto` 只读状态；同路径 POST 经 CSRF 与独立 token/IP 限流提交 `open` 或 `requote`，必须携带当前 `request_id`。`crypto_checkouts` 保存不可改写费率快照、当前请求和可恢复进度；`crypto:prepare-checkouts` 每十秒分批执行。展示地址前需要所有历史请求补查完整、远端订阅健康、交接补查完成且无款项冲突。页面不输出 xpub、配置或提供商凭证。
+`/payment/{token}` 的链上页面验证平台 Host 与链接有效期，已付款仍可显示结果。`GET /payment/{token}/crypto` 只读状态；同路径 POST 经 CSRF 与独立 token/IP 限流提交 `open` 或 `requote`，必须携带当前 `request_id`。`crypto_checkouts` 保存不可改写费率快照、当前请求和可恢复进度；`crypto:prepare-checkouts` 每十秒分批执行。新 BTC 地址在派生前冻结区块高度和哈希，先建立订阅，再从该高度（含）做交接补查。恢复已有地址先补查监听空档。展示地址前需要所有历史请求补查完整、远端订阅健康、交接补查完成且无款项冲突。页面不输出 xpub、配置或提供商凭证。
 
 ## 4. 支付状态与账务
 

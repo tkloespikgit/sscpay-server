@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\CryptoAddressMonitor;
+use App\Models\CryptoChainEvent;
 use App\Models\CryptoCheckout;
 use App\Models\CryptoLedgerEntry;
 use App\Models\CryptoPaymentRequest;
@@ -12,9 +13,11 @@ use App\Models\OrderNotificationAttempt;
 use App\Models\PaymentGroup;
 use App\Models\PaymentMethod;
 use App\Models\SystemConfig;
+use App\Services\CryptoAddressMonitorService;
 use App\Services\CryptoCheckoutService;
 use App\Services\CryptoHistoryScanService;
 use App\Services\CryptoQuoteService;
+use App\Services\CryptoSettlementService;
 use App\Services\OrderCreationService;
 use Carbon\CarbonImmutable;
 use DomainException;
@@ -130,62 +133,120 @@ class CryptoCheckoutTest extends TestCase
         $this->assertDatabaseCount('crypto_ledger_entries', 0);
     }
 
-    public function test_first_bitcoin_checkout_uses_one_activation_lookup_and_still_rechecks_after_handoff_history(): void
+    public function test_new_bitcoin_address_is_shown_after_one_handoff_scan_from_derivation_height(): void
     {
-        [$original] = $this->checkoutFixture();
-        $genesis = str_repeat('a', 64);
-        $hash = str_repeat('b', 64);
-        $addresses = ['mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn', 'n2eMqTT929pb1RDNuqEnxdaLau1rxy3efi', 'mk2QpYatsKicvFVuTAQLBryyccRXMUaGHP'];
-        $this->setCryptoSettings(['crypto.genesis_hashes.bitcoin-testnet' => $genesis, 'crypto.utxo_min_confirmations.bitcoin-testnet' => '3']);
-        PaymentMethod::query()->findOrFail($original->payment_method_id)->update(['config' => [
-            'config_version' => '1', 'network' => 'bitcoin-testnet', 'asset' => 'BTC', 'extended_public_key' => CryptoConfigurationTest::XPUB,
-            'derivation_profile' => 'tatum-v3-bitcoin-v1', 'confirmation_policy' => 'bitcoin-configured-v1',
-            'recovery_address_0' => $addresses[0], 'recovery_address_1' => $addresses[1],
-        ]]);
-        $order = $this->makeOrder('first-btc', 'first-btc', ['payment_type' => 'crypto', 'payment_method_id' => $original->payment_method_id, 'status' => 'pending']);
-        $historyPath = '/v4/data/blockchains/transaction/history/utxos';
-        $alert = null;
-        Http::preventStrayRequests();
-        Http::fake([
-            'https://bitcoin-testnet.gateway.tatum.io/' => fn (Request $request) => Http::response([
-                'id' => 1, 'result' => $this->bitcoinRpcResult($request, $genesis, $hash, now()->getTimestamp()), 'error' => null,
-            ]),
-            'https://api.tatum.io/v3/bitcoin/address/*' => fn (Request $request) => Http::response(['address' => $addresses[basename(parse_url($request->url(), PHP_URL_PATH))]]),
-            'https://api.tatum.io/v4/data/rate/symbol*' => Http::response(['value' => '90000', 'timestamp' => now()->getTimestampMs(), 'basePair' => 'USD', 'symbol' => 'BTC']),
-            'https://api.tatum.io'.$historyPath.'*' => Http::response([]),
-            'https://api.tatum.io/v4/subscription*' => function (Request $request) use (&$alert) {
-                if (parse_url($request->url(), PHP_URL_PATH) === '/v4/subscription/alert-1') {
-                    return Http::response($alert);
-                }
-                if ($request->method() === 'POST') {
-                    $alert = ['id' => 'alert-1', ...$request->data()];
-
-                    return Http::response(['id' => 'alert-1'], 201);
-                }
-
-                return match ($request->method()) {
-                    'PUT' => Http::response('', 204),
-                    'GET' => Http::response([]),
-                };
-            },
-        ]);
+        $provider = [];
+        $order = $this->openBitcoinCheckout($provider);
         $service = app(CryptoCheckoutService::class);
-        $service->initialize($order);
-        $this->postJson($this->endpoint($order), ['action' => 'open', 'request_id' => null])->assertAccepted();
-        Http::assertNothingSent();
+        $historyPath = '/v4/data/blockchains/transaction/history/utxos';
 
         $service->process($order->merchant_id, $order->id);
         $this->getJson($this->endpoint($order))->assertOk()->assertJsonPath('state', 'checking')->assertJsonPath('address', null);
-        $service->process($order->merchant_id, $order->id);
-        $this->getJson($this->endpoint($order))->assertOk()->assertJsonPath('state', 'ready')->assertJsonPath('address', $addresses[2]);
+        Http::assertNotSent(fn (Request $request): bool => str_contains($request->url(), $historyPath));
 
+        $provider['head'] = 102;
+        $service->process($order->merchant_id, $order->id);
+
+        $this->getJson($this->endpoint($order))->assertOk()->assertJsonPath('state', 'ready')->assertJsonPath('address', $provider['address']);
+        Http::assertSent(fn (Request $request): bool => str_contains($request->url(), $historyPath) && $request['address'] === $provider['address']
+            && (int) $request['blockFrom'] === 100 && (int) $request['blockTo'] === 102);
         $paths = Http::recorded()->map(fn (array $exchange): string => $exchange[0]->method().' '.parse_url($exchange[0]->url(), PHP_URL_PATH));
         $this->assertSame([
-            'GET '.$historyPath, 'PUT /v4/subscription', 'GET /v4/subscription', 'POST /v4/subscription',
+            'PUT /v4/subscription', 'GET /v4/subscription', 'POST /v4/subscription',
             'GET /v4/subscription/alert-1', 'GET '.$historyPath, 'GET /v4/subscription/alert-1',
         ], $paths->filter(fn (string $path): bool => str_contains($path, '/subscription') || str_contains($path, $historyPath))->values()->all());
-        $this->assertCount(18, $paths->filter(fn (string $path): bool => $path === 'POST /'));
-        Http::assertSentCount(29);
+        $this->assertCount(12, $paths->filter(fn (string $path): bool => $path === 'POST /'));
+        Http::assertSentCount(22);
+    }
+
+    public function test_new_bitcoin_address_receives_a_payment_at_derivation_height_before_the_alert_is_live(): void
+    {
+        $provider = [];
+        $order = $this->openBitcoinCheckout($provider);
+        $txid = str_repeat('e', 64);
+        $provider['history'] = [['hash' => $txid, 'blockNumber' => 100, 'outputs' => [['address' => $provider['address']]]]];
+        $service = app(CryptoCheckoutService::class);
+
+        $service->process($order->merchant_id, $order->id);
+        $payment = CryptoPaymentRequest::query()->where('order_id', $order->id)->sole();
+        $this->assertDatabaseHas('crypto_address_monitors', ['id' => $payment->current_monitor_id, 'status' => 'active']);
+        $this->assertDatabaseCount('crypto_webhook_receipts', 0);
+
+        $provider['head'] = 102;
+        $service->process($order->merchant_id, $order->id);
+
+        $this->getJson($this->endpoint($order))->assertOk()->assertJsonPath('state', 'confirming')
+            ->assertJsonPath('can_requote', false)->assertJsonPath('address', null);
+        $this->assertDatabaseHas('crypto_webhook_receipts', ['crypto_payment_request_id' => $payment->id,
+            'transaction_hash' => $txid, 'signature_mode' => 'address_history', 'status' => 'pending']);
+        $this->assertDatabaseCount('crypto_ledger_entries', 0);
+    }
+
+    public function test_bitcoin_handoff_restarts_a_scan_opened_in_the_same_second_before_activation(): void
+    {
+        $provider = [];
+        $order = $this->openBitcoinCheckout($provider);
+        $provider['on_subscribe'] = function () use ($order, &$provider): void {
+            $payment = CryptoPaymentRequest::query()->where('order_id', $order->id)->sole();
+            $payment->update(['history_query_state' => [
+                'id' => '5f46987f-1617-4788-9f9a-85665048cab0', 'from' => 100, 'to' => 100, 'to_hash' => $provider['hashes'][100],
+                'to_time' => now()->getTimestamp(), 'stage' => 0, 'cursor' => 50, 'started_at' => now()->toIso8601String(),
+            ]]);
+        };
+        $service = app(CryptoCheckoutService::class);
+        $service->process($order->merchant_id, $order->id);
+        $provider['head'] = 102;
+
+        $service->process($order->merchant_id, $order->id);
+
+        $queries = Http::recorded(fn (Request $request): bool => str_contains($request->url(), '/transaction/history/utxos'));
+        $this->assertCount(1, $queries);
+        $query = $queries->first()[0];
+        $this->assertSame([100, 102, 0], [(int) $query['blockFrom'], (int) $query['blockTo'], (int) $query['offset']]);
+        $this->getJson($this->endpoint($order))->assertOk()->assertJsonPath('state', 'ready')->assertJsonPath('address', $provider['address']);
+    }
+
+    public function test_verified_early_bitcoin_webhook_waits_for_handoff_after_maintenance_recovers_the_alert(): void
+    {
+        Queue::fake();
+        $provider = ['paused' => true];
+        $order = $this->openBitcoinCheckout($provider);
+        $service = app(CryptoCheckoutService::class);
+        $settlement = app(CryptoSettlementService::class);
+        $service->process($order->merchant_id, $order->id);
+        $payment = CryptoPaymentRequest::query()->where('order_id', $order->id)->sole();
+        $monitor = CryptoAddressMonitor::query()->findOrFail($payment->current_monitor_id);
+        $this->assertSame('error', $monitor->status);
+
+        $this->travelTo($monitor->next_attempt_at);
+        $provider['paused'] = false;
+        $this->assertTrue(app(CryptoAddressMonitorService::class)->synchronize($order->merchant_id, $monitor->id));
+        $this->assertTrue(app(CryptoHistoryScanService::class)->scan($payment->network, $order->merchant_id, $payment->id));
+        $txid = str_repeat('e', 64);
+        $provider['head'] = 102;
+        $provider['history'] = [['hash' => $txid, 'blockNumber' => 100, 'outputs' => [['address' => $provider['address']]]]];
+        $binding = ['merchant_id' => $order->merchant_id, 'crypto_payment_request_id' => $payment->id, 'transaction_hash' => $txid];
+        CryptoWebhookReceipt::factory()->create([...$binding, 'crypto_address_monitor_id' => $monitor->id, 'status' => 'verified']);
+        CryptoChainEvent::factory()->create([...$binding, 'network' => $payment->network, 'asset' => 'BTC', 'event_position' => 'vout:0',
+            'amount_units' => $payment->due_units, 'block_height' => 100, 'block_hash' => $provider['hashes'][100],
+            'block_time' => now(), 'verified_at' => now(), 'confirmed_at' => now()]);
+
+        $this->assertSame('waiting', $settlement->settle($order->merchant_id, $payment->id));
+        $this->assertDatabaseCount('crypto_ledger_entries', 0);
+        $service->process($order->merchant_id, $order->id);
+        $this->assertDatabaseHas('crypto_checkouts', ['order_id' => $order->id, 'phase' => 'handoff', 'ready_at' => null]);
+        $service->process($order->merchant_id, $order->id);
+
+        $this->assertSame(102, $payment->fresh()->history_to_block);
+        $this->getJson($this->endpoint($order))->assertJsonPath('state', 'confirming')->assertJsonPath('address', null);
+        $this->assertSame('waiting', $settlement->settle($order->merchant_id, $payment->id));
+        $observation = CryptoWebhookReceipt::query()->where('crypto_payment_request_id', $payment->id)->where('signature_mode', 'address_history')->sole();
+        $this->assertSame('pending', $observation->status);
+        $observation->update(['status' => 'verified', 'processed_at' => now()]);
+        $this->assertSame('credited', $settlement->settle($order->merchant_id, $payment->id));
+        $this->assertSame('credited', $settlement->settle($order->merchant_id, $payment->id));
+        $this->assertDatabaseCount('crypto_ledger_entries', 1);
+        $this->getJson($this->endpoint($order))->assertJsonPath('state', 'paid')->assertJsonPath('address', null);
     }
 
     public function test_locally_active_subscription_missing_remotely_cannot_start_checkout_handoff(): void
