@@ -7,6 +7,7 @@ use App\Models\CryptoAddressMonitor;
 use App\Models\CryptoWebhookReceipt;
 use App\Models\SystemConfig;
 use App\Services\CryptoAddressMonitorService;
+use DomainException;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
@@ -123,6 +124,123 @@ class CryptoAddressMonitorTest extends TestCase
         $this->assertTrue($checks[0]->due_at->equalTo($monitor->cancelled_at->addHours(72)));
         $this->assertTrue($checks[1]->due_at->equalTo($monitor->cancelled_at->addHours(168)));
         Http::assertSentCount(2);
+    }
+
+    #[DataProvider('absentMonitorIds')]
+    public function test_unpayable_quote_stops_retrying_after_remote_absence_and_keeps_both_late_payment_checks(?string $id): void
+    {
+        $monitor = $this->createCryptoMonitor();
+        $this->travel(16)->minutes();
+        $monitor->update(['status' => 'error', 'subscription_id' => $id, 'last_error_code' => 'quote_not_payable']);
+        $this->fakeProvider($monitor);
+
+        $this->artisan('crypto:maintain-subscriptions')->assertSuccessful();
+        $this->travel(1)->days();
+        $this->artisan('crypto:maintain-subscriptions')->assertSuccessful();
+
+        $this->assertSame('cold', $monitor->refresh()->status);
+        $this->assertNull($monitor->next_attempt_at);
+        $this->assertSame($id, $monitor->subscription_id);
+        $checks = CryptoAddressCheck::query()->where('order_id', $monitor->paymentRequest->order_id)->orderBy('due_at')->get();
+        $this->assertSame(['day3', 'day7'], $checks->pluck('kind')->all());
+        $this->assertTrue($checks[0]->due_at->equalTo($monitor->cancelled_at->addDays(3)));
+        $this->assertTrue($checks[1]->due_at->equalTo($monitor->cancelled_at->addDays(7)));
+        Http::assertSentCount(1);
+        Http::assertSent(fn (Request $request): bool => $request->method() === 'GET');
+    }
+
+    public static function absentMonitorIds(): array
+    {
+        return ['no local ID' => [null], 'previously recorded ID' => ['alert-1']];
+    }
+
+    public function test_paid_order_recovers_and_safely_cancels_its_paused_remote_alert(): void
+    {
+        $monitor = $this->createCryptoMonitor();
+        $monitor->paymentRequest->order->update(['paid_at' => now()]);
+        $this->fakeProvider($monitor, alreadyExists: true, alertOverrides: ['paused' => true]);
+
+        $this->artisan('crypto:maintain-subscriptions')->assertSuccessful();
+
+        $this->assertSame('cold', $monitor->refresh()->status);
+        $this->assertSame('alert-1', $monitor->subscription_id);
+        $this->assertDatabaseCount('crypto_address_checks', 2);
+        Http::assertSentCount(3);
+        Http::assertSent(fn (Request $request): bool => $request->method() === 'DELETE'
+            && parse_url($request->url(), PHP_URL_PATH) === '/v4/subscription/alert-1');
+    }
+
+    public function test_remote_list_conflicting_with_the_callback_identity_cannot_prove_absence(): void
+    {
+        $monitor = $this->createCryptoMonitor();
+        $this->travel(16)->minutes();
+        $this->fakeProvider($monitor, alreadyExists: true, alertOverrides: ['attr' => ['chain' => 'ethereum-mainnet']]);
+
+        $this->assertFalse(app(CryptoAddressMonitorService::class)->synchronize($monitor->merchant_id, $monitor->id));
+
+        $this->assertSame('error', $monitor->refresh()->status);
+        $this->assertNotNull($monitor->next_attempt_at);
+        $this->assertNull($monitor->cancelled_at);
+        $this->assertDatabaseCount('crypto_address_checks', 0);
+        Http::assertSentCount(1);
+    }
+
+    public function test_inconclusive_lookup_of_an_expired_quote_is_retried_only_after_its_cooldown(): void
+    {
+        $monitor = $this->createCryptoMonitor();
+        $this->travel(16)->minutes();
+        Http::preventStrayRequests();
+        Http::fake(['https://api.tatum.io/v4/subscription?*' => Http::sequence()
+            ->push('{}')->push(['data' => []])]);
+        $service = app(CryptoAddressMonitorService::class);
+
+        $this->assertFalse($service->synchronize($monitor->merchant_id, $monitor->id));
+        $this->assertFalse($service->synchronize($monitor->merchant_id, $monitor->id));
+        $this->assertSame('error', $monitor->refresh()->status);
+        $this->assertSame(1, $monitor->attempts);
+        $this->assertDatabaseCount('crypto_address_checks', 0);
+        Http::assertSentCount(1);
+
+        $this->travelTo($monitor->next_attempt_at);
+        $this->assertTrue($service->synchronize($monitor->merchant_id, $monitor->id));
+        $this->assertSame('cold', $monitor->fresh()->status);
+        $this->assertDatabaseCount('crypto_address_checks', 2);
+        Http::assertSentCount(2);
+    }
+
+    public function test_unhealthy_active_subscription_backs_off_until_a_healthy_remote_read(): void
+    {
+        $monitor = $this->createCryptoMonitor();
+        $this->activateFixture($monitor);
+        $alert = $this->alertData($monitor);
+        Http::preventStrayRequests();
+        Http::fake(['https://api.tatum.io/v4/subscription/alert-1*' => Http::sequence()
+            ->push(['errorCode' => 'access.denied'], 403)->push([...$alert, 'paused' => true])->push($alert)]);
+        $service = app(CryptoAddressMonitorService::class);
+
+        try {
+            $service->checkActive($monitor->merchant_id, $monitor->id);
+            $this->fail('A failed provider read should be reported to the caller.');
+        } catch (DomainException $exception) {
+            $this->assertSame(403, $exception->getCode());
+        }
+        $this->assertSame('provider_failure', $monitor->refresh()->last_error_code);
+        $this->assertFalse($service->checkActive($monitor->merchant_id, $monitor->id));
+        Http::assertSentCount(1);
+
+        $this->travelTo($monitor->next_attempt_at);
+        $this->assertFalse($service->checkActive($monitor->merchant_id, $monitor->id));
+        $this->assertSame('remote_identity_mismatch', $monitor->refresh()->last_error_code);
+        $this->assertFalse($service->synchronize($monitor->merchant_id, $monitor->id));
+        $this->assertFalse($service->checkActive($monitor->merchant_id, $monitor->id));
+        Http::assertSentCount(2);
+
+        $this->travelTo($monitor->next_attempt_at);
+        $this->assertTrue($service->checkActive($monitor->merchant_id, $monitor->id));
+        $this->assertNull($monitor->refresh()->last_error_code);
+        $this->assertNull($monitor->next_attempt_at);
+        $this->assertSame('active', $monitor->status);
+        Http::assertSentCount(3);
     }
 
     public function test_disabling_history_keeps_subscription_even_with_recent_takeover_proof(): void

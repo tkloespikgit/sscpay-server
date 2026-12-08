@@ -12,6 +12,7 @@ use App\Models\PaymentMethod;
 use App\Models\PaymentMethodConfigMap;
 use App\Models\SystemConfig;
 use App\Services\Checkout\CheckoutLinkOrderService;
+use App\Services\CryptoCheckoutService;
 use App\Services\ManualOrderService;
 use App\Support\SignatureCanonicalizer;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -63,6 +64,32 @@ class CryptoOrderCreationTest extends TestCase
             ->assertStatus(422)->assertJsonPath('error_code', 'PAYMENT_METHOD_DOMAIN_MISMATCH');
         $this->assertDatabaseCount('orders', 0);
         $this->sendOrder(['payment_method_key' => $method->method_code])->assertOk()->assertJsonPath('data.payment_type', 'crypto');
+        Http::assertNothingSent();
+    }
+
+    public function test_unopened_order_uses_no_provider_calls_during_link_previews_status_queries_or_scheduled_work(): void
+    {
+        $this->arrangeChannel();
+        $this->withoutVite();
+        Http::preventStrayRequests();
+        $this->sendOrder()->assertOk();
+        $order = Order::query()->sole();
+
+        $this->call('HEAD', $order->pay_url)->assertOk();
+        $this->get($order->pay_url)->assertOk();
+        $this->getJson($order->pay_url.'/crypto')->assertOk()->assertJsonPath('request_id', null)->assertJsonPath('address', null);
+        $this->postJson($order->pay_url.'/crypto', ['action' => 'open', 'request_id' => 1])->assertConflict();
+        $this->travel(2)->hours();
+        $this->artisan('crypto:prepare-checkouts')->assertSuccessful();
+        app(CryptoCheckoutService::class)->process($order->merchant_id, $order->id);
+        $this->artisan('crypto:maintain-subscriptions')->assertSuccessful();
+        $this->artisan('crypto:check-addresses')->assertSuccessful();
+
+        $this->assertNull(CryptoCheckout::query()->sole()->next_attempt_at);
+        $this->assertDatabaseCount('crypto_address_allocations', 0);
+        $this->assertDatabaseCount('crypto_payment_requests', 0);
+        $this->assertDatabaseCount('crypto_address_monitors', 0);
+        $this->assertDatabaseCount('crypto_address_checks', 0);
         Http::assertNothingSent();
     }
 

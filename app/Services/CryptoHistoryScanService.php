@@ -111,13 +111,15 @@ final class CryptoHistoryScanService
             $reorg = $request->history_to_block > $head['height']
                 || $this->blocks->header($request->network, $request->history_to_block)['hash'] !== $request->history_to_hash;
         }
-        if ($from > $head['height']) {
-            throw new DomainException('Address history starts ahead of the network.');
+        if ($from < 0 || $from > $head['height']) {
+            throw new DomainException('Address history start height is out of range.');
         }
-        $first = $this->blocks->header($request->network, $from);
         $state = ['id' => (string) Str::uuid(), 'from' => $from, 'to' => $head['height'], 'to_hash' => $head['hash'],
-            'from_time' => $first['time']->getTimestamp(), 'to_time' => $head['time']->getTimestamp(),
+            'to_time' => $head['time']->getTimestamp(),
             'stage' => 0, 'cursor' => 0, 'started_at' => $startedAt->toIso8601String()];
+        if ($request->asset !== 'BTC') {
+            $state['from_time'] = $this->blocks->header($request->network, $from)['time']->getTimestamp();
+        }
         DB::transaction(function () use ($request, $state, $reorg): void {
             $fresh = $this->locked($request);
             if ($fresh->history_query_state !== null) {

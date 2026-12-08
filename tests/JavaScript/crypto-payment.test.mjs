@@ -94,6 +94,23 @@ async function checkout({ initial = ready, statuses = [], storage = new Map(), n
     };
 }
 
+test('首次打开无报价的付款页自动提交准备意图，随后查询进度只读状态', async () => {
+    const page = await checkout({ initial: { state: 'checking', request_id: null, can_requote: false } });
+
+    await page.click('check-payment');
+    await page.poll();
+
+    assert.deepEqual(page.requests.map(([url, options]) => [url, options.method ?? 'GET']), [
+        [page.labels.statusUrl, 'GET'],
+        [page.labels.openUrl, 'POST'],
+        [page.labels.statusUrl, 'GET'],
+        [page.labels.statusUrl, 'GET'],
+    ]);
+    const open = page.requests[1][1];
+    assert.equal(open.headers['X-CSRF-TOKEN'], 'csrf');
+    assert.deepEqual(JSON.parse(open.body), { action: 'open', request_id: null });
+});
+
 test('TRC20 显示地址二维码与精确应付数量，地址和金额可分别复制', async () => {
     const page = await checkout();
     assert.equal(page.element('payment-instructions').hidden, false);

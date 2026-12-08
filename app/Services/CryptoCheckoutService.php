@@ -10,6 +10,7 @@ use App\Models\Order;
 use App\Models\PaymentMethod;
 use App\Support\CryptoCheckoutGuard;
 use App\Support\CryptoVerificationPolicy;
+use Carbon\CarbonInterface;
 use DomainException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -37,7 +38,7 @@ final class CryptoCheckoutService
         CryptoCheckout::query()->forMerchant($order->merchant_id)->firstOrCreate(['order_id' => $order->id], [
             'merchant_id' => $order->merchant_id, 'payment_method_id' => $method->id,
             'fee_snapshot' => ['fee_percent' => (string) $fees['fee_percent'], 'fee_fixed' => (string) $fees['fee_fixed']],
-            'requested_at' => now(), 'next_attempt_at' => now(),
+            'status' => 'unopened', 'requested_at' => now(), 'next_attempt_at' => null,
         ]);
         $order->update(['pay_url' => rtrim((string) config('app.url'), '/').route('payment.show', $order->payment_link_token, false)]);
     }
@@ -57,6 +58,12 @@ final class CryptoCheckoutService
                 [$order, $checkout] = $this->locked($merchantId, $orderId);
                 if (! CryptoCheckoutGuard::available($order) || $checkout->current_request_id !== $expectedRequestId) {
                     throw new DomainException('Checkout is unavailable or the quote changed.');
+                }
+                if ($checkout->status === 'unopened' && $action === 'open') {
+                    $checkout->update(['status' => 'checking', 'phase' => 'allocate',
+                        'requested_at' => now(), 'next_attempt_at' => now(), 'error_code' => null]);
+
+                    return;
                 }
                 if ($checkout->status === 'checking' || ($action === 'open' && $checkout->requested_at->gt(now()->subSeconds(30)))) {
                     return;
@@ -102,19 +109,23 @@ final class CryptoCheckoutService
             if (! $current) {
                 $current = $this->prepareNext($order, $checkout);
             }
-            if ($current->current_monitor_id === null) {
-                $this->monitors->prepare($merchantId, $current->id, historyOnly: true);
+            $monitor = $current->current_monitor_id === null
+                ? $this->monitors->prepare($merchantId, $current->id, historyOnly: true)
+                : CryptoAddressMonitor::query()->forMerchant($merchantId)->where('crypto_payment_request_id', $current->id)
+                    ->findOrFail($current->current_monitor_id);
+            if ($checkout->phase === 'subscribing' && $monitor->status === 'cold' && $current->expires_at->isFuture()) {
+                $this->beginHistory($order, 'backfill');
+                $checkout->refresh();
             }
-            $since = $checkout->phase === 'handoff' ? $checkout->handoff_at : $checkout->requested_at;
+            $waitingForSubscription = $checkout->phase === 'subscribing' && $current->expires_at->isFuture();
+            $since = match ($checkout->phase) {
+                'handoff' => $checkout->handoff_at,
+                'subscribing' => $current->expires_at,
+                default => $checkout->requested_at,
+            };
             $deadline = microtime(true) + 35;
             foreach (CryptoCheckoutGuard::requests($order) as $request) {
-                for ($i = 0; $i < 5 && ! CryptoCheckoutGuard::covered($request, $since) && microtime(true) < $deadline; $i++) {
-                    if (! $this->history->scan($request->network, $merchantId, $request->id)) {
-                        break;
-                    }
-                    $request->refresh();
-                }
-                if (! CryptoCheckoutGuard::covered($request, $since)) {
+                if (! $waitingForSubscription && ! $this->coverHistory($request, $since, $deadline)) {
                     return;
                 }
                 $this->settlement->settle($merchantId, $request->id);
@@ -123,6 +134,13 @@ final class CryptoCheckoutService
             $current->refresh();
             if ($order->paid_at !== null) {
                 $checkout->update(['status' => 'paid', 'next_attempt_at' => null]);
+
+                return;
+            }
+            if ($checkout->phase === 'subscribing' && ! $current->expires_at->isFuture()) {
+                if (! $waitingForSubscription) {
+                    $checkout->update(['status' => 'expired', 'next_attempt_at' => null]);
+                }
 
                 return;
             }
@@ -141,25 +159,23 @@ final class CryptoCheckoutService
 
                 return;
             }
-            if ($checkout->phase !== 'handoff') {
+            if (! in_array($checkout->phase, ['subscribing', 'handoff'], true)) {
                 $monitor = $this->monitors->prepare($merchantId, $current->id);
-                if (! $this->monitors->synchronize($merchantId, $monitor->id)
-                    || ! $this->monitors->checkActive($merchantId, $monitor->id)) {
-                    $this->requireCoverage($order);
-
-                    return;
-                }
-                DB::transaction(function () use ($merchantId, $orderId): void {
-                    [$lockedOrder, $lockedCheckout] = $this->locked($merchantId, $orderId);
-                    $lockedCheckout->update(['phase' => 'handoff', 'handoff_at' => now(), 'next_attempt_at' => now()]);
-                    $this->requireCoverage($lockedOrder);
-                }, 3);
+                $checkout->update(['phase' => 'subscribing']);
+            }
+            try {
+                $active = $this->monitors->checkActive($merchantId, $monitor->id, synchronize: $checkout->phase === 'subscribing');
+            } catch (\Throwable $error) {
+                $retry = $this->subscriptionRetry($monitor, $current);
+                throw $error;
+            }
+            if (! $active) {
+                $checkout->update($this->subscriptionRetry($monitor, $current));
 
                 return;
             }
-            if (! $this->monitors->checkActive($merchantId, $current->current_monitor_id)) {
-                $checkout->update(['phase' => 'backfill', 'handoff_at' => null]);
-                $this->requireCoverage($order);
+            if ($checkout->phase === 'subscribing') {
+                $this->beginHistory($order, 'handoff');
 
                 return;
             }
@@ -179,11 +195,40 @@ final class CryptoCheckoutService
             }, 3);
         } catch (\Throwable $error) {
             CryptoCheckout::query()->forMerchant($merchantId)->where('order_id', $orderId)->where('status', 'checking')
-                ->update(['error_code' => 'preparation_retry', 'next_attempt_at' => now()->addMinute()]);
+                ->update([...($retry ?? ['next_attempt_at' => now()->addMinute()]), 'error_code' => 'preparation_retry']);
             throw new DomainException('Crypto checkout preparation will retry.', previous: $error);
         } finally {
             $lock->release();
         }
+    }
+
+    private function coverHistory(CryptoPaymentRequest $request, ?CarbonInterface $since, float $deadline): bool
+    {
+        for ($i = 0; $i < 5 && ! CryptoCheckoutGuard::covered($request, $since) && microtime(true) < $deadline; $i++) {
+            if (! $this->history->scan($request->network, $request->merchant_id, $request->id)) {
+                break;
+            }
+            $request->refresh();
+        }
+
+        return CryptoCheckoutGuard::covered($request, $since);
+    }
+
+    /** @return array{phase: string, handoff_at: null, next_attempt_at: CarbonInterface} */
+    private function subscriptionRetry(CryptoAddressMonitor $monitor, CryptoPaymentRequest $current): array
+    {
+        $retryAt = $monitor->refresh()->next_attempt_at ?? now()->addSeconds(30);
+
+        return ['phase' => 'subscribing', 'handoff_at' => null, 'next_attempt_at' => $retryAt->min($current->expires_at)];
+    }
+
+    private function beginHistory(Order $order, string $phase): void
+    {
+        DB::transaction(function () use ($order, $phase): void {
+            [$lockedOrder, $checkout] = $this->locked($order->merchant_id, $order->id);
+            $checkout->update(['phase' => $phase, 'handoff_at' => $phase === 'handoff' ? now() : null, 'next_attempt_at' => now()]);
+            $this->requireCoverage($lockedOrder);
+        }, 3);
     }
 
     private function prepareNext(Order $order, CryptoCheckout $checkout, ?int $predecessorId = null): CryptoPaymentRequest

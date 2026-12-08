@@ -377,12 +377,12 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 2026-11-18 的[地址补查迁移](../database/migrations/2026_11_18_111740_create_crypto_address_checks_table.php) 替换持续扫描：
 
 - `crypto_address_checks` 保存商户、订单、`kind`（day3/day7/manual/recheck）、`check_key`、首次取消／到期时间、请求人、状态、运行次数／失败次数、派发／开始／完成／重试时间、固定错误码和结果。唯一键 `(order_id, check_key)` 固定两轮计划；到期及商户订单索引支持有界调度。三次失败后保留 error，不再自动派发；分页续跑不算失败。任务身份与计划不可改写，审核记录不可通过模型删除。
-- `crypto_payment_requests.history_query_state` 为可空 JSON，保存查询 UUID、固定起止高度／链头哈希、时间范围、阶段与分页位置。旧 `history_to_*` 改为上次完整地址查询的链头，`history_checked_at` 为本轮开始时间；完成后不再设置下一次持续扫描时间，`history_recent_blocks` 不再维护全链窗口。每轮从地址起始高度查完整历史；地址／报价绑定不变。
+- `crypto_payment_requests.history_query_state` 为可空 JSON，保存查询 UUID、固定起止高度、链头哈希与时间、阶段和分页位置。BTC 按高度查询，新进度省略 `from_time`，旧进度仍可续查。TRON 按时间范围查询，需要起始区块时间。旧 `history_to_*` 改为上次完整地址查询的链头，`history_checked_at` 为本轮开始时间；完成后不再设置下一次持续扫描时间，`history_recent_blocks` 不再维护全链窗口。每轮从地址起始高度查完整历史；地址／报价绑定不变。
 - 本地查询收件使用 `signature_mode=address_history` 和请求＋查询 UUID＋交易哈希摘要；不是 HMAC 通知。`crypto_address_monitor_id` 改为可空，允许从未订阅的历史地址核查；实际回调仍必须匹配真实监控。事件与独立账本唯一约束不变，不用地址余额差额记账。
-- `deploy.sh` 迁移后调用 `crypto:check-addresses --initialize`，按现存订阅最早实际 `cancelled_at` 幂等补计划，不接触远端。两轮都逾期时执行第 7 天，第 3 天记录 `covered_by_check_id`；恢复订阅不重置计划。
+- `cancelled_at` 记录监控转为冷地址的时间。报价已不可付款时，成功退订或查实远端没有本代订阅都会登记该时间。整单最早的 `cancelled_at` 决定第 3、7 天的补查日期。`deploy.sh` 调用 `crypto:check-addresses --initialize` 幂等补齐缺少的计划。两轮都逾期时执行第 7 天，第 3 天记录 `covered_by_check_id`；恢复订阅不重置计划。
 - 空数据可以回滚；存在补查审计或无监控的收件时，`down()` 在改表前拒绝，避免丢弃资金核查证据。生产保留数据向前修复。MySQL DDL／并发仍需在隔离 MySQL 验证，不能把 SQLite 回归当作生产迁移验收。
 
-第七批新增[收款流程附表迁移](../database/migrations/2026_11_11_232321_create_crypto_checkouts_table.php)：`crypto_checkouts.order_id` 唯一，显式保存 `merchant_id/payment_method_id` 和不可改写的 `fee_snapshot`（约定百分比费率、固定 USD 费）；`current_request_id` 指向当前报价，`action/phase/status` 与 `requested_at/handoff_at/ready_at/next_attempt_at/error_code` 保存重开和交接进度。创建报价及更新当前请求指针同事务提交，中断后沿用已预留的派生索引和请求。请求表新增唯一可空自关联 `replaces_request_id`，旧请求、地址、订阅及收件全部保留。
+第七批新增[收款流程附表迁移](../database/migrations/2026_11_11_232321_create_crypto_checkouts_table.php)：`crypto_checkouts.order_id` 唯一，显式保存 `merchant_id/payment_method_id` 和不可改写的 `fee_snapshot`（约定百分比费率、固定 USD 费）；`current_request_id` 指向当前报价，`action/phase/status` 与 `requested_at/handoff_at/ready_at/next_attempt_at/error_code` 保存首次打开、重开和交接进度。新单的 `status=unopened`、`next_attempt_at=NULL`，首次有效的 `open` 会写入 `checking/allocate` 并刷新 `requested_at`。创建报价及更新当前请求指针同事务提交，中断后沿用已预留的派生索引和请求。请求表新增唯一可空自关联 `replaces_request_id`，旧请求、地址、订阅及收件全部保留。
 
 链上订单继续保存原币种 `amount/original_amount`，折扣幂等不变；`exchange_rate` 等于 `original_exchange_rate`，汇损百分比／每单位汇损／总汇损均为零，`converted_amount` 仅为原始汇率 USD 参考值。现有 `fee_percent_amount/fee_fixed_amount/settlement_amount` 写零，`settlement_mode=NULL`，不表示商户净入账为零；币数量应读当前请求的 `due_units/fee_units/net_units`，已入账读独立账本。第八批提供独立余额、入账凭证和链上明细；第九批订单列表及详情已按资产展示，筛选汇总读取原凭证或最新接受／调整记录。
 

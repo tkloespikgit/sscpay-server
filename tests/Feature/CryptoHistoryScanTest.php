@@ -9,8 +9,10 @@ use App\Services\CryptoHistoryScanService;
 use App\Support\CryptoCheckoutGuard;
 use DomainException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Concerns\CreatesCryptoHistory;
 use Tests\TestCase;
 
@@ -18,6 +20,41 @@ class CryptoHistoryScanTest extends TestCase
 {
     use CreatesCryptoHistory;
     use RefreshDatabase;
+
+    #[TestWith(['bitcoin-mainnet', 'main', '1BoatSLRHtKNngkdXEeobR76b53LETtpyT'])]
+    #[TestWith(['bitcoin-testnet', 'test', 'mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn'])]
+    public function test_bitcoin_scans_by_height_and_detects_a_reorg_of_previous_coverage(string $network, string $chain, string $address): void
+    {
+        $hashes = [0 => str_repeat('a', 64), 101 => str_repeat('b', 64), 102 => str_repeat('c', 64)];
+        $payment = $this->createCryptoMonitor([
+            'network' => $network, 'asset' => 'BTC', 'decimals' => 8,
+            'quote_snapshot' => ['payment_config_snapshot' => ['network' => $network, 'asset' => 'BTC'],
+                'verification_policy' => ['version' => 'utxo-canonical-v1', 'minimum_confirmations' => 3, 'genesis_hash' => $hashes[0]]],
+        ], ['network' => $network, 'address' => $address, 'scan_from_block' => 100])->paymentRequest;
+        $payment->update(['history_to_block' => 101, 'history_to_hash' => str_repeat('d', 64), 'credited_at' => now()]);
+        $this->setCryptoSettings(['crypto.history_max_head_age_seconds' => '300']);
+        Http::preventStrayRequests();
+        Http::fake([
+            'https://'.$network.'.gateway.tatum.io/' => function (Request $request) use ($hashes, $chain) {
+                $result = match ($request['method']) {
+                    'getblockchaininfo' => ['chain' => $chain, 'blocks' => 102, 'bestblockhash' => $hashes[102], 'initialblockdownload' => false],
+                    'getblockhash' => $hashes[$request['params'][0]],
+                    'getblock' => ['height' => array_search($request['params'][0], $hashes, true), 'hash' => $request['params'][0],
+                        'previousblockhash' => str_repeat('f', 64), 'time' => now()->timestamp],
+                };
+
+                return Http::response(['id' => 1, 'result' => $result]);
+            },
+            'https://api.tatum.io/v4/data/blockchains/transaction/history/utxos?*' => Http::response([]),
+        ]);
+
+        $this->query($payment);
+
+        Http::assertSent(fn (Request $request): bool => $request->method() === 'GET' && $request['address'] === $address
+            && (int) $request['blockFrom'] === 100 && (int) $request['blockTo'] === 102);
+        $this->assertDatabaseHas('crypto_payment_requests', ['id' => $payment->id, 'status' => 'review',
+            'review_reason' => 'credited_chain_reorg', 'history_to_block' => 102, 'history_to_hash' => $hashes[102]]);
+    }
 
     public function test_targeted_history_completes_native_and_internal_pages_without_walking_blocks(): void
     {

@@ -18,7 +18,7 @@ final class TatumAddressHistoryClient
 {
     public function __construct(private readonly CryptoAssetRegistry $assets) {}
 
-    /** @param array{from: int, to: int, from_time: int, to_time: int, stage: int, cursor: int|string} $range
+    /** @param array{from: int, to: int, from_time?: int, to_time: int, stage: int, cursor: int|string} $range
      * @return array{hashes: list<string>, next: int|string|null}
      */
     public function page(CryptoPaymentRequest $request, array $range): array
@@ -31,6 +31,9 @@ final class TatumAddressHistoryClient
         $tron = str_starts_with($network, 'tron-');
         $internal = $request->asset === 'ETH' && $range['stage'] === 1;
         if ($tron) {
+            if (! isset($range['from_time'])) {
+                throw new DomainException('TRON address history requires the start block timestamp.');
+            }
             $query = ['onlyTo' => 'true', 'orderBy' => 'block_timestamp,asc',
                 'minTimestamp' => $range['from_time'] * 1000, 'maxTimestamp' => $range['to_time'] * 1000,
                 'contractAddress' => $contract];

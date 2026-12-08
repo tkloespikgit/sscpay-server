@@ -154,21 +154,25 @@ final class TatumSubscriptionClient
                 'pageSize' => 50, 'offset' => $page * 50, 'address' => $this->address($monitor),
                 'type' => 'ADDRESS_EVENT', 'chain' => TatumAlertChain::name($monitor->network),
             ]);
-            $data = $response->json();
-            $items = is_array($data) && array_is_list($data) ? $data : (is_array($data) ? ($data['data'] ?? null) : null);
-            if (! $response->successful() || ! is_array($items) || ! array_is_list($items)) {
+            $payload = $response->object();
+            if (! $response->successful() || ! is_array($payload->data ?? $payload)) {
                 throw new DomainException('Tatum subscription reconciliation failed.', $response->status());
             }
+            $items = $response->json(is_array($payload) ? null : 'data');
             foreach ($items as $item) {
                 if (! is_array($item) || ! is_string($item['id'] ?? null) || ! is_string($item['type'] ?? null)
                     || ! is_array($item['attr'] ?? null) || ! is_string($item['attr']['chain'] ?? null)
                     || ! is_string($item['attr']['address'] ?? null) || ! is_string($item['attr']['url'] ?? null)) {
                     throw new DomainException('Tatum subscription list is malformed.');
                 }
-                if ($this->identifies($monitor, $item)) {
-                    $this->validateId($item['id'] ?? null);
-                    $matches[] = $item['id'];
+                if ($item['attr']['url'] !== $monitor->callback_url) {
+                    continue;
                 }
+                if (! $this->identifies($monitor, $item)) {
+                    throw new DomainException('Tatum subscription identity conflicts with its callback.');
+                }
+                $this->validateId($item['id']);
+                $matches[] = $item['id'];
             }
             if (count($items) < 50) {
                 return array_values(array_unique($matches));

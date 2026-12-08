@@ -892,3 +892,9 @@ WordPress 继续从匿名 HTTPS 更新源取得清单和同源版本包。允许
 **用户已确认，当前工作区实现（2026-12-07）。** 为交接渠道维护职责，启用的超级管理员可将系统级支付方式转交给已启用的平台管理员，包括其他超级管理员。转交作为独立操作，只写入新的管理员归属。此项取代 [D-32](#d-32-支付方式管理员边界与点选授权) 中移除转交入口的约定。
 
 所有已授权商户都须符合接管后的分配规则，包括已停用和软删除的商户。已有所属管理员的商户须与新管理员匹配，平台直管商户的渠道只可转交给超级管理员。任一商户冲突，整次转交中止并列出冲突商户。转交成功后，历史法币订单的付款人资料仍按当前订单查看权和渠道归属鉴权。见 [D-83](#d-83-订单付款人资料按渠道归属授权)、[归属服务](../app/Services/PaymentMethodOwnershipService.php)和[转交回归](../tests/Feature/Filament/PaymentMethodOwnershipTest.php)。
+
+## D-87 首次打开付款页时准备链上地址和报价
+
+用户已确认，2026-12-08 在当前工作区实现。为避免未访问的订单消耗 Tatum credits，统一建单只冻结服务费并返回本地付款链接。顾客打开页面后，页面自动发出带 CSRF 校验的 `open` 请求。服务端在订单锁内安排首次准备，有效期从实际生成报价时起算。商户可以立即把 `payment_url` 给顾客，单独查单或预览链接不会启动准备。
+
+已有地址、报价和订阅沿用原进度，迟到款按第 3、7 天的整单计划补查。详见[付款准备服务](../app/Services/CryptoCheckoutService.php)、[旧待办迁移](../database/migrations/2026_12_08_101500_defer_unopened_crypto_checkouts_until_first_visit.php)及[首次打开回归](../tests/Feature/CryptoOrderCreationTest.php)。

@@ -95,6 +95,17 @@ class TatumAddressHistoryClientTest extends TestCase
             && $r->hasHeader('x-api-key', 'public-test-network'));
     }
 
+    public function test_trc20_rejects_a_range_missing_the_start_timestamp(): void
+    {
+        $request = $this->payment('tron-shasta', 'USDT', 'TNPeeaaFB7K9cmo4uQpcU32zGK8G1NYqeL', 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t');
+        $range = $this->range();
+        unset($range['from_time']);
+
+        $this->expectException(DomainException::class);
+        $this->expectExceptionMessage('TRON address history requires the start block timestamp.');
+        app(TatumAddressHistoryClient::class)->page($request, $range);
+    }
+
     #[DataProvider('invalidPages')]
     public function test_malformed_unbound_and_incomplete_pages_fail_closed(array $body): void
     {

@@ -85,90 +85,37 @@ final class CryptoAddressMonitorService
 
         return Cache::lock('crypto-subscription:'.$monitorId, 120)->block(5, function () use ($merchantId, $monitorId): bool {
             $monitor = CryptoAddressMonitor::query()->forMerchant($merchantId)->findOrFail($monitorId);
-            if ($monitor->status === 'cold') {
-                return true;
-            }
-            try {
-                if ($monitor->credential_fingerprint !== $this->tatum->credentialFingerprint($monitor->environment)) {
-                    $this->failure($monitor, 'credential_changed');
 
-                    return false;
-                }
-                if ($monitor->status === 'cancelling' || ($monitor->status === 'active' && $monitor->expires_at?->isPast())) {
-                    return $this->cancelExpired($monitor);
-                }
-                if ($monitor->status === 'active') {
-                    return true;
-                }
-                $request = CryptoPaymentRequest::query()->forMerchant($merchantId)->findOrFail($monitor->crypto_payment_request_id);
-                $order = Order::query()->withoutGlobalScopes()->where('merchant_id', $merchantId)->findOrFail($request->order_id);
-                $payable = ! $request->expires_at->isPast() && $request->credited_at === null
-                    && $order->status === 'pending' && $order->paid_at === null;
-                $monitor->update(['status' => 'creating']);
-                $id = $monitor->subscription_id;
-                $this->tatum->enableHmac($monitor->environment);
-                if ($id === null) {
-                    $matches = $this->tatum->matchingIds($monitor);
-                    if (count($matches) > 1) {
-                        $this->failure($monitor, 'subscription_conflict');
-
-                        return false;
-                    }
-                    $id = $matches[0] ?? null;
-                    if ($id === null) {
-                        if (! $payable) {
-                            $this->failure($monitor, 'quote_not_payable');
-
-                            return false;
-                        }
-                        try {
-                            $id = $this->tatum->create($monitor);
-                        } catch (DomainException) {
-                            $matches = $this->tatum->matchingIds($monitor);
-                            if (count($matches) !== 1) {
-                                $this->failure($monitor, 'create_result_uncertain');
-
-                                return false;
-                            }
-                            $id = $matches[0];
-                        }
-                    }
-                    $monitor->update(['subscription_id' => $id]);
-                }
-                $remote = $this->tatum->get($monitor->environment, $id);
-                if ($remote === null || ! $this->tatum->matches($monitor, $remote) || ($remote['id'] ?? null) !== $id) {
-                    $this->failure($monitor, 'remote_identity_mismatch');
-
-                    return false;
-                }
-                $expires = $payable ? now()->addSeconds($monitor->ttl_seconds) : now();
-                if ($expires->lt($request->expires_at)) {
-                    $expires = $request->expires_at;
-                }
-                $monitor->update(['status' => 'active', 'activated_at' => now(), 'expires_at' => $expires,
-                    'last_error_code' => null, 'next_attempt_at' => null]);
-
-                return true;
-            } catch (DomainException) {
-                $this->failure($monitor, 'provider_failure');
-
-                return false;
-            }
+            return $this->synchronizeMonitor($monitor);
         });
     }
 
-    /** Reopening verifies remote existence without sliding the subscription lifetime. */
-    public function checkActive(int $merchantId, int $monitorId): bool
+    /** Activation and verification share the monitor lock. Existing subscriptions keep their original expiry. */
+    public function checkActive(int $merchantId, int $monitorId, bool $synchronize = false): bool
     {
         $this->assertEnabled();
 
-        return Cache::lock('crypto-subscription:'.$monitorId, 120)->block(5, function () use ($merchantId, $monitorId): bool {
+        return Cache::lock('crypto-subscription:'.$monitorId, 120)->block(5, function () use ($merchantId, $monitorId, $synchronize): bool {
             $monitor = CryptoAddressMonitor::query()->forMerchant($merchantId)->findOrFail($monitorId);
+            if ($synchronize && ($monitor->status !== 'active' || $monitor->expires_at?->isPast())) {
+                return $this->synchronizeMonitor($monitor)
+                    && $monitor->status === 'active' && $monitor->expires_at?->isFuture();
+            }
             if ($monitor->status !== 'active' || ! $monitor->expires_at?->isFuture() || $monitor->subscription_id === null
-                || $monitor->credential_fingerprint !== $this->tatum->credentialFingerprint($monitor->environment)) {
+                || $monitor->next_attempt_at?->isFuture()) {
                 return false;
             }
-            $remote = $this->tatum->get($monitor->environment, $monitor->subscription_id);
+            if ($monitor->credential_fingerprint !== $this->tatum->credentialFingerprint($monitor->environment)) {
+                $this->failure($monitor, 'credential_changed');
+
+                return false;
+            }
+            try {
+                $remote = $this->tatum->get($monitor->environment, $monitor->subscription_id);
+            } catch (DomainException $exception) {
+                $this->failure($monitor, 'provider_failure');
+                throw $exception;
+            }
             if ($remote === null) {
                 $this->recordCancellation($monitor);
                 $monitor->update(['backfill_completed_at' => null,
@@ -177,8 +124,98 @@ final class CryptoAddressMonitorService
                 return false;
             }
 
-            return ($remote['id'] ?? null) === $monitor->subscription_id && $this->tatum->matches($monitor, $remote);
+            if (($remote['id'] ?? null) !== $monitor->subscription_id || ! $this->tatum->matches($monitor, $remote)) {
+                $this->failure($monitor, 'remote_identity_mismatch');
+
+                return false;
+            }
+            if ($monitor->next_attempt_at !== null) {
+                $monitor->update(['last_error_code' => null, 'next_attempt_at' => null]);
+            }
+
+            return true;
         });
+    }
+
+    private function synchronizeMonitor(CryptoAddressMonitor $monitor): bool
+    {
+        if ($monitor->status === 'cold') {
+            return true;
+        }
+        if ($monitor->next_attempt_at?->isFuture()) {
+            return false;
+        }
+        try {
+            if ($monitor->credential_fingerprint !== $this->tatum->credentialFingerprint($monitor->environment)) {
+                $this->failure($monitor, 'credential_changed');
+
+                return false;
+            }
+            if ($monitor->status === 'cancelling' || ($monitor->status === 'active' && $monitor->expires_at?->isPast())) {
+                return $this->cancelExpired($monitor);
+            }
+            if ($monitor->status === 'active') {
+                return true;
+            }
+            $request = CryptoPaymentRequest::query()->forMerchant($monitor->merchant_id)->findOrFail($monitor->crypto_payment_request_id);
+            $order = Order::query()->withoutGlobalScopes()->where('merchant_id', $monitor->merchant_id)->findOrFail($request->order_id);
+            $payable = $request->expires_at->isFuture() && $request->credited_at === null
+                && $order->status === 'pending' && $order->paid_at === null;
+            $monitor->update(['status' => 'creating']);
+            $id = $monitor->subscription_id;
+            if ($payable) {
+                $this->tatum->enableHmac($monitor->environment);
+            }
+            if ($id === null) {
+                $matches = $this->tatum->matchingIds($monitor);
+                if (count($matches) > 1) {
+                    $this->failure($monitor, 'subscription_conflict');
+
+                    return false;
+                }
+                $id = $matches[0] ?? null;
+                if ($id === null) {
+                    if (! $payable) {
+                        $this->recordCancellation($monitor);
+
+                        return true;
+                    }
+                    try {
+                        $id = $this->tatum->create($monitor);
+                    } catch (DomainException) {
+                        $matches = $this->tatum->matchingIds($monitor);
+                        if (count($matches) !== 1) {
+                            $this->failure($monitor, 'create_result_uncertain');
+
+                            return false;
+                        }
+                        $id = $matches[0];
+                    }
+                }
+                $monitor->update(['subscription_id' => $id]);
+            }
+            if (! $payable) {
+                return $this->cancelExpired($monitor);
+            }
+            $remote = $this->tatum->get($monitor->environment, $id);
+            if ($remote === null || ! $this->tatum->matches($monitor, $remote) || ($remote['id'] ?? null) !== $id) {
+                $this->failure($monitor, 'remote_identity_mismatch');
+
+                return false;
+            }
+            $expires = now()->addSeconds($monitor->ttl_seconds);
+            if ($expires->lt($request->expires_at)) {
+                $expires = $request->expires_at;
+            }
+            $monitor->update(['status' => 'active', 'activated_at' => now(), 'expires_at' => $expires,
+                'last_error_code' => null, 'next_attempt_at' => null]);
+
+            return true;
+        } catch (DomainException) {
+            $this->failure($monitor, 'provider_failure');
+
+            return false;
+        }
     }
 
     private function cancelExpired(CryptoAddressMonitor $monitor): bool
