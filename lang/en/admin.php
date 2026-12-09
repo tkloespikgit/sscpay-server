@@ -106,6 +106,20 @@ return [
     'merchant' => [
         'model_label' => 'Merchant',
         'model_label_plural' => 'Merchants',
+        'integration' => [
+            'action' => 'Integration details',
+            'heading' => 'Integration details for :merchant',
+            'api_root' => 'Merchant API base URL',
+            'copy_all' => 'Copy all integration details',
+            'copied' => 'All integration details copied',
+            'copy_failed' => 'Copy failed. Use HTTPS and allow clipboard access in your browser, then try again.',
+            'copy_api_root' => 'Merchant API base URL: :url',
+            'copy_application' => "Application Name: :name\nApp ID: :app_id\nAPI Key: :api_key",
+            'copy_group' => "Group Name: :group_name\nGroup Key: :group_key",
+            'inactive_suffix' => ' (disabled)',
+            'no_applications' => 'This merchant has no applications.',
+            'no_payment_groups' => 'This merchant has no payment groups.',
+        ],
         'payment_authorization' => [
             'action' => 'Authorize Payment Channels',
             'description' => 'System channels belong to the merchant’s assigned administrator. Platform-managed merchants show the current super administrator’s channels. Merchant-owned methods always appear on the right and cannot be revoked. Click left to authorize or right to revoke; changes save immediately. Revoking access also removes the channel from this merchant’s payment groups and deletes its financial settings. Reauthorizing uses the merchant’s current saved financial defaults.',

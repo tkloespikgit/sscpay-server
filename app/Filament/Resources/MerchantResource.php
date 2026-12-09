@@ -7,7 +7,9 @@ use App\Filament\Resources\MerchantResource\Pages;
 use App\Filament\Resources\MerchantResource\RelationManagers\PaymentSettingsRelationManager;
 use App\Filament\Support\FinanceSecurity;
 use App\Filament\Support\MerchantPaymentSettingsForm;
+use App\Models\Application;
 use App\Models\Merchant;
+use App\Models\PaymentGroup;
 use App\Models\User;
 use App\Services\BalanceService;
 use App\Services\MerchantPaymentSettingsService;
@@ -19,14 +21,20 @@ use Filament\Forms\Components\Select;
 use Filament\Forms\Components\Textarea;
 use Filament\Forms\Components\TextInput;
 use Filament\Forms\Components\Toggle;
+use Filament\Infolists\Components\RepeatableEntry;
+use Filament\Infolists\Components\RepeatableEntry\TableColumn;
+use Filament\Infolists\Components\TextEntry;
 use Filament\Notifications\Notification;
 use Filament\Resources\Resource;
 use Filament\Schemas\Components\Section;
 use Filament\Schemas\Schema;
+use Filament\Support\Enums\Width;
 use Filament\Tables\Columns\IconColumn;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Uri;
 
 /**
  * 平台超级管理员和商户级管理员能看到 / 操作这个 Resource（canViewAny 里做判断），
@@ -119,12 +127,135 @@ class MerchantResource extends Resource
                 TextColumn::make('created_at')->label(__('admin.merchant.fields.created_at'))->dateTime()->sortable(),
             ])
             ->recordActions([
+                static::integrationInfoAction(),
                 EditAction::make(),
                 static::adjustBalanceAction(),
                 static::requestWithdrawalAction(),
                 DeleteAction::make(),
             ])
             ->defaultSort('created_at', 'desc');
+    }
+
+    protected static function integrationInfoAction(): Action
+    {
+        return Action::make('merchantIntegrationInfo')
+            ->label(__('admin.merchant.integration.action'))
+            ->icon('heroicon-o-key')
+            ->authorize(function (?Merchant $record): bool {
+                $user = auth()->user();
+
+                return $record !== null && $user instanceof User && $user->status && $user->isPlatformStaff()
+                    && static::canViewAny() && ApplicationResource::canViewAny() && PaymentGroupResource::canViewAny();
+            })
+            ->modal()
+            ->modalHeading(fn (Merchant $record): string => __('admin.merchant.integration.heading', ['merchant' => $record->name]))
+            ->modalWidth(Width::FiveExtraLarge)
+            ->modalSubmitAction(false)
+            ->modalCancelActionLabel(__('filament-actions::view.single.modal.actions.close.label'))
+            ->schema(function (Action $action, ?Merchant $record): array {
+                if (! $action->isAuthorized() || ! static::canEdit($record)) {
+                    return [];
+                }
+
+                $apiRoot = static::merchantApiRoot();
+                $inactive = __('admin.merchant.integration.inactive_suffix');
+                $applications = $record->applications()->orderBy('id')->get(['name', 'app_id', 'api_key', 'status'])
+                    ->map(fn (Application $app): array => [
+                        'name' => $app->name.($app->status ? '' : $inactive),
+                        'app_id' => $app->app_id,
+                        'api_key' => $app->api_key,
+                    ]);
+                $paymentGroups = $record->paymentGroups()->orderBy('id')->get(['group_name', 'group_key', 'is_active'])
+                    ->map(fn (PaymentGroup $group): array => [
+                        'group_name' => $group->group_name.($group->is_active ? '' : $inactive),
+                        'group_key' => $group->group_key,
+                    ]);
+
+                return [
+                    TextEntry::make('api_root')
+                        ->label(__('admin.merchant.integration.api_root'))
+                        ->state($apiRoot)->copyable()
+                        ->afterLabel([static::copyIntegrationInfoAction($record, $apiRoot, $applications, $paymentGroups)]),
+                    RepeatableEntry::make('applications')
+                        ->label(__('admin.application.model_label_plural'))
+                        ->placeholder(__('admin.merchant.integration.no_applications'))
+                        ->state($applications)
+                        ->table([
+                            TableColumn::make(__('admin.application.fields.name')),
+                            TableColumn::make(__('admin.application.fields.app_id')),
+                            TableColumn::make(__('admin.application.fields.api_key')),
+                        ])
+                        ->schema([
+                            TextEntry::make('name'),
+                            TextEntry::make('app_id')->copyable(),
+                            TextEntry::make('api_key')->copyable(),
+                        ]),
+                    RepeatableEntry::make('paymentGroups')
+                        ->label(__('admin.payment_group.model_label_plural'))
+                        ->placeholder(__('admin.merchant.integration.no_payment_groups'))
+                        ->state($paymentGroups)
+                        ->table([
+                            TableColumn::make(__('admin.payment_group.fields.group_name')),
+                            TableColumn::make(__('admin.payment_group.fields.group_key')),
+                        ])
+                        ->schema([
+                            TextEntry::make('group_name'),
+                            TextEntry::make('group_key')->copyable(),
+                        ]),
+                ];
+            });
+    }
+
+    /**
+     * @param  Collection<int, array{name: string, app_id: string, api_key: string}>  $applications
+     * @param  Collection<int, array{group_name: string, group_key: string}>  $paymentGroups
+     */
+    protected static function copyIntegrationInfoAction(Merchant $merchant, string $apiRoot, Collection $applications, Collection $paymentGroups): Action
+    {
+        $text = implode("\n", [
+            __('admin.merchant.integration.heading', ['merchant' => $merchant->name]),
+            __('admin.merchant.integration.copy_api_root', ['url' => $apiRoot]),
+            '',
+            __('admin.application.model_label_plural'),
+            $applications->isEmpty() ? __('admin.merchant.integration.no_applications') : $applications
+                ->map(fn (array $app): string => __('admin.merchant.integration.copy_application', $app))->implode("\n\n"),
+            '',
+            __('admin.payment_group.model_label_plural'),
+            $paymentGroups->isEmpty() ? __('admin.merchant.integration.no_payment_groups') : $paymentGroups
+                ->map(fn (array $group): string => __('admin.merchant.integration.copy_group', $group))->implode("\n\n"),
+        ]);
+
+        return Action::make('copyMerchantIntegrationInfo')
+            ->label(__('admin.merchant.integration.copy_all'))
+            ->button()
+            ->icon('heroicon-o-clipboard-document')
+            ->extraAttributes([
+                'data-integration-text' => e($text),
+                'data-copied' => e(__('admin.merchant.integration.copied')),
+                'data-copy-failed' => e(__('admin.merchant.integration.copy_failed')),
+            ])
+            ->alpineClickHandler(<<<'JS'
+                (async () => {
+                    try {
+                        await navigator.clipboard.writeText($el.dataset.integrationText);
+                        new FilamentNotification().title($el.dataset.copied).success().send();
+                    } catch {
+                        new FilamentNotification().title($el.dataset.copyFailed).danger().send();
+                    }
+                })()
+                JS);
+    }
+
+    protected static function merchantApiRoot(): string
+    {
+        $url = Uri::of(config('app.url'));
+        $domain = trim((string) config('app.api_domain'));
+
+        if ($domain !== '') {
+            $url = Uri::of(str_contains($domain, '://') ? $domain : $url->scheme().'://'.$domain);
+        }
+
+        return $url->scheme().'://'.$url->withUser(null)->authority();
     }
 
     /**

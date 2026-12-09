@@ -10,9 +10,7 @@ use Filament\Schemas\Components\Section;
 use Filament\Schemas\Schema;
 
 /**
- * 唯一能看到明文 api_key 的地方。api_key 用的是 Laravel 内置的
- * encrypted cast（可逆加密，不是单向哈希），$application->api_key
- * 读出来就已经是解密后的明文，这里直接展示即可，不需要额外解密逻辑。
+ * 应用详情通过 Application 的 encrypted cast 读取并展示当前签名密钥。
  */
 class ViewApplication extends ViewRecord
 {

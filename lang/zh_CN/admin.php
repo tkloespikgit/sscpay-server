@@ -105,6 +105,20 @@ return [
     'merchant' => [
         'model_label' => '商户',
         'model_label_plural' => '商户',
+        'integration' => [
+            'action' => '对接信息',
+            'heading' => ':merchant 的对接信息',
+            'api_root' => '商户 API 根地址',
+            'copy_all' => '复制全部对接信息',
+            'copied' => '已复制全部对接信息',
+            'copy_failed' => '复制失败，请使用 HTTPS 并允许浏览器访问剪贴板后重试。',
+            'copy_api_root' => '商户 API 根地址：:url',
+            'copy_application' => "应用名称：:name\nApp ID：:app_id\nAPI Key：:api_key",
+            'copy_group' => "组名：:group_name\n组标识（group_key）：:group_key",
+            'inactive_suffix' => '（已停用）',
+            'no_applications' => '该商户暂无应用',
+            'no_payment_groups' => '该商户暂无支付组',
+        ],
         'payment_authorization' => [
             'action' => '授权支付渠道',
             'description' => '显示商户所属管理员名下的系统级支付渠道；平台直管商户显示当前超级管理员名下渠道。商户自有支付方式固定显示在右侧，不可取消。点击左侧授权、右侧取消授权，操作立即保存。取消授权同时移除该商户支付组中的渠道并删除对应财务配置；重新授权使用商户当时已保存的默认财务配置。',

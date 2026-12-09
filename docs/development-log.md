@@ -2,6 +2,11 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
+## 2026-12-09 商户列表可集中查看对接信息（当前工作区，未部署）
+
+- [商户列表](../app/Filament/Resources/MerchantResource.php) 在所选商户行提供「对接信息」。具备商户、应用和支付组管理权限的平台账号可复制 API 根地址、应用凭证和支付组标识。弹窗打开时核对商户归属，停用项标明状态，软删除项不显示。[商城插件安装指南](../doc/payment-plugin-installation.md) 已补充取值入口。
+- PHP 8.3.35、SQLite 内存库下，[对接弹窗回归](../tests/Feature/Filament/MerchantIntegrationInfoTest.php)、相邻商户页面及插件安装指南共 29 项测试、229 个断言通过。
+
 ## 2026-12-09 PayPal 首次扣款回调可按原订单链接查单（当前工作区，未部署）
 
 - 付款站网关 `1.18.2` 在扣款通知缺少 `related_ids.order_id` 时按 Capture ID 查交易，首次通知可能早于本地记录 Capture ID。`1.18.3` 在 JS 和 REST 两种模式下都识别资源 `rel=up` 的订单路径，并拒绝相互冲突的父订单号。查单失败日志增加事件类型、事件 ID 和资源 ID。见[升级说明](../plugins/merchant/sscpay-gateway-aggregator/UPGRADE.md)。
