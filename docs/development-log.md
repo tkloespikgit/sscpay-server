@@ -4,8 +4,8 @@
 
 ## 2026-12-09 商户列表可集中查看对接信息（当前工作区，未部署）
 
-- [商户列表](../app/Filament/Resources/MerchantResource.php) 在所选商户行提供「对接信息」。具备商户、应用和支付组管理权限的平台账号可复制 API 根地址、应用凭证和支付组标识。弹窗打开时核对商户归属，停用项标明状态，软删除项不显示。[商城插件安装指南](../doc/payment-plugin-installation.md) 已补充取值入口。
-- PHP 8.3.35、SQLite 内存库下，[对接弹窗回归](../tests/Feature/Filament/MerchantIntegrationInfoTest.php)、相邻商户页面及插件安装指南共 29 项测试、229 个断言通过。
+- [商户列表](../app/Filament/Resources/MerchantResource.php) 在所选商户行提供「对接信息」。具备商户、应用和支付组管理权限的平台账号可单独复制字段，或点击「复制全部对接信息」取得按应用和支付组分段的纯文本。批量复制复用当前弹窗的 API 根地址、应用凭证和支付组标识，保留停用标记。弹窗打开时核对商户归属，软删除项不显示。[商城插件安装指南](../doc/payment-plugin-installation.md) 已补充取值入口。
+- PHP 8.3.35、SQLite 内存库下，[对接弹窗回归](../tests/Feature/Filament/MerchantIntegrationInfoTest.php)、相邻商户页面及插件安装指南共 29 项测试、235 个断言通过。
 
 ## 2026-12-09 PayPal 首次扣款回调可按原订单链接查单（当前工作区，未部署）
 
