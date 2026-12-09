@@ -6,6 +6,7 @@ use App\Events\OrderStatusChanged;
 use App\Jobs\SendOrderNotificationJob;
 use App\Models\CryptoAssetBalance;
 use App\Models\CryptoChainEvent;
+use App\Models\CryptoCheckout;
 use App\Models\CryptoLedgerEntry;
 use App\Models\CryptoPaymentRequest;
 use App\Models\CryptoWebhookReceipt;
@@ -301,6 +302,39 @@ class CryptoSettlementTest extends TestCase
             ['litecoin-testnet', 'LTC', 'mw5McnxAx9Qqf4uLjWrvV14WwzmfgiQ9PX', '100', '100980000'],
             ['tron-shasta', 'USDT', 'TNPeeaaFB7K9cmo4uQpcU32zGK8G1NYqeL', '1', '100980000'],
         ];
+    }
+
+    public function test_exhausted_bitcoin_preparation_waits_for_history_covering_quote_expiry_before_credit(): void
+    {
+        $quote = app(CryptoQuoteService::class)->calculate('bitcoin-testnet:BTC', '100', 'USD', '1', '50000', '2', '1', '0');
+        $request = $this->createCryptoMonitor([
+            'network' => 'bitcoin-testnet', 'asset' => 'BTC', 'decimals' => $quote['decimals'],
+            'due_units' => $quote['due_units'], 'fee_units' => $quote['fee_units'], 'net_units' => $quote['net_units'],
+            'quote_snapshot' => [...$quote, 'derivation_block_hash' => str_repeat('b', 64)],
+        ], ['network' => 'bitcoin-testnet', 'address' => 'mw5McnxAx9Qqf4uLjWrvV14WwzmfgiQ9PX'])->paymentRequest;
+        CryptoCheckout::factory()->create([
+            'order_id' => $request->order_id, 'merchant_id' => $request->merchant_id, 'payment_method_id' => $request->payment_method_id,
+            'current_request_id' => $request->id, 'phase' => 'subscribing', 'status' => 'failed',
+            'error_code' => 'preparation_exhausted', 'next_attempt_at' => null,
+        ]);
+        CryptoChainEvent::factory()->create([
+            'merchant_id' => $request->merchant_id, 'crypto_payment_request_id' => $request->id,
+            'network' => $request->network, 'asset' => $request->asset, 'amount_units' => $request->due_units,
+            'block_height' => 100, 'block_time' => now(), 'verified_at' => now(), 'confirmed_at' => now(),
+        ]);
+        $this->setCryptoSettings(['crypto.verification_enabled' => true, 'crypto.settlement_enabled' => true]);
+        Queue::fake();
+        $settlement = app(CryptoSettlementService::class);
+        $request->update(['history_checked_at' => now()]);
+        $this->travelTo($request->expires_at->addSecond());
+
+        $this->assertSame('waiting', $settlement->settle($request->merchant_id, $request->id));
+        $this->assertDatabaseCount('crypto_ledger_entries', 0);
+        $this->assertNull($request->order->fresh()->paid_at);
+
+        $request->update(['history_checked_at' => now()]);
+        $this->assertSame('credited', $settlement->settle($request->merchant_id, $request->id));
+        $this->assertDatabaseCount('crypto_ledger_entries', 1);
     }
 
     public function test_committed_payment_recovers_pending_notification_without_new_credit_or_new_attempt(): void

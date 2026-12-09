@@ -342,7 +342,7 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 
 模型实例更新禁止重写地址、请求绑定与报价、已记录事件身份／金额及账务流水，审计关联外键删除采用 RESTRICT。未添加数据库触发器；直接 SQL 或绕过模型事件的批量写入不属于允许的业务入口。迁移 `down()` 会删除新增表和类型列，已有审计数据后属于破坏性回滚，生产优先向前修复。
 
-第二批迁移 [公钥源与地址分配](../database/migrations/2026_11_11_171059_create_crypto_public_accounts_and_allocations.php) 新增 `crypto_public_accounts` 和 `crypto_address_allocations`，并为 `crypto_addresses` 增加可空且唯一的 `crypto_address_allocation_id` 外键。源指纹使用链族＋BIP32 chain code／压缩公钥的规范身份，不按标签、资产、渠道或主测试网络拆独立计数；全局技术表不作为商户 Resource 暴露。计数默认从 2 开始，0／1 留作本地恢复校验，消耗后不可回退。新 BTC 分配在预留派生索引的事务内冻结 `derivation_block_height` 和 `derivation_block_hash`。创建报价时分别复制到永久地址的 `scan_from_block` 和报价快照的 `derivation_block_hash`。旧预留的两个字段留空。分配记录按商户隔离，分配键及源＋索引唯一，派生地址哈希唯一，保存网络／资产和只读配置快照；HTTP 前提交预留，失败保留预留，不能回收给其他订单。
+第二批迁移 [公钥源与地址分配](../database/migrations/2026_11_11_171059_create_crypto_public_accounts_and_allocations.php) 新增 `crypto_public_accounts` 和 `crypto_address_allocations`，并为 `crypto_addresses` 增加可空且唯一的 `crypto_address_allocation_id` 外键。源指纹使用链族＋BIP32 chain code／压缩公钥的规范身份，不按标签、资产、渠道或主测试网络拆独立计数；全局技术表不作为商户 Resource 暴露。计数默认从 2 开始，0／1 留作本地恢复校验，消耗后不可回退。新 BTC 分配在预留派生索引的事务内冻结 `derivation_block_height` 和 `derivation_block_hash`。创建报价时分别复制到永久地址的 `scan_from_block` 和报价快照的 `derivation_block_hash`。旧预留的两个字段留空。分配记录按商户隔离，分配键及源＋索引唯一，派生地址哈希唯一，保存网络／资产和只读配置快照；预留提交后，服务端按快照中的网络、公钥和恢复地址在本地派生。旧的待派生记录复用原分配键和索引，已派生记录直接使用原地址。
 
 `PaymentMethodConfigMap.fields` 新增受控 `type`（文本／下拉）、`options` 与 `default` 元数据，旧模板缺类型继续按文本渲染。五类初始模板由专用 `CryptoPaymentTemplatesSeeder` 补缺，不覆盖旧模板、不创建支付方式。本次未在业务库运行 Seeder；在隔离环境完成所需新迁移后，可执行 `php artisan db:seed --class=CryptoPaymentTemplatesSeeder --no-interaction` 准备模板。它不替代 Tatum 凭证、系统报价参数或实际钱包恢复验收。
 
@@ -383,6 +383,8 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 - 空数据可以回滚；存在补查审计或无监控的收件时，`down()` 在改表前拒绝，避免丢弃资金核查证据。生产保留数据向前修复。MySQL DDL／并发仍需在隔离 MySQL 验证，不能把 SQLite 回归当作生产迁移验收。
 
 第七批新增[收款流程附表迁移](../database/migrations/2026_11_11_232321_create_crypto_checkouts_table.php)：`crypto_checkouts.order_id` 唯一，显式保存 `merchant_id/payment_method_id` 和不可改写的 `fee_snapshot`（约定百分比费率、固定 USD 费）；`current_request_id` 指向当前报价，`action/phase/status` 与 `requested_at/handoff_at/ready_at/next_attempt_at/error_code` 保存首次打开、重开和交接进度。新单的 `status=unopened`、`next_attempt_at=NULL`，首次有效的 `open` 会写入 `checking/allocate` 并刷新 `requested_at`。创建报价及更新当前请求指针同事务提交，中断后沿用已预留的派生索引和请求。请求表新增唯一可空自关联 `replaces_request_id`，旧请求、地址、订阅及收件全部保留。
+
+`crypto_checkouts.preparation_failures` 按订单累计准备失败次数。第 4 次失败时写入 `status=failed`、`error_code=preparation_exhausted` 并清空 `next_attempt_at`。旧表只保存最近一次失败标记，[计数迁移](../database/migrations/2026_12_09_165930_add_preparation_failures_to_crypto_checkouts_table.php) 将带 `preparation_retry` 标记的订单记为 1 次，其余从 0 次起算。
 
 链上订单继续保存原币种 `amount/original_amount`，折扣幂等不变；`exchange_rate` 等于 `original_exchange_rate`，汇损百分比／每单位汇损／总汇损均为零，`converted_amount` 仅为原始汇率 USD 参考值。现有 `fee_percent_amount/fee_fixed_amount/settlement_amount` 写零，`settlement_mode=NULL`，不表示商户净入账为零；币数量应读当前请求的 `due_units/fee_units/net_units`，已入账读独立账本。第八批提供独立余额、入账凭证和链上明细；第九批订单列表及详情已按资产展示，筛选汇总读取原凭证或最新接受／调整记录。
 

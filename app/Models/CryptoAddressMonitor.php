@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Models\Concerns\BelongsToMerchant;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -48,6 +49,22 @@ class CryptoAddressMonitor extends Model
     public function paymentRequest(): BelongsTo
     {
         return $this->belongsTo(CryptoPaymentRequest::class, 'crypto_payment_request_id');
+    }
+
+    /** Initial activation belongs to the checkout worker, which counts each failed preparation. */
+    public function scopeForIndependentMaintenance(Builder $query): Builder
+    {
+        return $query->whereNotExists(CryptoCheckout::query()->withoutGlobalScopes()
+            ->select('crypto_checkouts.id')
+            ->join('crypto_payment_requests as requests', 'requests.id', '=', 'crypto_checkouts.current_request_id')
+            ->whereColumn('crypto_checkouts.merchant_id', 'crypto_address_monitors.merchant_id')
+            ->whereColumn('requests.merchant_id', 'crypto_checkouts.merchant_id')
+            ->whereColumn('requests.order_id', 'crypto_checkouts.order_id')
+            ->whereColumn('requests.id', 'crypto_address_monitors.crypto_payment_request_id')
+            ->whereColumn('requests.current_monitor_id', 'crypto_address_monitors.id')
+            ->whereIn('crypto_address_monitors.status', ['preparing', 'creating', 'error'])
+            ->where('crypto_checkouts.status', 'checking')
+            ->where('requests.status', 'preparing')->where('requests.expires_at', '>', now()));
     }
 
     public function address(): BelongsTo

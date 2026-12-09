@@ -6,7 +6,7 @@ if (root) {
     const wallet = element('open-wallet');
     const copyFeedback = element('copy-feedback');
     const storageKey = 'crypto-checkout:' + root.dataset.statusUrl;
-    const readOnlyStates = ['paid', 'review', 'partial', 'confirming', 'unavailable'];
+    const readOnlyStates = ['paid', 'review', 'partial', 'confirming', 'unavailable', 'failed'];
     let displayedQuote = readDisplayedQuote();
     let activeQuote = null;
     let current = null;

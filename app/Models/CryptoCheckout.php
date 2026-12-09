@@ -10,6 +10,8 @@ use LogicException;
 
 class CryptoCheckout extends Model
 {
+    public const MAX_PREPARATION_RETRIES = 3;
+
     use BelongsToMerchant;
 
     /** @use HasFactory<CryptoCheckoutFactory> */
@@ -17,13 +19,13 @@ class CryptoCheckout extends Model
 
     protected $fillable = [
         'merchant_id', 'order_id', 'payment_method_id', 'current_request_id', 'fee_snapshot',
-        'status', 'action', 'phase', 'requested_at', 'handoff_at', 'ready_at', 'next_attempt_at', 'error_code',
+        'status', 'action', 'phase', 'requested_at', 'handoff_at', 'ready_at', 'next_attempt_at', 'error_code', 'preparation_failures',
     ];
 
     protected function casts(): array
     {
         return ['fee_snapshot' => 'array', 'requested_at' => 'immutable_datetime', 'handoff_at' => 'immutable_datetime',
-            'ready_at' => 'immutable_datetime', 'next_attempt_at' => 'immutable_datetime'];
+            'ready_at' => 'immutable_datetime', 'next_attempt_at' => 'immutable_datetime', 'preparation_failures' => 'integer'];
     }
 
     protected static function booted(): void

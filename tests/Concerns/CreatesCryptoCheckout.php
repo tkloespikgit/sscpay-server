@@ -8,6 +8,7 @@ use App\Models\Order;
 use App\Models\PaymentMethod;
 use App\Models\SystemConfig;
 use App\Services\CryptoCheckoutService;
+use Database\Factories\CryptoPublicAccountFactory;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Tests\Feature\CryptoConfigurationTest;
@@ -46,10 +47,14 @@ trait CreatesCryptoCheckout
     {
         [$original] = $this->checkoutFixture();
         $genesis = str_repeat('a', 64);
-        $addresses = ['mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn', 'n2eMqTT929pb1RDNuqEnxdaLau1rxy3efi', 'mk2QpYatsKicvFVuTAQLBryyccRXMUaGHP'];
+        $addresses = [
+            'tb1qneyzrl8xlug9nuxw64sp8qv02p8xuas3qj0uut',
+            'tb1qk5vxamev2fphlak6ds6p84n8udqhzw77lxt5gj',
+            'tb1quk2cf8k3tc2g60m2gwhdxm5hefuh6afrucpxep',
+        ];
         $this->setCryptoSettings(['crypto.genesis_hashes.bitcoin-testnet' => $genesis, 'crypto.utxo_min_confirmations.bitcoin-testnet' => '3']);
         PaymentMethod::query()->findOrFail($original->payment_method_id)->update(['config' => [
-            'config_version' => '1', 'network' => 'bitcoin-testnet', 'asset' => 'BTC', 'extended_public_key' => CryptoConfigurationTest::XPUB,
+            'config_version' => '1', 'network' => 'bitcoin-testnet', 'asset' => 'BTC', 'extended_public_key' => CryptoPublicAccountFactory::EXAMPLE_TPUB,
             'derivation_profile' => 'tatum-v3-bitcoin-v1', 'confirmation_policy' => 'bitcoin-configured-v1',
             'recovery_address_0' => $addresses[0], 'recovery_address_1' => $addresses[1],
         ]]);
@@ -72,7 +77,6 @@ trait CreatesCryptoCheckout
 
                 return Http::response(['id' => 1, 'result' => $result, 'error' => null]);
             },
-            'https://api.tatum.io/v3/bitcoin/address/*' => fn (Request $request) => Http::response(['address' => $addresses[basename(parse_url($request->url(), PHP_URL_PATH))]]),
             'https://api.tatum.io/v4/data/rate/symbol*' => function () use (&$provider) {
                 return Http::response(['value' => '90000', 'timestamp' => now()->getTimestampMs(), 'basePair' => 'USD', 'symbol' => 'BTC'], $provider['price_status'] ?? 200);
             },
@@ -109,12 +113,6 @@ trait CreatesCryptoCheckout
     {
         $rpc['alerts'] ??= [];
         $rpc['provider_handler'] = function (Request $request) use (&$rpc) {
-            if (str_contains($request->url(), '/v3/ethereum/address/')) {
-                preg_match('~/([0-9]+)(?:\?|$)~', $request->url(), $matches);
-                $letter = ['a', 'b', 'c', 'e', 'f'][(int) $matches[1]];
-
-                return Http::response(['address' => '0x'.str_repeat($letter, 40)]);
-            }
             if (str_contains($request->url(), '/v4/data/rate/symbol')) {
                 return Http::response(['value' => $rpc['price'] ?? '2500', 'timestamp' => now()->getTimestampMs(), 'basePair' => 'USD', 'symbol' => 'ETH']);
             }

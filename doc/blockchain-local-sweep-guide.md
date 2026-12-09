@@ -41,6 +41,8 @@
 
 ## 2. BTC 钱包归集
 
+使用现成的 Sparrow 桌面钱包，请按 [Sparrow 创建钱包、接入 BTC 收款和归集](sparrow-bitcoin-wallet.md) 操作。该指南使用 Sparrow 的实际菜单，并附本系统接收分支公钥的离线转换示例。
+
 ### 2.1 需要准备
 
 - Bitcoin 网络的专用钱包、完整地址／索引资料。

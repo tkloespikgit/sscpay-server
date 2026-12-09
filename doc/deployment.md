@@ -191,6 +191,8 @@ sudo -u www-data /usr/bin/php artisan telegram:register-webhook --check
 
 2026-11-16 起，区块链平台参数统一在「系统配置 → 区块链收款」维护。`APP_URL` 继续保留 `.env`；商户扩展公钥、核对地址及资产网络仍保存在支付方式模板的 JSON 中。服务端不保存钱包私钥。
 
+运行付款准备的 PHP 进程需要启用 OpenSSL 的 `secp256k1` 曲线，以便在本地从扩展公钥派生收款地址。ETH、USDT ERC20 和 USDT TRC20 使用 Keccak-256，当前实现需要 64 位 PHP。BTC 与 LTC 地址使用 SHA-256 和 RIPEMD-160。
+
 此次升级新增两份迁移：`2026_11_16_163325_add_secret_value_to_system_configs_table` 和 `2026_11_16_163325_move_crypto_runtime_settings_to_system_configs`。部署代码后先执行迁移，再重新生成配置缓存及重载任务：
 
 ```bash
@@ -211,7 +213,7 @@ BTC 测试需在独立数据库／Redis 环境填写以下后台键；这里的 
 | 后台配置键 | BTC 测试填写 |
 | --- | --- |
 | `crypto.api_key` | 有 BTC/USD 行情权限的 Tatum Key，加密保存 |
-| `crypto.testnet_key` | 测试网 RPC／派生／订阅 Key，加密保存 |
+| `crypto.testnet_key` | 测试网 RPC、订阅和地址历史查询 Key，加密保存 |
 | `crypto.testnet_hmac_secret` | 独立随机 HMAC，16–100 字符，加密保存 |
 | `crypto.webhook_base_url` | 公网 HTTPS origin，不带回调路径 |
 | `crypto.utxo_min_confirmations.bitcoin-testnet` | `2` |
@@ -224,15 +226,15 @@ BTC 测试需在独立数据库／Redis 环境填写以下后台键；这里的 
 | `crypto.subscription_ttl_overrides` | `{}`，使用全局订阅时长，不能填 `[]` |
 | `crypto.subscription_reopen_max_renewals` | `3` |
 | `crypto.history_scan_interval_seconds` | `300`，补查健康窗口；不是定时任务执行间隔 |
-| `crypto.timeout` | `10`，地址派生／行情请求超时秒数 |
-| `crypto.connect_timeout` | `3`，地址派生／行情连接超时秒数 |
+| `crypto.timeout` | `10`，行情请求超时秒数 |
+| `crypto.connect_timeout` | `3`，行情连接超时秒数 |
 | `crypto.subscriptions_enabled` | 开启订阅及回调 |
 | `crypto.verification_enabled` | 开启核验 |
 | `crypto.history_enabled` | 开启补查 |
 | `crypto.settlement_enabled` | 开启入账 |
 | `crypto.checkout_enabled` | 其余配置核对后开启新建单 |
 
-其余网络的确认数在 `crypto.evm_min_confirmations.*`／`crypto.utxo_min_confirmations.*`／`crypto.tron_min_confirmations.*` 下；BTC／LTC／TRON 链身份在 `crypto.genesis_hashes.*` 下；测试代币合约在 `crypto.test_tokens.ethereum-sepolia` 和 `crypto.test_tokens.tron-shasta`。`crypto.timeout` 和 `crypto.connect_timeout` 控制地址派生／行情请求超时，其他链查询仍保留各适配器的短超时预算。
+其余网络的确认数在 `crypto.evm_min_confirmations.*`／`crypto.utxo_min_confirmations.*`／`crypto.tron_min_confirmations.*` 下；BTC／LTC／TRON 链身份在 `crypto.genesis_hashes.*` 下；测试代币合约在 `crypto.test_tokens.ethereum-sepolia` 和 `crypto.test_tokens.tron-shasta`。`crypto.timeout` 和 `crypto.connect_timeout` 控制行情请求超时，其他链查询仍保留各适配器的短超时预算。
 
 核验优化不改变上述最低确认数或旧请求快照。新 EVM／TRON 订阅查询 `/v4/subscription/chains`，仅在对应网络、主／测试网及 `ADDRESS_EVENT` 明确支持时发送 `finality=final`；成功能力结果按凭证指纹缓存一天，查询失败或结构不符时缓存一分钟并沿用普通通知和本地核验。BTC／LTC 不查询该能力、不发送 `finality`。创建和回查订阅时，莱特币主网／测试网分别发送 `litecoin-core-mainnet`／`litecoin-core-testnet`，Shasta 发送 `tron-testnet`；回调中的同名链视为同一内部网络，主网与测试网不能互换。库内网络名、派生和创世块配置不变。已有远端订阅保持原配置，后续新建或恢复出的新代次采用新逻辑；Tatum 的最终确认级别不能代替本地冻结的最低确认数。
 
@@ -245,7 +247,7 @@ BTC 测试需在独立数据库／Redis 环境填写以下后台键；这里的 
 以下按当前代码整理，使用独立测试数据库、缓存、商户和钱包；不是已完成真实链验收的记录。
 
 1. `APP_URL` 填测试付款站点的完整 HTTPS origin。`crypto.webhook_base_url` 填 Tatum 能访问的公网 HTTPS origin，可与付款站点相同，只填域名，不附加 `/api/...`。系统会生成 `/api/webhooks/tatum/testnet/{监控UUID}`；该路径须能接收外部 POST，反向代理保留原始请求体和签名头，不能出现登录／人机验证页。
-2. 准备有 BTC/USD 行情权限的 Key 填 `crypto.api_key`，有测试 RPC、v3 公钥地址派生、v4 订阅管理及地址历史 Data API 权限的 Key 填 `crypto.testnet_key`。即使收测试币，当前代码仍用前者获取 BTC/USD 参考报价。独立随机 HMAC 填 `crypto.testnet_hmac_secret`，16–100 字符；例如在本地用 `php -r 'echo bin2hex(random_bytes(32)), PHP_EOL;'` 生成 64 位十六进制字符串。系统创建订阅前会同步 HMAC。只测试 BTC 时，主网 HMAC、其他链确认参数及测试代币合约可留空。
+2. 准备有 BTC/USD 行情权限的 Key 填 `crypto.api_key`，有测试 RPC、v4 订阅管理及地址历史 Data API 权限的 Key 填 `crypto.testnet_key`。即使收测试币，当前代码仍用前者获取 BTC/USD 参考报价。独立随机 HMAC 填 `crypto.testnet_hmac_secret`，16–100 字符；例如在本地用 `php -r 'echo bin2hex(random_bytes(32)), PHP_EOL;'` 生成 64 位十六进制字符串。系统创建订阅前会同步 HMAC。只测试 BTC 时，主网 HMAC、其他链确认参数及测试代币合约可留空。
 3. 用测试 Key 调用 [Tatum 支持网络接口](https://docs.tatum.io/reference/getsupportedalertchains) `GET /v4/subscription/chains`，确认目标测试网络列有 `ADDRESS_EVENT`。官方说明该列表不按 Key／套餐过滤，仍要由后续订单验证实际创建权限；不能只凭列表判断账号已具备权限。
 4. 当前代码的 BTC 测试网络键是 `bitcoin-testnet`，RPC 固定指向 `https://bitcoin-testnet.gateway.tatum.io/`。Tatum 另列独立 Testnet4 与 Signet 网关，不能直接把模板改成 `bitcoin-testnet4` 或把 Testnet4 创世哈希填到现有配置中当作切网。见 [Tatum Bitcoin 网络列表](https://tatum.io/chain/bitcoin)。在所用 RPC 分别提交以下 JSON，检查 `chain`、`initialblockdownload=false`、链头进度和创世哈希：
 
@@ -264,9 +266,11 @@ BTC 测试需在独立数据库／Redis 环境填写以下后台键；这里的 
 ```
 
 5. 在同一测试网络准备发送钱包和商户收款派生钱包。测试币先领到发送钱包，留足链上手续费，之后精确转入订单地址；入口可查 [Tatum 测试币索引](https://docs.tatum.io/docs/testnet-faucets)，逐一确认具体网络。不要把水龙头直接转入金额不可控的订单地址当作正常付款测试。
-6. 收款钱包在本地备份／恢复后，导出与 Tatum v3 兼容的扩展公钥和索引 0、1 的地址。Tatum 公布的通用测试分支是 `m/44'/1'/0'/0`，两个校验地址为该分支下的 `/0`、`/1`；账户层 `m/44'/1'/0'` 与接收分支多差一层，不能直接混用。脚本类型也须与实际派生结果一致。见 [Tatum 派生规则](https://docs.tatum.io/docs/mnemonic-derivation-path)、[BTC 公钥派生接口](https://docs.tatum.io/reference/btcgenerateaddress)。服务端仅接受 `xpub`／`tpub`，不接受 `ypub`／`zpub`／`vpub`、普通收款地址或私钥。助记词及私钥仅由本地钱包保管；不能提交到后台或在线转换网页。
+6. 从备份恢复收款钱包，导出其专用接收分支的扩展公钥（`xpub` 或 `tpub`），并从钱包抄录该分支的 `/0`、`/1` 地址。例如传统 BTC 测试钱包可使用 `m/44'/1'/0'/0` 的分支公钥。服务端直接派生其子索引，使用第一个恢复地址确定 BTC 脚本类型（原生隔离见证 P2WPKH 或传统 P2PKH），并核对两个地址。钱包的助记词和私钥由持有人保管。
 
 #### 3.2.2 支付方式配置填写表
+
+使用 Sparrow 管理 BTC 钱包时，可按 [Sparrow 收款与归集教程](sparrow-bitcoin-wallet.md) 从账户公钥离线导出本表所需的接收分支公钥，并与钱包中的接收地址核对。
 
 若模板列表没有 `Crypto / Bitcoin`，先在该测试环境执行 `php artisan db:seed --class=CryptoPaymentTemplatesSeeder --force --no-interaction`；它只补缺失模板，已有同名模板不会被覆盖。权限按现有角色管理流程分配，系统配置仍仅超级管理员可编辑。
 
@@ -278,11 +282,13 @@ BTC 测试需在独立数据库／Redis 环境填写以下后台键；这里的 
 | 网络 `network` | `bitcoin-testnet` |
 | 资产 `asset` | `BTC` |
 | 只读扩展公钥 `extended_public_key` | 上一步本地准备并核对的测试收款分支 `tpub...`／兼容 `xpub...`，不能填写示例占位文本 |
-| 派生兼容方案 `derivation_profile` | `tatum-v3-bitcoin-v1`，不是填写 HD 路径的输入框 |
+| 派生兼容方案 `derivation_profile` | `tatum-v3-bitcoin-v1`，沿用历史配置标识，服务端本地执行派生 |
 | 本地恢复校验地址 `recovery_address_0` | 同一分支的索引 0 地址 |
 | 本地恢复校验地址 `recovery_address_1` | 同一分支的索引 1 地址，必须与索引 0 不同 |
 | 确认策略引用 `confirmation_policy` | `bitcoin-configured-v1`；确认数 `2` 填在系统配置，不填在这里 |
 | 代币合约 `contract_address` | BTC 不填写；标准 Bitcoin 模板不会提供此字段 |
+
+BTC、LTC、ETH、USDT ERC20 和 USDT TRC20 的主网及对应测试网均在服务端本地派生。升级后继续使用原渠道配置和预留索引，已有订单地址可照常收款。Tatum 凭证仍用于行情、RPC、订阅和链上查询。见 [D-90](../docs/decisions.md#d-90-服务器本地派生链上收款地址)。
 
 这些字段保存到支付方式 `config` JSON；Tatum Key、HMAC、报价有效期、创世哈希不应添加到模板 JSON。校验地址是本地恢复能力的核对样本，不是所有订单重复收款的地址。新公钥源首次分配订单地址从索引 2 开始；已使用的公钥源继续既有全局计数，不因新增渠道或商户重置。
 
@@ -316,9 +322,11 @@ php artisan crypto:settle-payments --limit=100 --no-interaction
 
 `crypto:prepare-checkouts` 处理某一单时抛出异常，会在应用日志写入 `Crypto checkout preparation failed for order.`。用 `order_no` 查平台订单，或用 `merchant_id` 和 `merchant_order_no` 查对应商户的订单。`step` 给出出错时的应用方法调用路径，`cause` 说明失败原因。有 `provider_http_status` 时，可结合该 HTTP 状态码判断提供商返回了什么错误。命令行仍显示本轮处理数量、每条记录的状态和阶段，以及失败时的异常类型、源文件、行号和可用的提供商 HTTP 状态码。没有到期任务时，命令会显示下次计划时间或提示没有待办。部署中的增量迁移会把尚无地址和报价的旧初始待办改为 `unopened`，保留已预留的索引。已有派生地址、报价、订阅和迟到款补查按原进度继续。
 
-若出现 `Provider HTTP status: 429`，表示提供商限流，见 [Tatum 429 说明](https://docs.tatum.io/docs/error-429)。RPC、派生、行情、历史查询和订阅读取会遵守 `Retry-After`（秒数或 GMT HTTP 日期），每次调用仍最多两次尝试；缺失／无效值至少等一秒。单次建议等待超过五秒时不占用后台处理窗口、不提前进行第二次请求，保留既有任务重试机制。相同 HMAC 的 PUT 配置可安全重试，创建订阅 POST 仍先查回结果，不盲目重复创建。持续限流时核对 Tatum 控制台的实际套餐、账户并发和剩余 Credits；退避处理不代表增加供应商配额。
+每单首次准备失败后最多再重试 3 次。订阅监控明确记录本次核对失败时，即使本轮输出 `0 failed` 也会计数。仅等退避或继续补查不计数。累计第 4 次失败会报错并停止该单的付款准备，刷新页面或重新运行命令都不会重启。已有地址仍会核验来款。部署脚本 `deploy.sh` 自动执行计数迁移，旧订单带 `preparation_retry` 标记的从 1 次起算，其他订单从 0 次起算。
 
-`checking` 且 `0 failed` 只代表本轮没有抛异常，地址仍未发布；订阅未通过核对也会正常返回并持久化错误。若地址预留已是 `derived`、付款请求已生成，而监控记录为 `remote_identity_mismatch`，应检查订阅身份，而非重建地址。Tatum 可能返回顶层 `chain=bitcoin-testnet`、`attr.chain=BTC`；代码仅在顶层网络与当前监控完全一致时接受所属网络的旧币种代码（BTC／LTC／ETH／TRON），同时继续核对订阅 ID、地址、回调和启用状态。缺少明确网络的币种代码、主／测试网冲突仍拒绝，接口兼容依据见 [Tatum 网络字段说明](https://docs.tatum.io/reference/getsupportedalertchains)。已有报错订阅可在后续准备中原地核对恢复，保留当前地址、付款请求和订阅 ID。
+若出现 `Provider HTTP status: 429`，表示提供商限流，见 [Tatum 429 说明](https://docs.tatum.io/docs/error-429)。RPC、行情、历史查询和订阅读取会遵守 `Retry-After`（秒数或 GMT HTTP 日期），每次调用仍最多两次尝试；缺失／无效值至少等一秒。单次建议等待超过五秒时不占用后台处理窗口、不提前进行第二次请求，保留既有任务重试机制。相同 HMAC 的 PUT 配置可安全重试，创建订阅 POST 仍先查回结果，不盲目重复创建。持续限流时核对 Tatum 控制台的实际套餐、账户并发和剩余 Credits；退避处理不代表增加供应商配额。
+
+`checking` 且 `0 failed` 时，付款页可能仍在等待补查或订阅重试，地址尚未发布。若地址预留已是 `derived`、付款请求已生成，而监控记录为 `remote_identity_mismatch`，应检查订阅身份。Tatum 可能返回顶层 `chain=bitcoin-testnet`、`attr.chain=BTC`；代码仅在顶层网络与当前监控完全一致时接受所属网络的旧币种代码（BTC／LTC／ETH／TRON），同时继续核对订阅 ID、地址、回调和启用状态。缺少明确网络的币种代码、主／测试网冲突仍拒绝，接口兼容依据见 [Tatum 网络字段说明](https://docs.tatum.io/reference/getsupportedalertchains)。剩余准备次数内可继续核对已有订阅，保留当前地址、付款请求和订阅 ID。
 
 `checking (subscribing)` 表示正在核对订阅。标准部署的增量迁移为新 BTC 地址保存派生前的区块高度与哈希。新地址在订阅核实后从该高度做一次完整交接补查；旧地址恢复时先补查空档。若旧 BTC 预留缺少派生锚且尚未生成报价，则从高度 0 开始补查。订阅失败时，付款准备和订阅维护共用监控记录上的 `next_attempt_at`。订阅恢复后再补查交接窗口，若先到报价期限，则补查等待期间的付款。旧的 `quote_not_payable` 记录会在维护任务到期时核对远端，确认没有该订阅或成功退订后进入 `cold`，并沿用整单第 3、7 天的补查计划。
 

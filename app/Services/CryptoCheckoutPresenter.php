@@ -30,6 +30,8 @@ final class CryptoCheckoutPresenter
             $state = 'review';
         } elseif ($requests->contains(fn ($request) => CryptoCheckoutGuard::hasEvidence($request))) {
             $state = $current?->status === 'partial' ? 'partial' : 'confirming';
+        } elseif ($checkout->status === 'failed') {
+            $state = 'failed';
         } elseif ($current && $checkout->status === 'expired' && ! $current->expires_at->isFuture()) {
             $state = 'expired';
         } elseif ($current && $checkout->status === 'ready' && $checkout->ready_at !== null && $checkout->handoff_at !== null

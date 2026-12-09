@@ -11,16 +11,15 @@ use App\Models\Order;
 use App\Models\PaymentMethod;
 use App\Support\CryptoAssetRegistry;
 use App\Support\CryptoPublicKey;
-use App\Support\CryptoRuntimeSettings;
 use DomainException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
 final class CryptoAddressAllocationService
 {
-    public function __construct(private readonly CryptoPaymentConfigurationService $configuration, private readonly TatumReadClient $tatum, private readonly CryptoAssetRegistry $assets) {}
+    public function __construct(private readonly CryptoPaymentConfigurationService $configuration, private readonly CryptoAddressDerivationService $derivation, private readonly CryptoAssetRegistry $assets) {}
 
-    /** Reserves before HTTP. Failures consume no new index on retry and never release an existing reservation. */
+    /** Commits the index before deriving the address. Failures consume no new index on retry and never release an existing reservation. */
     public function allocate(int $merchantId, int $orderId, int $methodId, string $allocationKey, ?int $blockHeight = null, ?string $blockHash = null): CryptoAddressAllocation
     {
         if (! preg_match('/^[a-zA-Z0-9_-]{16,64}$/D', $allocationKey)) {
@@ -30,21 +29,20 @@ final class CryptoAddressAllocationService
         if ($allocation->status === 'derived') {
             return $allocation;
         }
-        $lockSeconds = max(30, 6 * (int) CryptoRuntimeSettings::get('timeout', 10) + 15);
 
-        return Cache::lock('crypto-derive:'.$allocation->id, $lockSeconds)->block(5, function () use ($merchantId, $allocation): CryptoAddressAllocation {
+        return Cache::lock('crypto-derive:'.$allocation->id, 30)->block(5, function () use ($merchantId, $allocation): CryptoAddressAllocation {
             $fresh = CryptoAddressAllocation::query()->forMerchant($merchantId)->findOrFail($allocation->id);
             if ($fresh->status === 'derived') {
                 return $fresh;
             }
             $snapshot = $fresh->public_config_snapshot;
             foreach ([0, 1] as $index) {
-                $recovered = $this->tatum->deriveAddress($fresh->network, $snapshot['extended_public_key'], $index);
+                $recovered = $this->derivation->deriveAddress($fresh->network, $snapshot['extended_public_key'], $index, $snapshot['recovery_address_0']);
                 if ($this->assets->addressKey($fresh->network, $recovered) !== $this->assets->addressKey($fresh->network, $snapshot['recovery_address_'.$index])) {
-                    throw new DomainException('Public derivation does not match the locally recovered addresses.');
+                    throw new DomainException('Local public derivation does not match recovery_address_'.$index.'.');
                 }
             }
-            $address = $this->tatum->deriveAddress($fresh->network, $snapshot['extended_public_key'], $fresh->derivation_index);
+            $address = $this->derivation->deriveAddress($fresh->network, $snapshot['extended_public_key'], $fresh->derivation_index, $snapshot['recovery_address_0']);
             $key = $this->assets->addressKey($fresh->network, $address);
 
             return DB::transaction(function () use ($merchantId, $fresh, $address, $key): CryptoAddressAllocation {

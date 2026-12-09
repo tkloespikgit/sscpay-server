@@ -143,6 +143,6 @@ final class CryptoSettlementService
 
         return $request->history_checked_at->lt($request->expires_at)
             && CryptoCheckout::query()->forMerchant($request->merchant_id)->where('order_id', $request->order_id)
-                ->where('current_request_id', $request->id)->where('status', 'checking')->where('phase', 'subscribing')->exists();
+                ->where('current_request_id', $request->id)->whereIn('status', ['checking', 'failed'])->where('phase', 'subscribing')->exists();
     }
 }

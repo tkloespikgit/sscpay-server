@@ -8,13 +8,16 @@ use App\Models\CryptoPaymentRequest;
 use App\Models\Merchant;
 use App\Models\Order;
 use App\Models\PaymentMethod;
+use App\Support\CryptoCheckoutFailure;
 use App\Support\CryptoCheckoutGuard;
 use App\Support\CryptoVerificationPolicy;
 use Carbon\CarbonInterface;
 use DomainException;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Throwable;
 
 /** Durable public checkout work. External reads run only in the bounded background consumer. */
 final class CryptoCheckoutService
@@ -66,7 +69,7 @@ final class CryptoCheckoutService
 
                     return;
                 }
-                if ($checkout->status === 'checking' || ($action === 'open' && $checkout->requested_at->gt(now()->subSeconds(30)))) {
+                if (in_array($checkout->status, ['checking', 'failed'], true) || ($action === 'open' && $checkout->requested_at->gt(now()->subSeconds(30)))) {
                     return;
                 }
                 $current = $this->current($checkout);
@@ -166,13 +169,21 @@ final class CryptoCheckoutService
                 $checkout->update(['phase' => 'subscribing']);
             }
             try {
-                $active = $this->monitors->checkActive($merchantId, $monitor->id, synchronize: $checkout->phase === 'subscribing');
-            } catch (\Throwable $error) {
+                $active = $this->monitors->checkActive($merchantId, $monitor->id, synchronize: $checkout->phase === 'subscribing', failureCode: $failureCode);
+            } catch (Throwable $error) {
                 $retry = $this->subscriptionRetry($monitor, $current);
                 throw $error;
             }
             if (! $active) {
-                $checkout->update($this->subscriptionRetry($monitor, $current));
+                $retry = $this->subscriptionRetry($monitor, $current);
+                if ($failureCode === null) {
+                    $checkout->update($retry);
+                } else {
+                    $failure = $this->recordPreparationFailure($merchantId, $orderId, new DomainException('Subscription check failed: '.$failureCode.'.'), $retry);
+                    if ($failure->exhausted) {
+                        throw $failure;
+                    }
+                }
 
                 return;
             }
@@ -183,6 +194,9 @@ final class CryptoCheckoutService
             }
             DB::transaction(function () use ($merchantId, $orderId): void {
                 [$order, $checkout] = $this->locked($merchantId, $orderId);
+                if ($checkout->status !== 'checking') {
+                    return;
+                }
                 $current = $this->current($checkout);
                 $monitor = $current ? CryptoAddressMonitor::query()->forMerchant($merchantId)
                     ->where('crypto_payment_request_id', $current->id)->lockForUpdate()->find($current->current_monitor_id) : null;
@@ -195,13 +209,38 @@ final class CryptoCheckoutService
                 $current->update(['status' => 'ready']);
                 $checkout->update(['status' => 'ready', 'ready_at' => now(), 'next_attempt_at' => null, 'error_code' => null]);
             }, 3);
-        } catch (\Throwable $error) {
+        } catch (LockTimeoutException) {
             CryptoCheckout::query()->forMerchant($merchantId)->where('order_id', $orderId)->where('status', 'checking')
-                ->update([...($retry ?? ['next_attempt_at' => now()->addMinute()]), 'error_code' => 'preparation_retry']);
-            throw new DomainException('Crypto checkout preparation will retry.', previous: $error);
+                ->update(['next_attempt_at' => now()->addSeconds(30)]);
+        } catch (CryptoCheckoutFailure $failure) {
+            throw $failure;
+        } catch (Throwable $error) {
+            throw $this->recordPreparationFailure($merchantId, $orderId, $error, $retry ?? ['next_attempt_at' => now()->addMinute()]);
         } finally {
             $lock->release();
         }
+    }
+
+    /** @param array{next_attempt_at: CarbonInterface, phase?: string, handoff_at?: null} $retry */
+    private function recordPreparationFailure(int $merchantId, int $orderId, Throwable $error, array $retry): CryptoCheckoutFailure
+    {
+        return DB::transaction(function () use ($merchantId, $orderId, $error, $retry): CryptoCheckoutFailure {
+            $checkout = CryptoCheckout::query()->forMerchant($merchantId)->where('order_id', $orderId)
+                ->where('status', 'checking')->lockForUpdate()->first();
+            if ($checkout === null) {
+                throw new DomainException('Crypto checkout is unavailable.', previous: $error);
+            }
+
+            $failure = new CryptoCheckoutFailure($checkout->preparation_failures + 1, $error);
+            if ($failure->exhausted) {
+                $retry['status'] = 'failed';
+                $retry['next_attempt_at'] = null;
+            }
+            $checkout->update([...$retry, 'preparation_failures' => $failure->preparationFailures,
+                'error_code' => $failure->exhausted ? 'preparation_exhausted' : 'preparation_retry']);
+
+            return $failure;
+        }, 3);
     }
 
     private function coverHistory(CryptoPaymentRequest $request, ?CarbonInterface $since, float $deadline): bool
@@ -228,6 +267,9 @@ final class CryptoCheckoutService
     {
         DB::transaction(function () use ($order, $phase): void {
             [$lockedOrder, $checkout] = $this->locked($order->merchant_id, $order->id);
+            if ($checkout->status !== 'checking') {
+                return;
+            }
             $checkout->update(['phase' => $phase, 'handoff_at' => $phase === 'handoff' ? now() : null, 'next_attempt_at' => now()]);
             $this->requireCoverage($lockedOrder, restart: $phase === 'handoff');
         }, 3);

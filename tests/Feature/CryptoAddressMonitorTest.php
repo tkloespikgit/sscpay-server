@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\CryptoAddressCheck;
 use App\Models\CryptoAddressMonitor;
+use App\Models\CryptoCheckout;
 use App\Models\CryptoWebhookReceipt;
 use App\Models\SystemConfig;
 use App\Services\CryptoAddressMonitorService;
@@ -66,6 +67,38 @@ class CryptoAddressMonitorTest extends TestCase
 
         $this->assertSame('alert-1', $monitor->refresh()->subscription_id);
         Http::assertNotSent(fn (Request $r): bool => $r->method() === 'POST');
+    }
+
+    #[DataProvider('exhaustedCheckoutSubscriptions')]
+    public function test_maintenance_after_checkout_exhaustion_preserves_existing_monitoring(
+        string $quoteStatus, bool $remoteExists, string $monitorStatus, int $creates, int $hmacUpdates
+    ): void {
+        $monitor = $this->createCryptoMonitor(['status' => $quoteStatus]);
+        $request = $monitor->paymentRequest;
+        $checkout = CryptoCheckout::factory()->create([
+            ...$request->only(['merchant_id', 'order_id', 'payment_method_id']), 'current_request_id' => $request->id,
+            'status' => 'failed', 'error_code' => 'preparation_exhausted', 'preparation_failures' => 4, 'next_attempt_at' => null,
+        ]);
+        $monitor->update(['status' => 'error', 'last_error_code' => 'create_result_uncertain']);
+        $this->fakeProvider($monitor, alreadyExists: $remoteExists);
+
+        $this->artisan('crypto:maintain-subscriptions')->assertSuccessful();
+        $this->artisan('crypto:maintain-subscriptions')->assertSuccessful();
+
+        $this->assertSame($monitorStatus, $monitor->fresh()->status);
+        $this->assertSame('failed', $checkout->fresh()->status);
+        $this->assertCount($creates, Http::recorded(fn (Request $r): bool => $r->method() === 'POST'));
+        $this->assertCount($hmacUpdates, Http::recorded(fn (Request $r): bool => $r->method() === 'PUT'));
+        $this->assertDatabaseCount('crypto_address_checks', $monitorStatus === 'cold' ? 2 : 0);
+    }
+
+    public static function exhaustedCheckoutSubscriptions(): array
+    {
+        return [
+            'unpublished, confirmed absent' => ['preparing', false, 'cold', 0, 0],
+            'unpublished, remote create succeeded' => ['preparing', true, 'active', 0, 1],
+            'previously published, still payable' => ['ready', false, 'active', 1, 1],
+        ];
     }
 
     public function test_bitcoin_alias_recovers_existing_identity_error_without_creating_another_subscription(): void

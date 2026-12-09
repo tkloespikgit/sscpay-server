@@ -27,7 +27,7 @@ class MaintainCryptoSubscriptions extends Command
 
             return self::INVALID;
         }
-        $monitors = CryptoAddressMonitor::query()->withoutGlobalScopes()
+        $monitors = CryptoAddressMonitor::query()->withoutGlobalScopes()->forIndependentMaintenance()
             ->where(fn ($query) => $query->whereNull('next_attempt_at')->orWhere('next_attempt_at', '<=', now()))
             ->where(fn ($query) => $query->whereIn('status', ['preparing', 'creating', 'error', 'cancelling'])
                 ->orWhere(fn ($active) => $active->where('status', 'active')->where('expires_at', '<=', now())))

@@ -65,6 +65,10 @@ class PrepareCryptoCheckouts extends Command
             } catch (\Throwable $error) {
                 $failed++;
                 $details = CryptoCheckoutFailure::diagnostics($error);
+                if ($error instanceof CryptoCheckoutFailure) {
+                    $details['preparation_failures'] = $error->preparationFailures;
+                    $details['retry_exhausted'] = $error->exhausted;
+                }
                 Log::error('Crypto checkout preparation failed for order.', [
                     'order_no' => $checkout->order_no,
                     'merchant_order_no' => $checkout->merchant_order_no,
@@ -74,7 +78,12 @@ class PrepareCryptoCheckouts extends Command
                     'phase_at_start' => $checkout->phase,
                     ...$details,
                 ]);
-                $this->error('Crypto checkout '.$checkout->id.' will retry.');
+                $outcome = match (true) {
+                    ! $error instanceof CryptoCheckoutFailure => 'failed.',
+                    $error->exhausted => 'stopped after '.CryptoCheckout::MAX_PREPARATION_RETRIES.' retries.',
+                    default => 'will retry.',
+                };
+                $this->error('Crypto checkout '.$checkout->id.' '.$outcome);
                 $this->line('Cause: '.$details['exception'].' at '.$details['source'].'.');
                 if (isset($details['provider_http_status'])) {
                     $this->line('Provider HTTP status: '.$details['provider_http_status'].'.');

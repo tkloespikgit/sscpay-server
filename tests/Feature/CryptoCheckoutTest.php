@@ -20,6 +20,7 @@ use App\Services\CryptoQuoteService;
 use App\Services\CryptoSettlementService;
 use App\Services\OrderCreationService;
 use Carbon\CarbonImmutable;
+use Database\Factories\CryptoPublicAccountFactory;
 use DomainException;
 use GuzzleHttp\Psr7\Response as PsrResponse;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -124,7 +125,7 @@ class CryptoCheckoutTest extends TestCase
 
         $this->assertGreaterThan(0, $limited);
         $this->assertSame('ready', $checkout->fresh()->status);
-        $this->getJson($this->endpoint($order))->assertOk()->assertJsonPath('state', 'ready')->assertJsonPath('address', '0x'.str_repeat('c', 40));
+        $this->getJson($this->endpoint($order))->assertOk()->assertJsonPath('state', 'ready')->assertJsonPath('address', CryptoPublicAccountFactory::ETH_ADDRESSES[2]);
         $this->assertDatabaseCount('crypto_address_allocations', 1);
         $request = CryptoPaymentRequest::query()->where('order_id', $order->id)->sole();
         $this->assertTrue($request->expires_at->gte($openedAt->addMinutes(15)));
@@ -158,7 +159,9 @@ class CryptoCheckoutTest extends TestCase
             'GET /v4/subscription/alert-1', 'GET '.$historyPath, 'GET /v4/subscription/alert-1',
         ], $paths->filter(fn (string $path): bool => str_contains($path, '/subscription') || str_contains($path, $historyPath))->values()->all());
         $this->assertCount(12, $paths->filter(fn (string $path): bool => $path === 'POST /'));
-        Http::assertSentCount(22);
+        $this->assertContains('GET /v4/data/rate/symbol', $paths);
+        Http::assertNotSent(fn (Request $request): bool => str_contains($request->url().$request->body().json_encode($request->headers()), CryptoPublicAccountFactory::EXAMPLE_TPUB));
+        Http::assertSentCount(19);
     }
 
     public function test_new_bitcoin_address_receives_a_payment_at_derivation_height_before_the_alert_is_live(): void
@@ -314,12 +317,14 @@ class CryptoCheckoutTest extends TestCase
         $this->travel(30)->seconds();
         $service->process($order->merchant_id, $order->id);
         $this->assertSame(2, $monitor->fresh()->attempts);
+        $this->assertSame(2, $checkout->fresh()->preparation_failures);
         $this->assertSame(1, $historyPages());
 
         $requestsBeforeRetry = Http::recorded()->count();
         $this->travel(31)->seconds();
         $service->process($order->merchant_id, $order->id);
         Http::assertSentCount($requestsBeforeRetry);
+        $this->assertSame(2, $checkout->fresh()->preparation_failures);
         $this->getJson($this->endpoint($order))->assertOk()->assertJsonPath('address', null);
 
         $alert['paused'] = false;
@@ -530,6 +535,7 @@ class CryptoCheckoutTest extends TestCase
         [$checkout, $monitor, $rpc] = $this->checkoutFixture();
         $order = $monitor->paymentRequest->order;
         $order->update(['merchant_order_no' => 'shop-history-retry']);
+        $checkout->update(['preparation_failures' => 2]);
         $rpc['fail_method'] = 'eth_getLogs';
         $this->fakeCheckoutProvider($rpc);
         Log::spy();
@@ -545,6 +551,8 @@ class CryptoCheckoutTest extends TestCase
         $this->assertStringContainsString('CryptoHistoryScanService::scan', $context['step']);
         $this->assertSame('Tatum address history request failed.', $context['cause']);
         $this->assertSame(503, $context['provider_http_status']);
+        $this->assertSame(3, $context['preparation_failures']);
+        $this->assertFalse($context['retry_exhausted']);
         $this->assertSame('preparation_retry', $checkout->fresh()->error_code);
         $this->getJson($this->endpoint($order))->assertJsonPath('address', null)->assertDontSee('credential');
         unset($rpc['fail_method']);
@@ -552,6 +560,45 @@ class CryptoCheckoutTest extends TestCase
         $this->artisan('crypto:prepare-checkouts')->assertSuccessful();
         $this->artisan('crypto:prepare-checkouts')->assertSuccessful();
         $this->assertSame('ready', $checkout->fresh()->status);
+        $this->assertSame(3, $checkout->fresh()->preparation_failures);
+        $this->assertDatabaseCount('crypto_payment_requests', 1);
+    }
+
+    public function test_three_failed_retries_stop_preparation_even_if_the_order_is_reopened_or_requoted(): void
+    {
+        [$checkout, $monitor] = $this->checkoutFixture();
+        $order = $monitor->paymentRequest->order;
+        $endpoint = $this->endpoint($order);
+        Http::fake(fn () => Http::response([], 403));
+
+        for ($failures = 1; $failures <= 3; $failures++) {
+            $this->artisan('crypto:prepare-checkouts')->assertFailed();
+            $checkout->refresh();
+            $this->assertSame($failures, $checkout->preparation_failures);
+            $this->assertSame('checking', $checkout->status);
+            $this->assertTrue($checkout->next_attempt_at->isFuture());
+
+            $this->artisan('crypto:prepare-checkouts')->assertSuccessful();
+            Http::assertSentCount($failures);
+            $this->travelTo($checkout->next_attempt_at);
+        }
+
+        $this->artisan('crypto:prepare-checkouts')->assertFailed();
+        $checkout->refresh();
+        $this->assertSame(4, $checkout->preparation_failures);
+        $this->assertSame('failed', $checkout->status);
+        $this->assertSame('preparation_exhausted', $checkout->error_code);
+        $this->assertNull($checkout->next_attempt_at);
+
+        $this->travelTo($monitor->paymentRequest->expires_at->addMinute());
+        foreach (['open', 'requote'] as $action) {
+            $this->postJson($endpoint, ['action' => $action, 'request_id' => $checkout->current_request_id])
+                ->assertAccepted()->assertJsonPath('state', 'failed')->assertJsonPath('can_requote', false);
+        }
+        $this->getJson($endpoint)->assertOk()->assertJsonPath('state', 'failed')->assertJsonPath('address', null);
+        $this->artisan('crypto:prepare-checkouts')->assertSuccessful();
+        Http::assertSentCount(4);
+        $this->assertNull($checkout->fresh()->next_attempt_at);
         $this->assertDatabaseCount('crypto_payment_requests', 1);
     }
 
@@ -586,6 +633,52 @@ class CryptoCheckoutTest extends TestCase
         $this->artisan('crypto:prepare-checkouts')->assertSuccessful();
         $this->assertSame(3, $historyPages());
         $this->getJson($this->endpoint($monitor->paymentRequest->order))->assertOk()->assertJsonPath('state', 'ready');
+    }
+
+    public function test_waiting_for_the_subscription_lock_does_not_spend_the_last_retry(): void
+    {
+        [$checkout, $monitor, $rpc] = $this->checkoutFixture();
+        $checkout->update(['phase' => 'subscribing', 'preparation_failures' => 3]);
+        $this->fakeCheckoutProvider($rpc);
+        Sleep::fake(syncWithCarbon: true);
+        $lock = Cache::lock('crypto-subscription:'.$monitor->id, 120);
+        $this->assertTrue($lock->get());
+
+        $this->artisan('crypto:prepare-checkouts')->assertSuccessful();
+
+        $checkout->refresh();
+        $this->assertSame('checking', $checkout->status);
+        $this->assertSame(3, $checkout->preparation_failures);
+        $this->assertTrue($checkout->next_attempt_at->isFuture());
+        Http::assertNothingSent();
+        $lock->release();
+        $this->travelTo($checkout->next_attempt_at);
+        $this->artisan('crypto:prepare-checkouts')->assertSuccessful();
+        $this->assertSame('handoff', $checkout->fresh()->phase);
+    }
+
+    public function test_a_rejected_subscription_on_the_last_retry_stops_the_checkout(): void
+    {
+        [$checkout, $monitor, $rpc] = $this->checkoutFixture();
+        $checkout->update(['preparation_failures' => 3]);
+        $monitor->update(['subscription_id' => 'alert-1']);
+        $rpc['alerts']['alert-1'] = [...$this->alertData($monitor), 'paused' => true];
+        $this->fakeCheckoutProvider($rpc);
+        Log::spy();
+
+        $this->artisan('crypto:maintain-subscriptions --limit=1')
+            ->expectsOutput('Processed 0 monitor(s); 0 failed or require safety checks.')->assertSuccessful();
+        $this->assertTrue(app(CryptoAddressMonitorService::class)->synchronize($monitor->merchant_id, $monitor->id));
+        Http::assertNothingSent();
+        $this->artisan('crypto:prepare-checkouts')->assertFailed();
+
+        $checkout->refresh();
+        $this->assertSame('failed', $checkout->status);
+        $this->assertNull($checkout->next_attempt_at);
+        Log::shouldHaveReceived('error')->with('Crypto checkout preparation failed for order.', Mockery::capture($context))->once();
+        $this->assertSame(4, $context['preparation_failures']);
+        $this->assertTrue($context['retry_exhausted']);
+        $this->assertStringContainsString('remote_identity_mismatch', $context['cause']);
     }
 
     public function test_untrusted_preparation_exception_text_is_excluded_from_the_order_error_log(): void
@@ -671,7 +764,7 @@ class CryptoCheckoutTest extends TestCase
         app(CryptoCheckoutService::class)->process($order->merchant_id, $order->id);
         $new = CryptoCheckout::query()->where('order_id', $order->id)->sole();
         $request = CryptoPaymentRequest::query()->findOrFail($new->current_request_id);
-        $this->assertSame('0x'.str_repeat('c', 40), $request->cryptoAddress->address);
+        $this->assertSame(CryptoPublicAccountFactory::ETH_ADDRESSES[2], $request->cryptoAddress->address);
         $this->assertSame('handoff', $new->phase);
         $active = CryptoAddressMonitor::query()->findOrFail($request->current_monitor_id);
         $rpc['alerts'][$active->subscription_id]['paused'] = true;
@@ -778,6 +871,7 @@ class CryptoCheckoutTest extends TestCase
             $this->fail('Foreign merchant reached checkout preparation.');
         } catch (DomainException) {
             $this->assertNull($checkout->fresh()->error_code);
+            $this->assertSame(0, $checkout->fresh()->preparation_failures);
         }
         $order->update(['status' => 'cancelled']);
         $this->getJson($this->endpoint($order))->assertJsonPath('state', 'unavailable');

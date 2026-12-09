@@ -145,7 +145,7 @@ test('重新报价为 TRC20 时清除之前的打开钱包入口', async () => {
     assert.equal(page.element('open-wallet').href, undefined);
 });
 
-for (const state of ['checking', 'review', 'partial', 'confirming', 'paid', 'unavailable']) {
+for (const state of ['checking', 'review', 'partial', 'confirming', 'paid', 'unavailable', 'failed']) {
     test(`${state} 状态隐藏付款信息并停止复制`, async () => {
         const next = withoutPaymentDetails(amountQr, state);
         const page = await checkout({ initial: amountQr, statuses: [amountQr, amountQr, next] });
@@ -162,6 +162,22 @@ for (const state of ['checking', 'review', 'partial', 'confirming', 'paid', 'una
         assert.deepEqual(page.copied, []);
     });
 }
+
+test('准备重试耗尽后打开付款页只读状态，仍可查到后续到账', async () => {
+    const failed = { ...withoutPaymentDetails(amountQr, 'failed'), message: 'Payment setup has stopped.' };
+    const paid = { ...withoutPaymentDetails(amountQr, 'paid'), message: 'Payment received.' };
+    const page = await checkout({ statuses: [failed, failed, paid] });
+    assert.equal(page.element('payment-status').textContent, failed.message);
+    assert.equal(page.element('payment-spinner').hidden, true);
+    assert.equal(page.element('requote').hidden, true);
+
+    await page.tick(60000);
+    await page.poll();
+    await page.click('check-payment');
+
+    assert.deepEqual(page.requests.map(([, options]) => options.method ?? 'GET'), ['GET', 'GET', 'GET']);
+    assert.equal(page.element('payment-status').textContent, paid.message);
+});
 
 test('状态接口失联时隐藏二维码和钱包入口', async () => {
     const page = await checkout({ initial: amountQr, statuses: [amountQr, amountQr, new Error('Offline')] });

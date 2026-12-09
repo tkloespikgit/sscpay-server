@@ -215,6 +215,8 @@ API 文档页覆盖创建订单、查询订单、上传物流、商户网站物�
 
 链上渠道使用同一选路与幂等入口，只有全部链上运行开关开启时才加入候选。指定链上渠道仍限定商户授权，三个回跳地址改与订单应用 `website` 比对；指定法币渠道继续比对渠道 `domain`。组内不同资产不会在付款页再切换，建议按网络／资产配置独立支付组。链上订单 `exchange_rate = original_exchange_rate`，汇损字段为零，`converted_amount` 为原汇率 USD 参考值；法币手续费／净额字段为零且 `settlement_mode=NULL`，真正费用和净额在链上请求与账本。
 
+链上收款地址由服务端从专用接收分支的扩展公钥本地派生。地址分配服务先预留索引，再用该分配的快照核对钱包恢复地址 0、1，最后生成订单地址。五类支付方式共用此流程。行情、链头、订阅及链上核验继续使用 Tatum。[地址派生服务](../app/Services/CryptoAddressDerivationService.php) · [D-90](decisions.md#d-90-服务器本地派生链上收款地址)
+
 `/payment/{token}` 的链上页面验证平台 Host 与链接有效期，已付款仍可显示结果。`GET /payment/{token}/crypto` 只读状态；同路径 POST 经 CSRF 与独立 token/IP 限流提交 `open` 或 `requote`，必须携带当前 `request_id`。`crypto_checkouts` 保存不可改写费率快照、当前请求和可恢复进度；`crypto:prepare-checkouts` 每十秒分批执行。新 BTC 地址在派生前冻结区块高度和哈希，先建立订阅，再从该高度（含）做交接补查。恢复已有地址先补查监听空档。展示地址前需要所有历史请求补查完整、远端订阅健康、交接补查完成且无款项冲突。页面不输出 xpub、配置或提供商凭证。
 
 ## 4. 支付状态与账务
@@ -299,7 +301,7 @@ API 创建、查询及上传物流统一保留兼容 `status`（待结算映射�
 | `orders:sync-pending-status` | 每分钟扫描，防重叠；最近 48 小时待支付订单在创建满 30/90 分钟各补查一次，最多两次 |
 | `combined-orders:expire` | 每分钟，防重叠；停止到期父单的新付款，不取消或释放未决远端支付 |
 | `order-notifications:process-due` | 每分钟，防重叠 |
-| `crypto:prepare-checkouts --limit=5` | 每十秒后台处理下单准备／页面重开／显式重新报价；默认关闭，商户与订单锁、订单级缓存互斥及持久重试 |
+| `crypto:prepare-checkouts --limit=5` | 每十秒后台处理付款准备、重开和显式重新报价，默认关闭，按订单加锁。首次失败后最多重试 3 次，耗尽后停止该单的付款准备。见 [D-89](decisions.md#d-89-每单链上付款准备最多重试三次) |
 | `crypto:maintain-subscriptions --limit=5` | 每分钟、后台、防重叠／多调度节点互斥；默认关闭，订阅代次锁和接管条件仍独立校验 |
 | `crypto:verify-receipts --limit=25` | 默认关闭，每分钟消费到期 pending／confirming 收件；同请求同交易合并本轮已排队核验，按网络退避，24 小时／48 次后转复核；保留请求锁、45 秒启动预算及 RPC 超时，最终确认后停止正常轮询 |
 | `crypto:check-addresses --limit=1000` | 每 3 小时派发退订 +72／+168 小时的订单地址补查；default 队列分页执行，失败最多 3 次；`--initialize` 仅补旧数据计划 |
