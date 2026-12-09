@@ -61,6 +61,13 @@ abstract class AbstractPayPalGateway extends PaymentBase
         $data = json_decode($rawBody, true);
         $resource = $data['resource'] ?? [];
 
+        if (is_array($resource) && in_array($data['event_type'] ?? '', [
+            'PAYMENT.CAPTURE.COMPLETED', 'PAYMENT.CAPTURE.DENIED', 'PAYMENT.CAPTURE.PENDING', 'PAYMENT.CAPTURE.REVERSED',
+        ], true)) {
+            $parents = $this->paymentParents($resource);
+            return $parents['order'] ?? $resource['id'] ?? null;
+        }
+
         // Dispute资源（CUSTOMER.DISPUTE.*）没有resource.id/supplementary_data，
         // 交易标识在disputed_transactions[]里——用它反查我们自己表里的transaction_id
         // （TransactionManager::findByExternalRef()本来就是payment_intent/transaction_id两列一起查）。
@@ -241,24 +248,28 @@ abstract class AbstractPayPalGateway extends PaymentBase
         return ['supported' => true, 'success' => true, 'message' => 'PayPal物流信息同步成功'];
     }
 
-    private function refundParents(array $refund): array
+    /** PayPal can identify the parent through related_ids, a resource up link, or both. */
+    private function paymentParents(array $resource): array
     {
-        $related = $refund['supplementary_data']['related_ids'] ?? [];
+        $related = $resource['supplementary_data']['related_ids'] ?? [];
         $capture = $related['capture_id'] ?? null;
         $order = $related['order_id'] ?? null;
-        foreach ($refund['links'] ?? [] as $link) {
+        if ($order === '') {
+            $order = null;
+        }
+        foreach (is_array($resource['links'] ?? null) ? $resource['links'] : [] as $link) {
             if (($link['rel'] ?? '') !== 'up' || !is_string($link['href'] ?? null)) {
                 continue;
             }
             $path = parse_url($link['href'], PHP_URL_PATH);
             if (is_string($path) && preg_match('~\A/v2/payments/captures/([A-Za-z0-9_-]+)\z~', $path, $match)) {
                 if ($capture !== null && $capture !== $match[1]) {
-                    throw new \RuntimeException('PayPal退款的原Capture编号冲突');
+                    throw new \RuntimeException('PayPal资源的原Capture编号冲突');
                 }
                 $capture = $match[1];
             } elseif (is_string($path) && preg_match('~\A/v2/checkout/orders/([A-Za-z0-9_-]+)\z~', $path, $match)) {
                 if ($order !== null && $order !== $match[1]) {
-                    throw new \RuntimeException('PayPal退款的原Order编号冲突');
+                    throw new \RuntimeException('PayPal资源的原Order编号冲突');
                 }
                 $order = $match[1];
             }
@@ -287,7 +298,7 @@ abstract class AbstractPayPalGateway extends PaymentBase
     public function refundReferences(array $event): array
     {
         $resource = $event['resource'] ?? [];
-        $parents = $this->refundParents($resource);
+        $parents = $this->paymentParents($resource);
         if ($this->isRefundedCapture($event)) {
             return RefundEvidence::refs($resource['id'] ?? null, $parents['order']);
         }
@@ -315,11 +326,11 @@ abstract class AbstractPayPalGateway extends PaymentBase
         if ($this->isRefundedCapture($event)) {
             $refs = $this->refundReferences($event);
             if ($transaction === null) {
-                $parents = $this->refundParents($resource);
+                $parents = $this->paymentParents($resource);
                 $order = $parents['order'];
                 $capture = RefundEvidence::refs($resource['id'] ?? null)[0] ?? null;
                 if (!$order && $capture) {
-                    $parents = $this->refundParents($this->fetchRefundResource('captures', $capture));
+                    $parents = $this->paymentParents($this->fetchRefundResource('captures', $capture));
                     $order = $parents['order'];
                 }
                 if (!$order) {
@@ -335,10 +346,10 @@ abstract class AbstractPayPalGateway extends PaymentBase
             return $result;
         }
         $id = RefundEvidence::refs($resource['id'] ?? null)[0] ?? null;
-        $parents = $this->refundParents($resource);
+        $parents = $this->paymentParents($resource);
         if ($id && (!$parents['capture'] || empty($resource['amount']) || empty($resource['status']))) {
             $detail = $this->fetchRefundResource('refunds', $id);
-            $fromApi = $this->refundParents($detail);
+            $fromApi = $this->paymentParents($detail);
             foreach ($parents as $key => $value) {
                 if ($value && $fromApi[$key] && $fromApi[$key] !== $value) {
                     throw new \RuntimeException('PayPal退款详情与通知的原付款不符');
@@ -349,7 +360,7 @@ abstract class AbstractPayPalGateway extends PaymentBase
         }
         if ($transaction === null && $parents['capture'] && !$parents['order']) {
             $capture = $this->fetchRefundResource('captures', $parents['capture']);
-            $parents['order'] = $this->refundParents($capture)['order'];
+            $parents['order'] = $this->paymentParents($capture)['order'];
         }
         $refs = RefundEvidence::refs($parents['capture'], $parents['order']);
         $result = $this->paypalRefund($resource, $refs, $event['create_time'] ?? null, $extra);
@@ -390,10 +401,10 @@ abstract class AbstractPayPalGateway extends PaymentBase
             }
             foreach ($unit['payments']['refunds'] ?? [] as $refund) {
                 $id = RefundEvidence::refs($refund['id'] ?? null)[0] ?? null;
-                $parents = $this->refundParents($refund);
+                $parents = $this->paymentParents($refund);
                 if ($id && (empty($refund['status']) || empty($refund['amount']) || !$parents['capture'])) {
                     $detail = $this->fetchRefundResource('refunds', $id);
-                    $detailParents = $this->refundParents($detail);
+                    $detailParents = $this->paymentParents($detail);
                     if (($parents['capture'] && $detailParents['capture'] && $parents['capture'] !== $detailParents['capture'])
                         || ($parents['order'] && $parents['order'] !== $orderId)) {
                         throw new \RuntimeException('PayPal退款摘要的关联不一致');

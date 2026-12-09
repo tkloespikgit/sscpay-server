@@ -3,6 +3,12 @@
 这份文档配合 `src/Core/Migrator.php`、`src/Core/UpdateChecker.php` 和
 `sscpay-gateway-aggregator.php` 一起看。
 
+## 1.18.3 修复 PayPal 扣款回调查单
+
+PayPal JS 和 REST 收到扣款通知时，也会从 `resource.links` 的 `rel=up` 订单链接读取原 PayPal Order ID。两个来源的订单号冲突时会拒绝处理。查无交易时，付款站日志详情会列出通知提供的事件类型、事件 ID 和资源 ID。
+
+若旧版曾报「找不到对应交易记录」，可在 PayPal 应用的 Webhook 投递记录中核对原事件和付款站地址。确认属于本站后，可在升级后重发原事件。已知系统订单号时，也可在平台订单详情点「查询订单」核对渠道状态。
+
 ## 1.18.2 简化付款链接加载页
 
 打开付款链接后，页面居中显示 `Loading...`，停留两秒后自动进入结账页或渠道收银台。

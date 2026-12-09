@@ -241,6 +241,18 @@ class WebhookRouter
         }
     }
 
+    private static function payPalLookupLogData(string $rawBody): array
+    {
+        $data = json_decode($rawBody, true);
+        return array_filter([
+            'event_id' => $data['id'] ?? null,
+            'event_type' => $data['event_type'] ?? null,
+            'resource_id' => $data['resource']['id'] ?? null,
+        ], static function ($value): bool {
+            return is_string($value) && preg_match('/\A[A-Za-z0-9._-]{1,255}\z/', $value) === 1;
+        });
+    }
+
     private static function handleEvent($paymentMethod, $rawBody, array $headers, array $stripeContext = [], ?PaymentEvidence $receipt = null)
     {
         // 后台公布的 /paypal 同时接收两种PayPal模式的通知；它只是Webhook别名，
@@ -254,7 +266,18 @@ class WebhookRouter
         // 此时还没有配置，先用一个空配置实例，只用来调用extractExternalRef——
         // 这一步的返回值尚未经过验签，只能用于"查表定位"，不能相信其真实性。
         $probeGateway = GatewayFactory::create($probeMethod, []);
-        $externalRef = $stripeContext['externalRef'] ?? $probeGateway->extractExternalRef($rawBody, $headers);
+        try {
+            $externalRef = $stripeContext['externalRef'] ?? $probeGateway->extractExternalRef($rawBody, $headers);
+        } catch (\RuntimeException $e) {
+            if (!$isPayPalWebhook) {
+                throw $e;
+            }
+            LogManager::error(LogManager::SYSTEM_ORDER_ID, $e->getMessage(), [
+                'payment_method' => $paymentMethod,
+                'callback_data' => self::payPalLookupLogData($rawBody),
+            ]);
+            return self::result(false, 400, self::CODE_ORDER_NOT_FOUND, 'Conflicting PayPal order references');
+        }
 
         if (!$externalRef) {
             LogManager::warning(LogManager::SYSTEM_ORDER_ID, "Webhook({$paymentMethod})未能提取外部交易标识，忽略该事件", [
@@ -274,6 +297,7 @@ class WebhookRouter
         if (!$transaction) {
             LogManager::error(LogManager::SYSTEM_ORDER_ID, "Webhook({$paymentMethod})找不到对应交易记录：{$externalRef}", [
                 'payment_method' => $paymentMethod,
+                'callback_data' => $isPayPalWebhook ? self::payPalLookupLogData($rawBody) : null,
             ]);
             return self::result(false, 400, self::CODE_ORDER_NOT_FOUND, 'Order not found');
         }

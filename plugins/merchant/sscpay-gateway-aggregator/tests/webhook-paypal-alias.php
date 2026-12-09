@@ -295,6 +295,20 @@ namespace {
         return ['paypal-transmission-sig' => 'signed-' . Fixture::$rows['S-001']['gateway_config']['webhook_id']];
     }
 
+    function paypalCaptureWithOrderLink($relatedOrderId = null, $relation = 'up')
+    {
+        $event = json_decode(paypalEvent('PAYMENT.CAPTURE.COMPLETED', $relatedOrderId), true);
+        if ($relatedOrderId === null) {
+            unset($event['resource']['supplementary_data']);
+        }
+        $event['resource']['links'] = [[
+            'rel' => $relation,
+            'href' => 'https://api-m.sandbox.paypal.com/v2/checkout/orders/5O190127TN364715T',
+            'method' => 'GET',
+        ]];
+        return json_encode($event);
+    }
+
     function paypalDisputeEvent($type, $amount = '3.21', $currency = 'USD', $reference = 'CAPTURE-001', $outcome = '')
     {
         $resource = [
@@ -514,6 +528,54 @@ namespace {
         };
     }
 
+    foreach (['paypal_js' => null, 'paypal_rest' => ''] as $method => $relatedOrderId) {
+        $tests[$method . ' verifies a capture using its parent order link and settles once'] = function () use ($method, $relatedOrderId) {
+            global $wpdb;
+            Fixture::reset($method, '5O190127TN364715T');
+            $body = paypalCaptureWithOrderLink($relatedOrderId);
+
+            response(WebhookRouter::handle($method, $body, paypalHeaders()), 200, 0, 'ok');
+            same($body, Fixture::$verifications[0]['rawBody'], 'Original event reaches signature verification');
+            same(Fixture::$rows['S-001']['gateway_config'], Fixture::$verifications[0]['config'], 'Order verification credentials');
+            same('5O190127TN364715T', Fixture::$rows['S-001']['payment_intent'], 'PayPal order ID retained');
+            same('CAPTURE-001', Fixture::$rows['S-001']['transaction_id'], 'PayPal capture ID saved');
+            same('paid', Fixture::$rows['S-001']['status'], 'Order settled');
+
+            response(WebhookRouter::handle('paypal', $body, paypalHeaders()), 200, 10013, 'Event already processed (idempotent)');
+            same([$method . ':WH-001'], array_keys($wpdb->events), 'One canonical event');
+            same([['markPaid', [1, 'CAPTURE-001']]], Fixture::$orders, 'WooCommerce settled once');
+            same(['paid'], array_column(Fixture::$callbacks, 'status'), 'One payment callback');
+        };
+    }
+
+    $tests['PayPal parent order link cannot settle an unsigned capture'] = function () {
+        global $wpdb;
+        Fixture::reset('paypal_js', '5O190127TN364715T');
+
+        response(WebhookRouter::handle('paypal_js', paypalCaptureWithOrderLink(), []), 400, 10012, 'Signature verification failed');
+        same([], $wpdb->references, 'Unauthenticated event saves no capture references');
+        noWrites();
+    };
+
+    $tests['PayPal capture cannot use another link relation as its parent order'] = function () {
+        global $wpdb;
+        Fixture::reset('paypal_js', '5O190127TN364715T');
+
+        response(WebhookRouter::handle('paypal_js', paypalCaptureWithOrderLink(null, 'self'), paypalHeaders()), 400, 10001, 'Order not found');
+        same([], $wpdb->references, 'Unmatched event saves no capture references');
+        noWrites();
+    };
+
+    $tests['PayPal capture rejects conflicting parent orders'] = function () {
+        global $wpdb;
+        Fixture::reset('paypal_js', '6O190127TN364715A');
+        $body = paypalCaptureWithOrderLink('6O190127TN364715A');
+
+        response(WebhookRouter::handle('paypal_js', $body, paypalHeaders()), 400, 10001, 'Conflicting PayPal order references');
+        same([], $wpdb->references, 'Ambiguous event saves no capture references');
+        noWrites();
+    };
+
     $tests['PayPal URLs reject a non-PayPal transaction before credentials or verification'] = function () {
         foreach (['paypal', 'paypal_js', 'paypal_rest'] as $route) {
             Fixture::reset('stripe');
@@ -542,6 +604,11 @@ namespace {
     $tests['unknown PayPal reference keeps the existing order-not-found error'] = function () {
         Fixture::reset();
         response(WebhookRouter::handle('paypal', paypalEvent('PAYMENT.CAPTURE.COMPLETED', 'MISSING-ORDER'), []), 400, 10001, 'Order not found');
+        same([
+            'event_id' => 'WH-001',
+            'event_type' => 'PAYMENT.CAPTURE.COMPLETED',
+            'resource_id' => 'CAPTURE-001',
+        ], Fixture::$logs[0][1][2]['callback_data'], 'Missing order log identifies the PayPal delivery');
         same(0, Fixture::$decrypts, 'No config lookup');
         same([], Fixture::$verifications, 'No verification request');
         noWrites();

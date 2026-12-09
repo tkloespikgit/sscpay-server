@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SSCPay Gateway Aggregator
  * Description: 接收Laravel系统S的API请求，创建WordPress订单，提供WooCommerce商品与变体同步，并聚合多个支付网关。
- * Version: 1.18.2
+ * Version: 1.18.3
  * Update URI: false
  * Requires PHP: 7.4
  * Requires at least: 5.6
@@ -37,7 +37,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('PGA_VERSION', '1.18.2');
+define('PGA_VERSION', '1.18.3');
 // 1.8.0 新增付款证据收件及主动补查任务。
 define('PGA_DB_VERSION', '1.8.0');
 define('PGA_PLUGIN_FILE', __FILE__);
