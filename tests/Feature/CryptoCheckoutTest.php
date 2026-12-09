@@ -28,8 +28,10 @@ use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Sleep;
+use Mockery;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Psr\Http\Message\RequestInterface;
 use Tests\Concerns\CreatesCryptoCheckout;
@@ -526,11 +528,25 @@ class CryptoCheckoutTest extends TestCase
     public function test_failed_history_never_shows_address_and_worker_retries_without_duplicate_requests(): void
     {
         [$checkout, $monitor, $rpc] = $this->checkoutFixture();
+        $order = $monitor->paymentRequest->order;
+        $order->update(['merchant_order_no' => 'shop-history-retry']);
         $rpc['fail_method'] = 'eth_getLogs';
         $this->fakeCheckoutProvider($rpc);
+        Log::spy();
+
         $this->artisan('crypto:prepare-checkouts')->expectsOutput('Provider HTTP status: 503.')->assertFailed();
+
+        Log::shouldHaveReceived('error')->with('Crypto checkout preparation failed for order.', Mockery::capture($context))->once();
+        $this->assertSame($checkout->id, $context['checkout_id']);
+        $this->assertSame($order->id, $context['order_id']);
+        $this->assertSame($order->order_no, $context['order_no']);
+        $this->assertSame('shop-history-retry', $context['merchant_order_no']);
+        $this->assertSame($order->merchant_id, $context['merchant_id']);
+        $this->assertStringContainsString('CryptoHistoryScanService::scan', $context['step']);
+        $this->assertSame('Tatum address history request failed.', $context['cause']);
+        $this->assertSame(503, $context['provider_http_status']);
         $this->assertSame('preparation_retry', $checkout->fresh()->error_code);
-        $this->getJson($this->endpoint($monitor->paymentRequest->order))->assertJsonPath('address', null)->assertDontSee('credential');
+        $this->getJson($this->endpoint($order))->assertJsonPath('address', null)->assertDontSee('credential');
         unset($rpc['fail_method']);
         $this->travel(61)->seconds();
         $this->artisan('crypto:prepare-checkouts')->assertSuccessful();
@@ -550,8 +566,13 @@ class CryptoCheckoutTest extends TestCase
         $rpc['provider_handler'] = fn (Request $request) => parse_url($request->url(), PHP_URL_PATH) === $lookupPath
             ? Http::response([], 503) : $healthyProvider($request);
         $historyPages = fn (): int => Http::recorded(fn (Request $request): bool => str_contains($request->url(), '/v4/data/transaction/history'))->count();
+        Log::spy();
 
         $this->artisan('crypto:prepare-checkouts')->assertFailed();
+        Log::shouldHaveReceived('error')->with('Crypto checkout preparation failed for order.', Mockery::capture($context))->once();
+        $this->assertStringContainsString('CryptoAddressMonitorService::checkActive', $context['step']);
+        $this->assertSame('Tatum subscription lookup failed.', $context['cause']);
+        $this->assertSame(503, $context['provider_http_status']);
         $this->assertSame(2, $historyPages());
         $this->travel(70)->seconds();
         $this->artisan('crypto:prepare-checkouts')->assertFailed();
@@ -564,6 +585,23 @@ class CryptoCheckoutTest extends TestCase
         $this->artisan('crypto:prepare-checkouts')->assertSuccessful();
         $this->assertSame(3, $historyPages());
         $this->getJson($this->endpoint($monitor->paymentRequest->order))->assertOk()->assertJsonPath('state', 'ready');
+    }
+
+    public function test_untrusted_preparation_exception_text_is_excluded_from_the_order_error_log(): void
+    {
+        [$checkout] = $this->checkoutFixture();
+        Http::fake(fn () => throw new DomainException('Read failed at https://example.test/private?key=secret-marker'));
+        Log::spy();
+
+        $this->artisan('crypto:prepare-checkouts')->assertFailed();
+
+        Log::shouldHaveReceived('error')->with('Crypto checkout preparation failed for order.', Mockery::capture($context))->once();
+        $this->assertSame($checkout->order_id, $context['order_id']);
+        $this->assertStringContainsString('CryptoHistoryScanService::scan', $context['step']);
+        $this->assertSame(DomainException::class, $context['exception']);
+        $logged = json_encode($context, JSON_THROW_ON_ERROR);
+        $this->assertStringNotContainsString('secret-marker', $logged);
+        $this->assertStringNotContainsString('example.test', $logged);
     }
 
     public function test_public_boundary_rejects_wrong_host_invalid_action_stale_tab_and_disabled_channel(): void

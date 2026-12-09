@@ -548,6 +548,61 @@ class StripeGateway extends PaymentBase
         return $sessionId;
     }
 
+    /**
+     * 用本地保存的 Checkout Session 核对当前账号下的收款、退款和争议状态。
+     *
+     * @return array{transaction_id: string, amount_minor: int, currency: string}
+     */
+    public function confirmCapturedSession(string $sessionId): array
+    {
+        if (strlen($sessionId) > 255 || !preg_match('/\Acs_[A-Za-z0-9_]+\z/', $sessionId)) {
+            throw new \RuntimeException('Stripe收款核对缺少有效的Checkout Session编号');
+        }
+        try {
+            $session = $this->stripeClient()->checkout->sessions->retrieve($sessionId, [
+                'expand' => ['payment_intent.latest_charge'],
+            ])->toArray();
+        } catch (\Throwable $error) {
+            throw new \RuntimeException('Stripe收款核对无法读取原Checkout Session');
+        }
+
+        $amount = $session['amount_total'] ?? null;
+        $currency = $session['currency'] ?? null;
+        $live = $session['livemode'] ?? null;
+        $configuredLive = self::evidenceLivemode($this->config);
+        if (($session['object'] ?? null) !== 'checkout.session' || ($session['id'] ?? null) !== $sessionId
+            || ($session['mode'] ?? null) !== 'payment' || ($session['status'] ?? null) !== 'complete'
+            || ($session['payment_status'] ?? null) !== 'paid' || !is_int($amount) || $amount <= 0
+            || !is_string($currency) || !preg_match('/\A[a-z]{3}\z/', $currency)
+            || !is_bool($live) || ($configuredLive !== null && $live !== $configuredLive)) {
+            throw new \RuntimeException('Stripe原Checkout Session无法确认已完成收款');
+        }
+
+        $intent = $session['payment_intent'] ?? null;
+        $intentId = self::stripeObjectId($intent);
+        if (!is_array($intent) || ($intent['object'] ?? null) !== 'payment_intent' || $intentId === null
+            || !preg_match('/\Api_[A-Za-z0-9_]+\z/', $intentId) || ($intent['status'] ?? null) !== 'succeeded'
+            || ($intent['livemode'] ?? null) !== $live || ($intent['currency'] ?? null) !== $currency
+            || ($intent['amount_received'] ?? null) !== $amount) {
+            throw new \RuntimeException('Stripe PaymentIntent与原Checkout Session收款不匹配');
+        }
+
+        $charge = $intent['latest_charge'] ?? null;
+        $chargeId = self::stripeObjectId($charge);
+        if (!is_array($charge) || ($charge['object'] ?? null) !== 'charge' || $chargeId === null
+            || !preg_match('/\A(?:ch|py)_[A-Za-z0-9_]+\z/', $chargeId)
+            || self::stripeObjectId($charge['payment_intent'] ?? null) !== $intentId
+            || ($charge['livemode'] ?? null) !== $live || ($charge['status'] ?? null) !== 'succeeded'
+            || ($charge['paid'] ?? null) !== true || ($charge['captured'] ?? null) !== true
+            || ($charge['currency'] ?? null) !== $currency || ($charge['amount_captured'] ?? null) !== $amount
+            || ($charge['refunded'] ?? null) !== false || ($charge['amount_refunded'] ?? null) !== 0
+            || ($charge['disputed'] ?? null) !== false) {
+            throw new \RuntimeException('Stripe Charge无法确认全额扣款且无退款和争议');
+        }
+
+        return ['transaction_id' => $intentId, 'amount_minor' => $amount, 'currency' => strtoupper($currency)];
+    }
+
     public function refundReferences(array $event): array
     {
         $object = $event['data']['object'] ?? [];

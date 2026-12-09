@@ -41,7 +41,7 @@ class OrderStatusReconciler
      * @param array $transaction findBySOrderId()等的返回值
      * @return array 核实后的最新交易记录，含状态同步或交易号补录结果
      */
-    public static function reconcile(array $transaction)
+    public static function reconcile(array $transaction, bool $allowStripeRecovery = false)
     {
         // 从未成功发起过三方支付会话（比如preparePayment在下单阶段就失败了），
         // 没有任何三方标识可查，没有查询的意义。
@@ -50,7 +50,14 @@ class OrderStatusReconciler
         }
 
         try {
-            $config = TransactionManager::decryptGatewayConfig($transaction);
+            try {
+                $config = TransactionManager::decryptGatewayConfig($transaction);
+            } catch (\RuntimeException $e) {
+                if (!$allowStripeRecovery || $transaction['payment_method'] !== 'stripe') {
+                    throw $e;
+                }
+                return WebhookRouter::recoverStripePayment($transaction);
+            }
             $gateway = GatewayFactory::create($transaction['payment_method'], $config);
             $result = $gateway->queryOrderStatus($transaction);
         } catch (\Throwable $e) {

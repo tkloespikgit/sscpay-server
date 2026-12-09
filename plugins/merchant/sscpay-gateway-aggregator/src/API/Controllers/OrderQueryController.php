@@ -47,7 +47,7 @@ class OrderQueryController
             return ApiResponse::error(10001, '订单不存在');
         }
 
-        $transaction = OrderStatusReconciler::reconcile($transaction);
+        $transaction = OrderStatusReconciler::reconcile($transaction, true);
 
         $data = self::buildQueryResponseData($transaction);
         if (($body['include_refunds'] ?? false) === true) {

@@ -12,6 +12,19 @@ namespace {
     define('ARRAY_A', 'ARRAY_A');
     function current_time($type, $gmt = false) { return '2026-11-10 00:00:00'; }
     function wp_json_encode($value) { return json_encode($value); }
+    function home_url($path) { return 'https://example.invalid' . $path; }
+    function add_query_arg($key, $value, $url) { return $url . '?' . rawurlencode($key) . '=' . rawurlencode($value); }
+    class WP_REST_Request
+    {
+        private $body;
+        public function __construct(array $body) { $this->body = $body; }
+        public function get_json_params() { return $this->body; }
+    }
+    class WP_REST_Response
+    {
+        public $data, $status;
+        public function __construct($data, $status) { $this->data = $data; $this->status = $status; }
+    }
 }
 
 namespace PaymentGatewayAggregator\Tests\StripeReliability {
@@ -36,6 +49,7 @@ namespace PaymentGatewayAggregator\Tests\StripeReliability {
         public static $sessionResponses = [];
         public static $sessionFailures = [];
         public static $registryConfigs = [];
+        public static $capturedSessions = [];
         public static $disputeFailures = [];
 
         public static function reset($status = 'pending')
@@ -54,6 +68,7 @@ namespace PaymentGatewayAggregator\Tests\StripeReliability {
             self::$remoteFailure = false;
             self::$configSnapshots = self::$sessionResponses = self::$sessionFailures = [];
             self::$registryConfigs = self::$disputeFailures = [];
+            self::$capturedSessions = [];
             $wpdb->transactions['S-001'] = [
                 'id' => 1, 's_order_id' => 'S-001', 'wp_order_id' => 1,
                 'payment_method' => 'stripe', 'status' => $status,
@@ -64,6 +79,7 @@ namespace PaymentGatewayAggregator\Tests\StripeReliability {
                 ]),
                 'gateway_session_expires_at' => null,
                 'gateway_config' => 'encrypted-fixture',
+                'pay_token' => 'synthetic-pay-token',
                 'amount' => '12.34', 'currency' => 'USD',
                 'paid_at' => $status === 'pending' ? null : '2026-11-09 00:00:00',
                 'updated_at' => '2026-11-09 00:00:00',
@@ -112,6 +128,9 @@ namespace PaymentGatewayAggregator\Tests\StripeReliability {
             [$sql, $args] = $prepared;
             $this->last_error = '';
             $this->lookups[] = [$sql, $args];
+            if (strpos($sql, 'isolated_payment_gateway_configs') !== false) {
+                return Fixture::$registryConfigs[$args[0]] ?? null;
+            }
             if (strpos($sql, 'isolated_payment_session_references') !== false) {
                 if (strpos($sql, 'ref_hash =') !== false) { return $this->references[$args[0]] ?? null; }
                 foreach ($this->references as $row) {
@@ -166,7 +185,13 @@ namespace PaymentGatewayAggregator\Tests\StripeReliability {
                 return $rows;
             }
             if (strpos($sql, 'isolated_payment_gateway_configs') !== false) {
-                return Fixture::$registryConfigs;
+                $rows = [];
+                foreach (Fixture::$registryConfigs as $row) {
+                    if (($row['payment_method'] ?? 'stripe') === 'stripe' && ($row['status'] ?? 'active') === 'active') {
+                        $rows[] = ['gateway_config' => $row['config_encrypted'] ?? $row['gateway_config']];
+                    }
+                }
+                return $rows;
             }
             if (strpos($sql, 'isolated_payment_transactions') !== false) {
                 if (strpos($sql, 'id >') !== false) {
@@ -294,6 +319,13 @@ namespace PaymentGatewayAggregator\Tests\StripeReliability {
     {
         private $key;
         public function __construct($key) { $this->key = $key; }
+        public function retrieve($id, $params = [])
+        {
+            Fixture::$remoteCalls[] = ['retrieve', $id, $this->key];
+            $record = Fixture::$capturedSessions[$this->key][$id] ?? null;
+            if (!$record) { throw new \RuntimeException('Session does not exist in this account'); }
+            return \Stripe\Checkout\Session::constructFrom($record);
+        }
         public function all($params)
         {
             Fixture::$remoteCalls[] = ['sessions', $params, $this->key];
@@ -357,6 +389,7 @@ namespace PaymentGatewayAggregator\Core {
 }
 
 namespace {
+    use PaymentGatewayAggregator\API\Controllers\OrderQueryController;
     use PaymentGatewayAggregator\Core\WebhookRouter;
     use PaymentGatewayAggregator\Core\PaymentSessionReferences;
     use PaymentGatewayAggregator\Tests\StripeReliability\Fixture;
@@ -436,6 +469,40 @@ namespace {
     function configForApiKey($key)
     {
         return ['webhook_secret' => Fixture::SECRET, 'secret_key' => $key];
+    }
+
+    function prepareUnreadableStripeOrder()
+    {
+        global $wpdb;
+        Fixture::reset();
+        $wpdb->transactions['S-001']['gateway_config'] = 'unreadable-snapshot';
+        $wpdb->transactions['S-001']['gateway_config_id'] = 11;
+        Fixture::$configSnapshots['unreadable-snapshot'] = new RuntimeException('Gateway credential decryption failed');
+        Fixture::$configSnapshots['synced-config'] = configForApiKey('sk_test_synced');
+        Fixture::$registryConfigs[11] = [
+            'id' => 11, 'payment_method' => 'stripe', 'status' => 'active', 'config_encrypted' => 'synced-config',
+        ];
+        Fixture::$capturedSessions['sk_test_synced']['cs_test_session'] = [
+            'object' => 'checkout.session', 'id' => 'cs_test_session', 'mode' => 'payment',
+            'livemode' => false, 'status' => 'complete', 'payment_status' => 'paid', 'amount_total' => 1234, 'currency' => 'usd',
+            'payment_intent' => [
+                'object' => 'payment_intent', 'id' => 'pi_regression', 'livemode' => false, 'status' => 'succeeded',
+                'amount' => 1234, 'amount_received' => 1234, 'currency' => 'usd',
+                'latest_charge' => [
+                    'object' => 'charge', 'id' => 'ch_regression', 'livemode' => false, 'status' => 'succeeded',
+                    'payment_intent' => 'pi_regression', 'paid' => true, 'captured' => true,
+                    'refunded' => false, 'amount_refunded' => 0, 'disputed' => false,
+                    'amount' => 1234, 'amount_captured' => 1234, 'currency' => 'usd',
+                ],
+            ],
+        ];
+    }
+
+    function queryStoredOrder()
+    {
+        $response = OrderQueryController::handle(new WP_REST_Request(['s_order_id' => 'S-001']));
+        same(200, $response->status, 'Order query response');
+        return $response->data['data'];
     }
 
     $tests = [];
@@ -694,6 +761,121 @@ namespace {
         Fixture::reset('disputing'); $wpdb->transactions['S-001']['transaction_id'] = 'pi_regression';
         same(200, send(event('payment_intent.succeeded'))['http_status'], 'Delayed payment acknowledgment');
         same('disputing', Fixture::row()['status'], 'Active dispute preserved'); noEffects();
+    };
+
+    $tests['query confirms historical payment from its bound account and emits one callback across retries'] = function () {
+        prepareUnreadableStripeOrder();
+        $data = queryStoredOrder();
+        same('paid', $data['status'], 'Query exposes the confirmed Stripe payment');
+        same('pi_regression', $data['transaction_id'], 'Query exposes the real captured PaymentIntent');
+        same([['retrieve', 'cs_test_session', 'sk_test_synced']], Fixture::$remoteCalls, 'Only the bound account reads the saved Session');
+        same('paid', queryStoredOrder()['status'], 'Repeated query preserves payment');
+        same(200, send(paidEvent())['http_status'], 'Delayed success webhook accepted after query');
+        same('unreadable-snapshot', Fixture::row()['gateway_config'], 'Historical credential snapshot preserved');
+        same(1, count(Fixture::$orders), 'Woo payment marked once');
+        same(1, count(Fixture::$callbacks), 'Payment notification sent once');
+    };
+    $tests['query fills the missing PaymentIntent on the original paid Session without another payment notification'] = function () {
+        global $wpdb;
+        prepareUnreadableStripeOrder();
+        $wpdb->transactions['S-001']['status'] = 'paid';
+        $wpdb->transactions['S-001']['paid_at'] = '2026-11-09 00:00:00';
+        same('pi_regression', queryStoredOrder()['transaction_id'], 'Missing paid PaymentIntent filled');
+        same('2026-11-09 00:00:00', Fixture::row()['paid_at'], 'Original payment timestamp preserved');
+        noEffects();
+    };
+    $tests['signed webhook for an unreadable order commits remote payment evidence exactly once'] = function () {
+        prepareUnreadableStripeOrder();
+        same(200, send(paidEvent())['http_status'], 'Recovered capture acknowledged'); paidOnce();
+        same('pi_regression', Fixture::row()['transaction_id'], 'Identity of the confirmed payment persisted');
+        same([['retrieve', 'cs_test_session', 'sk_test_synced']], Fixture::$remoteCalls, 'Signed webhook verified by querying the original Session');
+        same(200, send(paidEvent())['http_status'], 'Webhook redelivery is idempotent'); paidOnce();
+    };
+    $tests['recovery uses the saved historical Session when a later attempt has replaced it'] = function () {
+        global $wpdb;
+        prepareUnreadableStripeOrder();
+        PaymentSessionReferences::remember(Fixture::row());
+        $wpdb->transactions['S-001']['payment_intent'] = 'cs_test_replacement';
+        $wpdb->transactions['S-001']['gateway_session'] = json_encode(['external_ref' => 'cs_test_replacement']);
+
+        same(200, send(paidEvent())['http_status'], 'Payment on a historical Session recovered'); paidOnce();
+        same('cs_test_session', Fixture::row()['payment_intent'], 'Order records the Session actually paid');
+        same([['retrieve', 'cs_test_session', 'sk_test_synced']], Fixture::$remoteCalls, 'Only the matched historical Session queried');
+    };
+    $tests['legacy payment intent without saved aliases recovers through its verified account and Checkout Session'] = function () {
+        prepareUnreadableStripeOrder();
+        Fixture::$sessionResponses['sk_test_synced'] = [(object) ['id' => 'cs_test_session', 'payment_intent' => 'pi_regression']];
+        same(200, send(event('payment_intent.succeeded'))['http_status'], 'Legacy payment intent recovered'); paidOnce();
+        same(['sessions', 'retrieve'], array_column(Fixture::$remoteCalls, 0), 'Session lookup then independent capture verification');
+    };
+    $tests['a failed recovery commit rolls back the paid state and allows the same webhook to replay'] = function () {
+        global $wpdb;
+        prepareUnreadableStripeOrder();
+        $wpdb->failCommit = true;
+        same(500, send(paidEvent())['http_status'], 'Recovery commit failure signals retry');
+        same('pending', Fixture::row()['status'], 'A failed recovery write preserves local state');
+        same([], $wpdb->events, 'Uncommitted recovery does not consume the event');
+        noEffects();
+        $wpdb->failCommit = false;
+        same(200, send(paidEvent())['http_status'], 'Recovered storage accepts redelivery'); paidOnce();
+    };
+    $tests['invalid recovery signature cannot query Stripe or consume the event'] = function () {
+        global $wpdb;
+        prepareUnreadableStripeOrder();
+        same(400, send(paidEvent(), 'unrelated-endpoint-secret')['http_status'], 'Invalid signature rejected');
+        same([], Fixture::$remoteCalls, 'Unsigned event cannot trigger a Stripe lookup');
+        same([], $wpdb->events, 'Unsigned event can be retried'); noEffects();
+    };
+    $tests['public result pages do not use the newly synchronized credentials'] = function () {
+        global $wpdb;
+        prepareUnreadableStripeOrder();
+        $wpdb->transactions['S-001']['expires_at'] = '9999-12-31 23:59:59';
+        $order = \PaymentGatewayAggregator\Core\OrderStatusReconciler::reconcileForResultPage(Fixture::row());
+        same('pending', $order['status'], 'Public result keeps cached state for unreadable orders');
+        same([], Fixture::$remoteCalls, 'Public result cannot query Stripe using replacement credentials');
+        noEffects();
+    };
+    $tests['recovery rejects other payment intents even on a correctly signed Session event'] = function () {
+        global $wpdb;
+        prepareUnreadableStripeOrder();
+        $response = send(event('checkout.session.completed', ['payment_intent' => 'pi_other']));
+        same(true, $response['http_status'] >= 400, 'Conflicting webhook PaymentIntent rejected');
+        same('pending', Fixture::row()['status'], 'Conflicting payment identity leaves order pending');
+        same([], $wpdb->events, 'Conflicting event is not consumed'); noEffects();
+    };
+    $tests['missing revoked and non-Stripe bindings cannot fall back to another registered Stripe account'] = function () {
+        global $wpdb;
+        foreach (['unbound', 'missing', 'revoked', 'paypal'] as $case) {
+            prepareUnreadableStripeOrder();
+            Fixture::$registryConfigs[12] = array_merge(Fixture::$registryConfigs[11], ['id' => 12]);
+            if ($case === 'unbound') { $wpdb->transactions['S-001']['gateway_config_id'] = null; }
+            if ($case === 'missing') { unset(Fixture::$registryConfigs[11]); }
+            if ($case === 'revoked') { Fixture::$registryConfigs[11]['status'] = 'revoked'; }
+            if ($case === 'paypal') { Fixture::$registryConfigs[11]['payment_method'] = 'paypal_rest'; }
+            same('pending', queryStoredOrder()['status'], $case . ' cannot confirm the order');
+            same([], Fixture::$remoteCalls, $case . ' cannot use any account for a Stripe lookup');
+            noEffects();
+        }
+    };
+    $tests['recovery requires captured money for this order and keeps unconfirmed webhook deliveries retryable'] = function () {
+        global $wpdb;
+        foreach (['wrong_account', 'unpaid', 'wrong_session', 'partial_refund', 'dispute', 'amount', 'currency', 'local_pi'] as $case) {
+            prepareUnreadableStripeOrder();
+            $session =& Fixture::$capturedSessions['sk_test_synced']['cs_test_session'];
+            if ($case === 'wrong_account') { Fixture::$configSnapshots['synced-config'] = configForApiKey('sk_test_other'); }
+            if ($case === 'unpaid') { $session['payment_status'] = 'unpaid'; }
+            if ($case === 'wrong_session') { $session['id'] = 'cs_test_other'; }
+            if ($case === 'partial_refund') { $session['payment_intent']['latest_charge']['amount_refunded'] = 200; }
+            if ($case === 'dispute') { $session['payment_intent']['latest_charge']['disputed'] = true; }
+            if ($case === 'amount') { $wpdb->transactions['S-001']['amount'] = '14.00'; }
+            if ($case === 'currency') { $wpdb->transactions['S-001']['currency'] = 'EUR'; }
+            if ($case === 'local_pi') { $wpdb->transactions['S-001']['transaction_id'] = 'pi_other'; }
+            unset($session);
+            same('pending', queryStoredOrder()['status'], $case . ' leaves active lookup pending');
+            same(true, send(paidEvent())['http_status'] >= 400, $case . ' leaves webhook retryable');
+            same('pending', Fixture::row()['status'], $case . ' leaves stored order pending');
+            same([], $wpdb->events, $case . ' does not consume webhook receipt'); noEffects();
+        }
     };
 
     $failures = 0;

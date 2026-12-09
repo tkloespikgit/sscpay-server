@@ -47,13 +47,12 @@ class WebhookRouter
         if ($paymentMethod === 'stripe') {
             return self::handleStripe($rawBody, $headers, $receipt);
         }
-        return self::handleEvent($paymentMethod, $rawBody, $headers, [], $receipt);
+        return self::handleEvent($paymentMethod, $rawBody, $headers, $receipt);
     }
 
     /** Stripe events, state, Woo writes and the outbound queue commit together. */
     private static function handleStripe($rawBody, array $headers, ?PaymentEvidence $receipt)
     {
-        global $wpdb;
         $data = json_decode($rawBody, true);
         if (!is_array($data) || !is_string($data['type'] ?? null)
             || !is_string($data['id'] ?? null) || $data['id'] === '') {
@@ -127,7 +126,16 @@ class WebhookRouter
             if ($transaction['payment_method'] !== 'stripe') {
                 return self::result(false, 400, self::CODE_UNSUPPORTED_GATEWAY, 'Payment gateway does not match transaction');
             }
-            $config = TransactionManager::decryptGatewayConfig($transaction);
+            $recoverCapture = false;
+            try {
+                $config = TransactionManager::decryptGatewayConfig($transaction);
+            } catch (\RuntimeException $e) {
+                if (!in_array($data['type'], ['payment_intent.succeeded', 'checkout.session.completed', 'checkout.session.async_payment_succeeded'], true)) {
+                    throw $e;
+                }
+                $config = StripePaymentRecovery::boundConfig($transaction);
+                $recoverCapture = true;
+            }
             $gateway = GatewayFactory::create('stripe', $config);
             if (!$gateway->verifyCallbackSignature($rawBody, $headers, $config)) {
                 if ($receipt) { $receipt->markInvalid(); }
@@ -135,42 +143,71 @@ class WebhookRouter
             }
             if ($receipt) { $receipt->markVerified(); }
             $event = $gateway->parseCallbackEvent($rawBody, $headers);
-            $result = PaymentSessionReferences::withOrderLock($transaction['s_order_id'], function () use ($rawBody, $headers, $transaction, $externalRef, $event, $gateway, $receipt) {
-                global $wpdb;
+            return self::processStripeEvent($transaction, $externalRef, $config, $receipt, static function (array $fresh) use ($rawBody, $headers, $externalRef, $event, $gateway, $recoverCapture): array {
+                if ($recoverCapture) {
+                    return StripePaymentRecovery::confirm($fresh, $externalRef, $gateway, $event);
+                }
                 if (self::isDisputeEvent($event['event_status'])) {
-                    $event = self::refreshStripeDispute($gateway, $event, $rawBody, $headers);
+                    return self::refreshStripeDispute($gateway, $event, $rawBody, $headers);
                 }
-                $fresh = TransactionManager::findBySOrderId($transaction['s_order_id']);
-                if (!$fresh) { throw new \RuntimeException('Webhook处理时订单已不存在'); }
-                $transaction = array_merge($transaction, $fresh);
-                self::assertTransactionalTables();
-                if ($wpdb->query('START TRANSACTION') === false) { throw new \RuntimeException('无法开始Webhook数据库事务'); }
-                try {
-                    $result = self::handleEvent('stripe', $rawBody, $headers, compact('transaction', 'externalRef', 'event'), $receipt);
-                    if ($result['http_status'] >= 300) {
-                        $wpdb->query('ROLLBACK');
-                        return $result;
-                    }
-                    if ($wpdb->query('COMMIT') === false) { throw new \RuntimeException('Webhook数据库事务提交失败'); }
-                    if (!empty($result['wake_queue'])) { self::clearOrderCache((int) $transaction['wp_order_id']); }
-                    return $result;
-                } catch (\Throwable $e) {
-                    $wpdb->query('ROLLBACK');
-                    // Woo objects may have entered the object cache before a rollback.
-                    self::clearOrderCache((int) $transaction['wp_order_id']);
-                    throw $e;
-                }
+                return $event;
             });
-            if (!empty($result['wake_queue'])) { QueueManager::wakeWorker(); }
-            if (isset($result['first_paid_transaction'])) {
-                self::schedulePaymentEvidence($result['first_paid_transaction']);
-            }
-            unset($result['wake_queue'], $result['first_paid_transaction']);
-            return $result;
         } catch (\Throwable $e) {
             LogManager::error($transaction['s_order_id'] ?? LogManager::SYSTEM_ORDER_ID, 'Stripe Webhook处理失败，保留重试：' . $e->getMessage(), ['payment_method' => 'stripe']);
             return self::result(false, 500, self::CODE_PROCESSING_FAILED, 'Webhook processing failed; retry required');
         }
+    }
+
+    /** 平台查单在订单快照失效时，使用与入站通知相同的事务同步实收结果。 */
+    public static function recoverStripePayment(array $transaction): array
+    {
+        $config = StripePaymentRecovery::boundConfig($transaction);
+        $gateway = GatewayFactory::create('stripe', $config);
+        $sessionId = $transaction['payment_intent'];
+        $result = self::processStripeEvent($transaction, $sessionId, $config, null, static function (array $fresh) use ($sessionId, $gateway): array {
+            return StripePaymentRecovery::confirm($fresh, $sessionId, $gateway);
+        });
+        if (!$result['success']) {
+            throw new \RuntimeException($result['message']);
+        }
+        return TransactionManager::findBySOrderId($transaction['s_order_id']);
+    }
+
+    private static function processStripeEvent(array $transaction, string $externalRef, array $config, ?PaymentEvidence $receipt, callable $resolveEvent): array
+    {
+        $result = PaymentSessionReferences::withOrderLock($transaction['s_order_id'], static function () use ($transaction, $externalRef, $config, $receipt, $resolveEvent): array {
+            global $wpdb;
+            $fresh = TransactionManager::findBySOrderId($transaction['s_order_id']);
+            if (!$fresh || $fresh['payment_method'] !== 'stripe'
+                || $fresh['gateway_config'] !== $transaction['gateway_config']
+                || ($fresh['gateway_config_id'] ?? null) !== ($transaction['gateway_config_id'] ?? null)) {
+                throw new \RuntimeException('Stripe 处理时订单或网关配置已变更');
+            }
+            $transaction = array_merge($transaction, $fresh);
+            $event = $resolveEvent($transaction);
+            self::assertTransactionalTables();
+            if ($wpdb->query('START TRANSACTION') === false) { throw new \RuntimeException('无法开始Webhook数据库事务'); }
+            try {
+                $result = self::applyVerifiedEvent('stripe', $transaction, $externalRef, $config, $event, $receipt);
+                if ($result['http_status'] >= 300) {
+                    $wpdb->query('ROLLBACK');
+                    return $result;
+                }
+                if ($wpdb->query('COMMIT') === false) { throw new \RuntimeException('Webhook数据库事务提交失败'); }
+                if (!empty($result['wake_queue'])) { self::clearOrderCache((int) $transaction['wp_order_id']); }
+                return $result;
+            } catch (\Throwable $e) {
+                $wpdb->query('ROLLBACK');
+                self::clearOrderCache((int) $transaction['wp_order_id']);
+                throw $e;
+            }
+        });
+        if (!empty($result['wake_queue'])) { QueueManager::wakeWorker(); }
+        if (isset($result['first_paid_transaction'])) {
+            self::schedulePaymentEvidence($result['first_paid_transaction']);
+        }
+        unset($result['wake_queue'], $result['first_paid_transaction']);
+        return $result;
     }
 
     /** START TRANSACTION succeeds on MyISAM too, but its writes cannot roll back. */
@@ -253,7 +290,7 @@ class WebhookRouter
         });
     }
 
-    private static function handleEvent($paymentMethod, $rawBody, array $headers, array $stripeContext = [], ?PaymentEvidence $receipt = null)
+    private static function handleEvent($paymentMethod, $rawBody, array $headers, ?PaymentEvidence $receipt)
     {
         // 后台公布的 /paypal 同时接收两种PayPal模式的通知；它只是Webhook别名，
         // 不加入GatewayFactory的下单方式列表。两种模式共享同一套通知解析逻辑。
@@ -267,7 +304,7 @@ class WebhookRouter
         // 这一步的返回值尚未经过验签，只能用于"查表定位"，不能相信其真实性。
         $probeGateway = GatewayFactory::create($probeMethod, []);
         try {
-            $externalRef = $stripeContext['externalRef'] ?? $probeGateway->extractExternalRef($rawBody, $headers);
+            $externalRef = $probeGateway->extractExternalRef($rawBody, $headers);
         } catch (\RuntimeException $e) {
             if (!$isPayPalWebhook) {
                 throw $e;
@@ -289,7 +326,7 @@ class WebhookRouter
         }
 
         try {
-            $transaction = $stripeContext['transaction'] ?? TransactionManager::findByExternalRef($externalRef);
+            $transaction = TransactionManager::findByExternalRef($externalRef);
         } catch (\RuntimeException $e) {
             LogManager::error(LogManager::SYSTEM_ORDER_ID, 'Webhook读取支付引用失败：' . $e->getMessage());
             return self::result(false, 500, self::CODE_ORDER_NOT_FOUND, 'Failed to read payment reference');
@@ -339,8 +376,11 @@ class WebhookRouter
             return self::result(false, 400, self::CODE_SIGNATURE_INVALID, 'Signature verification failed');
         }
 
-        $event = $stripeContext['event'] ?? $gateway->parseCallbackEvent($rawBody, $headers);
+        return self::applyVerifiedEvent($paymentMethod, $transaction, $externalRef, $config, $gateway->parseCallbackEvent($rawBody, $headers), $receipt);
+    }
 
+    private static function applyVerifiedEvent(string $paymentMethod, array $transaction, string $externalRef, array $config, array $event, ?PaymentEvidence $receipt): array
+    {
         if ($receipt) {
             $receipt->markVerified();
             try {
@@ -391,7 +431,7 @@ class WebhookRouter
         if ($event['amount_minor'] !== null && $event['currency'] !== null) {
             // PayPal/Stripe争议/拒付通知携带的是涉及金额，可能与原交易总额不同；
             // 保留该金额供日志使用，只核对币种。普通收款仍须核对完整金额。
-            $matches = (($isPayPalWebhook || $paymentMethod === 'stripe') && $isDisputeEvent)
+            $matches = (in_array($paymentMethod, ['paypal_js', 'paypal_rest', 'stripe'], true) && $isDisputeEvent)
                 ? CurrencyManager::normalize($transaction['currency']) === CurrencyManager::normalize($event['currency'])
                 : CurrencyManager::amountsMatch(
                     $transaction['amount'],
@@ -422,7 +462,9 @@ class WebhookRouter
 
         if ($paymentMethod === 'stripe' && $event['event_status'] === 'paid'
             && in_array($transaction['status'], ['disputing', 'refunded', 'confused'], true)) {
-            self::recordEventOnce($paymentMethod, $event['event_id'], $transaction['s_order_id'], 'paid');
+            if ($event['event_id'] !== null) {
+                self::recordEventOnce($paymentMethod, $event['event_id'], $transaction['s_order_id'], 'paid');
+            }
             return self::result(true, 200, self::CODE_OK, 'Payment already accounted for; preserve later financial status');
         }
 
@@ -471,7 +513,8 @@ class WebhookRouter
         }
         // Consume only after reference persistence, preserving retries on DB errors.
         // 已消费但未能迁移的成功事件，允许过期订单及Stripe失败订单在验证后恢复。
-        if (!self::recordEventOnce($paymentMethod, $event['event_id'], $transaction['s_order_id'], $event['event_status'] ?? '')) {
+        $hasWebhookEvent = $paymentMethod !== 'stripe' || $event['event_id'] !== null;
+        if ($hasWebhookEvent && !self::recordEventOnce($paymentMethod, $event['event_id'], $transaction['s_order_id'], $event['event_status'] ?? '')) {
             $canRecover = $transaction['status'] === TransactionStateMachine::EXPIRED
                 || ($paymentMethod === 'stripe' && $transaction['status'] === TransactionStateMachine::FAILED
                     && $event['event_status'] === 'paid');

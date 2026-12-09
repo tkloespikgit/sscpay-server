@@ -32,6 +32,7 @@ namespace PaymentGatewayAggregator\Tests\StripeWebhookAdapter {
     {
         public function create($params, $options) { return Fixture::request('sessions.create', [$params, $options]); }
         public function all($params) { return Fixture::request('sessions.all', $params); }
+        public function retrieve($id, $params) { return Fixture::request('sessions.retrieve', [$id, $params]); }
     }
     class Disputes
     {
@@ -96,6 +97,22 @@ namespace {
         return json_encode(['id' => 'evt_fixture', 'object' => 'event', 'type' => $type, 'data' => ['object' => $object]]);
     }
     function gateway() { return new StripeGateway(['secret_key' => 'synthetic-key']); }
+    function capturedSession(): array
+    {
+        return [
+            'object' => 'checkout.session', 'id' => 'cs_fixture', 'livemode' => false,
+            'status' => 'complete', 'mode' => 'payment', 'payment_status' => 'paid', 'currency' => 'usd', 'amount_total' => 2500,
+            'payment_intent' => [
+                'object' => 'payment_intent', 'id' => 'pi_fixture', 'livemode' => false,
+                'status' => 'succeeded', 'currency' => 'usd', 'amount_received' => 2500,
+                'latest_charge' => [
+                    'object' => 'charge', 'id' => 'ch_fixture', 'payment_intent' => 'pi_fixture', 'livemode' => false,
+                    'status' => 'succeeded', 'paid' => true, 'captured' => true, 'currency' => 'usd', 'amount_captured' => 2500,
+                    'refunded' => false, 'amount_refunded' => 0, 'disputed' => false,
+                ],
+            ],
+        ];
+    }
     function disputeEvent()
     {
         return gateway()->parseCallbackEvent(body('charge.dispute.created', [
@@ -191,6 +208,43 @@ namespace {
         same(null, gateway()->findCheckoutSessionForPaymentIntent('pi_fixture'), 'Unrelated PI not matched');
         Fixture::reset((object) ['data' => [(object) ['id' => 'cs_fixture', 'payment_intent' => 'pi_other']]]);
         mustThrow(function () { gateway()->findCheckoutSessionForPaymentIntent('pi_fixture'); });
+    };
+    $tests['capture confirmation reads the saved Session and its full payment chain in one lookup'] = function () {
+        Fixture::reset(\Stripe\Checkout\Session::constructFrom(capturedSession()));
+        same(['transaction_id' => 'pi_fixture', 'amount_minor' => 2500, 'currency' => 'USD'],
+            gateway()->confirmCapturedSession('cs_fixture'), 'Full unreversed capture');
+        same([['sessions.retrieve', ['cs_fixture', ['expand' => ['payment_intent.latest_charge']]]]],
+            Fixture::$requests, 'One read-only lookup under the supplied credentials');
+    };
+    $tests['capture confirmation rejects unproven payments and reversed or disputed charges'] = function () {
+        $cases = [
+            ['id' => 'cs_other'], ['mode' => 'setup'], ['status' => 'open'], ['payment_status' => 'no_payment_required'],
+            ['amount_total' => 0], ['payment_intent' => 'pi_fixture'],
+            ['payment_intent' => ['status' => 'processing']], ['payment_intent' => ['currency' => 'eur']],
+            ['payment_intent' => ['amount_received' => 2499]], ['payment_intent' => ['latest_charge' => 'ch_fixture']],
+        ];
+        foreach ([
+            ['payment_intent' => 'pi_other'], ['paid' => false], ['captured' => false], ['status' => 'pending'],
+            ['amount_captured' => 2499], ['currency' => 'eur'], ['livemode' => true],
+            ['amount_refunded' => 1], ['refunded' => true], ['disputed' => true], ['disputed' => null],
+        ] as $charge) {
+            $cases[] = ['payment_intent' => ['latest_charge' => $charge]];
+        }
+        foreach ($cases as $override) {
+            $session = array_replace_recursive(capturedSession(), $override);
+            Fixture::reset(\Stripe\Checkout\Session::constructFrom($session));
+            mustThrow(function () { gateway()->confirmCapturedSession('cs_fixture'); });
+        }
+        Fixture::reset(\Stripe\Checkout\Session::constructFrom(capturedSession()));
+        mustThrow(function () { (new StripeGateway(['mode' => 'live', 'secret_key' => 'synthetic-key']))->confirmCapturedSession('cs_fixture'); });
+    };
+    $tests['capture confirmation protects credentials and never queries a malformed reference'] = function () {
+        Fixture::reset(new \RuntimeException('sensitive SDK detail'));
+        mustThrow(function () { gateway()->confirmCapturedSession('pi_from_event'); });
+        same([], Fixture::$requests, 'A local Session reference is required');
+        $error = mustThrow(function () { gateway()->confirmCapturedSession('cs_fixture'); });
+        same(false, strpos($error->getMessage(), 'sensitive SDK detail'), 'Provider details suppressed');
+        same(null, $error->getPrevious(), 'Raw provider exception is not attached');
     };
     $tests['legacy creation retries keep old parameters while versioned attempts keep metadata stable'] = function () {
         foreach ([null, 0, 1] as $version) {
