@@ -570,6 +570,7 @@ class CryptoCheckoutTest extends TestCase
 
         $this->artisan('crypto:prepare-checkouts')->assertFailed();
         Log::shouldHaveReceived('error')->with('Crypto checkout preparation failed for order.', Mockery::capture($context))->once();
+        $this->assertSame('handoff', $context['phase_at_start']);
         $this->assertStringContainsString('CryptoAddressMonitorService::checkActive', $context['step']);
         $this->assertSame('Tatum subscription lookup failed.', $context['cause']);
         $this->assertSame(503, $context['provider_http_status']);

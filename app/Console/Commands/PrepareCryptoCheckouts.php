@@ -4,9 +4,11 @@ namespace App\Console\Commands;
 
 use App\Models\CryptoCheckout;
 use App\Services\CryptoCheckoutService;
+use App\Support\CryptoCheckoutFailure;
 use App\Support\CryptoCheckoutGuard;
-use DomainException;
 use Illuminate\Console\Command;
+use Illuminate\Database\Query\JoinClause;
+use Illuminate\Support\Facades\Log;
 
 class PrepareCryptoCheckouts extends Command
 {
@@ -40,8 +42,14 @@ class PrepareCryptoCheckouts extends Command
 
             return self::INVALID;
         }
-        $checkouts = CryptoCheckout::query()->withoutGlobalScopes()->where('status', 'checking')
-            ->where('next_attempt_at', '<=', now())->orderBy('next_attempt_at')->orderBy('id')->limit($limit)->get();
+        $checkouts = CryptoCheckout::query()->withoutGlobalScopes()
+            ->leftJoin('orders', function (JoinClause $join): void {
+                $join->on('orders.id', '=', 'crypto_checkouts.order_id')
+                    ->on('orders.merchant_id', '=', 'crypto_checkouts.merchant_id');
+            })
+            ->where('crypto_checkouts.status', 'checking')->where('crypto_checkouts.next_attempt_at', '<=', now())
+            ->orderBy('crypto_checkouts.next_attempt_at')->orderBy('crypto_checkouts.id')->limit($limit)
+            ->get(['crypto_checkouts.*', 'orders.order_no', 'orders.merchant_order_no']);
         $failed = 0;
         $processed = 0;
         $deadline = microtime(true) + 45;
@@ -56,13 +64,20 @@ class PrepareCryptoCheckouts extends Command
                 $this->line('Crypto checkout '.$checkout->id.': '.$checkout->status.' ('.$checkout->phase.').');
             } catch (\Throwable $error) {
                 $failed++;
+                $details = CryptoCheckoutFailure::diagnostics($error);
+                Log::error('Crypto checkout preparation failed for order.', [
+                    'order_no' => $checkout->order_no,
+                    'merchant_order_no' => $checkout->merchant_order_no,
+                    'merchant_id' => $checkout->merchant_id,
+                    'order_id' => $checkout->order_id,
+                    'checkout_id' => $checkout->id,
+                    'phase_at_start' => $checkout->phase,
+                    ...$details,
+                ]);
                 $this->error('Crypto checkout '.$checkout->id.' will retry.');
-                while ($error->getPrevious() !== null) {
-                    $error = $error->getPrevious();
-                }
-                $this->line('Cause: '.class_basename($error).' at '.basename($error->getFile()).':'.$error->getLine().'.');
-                if ($error instanceof DomainException && $error->getCode() >= 400 && $error->getCode() <= 599) {
-                    $this->line('Provider HTTP status: '.$error->getCode().'.');
+                $this->line('Cause: '.$details['exception'].' at '.$details['source'].'.');
+                if (isset($details['provider_http_status'])) {
+                    $this->line('Provider HTTP status: '.$details['provider_http_status'].'.');
                 }
             }
         }

@@ -91,7 +91,7 @@ Schedule::command('crypto:check-addresses --limit=1000')
 
 Schedule::command('crypto:prepare-checkouts --limit=5')
     ->everyTenSeconds()->runInBackground()->withoutOverlapping(30)->onOneServer()
-    ->onFailure(fn () => Log::error('Crypto checkout preparation failed.'));
+    ->onFailure(fn () => Log::error('Crypto checkout preparation failed. 请查看同一时间的逐单错误日志或命令异常。'));
 
 Schedule::command('crypto:settle-payments --limit=100')
     ->everyMinute()->runInBackground()->withoutOverlapping(30)->onOneServer()
