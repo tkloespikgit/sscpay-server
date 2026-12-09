@@ -236,12 +236,13 @@ class MerchantResource extends Resource
             ])
             ->alpineClickHandler(<<<'JS'
                 (async () => {
+                    let message = $el.dataset.copied;
                     try {
                         await navigator.clipboard.writeText($el.dataset.integrationText);
-                        new FilamentNotification().title($el.dataset.copied).success().send();
                     } catch {
-                        new FilamentNotification().title($el.dataset.copyFailed).danger().send();
+                        message = $el.dataset.copyFailed;
                     }
+                    $tooltip(message, { theme: $store.theme, timeout: 3000 });
                 })()
                 JS);
     }
