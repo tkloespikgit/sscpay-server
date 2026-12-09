@@ -286,7 +286,8 @@ final class CryptoCheckoutService
             $this->blocks->assertNetwork($config['network'], $policy['genesis_hash'] ?? null);
             $head = $this->blocks->head($config['network']);
             $request = $this->requests->prepareAllocated($order->merchant_id, $order->id, $method->id,
-                hash('sha256', 'checkout:'.$order->id.':'.($predecessorId ?? 'initial')), $head['height'], $predecessorId, $config['asset'] === 'BTC' ? $head['hash'] : null);
+                hash('sha256', 'checkout:'.$order->id.':'.($predecessorId ?? 'initial')), $head['height'], $predecessorId,
+                Str::after($head['hash'], '0x'), str_starts_with($config['network'], 'tron-') ? $head['time']->getTimestampMs() : null, $config['network']);
         }
         DB::transaction(function () use ($order, $request): void {
             [, $checkout] = $this->locked($order->merchant_id, $order->id);

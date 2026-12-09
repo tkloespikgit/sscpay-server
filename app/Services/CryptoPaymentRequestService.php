@@ -30,7 +30,7 @@ final class CryptoPaymentRequestService
         private readonly CryptoPaymentConfigurationService $configuration,
     ) {}
 
-    public function prepareAllocated(int $merchantId, int $orderId, int $methodId, string $allocationKey, int $scanFromBlock, ?int $replacesRequestId = null, ?string $derivationBlockHash = null): CryptoPaymentRequest
+    public function prepareAllocated(int $merchantId, int $orderId, int $methodId, string $allocationKey, int $scanFromBlock, ?int $replacesRequestId = null, ?string $derivationBlockHash = null, ?int $blockTimeMs = null, ?string $blockNetwork = null): CryptoPaymentRequest
     {
         $order = Order::query()->forMerchant($merchantId)->findOrFail($orderId);
         if ($order->payment_type !== 'crypto' || (int) $order->payment_method_id !== $methodId) {
@@ -45,7 +45,7 @@ final class CryptoPaymentRequestService
 
             return $existing;
         }
-        $allocation = $this->allocations->allocate($merchantId, $orderId, $methodId, $allocationKey, $scanFromBlock, $derivationBlockHash);
+        $allocation = $this->allocations->allocate($merchantId, $orderId, $methodId, $allocationKey, $scanFromBlock, $derivationBlockHash, $blockTimeMs, $blockNetwork);
         if ($derivationBlockHash !== null && $allocation->derivation_block_hash === null) {
             // Older allocations may already have received funds before this quote retry.
             $scanFromBlock = 0;
@@ -103,6 +103,9 @@ final class CryptoPaymentRequestService
                 if ($allocation->derivation_block_hash !== null) {
                     $scanFromBlock = $allocation->derivation_block_height;
                     $derivationAnchor = ['derivation_block_hash' => $allocation->derivation_block_hash];
+                    if ($allocation->derivation_block_time_ms !== null) {
+                        $derivationAnchor['derivation_block_time_ms'] = $allocation->derivation_block_time_ms;
+                    }
                 }
                 if ($allocation->status !== 'derived' || $snapshot !== $currentConfig
                     || $allocation->address !== $verifiedAddress || $allocation->derivation_index !== $derivationIndex

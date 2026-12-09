@@ -907,6 +907,8 @@ WordPress 继续从匿名 HTTPS 更新源取得清单和同源版本包。允许
 
 履行一次交接比订阅前后各查一次少读一页 BTC 历史和六次标准 RPC。报价或订阅重试使用冻结的起点。出现重组时扩大历史范围，派生高度以下的来款保留证据并进入人工复核。退订后第 3、7 天仍按整单补查。[派生预留](../app/Services/CryptoAddressAllocationService.php) · [付款准备](../app/Services/CryptoCheckoutService.php) · [地址补查](../app/Services/CryptoHistoryScanService.php)
 
+2026-12-09 起，[D-91](#d-91-五类链上收款共用一次订阅交接补查) 将这条新地址规则扩展到其他四类收款方式。
+
 ## D-89 每单链上付款准备最多重试三次
 
 2026-12-09 按用户要求限制同一订单在准备持续失败时对提供商的重复请求。首次失败后最多重试 3 次，新旧订单均适用。等待下一次调度、补查分页和等待链上确认均不消耗次数。成功推进、重新打开付款页和重新报价都沿用已有计数。
@@ -920,3 +922,9 @@ WordPress 继续从匿名 HTTPS 更新源取得清单和同源版本包。允许
 分配服务从配置快照读取接收分支的公钥，先核对钱包导出的子索引 0 和 1。BTC 按第一个恢复地址选用原生隔离见证 P2WPKH 或传统 P2PKH，LTC 使用 P2PKH。以太坊地址使用 EIP-55 大小写校验，TRON 地址以 `0x41` 为版本字节并使用 Base58Check。ERC20、TRC20 分别使用所属网络的地址。
 
 原有 `tatum-v3-*-v1` 标识、网络和源指纹继续标识原分支。订单从索引 2 开始，旧预留继续使用原索引，已有地址继续绑定原订单。两个恢复地址任一核对失败即停止本次分配。行情、订阅、历史查询和到账核验继续使用 Tatum。[本地派生](../app/Services/CryptoAddressDerivationService.php) · [地址分配](../app/Services/CryptoAddressAllocationService.php)
+
+## D-91 五类链上收款共用一次订阅交接补查
+
+2026-12-09 在当前工作区实现，扩展 [D-88](#d-88-新-btc-地址先订阅再按派生高度补查)。新分配的地址在派生前记录链头，创建并核实订阅后，按地址补查派生区块至新的链头，再核对结束区块和订阅健康。发现来款先行核验，完整覆盖且没有冲突才显示二维码。ETH 同时查询普通转账与内部转账。TRC20 使用派生时刻及结束区块的毫秒边界。若链重组导致已记录的哈希失效，带派生锚的地址扩大补查范围，之后继续覆盖该范围。[付款准备](../app/Services/CryptoCheckoutService.php) · [历史补查](../app/Services/CryptoHistoryScanService.php)
+
+HMAC 按实际 API Key 同步。共享缓存记录同步成功的密钥版本摘要，最多复用 24 小时。新监控持久化首次创建标记，发送请求前消耗标记。请求结果不确定、进程中断或升级遗留的监控，按原回调地址和订阅身份核对远端。旧地址恢复和重新报价先补查原地址。首次退订后第 3、7 天的全单补查继续覆盖先前的区块，以发现延迟进入索引的转账。[订阅处理](../app/Services/CryptoAddressMonitorService.php) · [补查调度](../app/Services/CryptoAddressCheckService.php)

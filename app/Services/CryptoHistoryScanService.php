@@ -43,7 +43,8 @@ final class CryptoHistoryScanService
             $request = CryptoPaymentRequest::query()->forMerchant($merchantId)->where('network', $network)
                 ->with(['cryptoAddress' => fn ($query) => $query->withoutGlobalScopes()])->findOrFail($requestId);
             $this->validate($request);
-            if ($request->history_query_state === null || isset($request->history_query_state['restart'])) {
+            if ($request->history_query_state === null || isset($request->history_query_state['restart'])
+                || (str_starts_with($network, 'tron-') && ! isset($request->history_query_state['to_time_ms']))) {
                 $this->begin($request);
                 $request->refresh();
             }
@@ -53,7 +54,7 @@ final class CryptoHistoryScanService
             }
             $page = $this->history->page($request, $state);
             $finished = $page['next'] === null && ($request->asset !== 'ETH' || $state['stage'] === 1);
-            if ($finished && $this->blocks->header($network, $state['to'])['hash'] !== $state['to_hash']) {
+            if ($finished && $this->blocks->canonicalHash($network, $state['to']) !== $state['to_hash']) {
                 DB::transaction(function () use ($request, $state): void {
                     $fresh = $this->locked($request);
                     if ($fresh->history_query_state === $state) {
@@ -114,15 +115,22 @@ final class CryptoHistoryScanService
             throw new DomainException('Address query head is stale.');
         }
         $from = $request->cryptoAddress->scan_from_block;
-        $derivationHash = $request->asset === 'BTC' ? ($request->quote_snapshot['derivation_block_hash'] ?? null) : null;
+        $derivationHash = $request->quote_snapshot['derivation_block_hash'] ?? null;
         $anchorHeight = $request->history_to_block;
         $anchorHash = $request->history_to_hash;
         if ($anchorHeight === null || $anchorHash === null) {
             $anchorHeight = $from;
             $anchorHash = $derivationHash;
         }
-        $reorg = $anchorHash !== null && ($anchorHeight > $head['height']
-            || $this->blocks->header($request->network, $anchorHeight)['hash'] !== $anchorHash);
+        $reorg = false;
+        if ($anchorHash !== null) {
+            $canonical = match (true) {
+                $anchorHeight === $head['height'] => $head['hash'],
+                $anchorHeight > $head['height'] => null,
+                default => $this->blocks->canonicalHash($request->network, $anchorHeight),
+            };
+            $reorg = $canonical === null || Str::after($canonical, '0x') !== Str::after($anchorHash, '0x');
+        }
         if ($derivationHash !== null && ($reorg || $request->history_from_block === 0)) {
             // A replacement branch can include a payment below the original derivation height.
             $from = 0;
@@ -133,8 +141,14 @@ final class CryptoHistoryScanService
         $state = ['id' => (string) Str::uuid(), 'from' => $from, 'to' => $head['height'], 'to_hash' => $head['hash'],
             'to_time' => $head['time']->getTimestamp(),
             'stage' => 0, 'cursor' => 0, 'started_at' => $startedAt->toIso8601String()];
-        if ($request->asset !== 'BTC') {
-            $state['from_time'] = $this->blocks->header($request->network, $from)['time']->getTimestamp();
+        if (str_starts_with($request->network, 'tron-')) {
+            $state['to_time_ms'] = $head['time']->getTimestampMs();
+            $state['from_time_ms'] = match (true) {
+                $from === 0 => 0,
+                $from === $head['height'] => $state['to_time_ms'],
+                isset($request->quote_snapshot['derivation_block_time_ms']) => $request->quote_snapshot['derivation_block_time_ms'],
+                default => $this->blocks->header($request->network, $from)['time']->getTimestampMs(),
+            };
         }
         DB::transaction(function () use ($request, $state, $reorg): void {
             $fresh = $this->locked($request);

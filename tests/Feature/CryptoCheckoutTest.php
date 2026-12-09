@@ -155,13 +155,13 @@ class CryptoCheckoutTest extends TestCase
             && (int) $request['blockFrom'] === 100 && (int) $request['blockTo'] === 102);
         $paths = Http::recorded()->map(fn (array $exchange): string => $exchange[0]->method().' '.parse_url($exchange[0]->url(), PHP_URL_PATH));
         $this->assertSame([
-            'PUT /v4/subscription', 'GET /v4/subscription', 'POST /v4/subscription',
+            'PUT /v4/subscription', 'POST /v4/subscription',
             'GET /v4/subscription/alert-1', 'GET '.$historyPath, 'GET /v4/subscription/alert-1',
         ], $paths->filter(fn (string $path): bool => str_contains($path, '/subscription') || str_contains($path, $historyPath))->values()->all());
-        $this->assertCount(12, $paths->filter(fn (string $path): bool => $path === 'POST /'));
+        $this->assertCount(8, $paths->filter(fn (string $path): bool => $path === 'POST /'));
         $this->assertContains('GET /v4/data/rate/symbol', $paths);
         Http::assertNotSent(fn (Request $request): bool => str_contains($request->url().$request->body().json_encode($request->headers()), CryptoPublicAccountFactory::EXAMPLE_TPUB));
-        Http::assertSentCount(19);
+        Http::assertSentCount(14);
     }
 
     public function test_new_bitcoin_address_receives_a_payment_at_derivation_height_before_the_alert_is_live(): void

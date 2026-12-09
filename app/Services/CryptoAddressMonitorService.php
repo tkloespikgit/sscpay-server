@@ -72,7 +72,7 @@ final class CryptoAddressMonitorService
                 'callback_url' => rtrim($base, '/').route('webhooks.tatum', ['environment' => $environment, 'monitor' => $uuid], false),
                 'network' => $fresh->network, 'environment' => $environment,
                 'credential_fingerprint' => $this->tatum->credentialFingerprint($environment),
-                'status' => 'preparing', 'ttl_seconds' => $ttl, 'next_attempt_at' => now(),
+                'status' => 'preparing', 'first_create_pending' => true, 'ttl_seconds' => $ttl, 'next_attempt_at' => now(),
             ]);
             $fresh->update(['current_monitor_id' => $monitor->id]);
 
@@ -183,13 +183,14 @@ final class CryptoAddressMonitorService
             $mayCreate = $payable && ($request->status !== 'preparing' || ! CryptoCheckout::query()
                 ->forMerchant($monitor->merchant_id)->where('order_id', $order->id)
                 ->where('current_request_id', $request->id)->where('status', 'failed')->exists());
-            $monitor->update(['status' => 'creating']);
             $id = $monitor->subscription_id;
             if ($mayCreate) {
                 $this->tatum->enableHmac($monitor->environment);
             }
+            $firstCreate = $mayCreate && $monitor->first_create_pending && $monitor->status === 'preparing';
+            $monitor->update(['status' => 'creating', 'first_create_pending' => false]);
             if ($id === null) {
-                $matches = $this->tatum->matchingIds($monitor);
+                $matches = $firstCreate ? [] : $this->tatum->matchingIds($monitor);
                 if (count($matches) > 1) {
                     $this->failure($monitor, 'subscription_conflict');
 

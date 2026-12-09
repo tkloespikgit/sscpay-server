@@ -342,7 +342,7 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 
 模型实例更新禁止重写地址、请求绑定与报价、已记录事件身份／金额及账务流水，审计关联外键删除采用 RESTRICT。未添加数据库触发器；直接 SQL 或绕过模型事件的批量写入不属于允许的业务入口。迁移 `down()` 会删除新增表和类型列，已有审计数据后属于破坏性回滚，生产优先向前修复。
 
-第二批迁移 [公钥源与地址分配](../database/migrations/2026_11_11_171059_create_crypto_public_accounts_and_allocations.php) 新增 `crypto_public_accounts` 和 `crypto_address_allocations`，并为 `crypto_addresses` 增加可空且唯一的 `crypto_address_allocation_id` 外键。源指纹使用链族＋BIP32 chain code／压缩公钥的规范身份，不按标签、资产、渠道或主测试网络拆独立计数；全局技术表不作为商户 Resource 暴露。计数默认从 2 开始，0／1 留作本地恢复校验，消耗后不可回退。新 BTC 分配在预留派生索引的事务内冻结 `derivation_block_height` 和 `derivation_block_hash`。创建报价时分别复制到永久地址的 `scan_from_block` 和报价快照的 `derivation_block_hash`。旧预留的两个字段留空。分配记录按商户隔离，分配键及源＋索引唯一，派生地址哈希唯一，保存网络／资产和只读配置快照；预留提交后，服务端按快照中的网络、公钥和恢复地址在本地派生。旧的待派生记录复用原分配键和索引，已派生记录直接使用原地址。
+第二批迁移 [公钥源与地址分配](../database/migrations/2026_11_11_171059_create_crypto_public_accounts_and_allocations.php) 新增 `crypto_public_accounts` 和 `crypto_address_allocations`，并为 `crypto_addresses` 增加可空且唯一的 `crypto_address_allocation_id` 外键。源指纹使用链族＋BIP32 chain code／压缩公钥的规范身份，不按标签、资产、渠道或主测试网络拆独立计数；全局技术表不作为商户 Resource 暴露。计数默认从 2 开始，0／1 留作本地恢复校验，消耗后不可回退。五类链上收款都在预留派生索引的事务内冻结 `derivation_block_height` 和 `derivation_block_hash`。创建报价时分别复制到永久地址的 `scan_from_block` 和报价快照的 `derivation_block_hash`。TRON 另保存 [`derivation_block_time_ms`](../database/migrations/2026_12_09_222558_add_derivation_block_time_to_crypto_address_allocations.php)，按派生区块的毫秒时间查询。升级前缺失的字段保持空值。已预留的地址重试时沿用原始起点。旧预留缺少区块哈希且尚未生成报价时从高度 0 补查。分配记录按商户隔离，分配键及源＋索引唯一，派生地址哈希唯一，保存网络／资产和只读配置快照；预留提交后，服务端按快照中的网络、公钥和恢复地址在本地派生。旧的待派生记录复用原分配键和索引，已派生记录直接使用原地址。
 
 `PaymentMethodConfigMap.fields` 新增受控 `type`（文本／下拉）、`options` 与 `default` 元数据，旧模板缺类型继续按文本渲染。五类初始模板由专用 `CryptoPaymentTemplatesSeeder` 补缺，不覆盖旧模板、不创建支付方式。本次未在业务库运行 Seeder；在隔离环境完成所需新迁移后，可执行 `php artisan db:seed --class=CryptoPaymentTemplatesSeeder --no-interaction` 准备模板。它不替代 Tatum 凭证、系统报价参数或实际钱包恢复验收。
 
@@ -379,6 +379,7 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 - `crypto_address_checks` 保存商户、订单、`kind`（day3/day7/manual/recheck）、`check_key`、首次取消／到期时间、请求人、状态、运行次数／失败次数、派发／开始／完成／重试时间、固定错误码和结果。唯一键 `(order_id, check_key)` 固定两轮计划；到期及商户订单索引支持有界调度。三次失败后保留 error，不再自动派发；分页续跑不算失败。任务身份与计划不可改写，审核记录不可通过模型删除。
 - `crypto_payment_requests.history_query_state` 为可空 JSON，保存查询 UUID、固定起止高度、链头哈希与时间、阶段和分页位置。BTC 按高度查询，新进度省略 `from_time`，旧进度仍可续查。TRON 按时间范围查询，需要起始区块时间。旧 `history_to_*` 改为上次完整地址查询的链头，`history_checked_at` 为本轮开始时间；完成后不再设置下一次持续扫描时间，`history_recent_blocks` 不再维护全链窗口。交接开始时写入带唯一 `restart` 标记的待查状态，使更早的分页失效。`history_from_block` 保存最近完成查询的起始高度。带派生锚的 BTC 地址遇重组会从高度 0 扩大查询，并沿用扩大后的范围。
 - 本地查询收件使用 `signature_mode=address_history` 和请求＋查询 UUID＋交易哈希摘要；不是 HMAC 通知。`crypto_address_monitor_id` 改为可空，允许从未订阅的历史地址核查；实际回调仍必须匹配真实监控。事件与独立账本唯一约束不变，不用地址余额差额记账。
+- [`first_create_pending`](../database/migrations/2026_12_09_222552_add_first_create_pending_to_crypto_address_monitors_table.php) 对旧记录默认为 false。系统创建新监控时写入 true，首次向提供商创建订阅前置为 false。工作进程中断后按已保存的回调 UUID 核对订阅。
 - `cancelled_at` 记录监控转为冷地址的时间。报价已不可付款时，成功退订或查实远端没有本代订阅都会登记该时间。整单最早的 `cancelled_at` 决定第 3、7 天的补查日期。`deploy.sh` 调用 `crypto:check-addresses --initialize` 幂等补齐缺少的计划。两轮都逾期时执行第 7 天，第 3 天记录 `covered_by_check_id`；恢复订阅不重置计划。
 - 空数据可以回滚；存在补查审计或无监控的收件时，`down()` 在改表前拒绝，避免丢弃资金核查证据。生产保留数据向前修复。MySQL DDL／并发仍需在隔离 MySQL 验证，不能把 SQLite 回归当作生产迁移验收。
 

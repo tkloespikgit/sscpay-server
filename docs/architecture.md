@@ -12,7 +12,7 @@ Tatum 回调、按地址历史线索及 EVM／UTXO／TRON 核验复用既有链�
 
 回调核验按交易合并本轮开始前已排队的收件，保留每份投递证据；之后新到的回调仍触发新观察，历史查询也可重新核查规范链。新 EVM／TRON 订阅按 Tatum 链能力选择 `finality=final`，能力缓存 24 小时；接口失败或结构不符时短缓存一分钟并沿用普通通知。BTC／LTC 不发送该参数。通知接口使用自己的链名：莱特币主网／测试网为 `litecoin-core-mainnet`／`litecoin-core-testnet`，Shasta 为 `tron-testnet`。创建、回查、能力表和回调按这些名字核对；库内网络名、地址派生和创世块配置保持不变。确认数仍按原请求快照核验，未确认及失败重试从 BTC 600 秒、LTC 150 秒、其他网络 60 秒起步，指数退避最多一小时。未完成收件达到首次接收后 24 小时或 48 次观察即转 `verification_exhausted` 人工复核；延迟消费的零次收件仍先查一次。手动地址补查可更新已停止收件的核验结果，但请求保留复核状态，须沿用人工核账流程。见 [D-67](decisions.md#d-67-回调交易核验合并与有界重试)。
 
-运行配置统一由 `CryptoRuntimeSettings` 从 `system_configs` 读取；`APP_URL` 仍为部署环境配置。新增 29 个运行参数覆盖 Tatum 主／测试网凭证、回调域名、开关、确认数、链身份、测试合约及地址／行情请求超时。`SystemConfig.secret_value` 使用 Laravel encrypted cast；密钥不进入普通值列、模型序列化或表单回显，共享缓存只保存密文，事务内读取不缓存未提交值。保存由 `CryptoRuntimeSettingsService` 重查超管权限、校验并清除缓存；凭证编辑与新监控创建使用配置行锁，仍有非冷订阅时拒绝替换相关凭证。新订阅自动同步新 HMAC；原回调域名和确认策略保持快照。仅关闭新下单开关后，已有付款页、监听、补查及入账继续运行。首次升级一次性导入旧环境／配置缓存，之后不再回退 `.env`；部署和 BTC 测试填写见[部署说明](../doc/deployment.md#32-区块链系统配置与升级)。
+运行配置统一由 `CryptoRuntimeSettings` 从 `system_configs` 读取；`APP_URL` 仍为部署环境配置。新增 29 个运行参数覆盖 Tatum 主／测试网凭证、回调域名、开关、确认数、链身份、测试合约及地址／行情请求超时。`SystemConfig.secret_value` 使用 Laravel encrypted cast；密钥不进入普通值列、模型序列化或表单回显，共享缓存只保存密文，事务内读取不缓存未提交值。保存由 `CryptoRuntimeSettingsService` 重查超管权限、校验并清除缓存；凭证编辑与新监控创建使用配置行锁，仍有非冷订阅时拒绝替换相关凭证。新订阅按实际 API Key 复用已成功同步的 HMAC 版本，缓存有效期 24 小时，换密钥后重新同步。原回调域名和确认策略保持快照。仅关闭新下单开关后，已有付款页、监听、补查及入账继续运行。首次升级一次性导入旧环境／配置缓存，之后不再回退 `.env`；部署和 BTC 测试填写见[部署说明](../doc/deployment.md#32-区块链系统配置与升级)。
 
 第八批增加四个共享后台入口：`CryptoAssetBalanceResource`（总额／占用／可申请）、`CryptoLedgerEntryResource`（实收／服务费／净额凭证）、`CryptoChainEventResource`（链上事件及确认／重组状态）、`CryptoWithdrawalResource`（申请／审核／人工核销）。`CryptoFinanceAccess` 按当前账号、权限及商户归属显式过滤，观察者和匿名请求不能读取；`CryptoBalanceService` 是全部加密余额变动入口。申请占用本金与同币种费用上限，审批不扣总额，人工核销扣本金与实际费用并释放余款；每次资金操作复用 TOTP，独立追加 `crypto_withdrawal_events`。本期只记录未经链上验证的线下凭证，不签名、不广播、不实际出款；见[方案第 9.3 节](blockchain-payment-plan.md#93-当前后台实现第八批仅人工账务核销)。
 
@@ -217,7 +217,7 @@ API 文档页覆盖创建订单、查询订单、上传物流、商户网站物�
 
 链上收款地址由服务端从专用接收分支的扩展公钥本地派生。地址分配服务先预留索引，再用该分配的快照核对钱包恢复地址 0、1，最后生成订单地址。五类支付方式共用此流程。行情、链头、订阅及链上核验继续使用 Tatum。[地址派生服务](../app/Services/CryptoAddressDerivationService.php) · [D-90](decisions.md#d-90-服务器本地派生链上收款地址)
 
-`/payment/{token}` 的链上页面验证平台 Host 与链接有效期，已付款仍可显示结果。`GET /payment/{token}/crypto` 只读状态；同路径 POST 经 CSRF 与独立 token/IP 限流提交 `open` 或 `requote`，必须携带当前 `request_id`。`crypto_checkouts` 保存不可改写费率快照、当前请求和可恢复进度；`crypto:prepare-checkouts` 每十秒分批执行。新 BTC 地址在派生前冻结区块高度和哈希，先建立订阅，再从该高度（含）做交接补查。恢复已有地址先补查监听空档。展示地址前需要所有历史请求补查完整、远端订阅健康、交接补查完成且无款项冲突。页面不输出 xpub、配置或提供商凭证。
+`/payment/{token}` 的链上页面验证平台 Host 与链接有效期，已付款仍可显示结果。`GET /payment/{token}/crypto` 只读状态；同路径 POST 经 CSRF 与独立 token/IP 限流提交 `open` 或 `requote`，必须携带当前 `request_id`。`crypto_checkouts` 保存不可改写费率快照、当前请求和可恢复进度；`crypto:prepare-checkouts` 每十秒分批执行。BTC、LTC、ETH、ERC20 和 TRC20 新分配的地址在派生前冻结区块高度和哈希，TRON 同时冻结毫秒时间。先建立并核实订阅，再从派生区块（含）补查到订阅后的链头。首次创建结果不明时按原回调地址查询远端订阅。恢复已有地址先补查监听空档。展示地址前需要所有历史请求补查完整、远端订阅健康、交接补查完成且无款项冲突。页面不输出 xpub、配置或提供商凭证。见 [D-91](decisions.md#d-91-五类链上收款共用一次订阅交接补查)。
 
 ## 4. 支付状态与账务
 

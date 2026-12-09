@@ -169,7 +169,9 @@ class CryptoRuntimeSettingsTest extends TestCase
         Http::assertSent(fn (Request $request): bool => $request->method() === 'PUT'
             && $request['hmacSecret'] === 'rotated-hmac-secret-123456' && $request->hasHeader('x-api-key', 'rotated-api-key'));
         Http::assertSent(fn (Request $request): bool => $request->method() === 'POST' && $request->hasHeader('x-api-key', 'rotated-api-key'));
-        Http::assertSentCount(5);
+        Http::assertNotSent(fn (Request $request): bool => $request->method() === 'GET'
+            && parse_url($request->url(), PHP_URL_PATH) === '/v4/subscription');
+        Http::assertSentCount(4);
     }
 
     public function test_save_rechecks_admin_status_instead_of_trusting_a_stale_authenticated_user(): void

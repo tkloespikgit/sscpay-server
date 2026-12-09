@@ -18,7 +18,7 @@ class CryptoAddressMonitor extends Model
     protected $fillable = [
         'merchant_id', 'crypto_payment_request_id', 'crypto_address_id', 'generation', 'callback_uuid', 'callback_url',
         'network', 'environment', 'credential_fingerprint', 'subscription_id', 'status', 'ttl_seconds', 'attempts',
-        'last_error_code', 'next_attempt_at', 'activated_at', 'expires_at', 'cancelled_at',
+        'first_create_pending', 'last_error_code', 'next_attempt_at', 'activated_at', 'expires_at', 'cancelled_at',
         'backfill_to_block', 'backfill_to_hash', 'backfill_completed_at', 'cold_scan_to_block', 'cold_scan_to_hash', 'cold_scan_checked_at',
     ];
 
@@ -27,7 +27,7 @@ class CryptoAddressMonitor extends Model
     protected function casts(): array
     {
         return [
-            'generation' => 'integer', 'ttl_seconds' => 'integer', 'attempts' => 'integer',
+            'generation' => 'integer', 'ttl_seconds' => 'integer', 'attempts' => 'integer', 'first_create_pending' => 'boolean',
             'next_attempt_at' => 'immutable_datetime', 'activated_at' => 'immutable_datetime', 'expires_at' => 'immutable_datetime',
             'cancelled_at' => 'immutable_datetime', 'backfill_to_block' => 'integer', 'backfill_completed_at' => 'immutable_datetime',
             'cold_scan_to_block' => 'integer', 'cold_scan_checked_at' => 'immutable_datetime',
@@ -38,6 +38,7 @@ class CryptoAddressMonitor extends Model
     {
         static::updating(function (self $monitor): void {
             if ($monitor->isDirty(['merchant_id', 'crypto_payment_request_id', 'crypto_address_id', 'generation', 'callback_uuid', 'callback_url', 'network', 'environment', 'credential_fingerprint', 'ttl_seconds'])
+                || ($monitor->isDirty('first_create_pending') && $monitor->first_create_pending)
                 || ($monitor->getOriginal('subscription_id') !== null && $monitor->isDirty('subscription_id'))
                 || ($monitor->getOriginal('activated_at') !== null && $monitor->isDirty(['activated_at', 'expires_at']))) {
                 throw new LogicException('Subscription identity and lifetime snapshots cannot be rewritten.');

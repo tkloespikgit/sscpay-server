@@ -51,12 +51,25 @@ final class CryptoBlockHistoryService
         if (! is_array($info) || ! in_array($info['chain'] ?? null, $chains, true) || ($info['initialblockdownload'] ?? null) !== false) {
             throw new DomainException('UTXO scan head is unavailable.');
         }
-        $header = $this->header($network, $this->integer($info['blocks'] ?? null));
-        if ($header['hash'] !== $this->hash($info['bestblockhash'] ?? null)) {
+        $hash = $this->hash($info['bestblockhash'] ?? null);
+        $header = $this->utxoHeader($this->chains->utxo($network, 'getblock', [$hash, 1]));
+        if ($header['hash'] !== $hash || $header['height'] !== $this->integer($info['blocks'] ?? null)) {
             throw new DomainException('UTXO scan head changed.');
         }
 
         return $header;
+    }
+
+    public function canonicalHash(string $network, int $height): string
+    {
+        if ($height < 0) {
+            throw new DomainException('Invalid scan height.');
+        }
+        if (str_starts_with($network, 'bitcoin-') || str_starts_with($network, 'litecoin-')) {
+            return $this->hash($this->chains->utxo($network, 'getblockhash', [$height]));
+        }
+
+        return $this->header($network, $height)['hash'];
     }
 
     /** @return array{height: int, hash: string, parent: string, time: CarbonImmutable} */

@@ -18,7 +18,7 @@ final class TatumAddressHistoryClient
 {
     public function __construct(private readonly CryptoAssetRegistry $assets) {}
 
-    /** @param array{from: int, to: int, from_time?: int, to_time: int, stage: int, cursor: int|string} $range
+    /** @param array{from: int, to: int, from_time?: int, to_time: int, from_time_ms?: int, to_time_ms?: int, stage: int, cursor: int|string} $range
      * @return array{hashes: list<string>, next: int|string|null}
      */
     public function page(CryptoPaymentRequest $request, array $range): array
@@ -31,11 +31,16 @@ final class TatumAddressHistoryClient
         $tron = str_starts_with($network, 'tron-');
         $internal = $request->asset === 'ETH' && $range['stage'] === 1;
         if ($tron) {
-            if (! isset($range['from_time'])) {
+            if (! isset($range['from_time_ms']) && ! isset($range['from_time'])) {
                 throw new DomainException('TRON address history requires the start block timestamp.');
             }
+            $startMs = $range['from_time_ms'] ?? $range['from_time'] * 1000;
+            $endMs = $range['to_time_ms'] ?? ($range['to_time'] * 1000 + 999);
+            if (! is_int($startMs) || ! is_int($endMs) || $startMs < 0 || $endMs < $startMs) {
+                throw new DomainException('Invalid TRON address history time range.');
+            }
             $query = ['onlyTo' => 'true', 'orderBy' => 'block_timestamp,asc',
-                'minTimestamp' => $range['from_time'] * 1000, 'maxTimestamp' => $range['to_time'] * 1000,
+                'minTimestamp' => $startMs, 'maxTimestamp' => $endMs,
                 'contractAddress' => $contract];
             if ($range['cursor'] !== 0) {
                 $query['next'] = $range['cursor'];

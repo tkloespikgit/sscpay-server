@@ -181,6 +181,31 @@ class CryptoAddressAllocationTest extends TestCase
         }
     }
 
+    public function test_retry_of_a_tron_allocation_keeps_its_first_network_height_hash_and_milliseconds(): void
+    {
+        [$template, , $addresses, $contract] = self::mainnetTemplates()['USDT TRC20'];
+        [$order, $method] = $this->arrangeOrder($template, ['extended_public_key' => CryptoPublicAccountFactory::EXAMPLE_XPUB,
+            'recovery_address_0' => $addresses[0], 'recovery_address_1' => $addresses[1], 'contract_address' => $contract]);
+        $service = app(CryptoAddressAllocationService::class);
+        $key = 'tron-frozen-anchor';
+        $hash = str_repeat('a', 64);
+        try {
+            $service->allocate($order->merchant_id, $order->id, $method->id, $key, 100, $hash, 1000123, 'tron-shasta');
+            $this->fail('An anchor read on a different network was reserved.');
+        } catch (DomainException $error) {
+            $this->assertSame('Invalid address derivation anchor.', $error->getMessage());
+            $this->assertDatabaseCount('crypto_address_allocations', 0);
+        }
+        $service->allocate($order->merchant_id, $order->id, $method->id, $key, 100, $hash, 1000123, 'tron-mainnet');
+
+        $recovered = $service->allocate($order->merchant_id, $order->id, $method->id, $key, 101, str_repeat('b', 64), 1003123, 'tron-mainnet');
+
+        $this->assertSame(100, $recovered->derivation_block_height);
+        $this->assertSame($hash, $recovered->derivation_block_hash);
+        $this->assertSame(1000123, $recovered->derivation_block_time_ms);
+        $this->assertDatabaseCount('crypto_address_allocations', 1);
+    }
+
     public function test_counter_cannot_be_rewound(): void
     {
         [$order, $method] = $this->arrangeOrder();

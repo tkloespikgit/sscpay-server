@@ -5,6 +5,9 @@ namespace Tests\Feature;
 use App\Jobs\QueryCryptoAddressCheck;
 use App\Models\CryptoAddress;
 use App\Models\CryptoAddressCheck;
+use App\Models\CryptoAddressMonitor;
+use App\Models\CryptoAssetBalance;
+use App\Models\CryptoChainEvent;
 use App\Models\CryptoLedgerEntry;
 use App\Models\CryptoPaymentRequest;
 use App\Models\CryptoWebhookReceipt;
@@ -12,21 +15,24 @@ use App\Models\Merchant;
 use App\Models\User;
 use App\Services\CryptoAddressCheckService;
 use App\Services\CryptoAddressMonitorService;
+use App\Services\CryptoCheckoutService;
 use App\Services\CryptoReceiptVerificationService;
+use App\Support\CryptoRuntimeSettings;
 use App\Support\Permissions;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
 use Spatie\Permission\Models\Permission;
-use Tests\Concerns\CreatesCryptoHistory;
+use Tests\Concerns\CreatesCryptoCheckout;
 use Tests\TestCase;
 
 class CryptoAddressCheckTest extends TestCase
 {
-    use CreatesCryptoHistory;
+    use CreatesCryptoCheckout;
     use RefreshDatabase;
 
     public function test_first_cancellation_fixes_two_slots_and_renewal_does_not_reset_them(): void
@@ -137,6 +143,130 @@ class CryptoAddressCheckTest extends TestCase
         $this->assertNull(CryptoWebhookReceipt::query()->sole()->crypto_address_monitor_id);
         Http::assertNotSent(fn ($r): bool => ($r->data()['method'] ?? null) === 'debug_traceBlockByNumber'
             || (($r->data()['method'] ?? null) === 'eth_getBlockByNumber' && ($r['params'][1] ?? null) === true));
+    }
+
+    public function test_day_seven_recovers_an_on_time_payment_missing_from_the_day_three_index(): void
+    {
+        [$monitor, $rpc] = $this->historyFixture('USDT');
+        $order = $monitor->paymentRequest->order;
+        Queue::fake();
+        $cancelledAt = now()->toImmutable();
+        $monitor->update(['status' => 'cold', 'cancelled_at' => $cancelledAt]);
+        $checks = app(CryptoAddressCheckService::class);
+        $checks->schedule($monitor->merchant_id, $order->id, $cancelledAt);
+        $indexAvailableAt = $cancelledAt->addDays(4);
+        Http::fake(['https://api.tatum.io/v4/data/transaction/history*' => function () use ($indexAvailableAt) {
+            return now()->lt($indexAvailableAt) ? Http::response(['result' => []]) : null;
+        }]);
+        $this->fakeHistoryRpc($rpc);
+
+        $this->travelTo($cancelledAt->addDays(3));
+        $rpc['blocks'][102]['timestamp'] = '0x'.dechex(now()->timestamp);
+        $dayThree = CryptoAddressCheck::query()->where('kind', 'day3')->sole();
+        $this->assertTrue($checks->process($monitor->merchant_id, $dayThree->id));
+        $this->assertSame('completed', $dayThree->fresh()->status);
+        $this->assertNull($order->fresh()->paid_at);
+        $this->assertDatabaseCount('crypto_webhook_receipts', 0);
+
+        $this->travelTo($cancelledAt->addDays(7));
+        $rpc['head'] = $rpc['finalized'] = 105;
+        $rpc['blocks'][105]['timestamp'] = '0x'.dechex(now()->timestamp);
+        $daySeven = CryptoAddressCheck::query()->where('kind', 'day7')->sole();
+        $this->assertTrue($checks->process($monitor->merchant_id, $daySeven->id));
+        $this->assertTrue($order->fresh()->paid_at->equalTo($monitor->paymentRequest->created_at));
+        $this->assertSame('100980000', CryptoLedgerEntry::query()->sole()->amount_units);
+
+        $payload = json_encode(['subscriptionType' => 'ADDRESS_EVENT', 'txId' => str_repeat('c', 64),
+            'address' => $monitor->address->address], JSON_THROW_ON_ERROR);
+        $signature = base64_encode(hash_hmac('sha512', $payload, CryptoRuntimeSettings::get('testnet_hmac_secret'), true));
+        $headers = ['CONTENT_TYPE' => 'application/json', 'HTTP_X_PAYLOAD_HASH' => $signature];
+        $callback = route('webhooks.tatum', ['environment' => $monitor->environment, 'monitor' => $monitor->callback_uuid]);
+        $this->call('POST', $callback, [], [], [], $headers, $payload)->assertAccepted()->assertJsonPath('message', 'accepted for verification');
+        $this->call('POST', $callback, [], [], [], $headers, $payload)->assertAccepted()->assertJsonPath('message', 'accepted for verification');
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+        $this->artisan('crypto:settle-payments')->assertSuccessful();
+        $this->assertSame('verified', CryptoWebhookReceipt::query()->where('signature_mode', 'raw')->sole()->status);
+        $this->assertDatabaseCount('crypto_chain_events', 1);
+        $this->assertDatabaseCount('crypto_ledger_entries', 1);
+        $this->assertSame('100980000', CryptoAssetBalance::query()->sole()->balance_units);
+    }
+
+    public function test_handoff_finds_payment_after_subscription_creation_times_out_on_a_new_order(): void
+    {
+        [$original, , $rpc] = $this->checkoutFixture();
+        $order = $this->makeOrder('subscription-timeout', 'subscription-timeout', [
+            'payment_type' => 'crypto', 'payment_method_id' => $original->payment_method_id, 'status' => 'pending',
+        ]);
+        $checkout = app(CryptoCheckoutService::class);
+        $checkout->initialize($order);
+        Queue::fake();
+        $createAttempts = 0;
+        $rpc['after_subscribe'] = function (CryptoAddressMonitor $monitor) use (&$rpc, &$createAttempts): void {
+            $createAttempts++;
+            $rpc['head'] = $rpc['finalized'] = 105;
+            $this->addHistoryTransfer($rpc, $monitor, 103, str_repeat('e', 64), $monitor->paymentRequest->due_units);
+        };
+        $this->fakeCheckoutProvider($rpc);
+        $provider = $rpc['provider_handler'];
+        $rpc['provider_handler'] = function (Request $request) use ($provider) {
+            $response = $provider($request);
+
+            return $request->method() === 'POST' ? Http::failedConnection('cURL error 28: Operation timed out')($request) : $response;
+        };
+
+        $statusUrl = route('payment.crypto.status', ['token' => $order->payment_link_token]);
+        $this->postJson($statusUrl, ['action' => 'open', 'request_id' => null])->assertAccepted();
+        $checkout->process($order->merchant_id, $order->id);
+        $checkout->process($order->merchant_id, $order->id);
+        $this->assertSame(1, $createAttempts);
+        $request = CryptoPaymentRequest::query()->where('order_id', $order->id)->sole();
+        $this->assertDatabaseHas('crypto_address_monitors', ['id' => $request->current_monitor_id, 'status' => 'active']);
+        $this->assertSame(str_repeat('e', 64), CryptoWebhookReceipt::query()->sole()->transaction_hash);
+        $this->assertNull($order->fresh()->paid_at);
+
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+        $this->artisan('crypto:settle-payments')->assertSuccessful();
+        $this->getJson($statusUrl)->assertOk()->assertJsonPath('state', 'paid');
+        $this->assertSame('paid', $order->fresh()->status);
+        $this->assertSame('40392000000000000', CryptoLedgerEntry::query()->sole()->amount_units);
+    }
+
+    public function test_rechecks_orphan_an_unconfirmed_payment_then_credit_the_same_transfer_once_after_reinclusion(): void
+    {
+        [$monitor, $rpc] = $this->historyFixture('USDT');
+        Queue::fake();
+        $rpc['finalized'] = 99;
+        $this->fakeHistoryRpc($rpc);
+        $order = $monitor->paymentRequest->order;
+        $checks = app(CryptoAddressCheckService::class);
+        $user = $this->queryUser($monitor->merchant_id);
+        $firstCheck = $checks->requestManual($user, $order);
+        $this->assertTrue($checks->process($monitor->merchant_id, $firstCheck->id));
+        $event = CryptoChainEvent::query()->sole();
+        $this->assertNull($event->confirmed_at);
+
+        $this->travel(61)->seconds();
+        $rpc['blocks'][100]['transactions'] = [];
+        foreach (range(100, 105) as $height) {
+            $rpc['blocks'][$height]['parentHash'] = $rpc['blocks'][$height - 1]['hash'];
+            $rpc['blocks'][$height]['hash'] = $this->historyHash(1000 + $height);
+        }
+        $reorgCheck = $checks->requestManual($user, $order);
+        $this->assertTrue($checks->process($monitor->merchant_id, $reorgCheck->id));
+        $this->assertNotNull($event->fresh()->orphaned_at);
+        $this->assertNull($order->fresh()->paid_at);
+        $this->assertDatabaseCount('crypto_ledger_entries', 0);
+
+        $this->travel(61)->seconds();
+        $rpc['head'] = $rpc['finalized'] = 105;
+        $this->addHistoryTransfer($rpc, $monitor, 103, $event->transaction_hash, $monitor->paymentRequest->due_units);
+        $newBlockCheck = $checks->requestManual($user, $order);
+        $this->assertTrue($checks->process($monitor->merchant_id, $newBlockCheck->id));
+        $this->assertSame($event->id, CryptoChainEvent::query()->sole()->id);
+        $this->assertNotNull($event->fresh()->confirmed_at);
+        $this->assertNull($event->fresh()->orphaned_at);
+        $this->assertSame('paid', $order->fresh()->status);
+        $this->assertSame('100980000', CryptoLedgerEntry::query()->sole()->amount_units);
     }
 
     public function test_failure_does_not_complete_a_round_and_retry_resumes_without_duplicate_income(): void
