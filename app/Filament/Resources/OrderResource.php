@@ -4,10 +4,11 @@ namespace App\Filament\Resources;
 
 use App\Filament\Resources\OrderResource\Pages;
 use App\Filament\Support\CryptoOrderDisplay;
+use App\Filament\Support\OrderTableToolbar;
 use App\Models\Application;
+use App\Models\CombinedOrder;
 use App\Models\Merchant;
 use App\Models\Order;
-use App\Models\OrderSettlement;
 use App\Models\OrderShipping;
 use App\Models\PaymentMethod;
 use App\Models\User;
@@ -22,6 +23,7 @@ use App\Support\Permissions;
 use Filament\Actions\Action;
 use Filament\Actions\ViewAction;
 use Filament\Forms\Components\DateTimePicker;
+use Filament\Forms\Components\Hidden;
 use Filament\Forms\Components\TextInput;
 use Filament\Infolists\Components\TextEntry;
 use Filament\Notifications\Notification;
@@ -30,7 +32,7 @@ use Filament\Schemas\Components\Grid;
 use Filament\Support\Enums\TextSize;
 use Filament\Support\Enums\Width;
 use Filament\Tables\Columns\TextColumn;
-use Filament\Tables\Enums\FiltersLayout;
+use Filament\Tables\Columns\ViewColumn;
 use Filament\Tables\Filters\Filter;
 use Filament\Tables\Filters\SelectFilter;
 use Filament\Tables\Table;
@@ -50,6 +52,8 @@ class OrderResource extends Resource
     protected static ?string $model = Order::class;
 
     protected static string|\BackedEnum|null $navigationIcon = 'heroicon-o-shopping-bag';
+
+    protected static ?int $navigationSort = 9;
 
     protected static string|\UnitEnum|null $navigationGroup = null;
 
@@ -73,18 +77,32 @@ class OrderResource extends Resource
         return __('admin.order.model_label_plural');
     }
 
+    /** @return list<TextColumn> */
+    public static function merchantColumns(bool $merchantForSuperAdminOnly = false): array
+    {
+        return [
+            TextColumn::make('merchant.owner.name')
+                ->label(__('admin.order.filters.agent'))
+                ->visible(fn (): bool => (bool) auth()->user()?->is_super_admin)
+                ->placeholder(__('admin.merchant.placeholders.owner_platform')),
+            TextColumn::make('merchant.name')
+                ->label(__('admin.order.columns.merchant_name'))
+                ->visible(fn (): bool => $merchantForSuperAdminOnly
+                    ? (bool) auth()->user()?->is_super_admin
+                    : (bool) auth()->user()?->isPlatformStaff())
+                ->searchable(),
+        ];
+    }
+
     public static function table(Table $table): Table
     {
-        return $table
+        return OrderTableToolbar::configure($table)
             // shipping.tracking_number 列会自动触发 shipping 的预加载，这里额外带上
             // shipping.operator，避免点击"物流信息"弹窗时才现查触发懒加载；
             // paymentMethod 用于把 payment_method 列从 method_code 换成 method_name 展示。
-            ->modifyQueryUsing(fn (Builder $query) => $query->with(['shipping.operator', 'paymentMethod', 'activeDisputeEvent', 'settlement', 'cryptoRequests', 'latestCryptoAddressCheck', ...CryptoOrderDisplay::RELATIONS]))
+            ->modifyQueryUsing(fn (Builder $query) => $query->with(['shipping.operator', 'paymentMethod', 'activeDisputeEvent', 'cryptoRequests', 'latestCryptoAddressCheck', ...CryptoOrderDisplay::RELATIONS]))
             ->columns([
-                // 商户名称列仅平台侧账号（超管、商户级管理员）可见（商户用户本来就只看自己的订单）
-                TextColumn::make('merchant.name')->label(__('admin.order.columns.merchant_name'))
-                    ->visible(fn () => (bool) auth()->user()?->isPlatformStaff())
-                    ->searchable(),
+                ...static::merchantColumns(),
                 // 只展示应用名称（不带 app_id），但全局搜索依然同时命中 app_id，
                 // 方便直接粘贴 app_id 查订单。
                 //
@@ -99,9 +117,13 @@ class OrderResource extends Resource
                     ->searchable(['app_id', 'name'])
                     ->toggleable(),
 
-                TextColumn::make('order_no')->label(__('admin.order.columns.order_no'))->searchable()->copyable()
-                    ->color(fn ($record) => $record->activeDisputeEvent ? 'danger' : null),
-                TextColumn::make('merchant_order_no')->label(__('admin.order.columns.merchant_order_no'))->searchable(),
+                ViewColumn::make('order_no')
+                    ->label(__('admin.order.columns.order_no'))
+                    ->searchable()
+                    ->disabledClick()
+                    ->view('filament.tables.order-references'),
+                TextColumn::make('merchant_order_no')->label(__('admin.order.columns.merchant_order_no'))->searchable()
+                    ->toggleable(isToggledHiddenByDefault: true),
                 TextColumn::make('combinedOrder.merchant_order_no')->label(__('combined.admin.title'))
                     ->searchable()->toggleable(isToggledHiddenByDefault: true)
                     ->visible(fn (): bool => auth()->user() instanceof User),
@@ -109,28 +131,12 @@ class OrderResource extends Resource
                     ->searchable()
                     ->copyable()
                     ->placeholder(__('admin.order.placeholders.none'))
-                    ->toggleable(),
+                    ->toggleable(isToggledHiddenByDefault: true),
 
                 TextColumn::make('status')->label(__('admin.order.columns.status'))
                     ->badge()
                     ->formatStateUsing(fn (string $state) => __('admin.order.statuses.'.$state))
                     ->color(fn (string $state): string => OrderStatusColor::get($state)),
-                TextColumn::make('settlement.status')
-                    ->label(__('admin.order.columns.settlement_status'))
-                    ->badge()
-                    ->formatStateUsing(fn (?string $state): ?string => $state ? __('settlement.statuses.'.$state) : null)
-                    ->placeholder(__('settlement.no_record'))
-                    ->color(fn (?string $state): string => match ($state) {
-                        OrderSettlement::STATUS_SETTLED => 'success',
-                        OrderSettlement::STATUS_CANCELLED => 'danger',
-                        OrderSettlement::STATUS_PENDING => 'warning',
-                        default => 'gray',
-                    }),
-                // 商户优先展示对外名称，平台账号保留原名称；无关联时回退订单中的渠道代码。
-                TextColumn::make('paymentMethod.method_name')->label(__('admin.order.columns.payment_method'))
-                    ->state(fn (Order $record): ?string => auth()->user()?->isPlatformStaff()
-                        ? ($record->paymentMethod?->method_name ?? $record->payment_method)
-                        : ($record->paymentMethod?->merchantDisplayName() ?? $record->payment_method)),
 
                 // 原币种实际应付居中；有折扣前差额时右下角小号删除线展示 original_amount。
                 // 用内联 style，避免依赖 Filament 主题未收录的 Tailwind utility。
@@ -139,21 +145,26 @@ class OrderResource extends Resource
                     ->html()
                     ->alignCenter()
                     ->sortable(),
-                TextColumn::make('converted_amount')->label(__('admin.order.columns.amount_usd'))
-                    ->formatStateUsing(fn ($state, Order $record): string => static::convertedAmountState($record, $state))
-                    ->description(fn (Order $record): ?string => $record->payment_type === 'crypto' ? __('crypto.order.usd_reference') : null)
-                    ->sortable(),
-                TextColumn::make('settlement_amount')->label(__('admin.order.columns.amount_settled'))
+                TextColumn::make('settlement_amount')->label(__('admin.order.columns.net_credit'))
                     ->state(fn (Order $record): ?string => $record->payment_type === 'crypto'
                         ? (CryptoOrderDisplay::totals($record) === null ? null : CryptoOrderDisplay::amount($record))
-                        : ($record->settlement_amount === null ? null : '$'.number_format((float) $record->settlement_amount, 2)))
+                        : ($record->settlement_amount === null ? null : number_format((float) $record->settlement_amount, 2).' USD'))
                     ->placeholder(__('admin.order.placeholders.none'))
-                    ->description(fn (Order $record): ?string => $record->payment_type === 'crypto' ? CryptoOrderDisplay::state($record) : null)
+                    ->tooltip(__('admin.order.columns.net_credit_sort_hint'))
                     ->sortable(query: fn (Builder $query, string $direction): Builder => $query
                         ->orderByRaw("CASE WHEN orders.payment_type = 'crypto' THEN 1 ELSE 0 END")
                         ->orderByRaw("CASE WHEN orders.payment_type = 'fiat' THEN orders.settlement_amount END ".($direction === 'desc' ? 'desc' : 'asc'))),
+                // 商户优先展示对外名称，平台账号保留原名称；无关联时回退订单中的渠道代码。
+                TextColumn::make('paymentMethod.method_name')->label(__('admin.order.columns.payment_method'))
+                    ->state(fn (Order $record): ?string => auth()->user()?->isPlatformStaff()
+                        ? ($record->paymentMethod?->method_name ?? $record->payment_method)
+                        : ($record->paymentMethod?->merchantDisplayName() ?? $record->payment_method)),
+                TextColumn::make('customer_email')->label(__('admin.order.columns.customer_email'))
+                    ->color('primary')
+                    ->action(static::viewCustomerInfoAction()),
                 TextColumn::make('receipt_currency')->label(__('crypto.order.denomination'))
-                    ->state(fn (Order $record): string => $record->payment_type === 'crypto' ? CryptoOrderDisplay::denomination($record) : 'USD'),
+                    ->state(fn (Order $record): string => $record->payment_type === 'crypto' ? CryptoOrderDisplay::denomination($record) : 'USD')
+                    ->toggleable(isToggledHiddenByDefault: true),
                 TextColumn::make('crypto_rate')->label(__('crypto.order.rate'))
                     ->state(fn (Order $record): string => $record->payment_type === 'crypto' ? CryptoOrderDisplay::rate($record) : '1 '.$record->currency.' = '.$record->exchange_rate.' USD')
                     ->visible(fn (): bool => (bool) auth()->user()?->isPlatformStaff())->toggleable(isToggledHiddenByDefault: true),
@@ -161,11 +172,8 @@ class OrderResource extends Resource
                     ->state(fn (Order $record): ?string => $record->payment_type === 'crypto' ? CryptoOrderDisplay::amount($record, 'fee') : null)
                     ->visible(fn (): bool => CryptoFinanceAccess::allowed(CryptoFinanceAccess::user(), Permissions::CRYPTO_FINANCE_VIEW))
                     ->toggleable(isToggledHiddenByDefault: true),
-                TextColumn::make('customer_email')->label(__('admin.order.columns.customer_email'))
-                    ->color('primary')
-                    ->action(static::viewCustomerInfoAction()),
-
-                static::shippingInfoColumn(),
+                static::shippingInfoColumn()->label(__('admin.order.fields.tracking_number'))
+                    ->toggleable(isToggledHiddenByDefault: true),
 
                 // 供应商轨迹最新状态（与上方 WP sync 列独立）；展示形态对齐「状态」列 badge。
                 // 异常红 / 有轨迹绿 / 无轨迹灰；点击独立弹窗查看 tracking_* / 异常。
@@ -175,19 +183,16 @@ class OrderResource extends Resource
                     ->formatStateUsing(fn (?string $state): ?string => static::formatTrackingStatus($state))
                     ->tooltip(fn ($record) => static::trackingStatusTooltip($record->shipping))
                     ->color(fn ($record) => static::trackingStatusColumnColor($record))
-                    ->action(static::viewTrackingTrailAction()),
+                    ->action(static::viewTrackingTrailAction())
+                    ->toggleable(isToggledHiddenByDefault: true),
 
-                TextColumn::make('platform')->label(__('admin.order.columns.platform')),
+                TextColumn::make('platform')->label(__('admin.order.columns.platform'))->toggleable(isToggledHiddenByDefault: true),
                 TextColumn::make('latestCryptoAddressCheck.status')->label(__('crypto.address_check.status'))
                     ->formatStateUsing(fn (string $state): string => __('crypto.address_check.states.'.$state))->badge()->placeholder('—')->toggleable(isToggledHiddenByDefault: true),
                 TextColumn::make('latestCryptoAddressCheck.completed_at')->label(__('crypto.address_check.completed_at'))
                     ->dateTime()->placeholder('—')->toggleable(isToggledHiddenByDefault: true),
                 TextColumn::make('created_at')->label(__('admin.order.columns.created_at'))->dateTime()->sortable(),
             ])
-            // "本次查询统计"这行渲染在搜索栏下方、数据行上方，用的是
-            // TablesRenderHook::TOOLBAR_AFTER（见 AdminPanelProvider），不是 header()/
-            // contentFooter()——Table 自带的这两个扩展点只能落在"筛选栏上方"或
-            // "表格 <tfoot>"，没有"搜索栏下方"这个位置。
             // 筛选项按「订单信息 → 归属维度 → 状态维度 → 时间范围」排列，
             // 代理和商户放在最后，只给超级管理员和商户管理员。
             ->filters([
@@ -214,6 +219,34 @@ class OrderResource extends Resource
                         trim((string) ($data['merchant_order_no'] ?? '')) !== '',
                         fn (Builder $q): Builder => $q->where('merchant_order_no', 'like', '%'.trim((string) $data['merchant_order_no']).'%')
                     )),
+
+                Filter::make('combined_payment')
+                    ->label(__('combined.admin.order_no'))
+                    ->visible(fn (): bool => (bool) auth()->user()?->can(Permissions::COMBINED_ORDERS_VIEW))
+                    ->columnSpan(['default' => 'hidden'])
+                    ->schema([
+                        Hidden::make('combined_order_id'),
+                        Hidden::make('child_order_no'),
+                    ])
+                    ->query(fn (Builder $query, array $data): Builder => $query
+                        ->when($data['combined_order_id'] ?? null, fn (Builder $q, $id): Builder => $q->where('orders.combined_order_id', $id))
+                        ->when(filled($data['child_order_no'] ?? null), fn (Builder $q): Builder => $q->where('orders.order_no', trim($data['child_order_no']))))
+                    ->indicateUsing(function (array $data): ?string {
+                        $parentId = $data['combined_order_id'] ?? null;
+                        $childOrderNo = $data['child_order_no'] ?? null;
+                        $indicators = [];
+
+                        if (filled($parentId)) {
+                            $parentOrderNo = CombinedOrder::query()->whereKey($parentId)->value('order_no');
+                            $indicators[] = __('combined.admin.order_no').': '.($parentOrderNo ?? $parentId);
+                        }
+
+                        if (filled($childOrderNo)) {
+                            $indicators[] = __('combined.admin.child_order_no').': '.$childOrderNo;
+                        }
+
+                        return $indicators === [] ? null : implode(' · ', $indicators);
+                    }),
 
                 Filter::make('amount')
                     ->label(__('admin.order.columns.amount_original'))
@@ -263,11 +296,7 @@ class OrderResource extends Resource
 
                 // Application 自带 MerchantScope，商户用户只会看到自己名下的应用；
                 // 超级管理员可看到全平台应用。选项展示为 "app_id - 名称"。
-                SelectFilter::make('application_id')
-                    ->label(__('admin.order.filters.application'))
-                    ->options(fn () => Application::orderBy('name')->get(['id', 'app_id', 'name'])
-                        ->mapWithKeys(fn ($app) => [$app->id => $app->app_id.' - '.$app->name]))
-                    ->searchable(),
+                static::applicationFilter(),
 
                 // 多选：同一笔查询里可以查看多条支付通道。
                 SelectFilter::make('payment_method')
@@ -304,34 +333,27 @@ class OrderResource extends Resource
                     ->options(fn () => array_combine($platforms = Order::supportedPlatforms(), $platforms)),
 
                 // 多选：如"争议中 + 争议审核中 + 已拒付"这类需要一起盯的状态组合。
-                SelectFilter::make('status')->label(__('admin.order.filters.status'))->multiple()->options([
-                    'pending' => __('admin.order.statuses.pending'),
-                    'paid' => __('admin.order.statuses.paid'),
-                    'pending_settlement' => __('admin.order.statuses.pending_settlement'),
-                    'shipped' => __('admin.order.statuses.shipped'),
-                    'completed' => __('admin.order.statuses.completed'),
-                    'cancelled' => __('admin.order.statuses.cancelled'),
-                    'failed' => __('admin.order.statuses.failed'),
-                    'expired' => __('admin.order.statuses.expired'),
-                    'disputing' => __('admin.order.statuses.disputing'),
-                    'dispute_review' => __('admin.order.statuses.dispute_review'),
-                    'partially_refunded' => __('admin.order.statuses.partially_refunded'),
-                    'refunded' => __('admin.order.statuses.refunded'),
-                    'chargeback' => __('admin.order.statuses.chargeback'),
-                ]),
+                static::statusFilter(),
 
                 // 发货状态：以是否存在物流记录（order_shippings）为准，
                 // 不按订单 status 字段判断（订单可能已完成但补录物流等）。
                 SelectFilter::make('shipping_status')
                     ->label(__('admin.order.filters.shipping_status'))
+                    ->multiple()
                     ->options([
                         'shipped' => __('admin.order.filters.shipping_shipped'),
                         'unshipped' => __('admin.order.filters.shipping_unshipped'),
                     ])
                     ->query(function (Builder $query, array $data): Builder {
-                        return $query
-                            ->when(($data['value'] ?? null) === 'shipped', fn ($q) => $q->whereHas('shipping'))
-                            ->when(($data['value'] ?? null) === 'unshipped', fn ($q) => $q->doesntHave('shipping'));
+                        $statuses = $data['values'] ?? [];
+                        $shipped = in_array('shipped', $statuses, true);
+                        $unshipped = in_array('unshipped', $statuses, true);
+
+                        if ($shipped === $unshipped) {
+                            return $query;
+                        }
+
+                        return $shipped ? $query->has('shipping') : $query->doesntHave('shipping');
                     }),
 
                 // 创建时间拆成“开始时间 / 结束时间”两个独立筛选框，
@@ -385,35 +407,15 @@ class OrderResource extends Resource
 
                 // 代理是商户的 owner。选项按当前账号能管理的商户收窄；
                 // 「平台直管」对应 owner_id 为空的商户。
-                SelectFilter::make('agent_id')
-                    ->label(__('admin.order.filters.agent'))
-                    ->visible(fn (): bool => (bool) auth()->user()?->isPlatformStaff())
-                    ->options(fn (): array => static::agentFilterOptions())
-                    ->searchable()
-                    ->query(fn (Builder $query, array $data): Builder => $query->when(
-                        filled($data['value'] ?? null),
-                        fn (Builder $q): Builder => $q->whereHas(
-                            'merchant',
-                            fn (Builder $merchantQuery): Builder => $data['value'] === 'platform'
-                                ? $merchantQuery->whereNull('owner_id')
-                                : $merchantQuery->where('owner_id', $data['value']),
-                        ),
-                    )),
+                static::agentFilter(),
 
                 // Merchant 不挂 MerchantScope，选项要按账号收窄，避免列出管不到的商户。
-                SelectFilter::make('merchant_id')
-                    ->label(__('admin.order.filters.merchant'))
-                    ->visible(fn (): bool => (bool) auth()->user()?->isPlatformStaff())
-                    ->options(fn (): array => static::merchantFilterOptions())
-                    ->searchable(),
-                // AboveContentCollapsible：筛选区默认收起，表格上方只留一个带
-                // "已启用筛选数量"徽标的展开按钮，展开后才铺开筛选项。
-            ], layout: FiltersLayout::AboveContentCollapsible)
-            ->filtersFormColumns(4)
+                static::merchantFilter(),
+            ])
             ->recordActions([
                 ViewAction::make(),
-                static::queryStatusAction(),
-                static::queryCryptoAddressAction(),
+                static::queryStatusAction(useListedRecord: true),
+                static::queryCryptoAddressAction(useListedRecord: true),
             ])
             ->defaultSort('created_at', 'desc');
     }
@@ -423,12 +425,12 @@ class OrderResource extends Resource
      * Action 定义，避免两处各写一遍、改文案的时候漏改一处。用 ORDERS_VIEW 权限
      * 把关；查询结果可能补偿本地状态和记账，因此执行时仍须核对当前权限及租户范围。
      */
-    public static function queryStatusAction(): Action
+    public static function queryStatusAction(bool $useListedRecord = false): Action
     {
         return Action::make('queryOrderStatus')
-            ->label(__('admin.order.actions.query_status'))
+            ->label(__('admin.order.actions.sync_payment_status'))
             ->icon('heroicon-o-arrow-path')
-            ->authorize(fn (Order $record): bool => $record->payment_type !== 'crypto' && static::canPerformOrderAction($record, Permissions::ORDERS_VIEW))
+            ->authorize(fn (Order $record): bool => $record->payment_type !== 'crypto' && static::canDisplayQueryAction($record, $useListedRecord))
             ->visible(fn (Order $record): bool => static::canViewAny() && $record->payment_type !== 'crypto')
             ->action(function (Order $record): void {
                 abort_unless($record->payment_type !== 'crypto' && static::canPerformOrderAction($record, Permissions::ORDERS_VIEW), 403);
@@ -478,14 +480,14 @@ class OrderResource extends Resource
             });
     }
 
-    public static function queryCryptoAddressAction(): Action
+    public static function queryCryptoAddressAction(bool $useListedRecord = false): Action
     {
         return Action::make('queryCryptoAddress')
-            ->label(__('crypto.address_check.action'))->icon('heroicon-o-magnifying-glass')
-            ->visible(fn (Order $record): bool => $record->payment_type === 'crypto' && static::canPerformOrderAction($record, Permissions::ORDERS_VIEW))
-            ->authorize(fn (Order $record): bool => $record->payment_type === 'crypto' && static::canPerformOrderAction($record, Permissions::ORDERS_VIEW))
+            ->label(__($useListedRecord ? 'crypto.address_check.query_chain' : 'crypto.address_check.action'))
+            ->icon('heroicon-o-magnifying-glass')
+            ->authorize(fn (Order $record): bool => $record->payment_type === 'crypto' && static::canDisplayQueryAction($record, $useListedRecord))
             ->action(function (Order $record): void {
-                abort_unless(static::canPerformOrderAction($record, Permissions::ORDERS_VIEW), 403);
+                abort_unless($record->payment_type === 'crypto' && static::canPerformOrderAction($record, Permissions::ORDERS_VIEW), 403);
                 try {
                     $check = app(CryptoAddressCheckService::class)->requestManual(auth()->user(), $record);
                     $notification = Notification::make()->title(__('crypto.address_check.states.'.$check->status));
@@ -499,6 +501,22 @@ class OrderResource extends Resource
                     Notification::make()->title(__('crypto.address_check.failed'))->danger()->send();
                 }
             });
+    }
+
+    private static function canDisplayQueryAction(Order $record, bool $useListedRecord): bool
+    {
+        if (! $useListedRecord) {
+            return static::canPerformOrderAction($record, Permissions::ORDERS_VIEW);
+        }
+
+        $user = auth()->user();
+        if (! $user instanceof User || ! $user->status || ! $user->can(Permissions::ORDERS_VIEW)) {
+            return false;
+        }
+
+        $merchantIds = once(fn () => $user->manageableMerchantIds());
+
+        return $merchantIds === null || in_array((int) $record->merchant_id, $merchantIds, true);
     }
 
     public static function canPerformOrderAction(Order $record, string $permission): bool
@@ -878,6 +896,67 @@ class OrderResource extends Resource
             .' SUM('.sprintf($paidOnly, 'converted_amount').') as paid_converted_amount',
             [...$neverPaid, ...$neverPaid],
         ];
+    }
+
+    public static function applicationFilter(): SelectFilter
+    {
+        return SelectFilter::make('application_id')
+            ->label(__('admin.order.filters.application'))
+            ->multiple()
+            ->options(fn () => Application::orderBy('name')->get(['id', 'app_id', 'name'])
+                ->mapWithKeys(fn ($app) => [$app->id => $app->app_id.' - '.$app->name]))
+            ->searchable();
+    }
+
+    public static function statusFilter(): SelectFilter
+    {
+        return SelectFilter::make('status')->label(__('admin.order.filters.status'))->multiple()->options([
+            'pending' => __('admin.order.statuses.pending'),
+            'paid' => __('admin.order.statuses.paid'),
+            'pending_settlement' => __('admin.order.statuses.pending_settlement'),
+            'shipped' => __('admin.order.statuses.shipped'),
+            'completed' => __('admin.order.statuses.completed'),
+            'cancelled' => __('admin.order.statuses.cancelled'),
+            'failed' => __('admin.order.statuses.failed'),
+            'expired' => __('admin.order.statuses.expired'),
+            'disputing' => __('admin.order.statuses.disputing'),
+            'dispute_review' => __('admin.order.statuses.dispute_review'),
+            'partially_refunded' => __('admin.order.statuses.partially_refunded'),
+            'refunded' => __('admin.order.statuses.refunded'),
+            'chargeback' => __('admin.order.statuses.chargeback'),
+        ]);
+    }
+
+    public static function agentFilter(): SelectFilter
+    {
+        return SelectFilter::make('agent_id')
+            ->label(__('admin.order.filters.agent'))
+            ->multiple()
+            ->visible(fn (): bool => (bool) auth()->user()?->isPlatformStaff())
+            ->options(fn (): array => static::agentFilterOptions())
+            ->searchable()
+            ->query(function (Builder $query, array $data): Builder {
+                $agents = $data['values'] ?? [];
+
+                return $query->when($agents, fn (Builder $query): Builder => $query->whereHas(
+                    'merchant',
+                    fn (Builder $merchantQuery): Builder => $merchantQuery->where(
+                        fn (Builder $owners): Builder => $owners
+                            ->whereIn('owner_id', array_diff($agents, ['platform']))
+                            ->when(in_array('platform', $agents, true), fn (Builder $owners): Builder => $owners->orWhereNull('owner_id')),
+                    ),
+                ));
+            });
+    }
+
+    public static function merchantFilter(): SelectFilter
+    {
+        return SelectFilter::make('merchant_id')
+            ->label(__('admin.order.filters.merchant'))
+            ->multiple()
+            ->visible(fn (): bool => (bool) auth()->user()?->isPlatformStaff())
+            ->options(fn (): array => static::merchantFilterOptions())
+            ->searchable();
     }
 
     /**

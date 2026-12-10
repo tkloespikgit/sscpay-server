@@ -4,7 +4,6 @@ namespace App\Filament\Support;
 
 use App\Filament\Resources\OrderResource;
 use App\Models\Application;
-use App\Models\Merchant;
 use App\Models\Order;
 use App\Models\PaymentMethod;
 use App\Models\User;
@@ -14,7 +13,6 @@ use Filament\Actions\ViewAction;
 use Filament\Forms\Components\DateTimePicker;
 use Filament\Forms\Components\TextInput;
 use Filament\Tables\Columns\TextColumn;
-use Filament\Tables\Enums\FiltersLayout;
 use Filament\Tables\Filters\Filter;
 use Filament\Tables\Filters\SelectFilter;
 use Filament\Tables\Table;
@@ -28,12 +26,11 @@ final class OrderAfterSaleTable
         $timeColumn = $chargebacks ? 'after_sale_chargeback_at' : 'after_sale_refunded_at';
         $timeLabel = __('admin.order.after_sale.'.($chargebacks ? 'chargeback_at' : 'refunded_at'));
 
-        return $table
+        return OrderTableToolbar::configure($table)
             ->modifyQueryUsing(fn (Builder $query, OrderAfterSaleService $afterSales): Builder => $afterSales->withSummary($query)
                 ->with(['merchant', 'application', 'paymentMethod']))
             ->columns([
-                TextColumn::make('merchant.name')->label(__('admin.order.columns.merchant_name'))
-                    ->visible(fn (): bool => (bool) auth()->user()?->isPlatformStaff())->searchable(),
+                ...OrderResource::merchantColumns(),
                 TextColumn::make('application.name')->label(__('admin.order.columns.application'))
                     ->searchable(['app_id', 'name']),
                 TextColumn::make('order_no')->label(__('admin.order.columns.order_no'))->searchable()->copyable(),
@@ -73,16 +70,11 @@ final class OrderAfterSaleTable
                 self::textFilter('merchant_order_no'),
                 self::textFilter('transaction_id'),
                 self::textFilter('customer_email'),
-                SelectFilter::make('merchant_id')->label(__('admin.order.filters.merchant'))
-                    ->visible(fn (): bool => (bool) auth()->user()?->isPlatformStaff())
-                    ->options(function (): array {
-                        $ids = auth()->user()?->manageableMerchantIds();
-
-                        return Merchant::query()->when($ids !== null, fn (Builder $query): Builder => $query->whereIn('id', $ids))
-                            ->orderBy('name')->pluck('name', 'id')->all();
-                    })->searchable(),
+                OrderResource::agentFilter(),
+                OrderResource::merchantFilter(),
+                OrderResource::statusFilter(),
                 SelectFilter::make('application_id')->label(__('admin.order.filters.application'))
-                    ->options(fn (): array => Application::query()->orderBy('name')->pluck('name', 'id')->all())->searchable(),
+                    ->multiple()->options(fn (): array => Application::query()->orderBy('name')->pluck('name', 'id')->all())->searchable(),
                 SelectFilter::make('payment_method')->label(__('admin.order.filters.payment_method'))
                     ->multiple()->options(function (): array {
                         $user = auth()->user();
@@ -104,8 +96,7 @@ final class OrderAfterSaleTable
                 ] : []),
                 self::eventTimeFilter('after_sale_from', $chargebacks ? 'chargeback' : 'refund', '>='),
                 self::eventTimeFilter('after_sale_to', $chargebacks ? 'chargeback' : 'refund', '<='),
-            ], layout: FiltersLayout::AboveContentCollapsible)
-            ->filtersFormColumns(3)
+            ])
             ->recordActions([
                 ViewAction::make()->url(fn (Order $record): string => OrderResource::getUrl('view', ['record' => $record])),
             ])

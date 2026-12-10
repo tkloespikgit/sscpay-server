@@ -3,10 +3,13 @@
 namespace App\Filament\Resources\OrderDisputeEventResource\Pages;
 
 use App\Filament\Resources\OrderDisputeEventResource;
+use App\Filament\Support\HasOrderHeaderFilters;
 use Filament\Resources\Pages\ListRecords;
 
 class ListOrderDisputeEvents extends ListRecords
 {
+    use HasOrderHeaderFilters;
+
     protected static string $resource = OrderDisputeEventResource::class;
 
     protected function getHeaderActions(): array

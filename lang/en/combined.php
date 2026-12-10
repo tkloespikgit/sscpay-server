@@ -34,6 +34,10 @@ return [
     'states' => ['pending' => 'Pending', 'paid' => 'Paid', 'failed' => 'Unsuccessful', 'cancelled' => 'Cancelled', 'expired' => 'Expired', 'review' => 'Under review'],
     'admin' => [
         'title' => 'Combined orders', 'paid_usd' => 'Total paid (USD)', 'expires_at' => 'Payment deadline',
+        'order_no' => 'Combined Order No.',
+        'child_order_no' => 'Child Order No.',
+        'installment' => 'Installment',
+        'no_payment_records' => 'No payment records yet.',
         'last_error' => 'Action required', 'checkout' => 'Combined checkout',
         'states' => ['pending' => 'Pending', 'partially_paid' => 'Partially paid', 'paid' => 'Paid in full', 'expired' => 'Expired', 'review' => 'Under review'],
     ],

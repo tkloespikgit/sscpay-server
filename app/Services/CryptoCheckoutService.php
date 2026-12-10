@@ -73,11 +73,18 @@ final class CryptoCheckoutService
                 if ($action === 'requote' && (! $current || $current->expires_at->isFuture())) {
                     throw new DomainException('A valid quote cannot be replaced.');
                 }
-                if ($action === 'open' && $this->subscriptionIsLive($current)) {
+                $reuseSubscription = $action === 'open' && $this->subscriptionIsLive($current);
+                if ($reuseSubscription && $checkout->status === 'ready'
+                    && $checkout->ready_at !== null && $checkout->handoff_at !== null && $current?->status === 'ready'
+                    && CryptoCheckoutGuard::requests($order)->every(fn ($request) => CryptoCheckoutGuard::covered($request, $checkout->handoff_at))) {
                     return;
                 }
-                $checkout->update(['action' => $action, 'phase' => 'backfill', 'status' => 'checking',
-                    'requested_at' => now(), 'handoff_at' => null, 'ready_at' => null, 'next_attempt_at' => now(), 'error_code' => null]);
+                $requestedAt = now();
+                $checkout->update([
+                    'action' => $action, 'phase' => $reuseSubscription ? 'handoff' : 'backfill', 'status' => 'checking',
+                    'requested_at' => $requestedAt, 'handoff_at' => $reuseSubscription ? $requestedAt : null,
+                    'ready_at' => null, 'next_attempt_at' => $requestedAt, 'error_code' => null,
+                ]);
                 $this->requireCoverage($order);
             }, 3);
         } finally {

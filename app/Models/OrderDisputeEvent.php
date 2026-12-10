@@ -82,6 +82,11 @@ class OrderDisputeEvent extends Model
         ];
     }
 
+    public function merchant(): BelongsTo
+    {
+        return $this->belongsTo(Merchant::class);
+    }
+
     public function order(): BelongsTo
     {
         return $this->belongsTo(Order::class);

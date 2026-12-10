@@ -236,19 +236,36 @@ class OrderLifecycleActionsTest extends TestCase
         $this->assertDatabaseCount('order_refunds', 1);
     }
 
-    public function test_settlement_column_shows_record_status_without_a_list_filter(): void
+    public function test_shipping_filter_follows_logistics_records_after_removing_the_shipping_status_column(): void
     {
-        $settled = $this->makeOrder('SETTLED-PARTIAL', 'M-SETTLED-PARTIAL', ['status' => 'partially_refunded']);
-        $pending = $this->makeOrder('MANUAL-COMPLETED', 'M-MANUAL-COMPLETED', ['status' => 'completed']);
-        $legacy = $this->makeOrder('LEGACY-COMPLETED', 'M-LEGACY-COMPLETED', ['status' => 'completed']);
-        $this->settlement($settled, 'settled');
-        $this->settlement($pending, 'pending');
+        $shipped = $this->makeOrder('WITH-SHIPMENT', 'M-WITH-SHIPMENT', ['status' => 'partially_refunded']);
+        $unshipped = $this->makeOrder('WITHOUT-SHIPMENT', 'M-WITHOUT-SHIPMENT', ['status' => 'completed']);
+        $this->settlement($unshipped, 'settled');
+        $shipped->shipping()->create([
+            'merchant_id' => $shipped->merchant_id,
+            'operator_id' => 0,
+            'logistics_company' => 'ups',
+            'tracking_number' => '1Z-SHIPMENT',
+            'shipped_at' => now(),
+        ]);
+
+        Filament::bootCurrentPanel();
 
         Livewire::test(ListOrders::class)
-            ->assertCanSeeTableRecords([$settled, $pending, $legacy])
-            ->assertTableColumnFormattedStateSet('settlement.status', __('settlement.statuses.settled'), $settled)
-            ->assertTableColumnFormattedStateSet('settlement.status', __('settlement.statuses.pending'), $pending)
-            ->assertTableColumnFormattedStateNotSet('settlement.status', __('settlement.statuses.settled'), $legacy);
+            ->assertTableColumnDoesNotExist('settlement.status')
+            ->assertTableColumnDoesNotExist('shipping_status')
+            ->filterTable('shipping_status', ['shipped'])
+            ->assertCanSeeTableRecords([$shipped])
+            ->assertCanNotSeeTableRecords([$unshipped])
+            ->filterTable('shipping_status', ['shipped', 'unshipped'])
+            ->assertSet('tableFilters.shipping_status.values', ['shipped', 'unshipped'])
+            ->assertCanSeeTableRecords([$shipped, $unshipped])
+            ->filterTable('shipping_status', ['unshipped'])
+            ->assertCanSeeTableRecords([$unshipped])
+            ->assertCanNotSeeTableRecords([$shipped])
+            ->removeTableFilter('shipping_status')
+            ->assertSet('tableFilters.shipping_status.values', [])
+            ->assertCanSeeTableRecords([$shipped, $unshipped]);
     }
 
     public function test_query_action_cannot_run_after_order_view_permission_is_revoked(): void

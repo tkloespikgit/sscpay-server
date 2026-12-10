@@ -390,6 +390,51 @@ class CryptoCheckoutTest extends TestCase
             ->assertJsonPath('address', $monitor->address->address);
     }
 
+    public function test_open_refreshes_stale_history_without_replacing_the_live_quote_or_subscription(): void
+    {
+        $this->freezeSecond();
+        [$checkout, $monitor, $rpc] = $this->checkoutFixture();
+        $this->fakeCheckoutProvider($rpc);
+        $request = $monitor->paymentRequest;
+        $endpoint = $this->endpoint($request->order);
+        $open = ['action' => 'open', 'request_id' => $request->id];
+        $this->artisan('crypto:prepare-checkouts')->assertSuccessful();
+        $this->artisan('crypto:prepare-checkouts')->assertSuccessful();
+        $this->getJson($endpoint)->assertJsonPath('state', 'ready');
+        $originalSubscription = $monitor->fresh()->only(['subscription_id', 'activated_at', 'expires_at']);
+
+        $this->travel(61)->seconds();
+        $this->getJson($endpoint)->assertJsonPath('state', 'checking')->assertJsonPath('address', null);
+        $this->assertNull($checkout->fresh()->next_attempt_at);
+        $this->postJson($endpoint, $open)->assertAccepted()->assertJsonPath('address', null);
+        $this->assertSame('checking', $checkout->fresh()->status);
+
+        $rpc['fail_address_history'] = true;
+        $this->artisan('crypto:prepare-checkouts')->assertFailed();
+        $nextAttempt = $checkout->fresh()->next_attempt_at;
+        $this->postJson($endpoint, $open)->assertAccepted()->assertJsonPath('address', null);
+        $this->assertSame($nextAttempt->toIso8601String(), $checkout->fresh()->next_attempt_at->toIso8601String());
+
+        unset($rpc['fail_address_history']);
+        $this->travelTo($nextAttempt);
+        $this->artisan('crypto:prepare-checkouts')->assertSuccessful();
+        $this->getJson($endpoint)->assertJsonPath('state', 'ready')
+            ->assertJsonPath('request_id', $request->id)->assertJsonPath('address', $monitor->address->address)
+            ->assertJsonPath('expires_at', $request->expires_at->toIso8601String());
+        $freshRequest = $request->fresh();
+        $freshMonitor = $monitor->fresh();
+        $this->assertSame($request->quote_snapshot, $freshRequest->quote_snapshot);
+        $this->assertSame($monitor->id, $freshRequest->current_monitor_id);
+        $this->assertSame($originalSubscription['subscription_id'], $freshMonitor->subscription_id);
+        $this->assertTrue($freshMonitor->activated_at->equalTo($originalSubscription['activated_at']));
+        $this->assertTrue($freshMonitor->expires_at->equalTo($originalSubscription['expires_at']));
+        $this->assertDatabaseCount('crypto_payment_requests', 1);
+        $this->assertDatabaseCount('crypto_addresses', 1);
+        $this->assertDatabaseCount('crypto_address_monitors', 1);
+        $this->assertDatabaseCount('crypto_ledger_entries', 0);
+        $this->assertCount(1, $rpc['alerts']);
+    }
+
     public function test_reopen_backfills_payment_before_restoring_subscription_and_credits_only_once(): void
     {
         [$checkout, $monitor, $rpc] = $this->checkoutFixture(withPayment: true);

@@ -34,6 +34,10 @@ return [
     'states' => ['pending' => '待付款', 'paid' => '已付款', 'failed' => '付款未成功', 'cancelled' => '已取消', 'expired' => '已过期', 'review' => '待核对'],
     'admin' => [
         'title' => '组合订单', 'paid_usd' => '累计实付（USD）', 'expires_at' => '付款截止时间',
+        'order_no' => '组合订单号',
+        'child_order_no' => '子订单号',
+        'installment' => '笔次',
+        'no_payment_records' => '暂无付款记录',
         'last_error' => '待处理事项', 'checkout' => '组合收银台',
         'states' => ['pending' => '待支付', 'partially_paid' => '部分已付', 'paid' => '全部付清', 'expired' => '已到期', 'review' => '待核对'],
     ],
