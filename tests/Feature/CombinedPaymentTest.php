@@ -121,6 +121,39 @@ class CombinedPaymentTest extends TestCase
         $this->createCombined(['amount' => '100.00', 'subtotal' => '100.00'])->assertOk()->assertJsonPath('data.order_type', 'single');
     }
 
+    public function test_single_fiat_order_with_a_full_percentage_fee_credits_zero_after_payment(): void
+    {
+        $method = $this->combinedMethod(overrides: ['fee_percent' => '100.0000', 'fee_fixed' => '0.00']);
+        $this->fakeCombinedGateway();
+
+        $this->createCombined(['amount' => '12.34', 'subtotal' => '12.34'])->assertOk()
+            ->assertJsonPath('data.order_type', 'single');
+        $order = Order::sole();
+        $this->paid($order);
+
+        $this->assertSame('0.00', $method->minTransactionAmount($this->merchant->id));
+        $this->assertSame('12.34', $order->amount);
+        $this->assertSame('12.34', $order->fee_percent_amount);
+        $this->assertSame('0.00', $order->settlement_amount);
+        $this->assertNotNull($order->refresh()->paid_at);
+        $this->assertDatabaseHas('merchant_balance_transactions', [
+            'order_id' => $order->id, 'type' => 'order_paid', 'amount' => '0.00',
+        ]);
+        $this->assertSame('0.00', $this->merchant->refresh()->balance);
+    }
+
+    public function test_single_fiat_order_returns_422_if_a_fixed_fee_would_make_the_net_negative(): void
+    {
+        $method = $this->combinedMethod(overrides: ['fee_percent' => '100.0000', 'fee_fixed' => '0.01']);
+
+        $this->createCombined(['amount' => '12.34', 'subtotal' => '12.34'])->assertUnprocessable()
+            ->assertJsonPath('error_code', 'MINIMUM_AMOUNT_NOT_MET');
+
+        $this->assertNull($method->minTransactionAmount($this->merchant->id));
+        $this->assertDatabaseCount('orders', 0);
+        Http::assertNothingSent();
+    }
+
     #[DataProvider('allowedCombinedAmounts')]
     public function test_combined_order_total_can_be_below_or_equal_to_the_group_maximum(string $amount): void
     {
@@ -305,7 +338,7 @@ class CombinedPaymentTest extends TestCase
 
     public function test_sequential_payments_notify_each_step_and_only_finish_original_order_when_fully_paid(): void
     {
-        $firstMethod = $this->combinedMethod();
+        $firstMethod = $this->combinedMethod(overrides: ['fee_percent' => '100.0000', 'fee_fixed' => '0.00']);
         $this->fakeCombinedGateway();
         $this->createCombined()->assertOk();
         $parent = CombinedOrder::sole();
@@ -314,6 +347,7 @@ class CombinedPaymentTest extends TestCase
         $first = $payments->pay($parent, $quote['id']);
         $again = $payments->pay($parent, $quote['id']);
         $this->assertSame($first->id, $again->id);
+        $this->assertSame('0.00', $first->settlement_amount);
         $this->assertSame('COMBINE-001-S001', $first->merchant_order_no);
         $this->assertDatabaseCount('orders', 1);
         Http::assertSentCount(1);

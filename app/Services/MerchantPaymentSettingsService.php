@@ -82,16 +82,6 @@ class MerchantPaymentSettingsService
 
         $values = Arr::only($data, MerchantPaymentSetting::CONFIGURATION_FIELDS);
         $values = array_map(fn (mixed $value): mixed => $value === '' ? null : $value, $values);
-        $values = Validator::make($values, [
-            'fee_percent' => ['nullable', 'numeric', 'decimal:0,4', 'between:0,99.9999'],
-            'fee_fixed' => ['nullable', 'numeric', 'decimal:0,2', 'between:0,9999999999999.99'],
-            'refund_fee' => ['nullable', 'numeric', 'decimal:0,2', 'between:0,9999999999999.99'],
-            'chargeback_fee' => ['nullable', 'numeric', 'decimal:0,2', 'between:0,9999999999999.99'],
-            'reserve_percent' => ['nullable', 'numeric', 'decimal:0,4', 'between:0,100'],
-            'reserve_days' => ['nullable', 'integer', 'between:0,36500'],
-            'settlement_mode' => ['nullable', 'in:immediate,shipped'],
-            'settlement_days' => ['nullable', 'integer', 'between:0,36500'],
-        ])->validate();
 
         return DB::transaction(function () use ($actor, $merchant, $paymentMethodId, $values): MerchantPaymentSetting {
             $lockedMerchant = Merchant::query()->whereKey($merchant->id)->lockForUpdate()->firstOrFail();
@@ -100,9 +90,22 @@ class MerchantPaymentSettingsService
                 throw new AuthorizationException;
             }
 
-            if (! PaymentMethod::query()->forMerchant($merchant->id)->whereKey($paymentMethodId)->exists()) {
+            $paymentType = PaymentMethod::query()->forMerchant($merchant->id)->whereKey($paymentMethodId)->value('payment_type');
+
+            if ($paymentType === null) {
                 throw ValidationException::withMessages(['payment_method_id' => __('payment_finance.unavailable_method')]);
             }
+
+            $values = Validator::make($values, [
+                'fee_percent' => ['nullable', 'numeric', 'decimal:0,4', 'between:0,'.PaymentMethod::maxFeePercent($paymentType)],
+                'fee_fixed' => ['nullable', 'numeric', 'decimal:0,2', 'between:0,9999999999999.99'],
+                'refund_fee' => ['nullable', 'numeric', 'decimal:0,2', 'between:0,9999999999999.99'],
+                'chargeback_fee' => ['nullable', 'numeric', 'decimal:0,2', 'between:0,9999999999999.99'],
+                'reserve_percent' => ['nullable', 'numeric', 'decimal:0,4', 'between:0,100'],
+                'reserve_days' => ['nullable', 'integer', 'between:0,36500'],
+                'settlement_mode' => ['nullable', 'in:immediate,shipped'],
+                'settlement_days' => ['nullable', 'integer', 'between:0,36500'],
+            ])->validate();
 
             return MerchantPaymentSetting::query()->forMerchant($merchant->id)->updateOrCreate(
                 ['merchant_id' => $merchant->id, 'payment_method_id' => $paymentMethodId],

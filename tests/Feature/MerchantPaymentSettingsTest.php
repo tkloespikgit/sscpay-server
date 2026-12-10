@@ -133,7 +133,7 @@ class MerchantPaymentSettingsTest extends TestCase
 
         try {
             app(MerchantPaymentSettingsService::class)->save($this->administrator(), $this->merchant, $method->id, [
-                'fee_percent' => '100.0000', 'fee_fixed' => '-1.00', 'refund_fee' => '1.001',
+                'fee_percent' => '100.0001', 'fee_fixed' => '-1.00', 'refund_fee' => '1.001',
                 'reserve_percent' => '101', 'reserve_days' => '1.5',
             ]);
             $this->fail('Invalid values should be rejected.');
@@ -142,6 +142,26 @@ class MerchantPaymentSettingsTest extends TestCase
         }
 
         $this->assertDatabaseCount('merchant_payment_settings', 0);
+    }
+
+    public function test_crypto_merchant_fee_cannot_reach_one_hundred_percent(): void
+    {
+        $this->createMerchantAndApplication();
+        $method = PaymentMethod::create([
+            'merchant_id' => $this->merchant->id, 'method_code' => 'crypto', 'method_name' => 'Crypto', 'payment_type' => 'crypto',
+        ]);
+        $actor = $this->administrator();
+        $service = app(MerchantPaymentSettingsService::class);
+        $setting = $service->save($actor, $this->merchant, $method->id, ['fee_percent' => '99.9999']);
+
+        try {
+            $service->save($actor, $this->merchant, $method->id, ['fee_percent' => '100', 'payment_type' => 'fiat']);
+            $this->fail('The crypto fee must remain below one hundred percent.');
+        } catch (ValidationException $error) {
+            $this->assertArrayHasKey('fee_percent', $error->errors());
+        }
+
+        $this->assertSame('99.9999', $setting->fresh()->fee_percent);
     }
 
     public function test_new_order_uses_merchant_settings_and_idempotent_retry_preserves_snapshots(): void
@@ -260,9 +280,10 @@ class MerchantPaymentSettingsTest extends TestCase
 
         $component = Livewire::test(PaymentSettingsRelationManager::class, ['ownerRecord' => $this->merchant, 'pageClass' => EditMerchant::class])
             ->assertOk()
-            ->callTableAction('create', data: ['payment_method_id' => $method->id, 'fee_percent' => '4.25', 'reserve_percent' => '10', 'reserve_days' => 30])
+            ->callTableAction('create', data: ['payment_method_id' => $method->id, 'fee_percent' => '100', 'fee_fixed' => '0', 'reserve_percent' => '10', 'reserve_days' => 30])
             ->assertHasNoTableActionErrors();
         $setting = MerchantPaymentSetting::query()->sole();
+        $this->assertSame('100.0000', $setting->fee_percent);
         $component->callTableAction('edit', $setting, ['fee_percent' => '0', 'reserve_percent' => null, 'reserve_days' => null])
             ->assertHasNoTableActionErrors();
         $this->assertSame('0.0000', $setting->fresh()->fee_percent);

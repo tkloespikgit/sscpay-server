@@ -393,7 +393,7 @@ class PaymentMethodResource extends Resource
                             ->numeric()
                             ->default(0)
                             ->minValue(0)
-                            ->maxValue(99.9999)
+                            ->maxValue(fn (Get $get, ?PaymentMethod $record): string => PaymentMethod::maxFeePercent($record?->payment_type ?? $get('payment_type')))
                             ->rules(['decimal:0,4'])
                             ->suffix('%')
                             ->live(onBlur: true),

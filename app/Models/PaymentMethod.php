@@ -298,6 +298,11 @@ class PaymentMethod extends Model
         return $this->hasMany(MerchantPaymentSetting::class);
     }
 
+    public static function maxFeePercent(?string $paymentType): string
+    {
+        return $paymentType === 'fiat' ? '100' : '99.9999';
+    }
+
     /**
      * @return array{fee_percent: string, fee_fixed: string, refund_fee: string, chargeback_fee: string, reserve_percent: string, reserve_days: int}
      */
@@ -396,15 +401,19 @@ class PaymentMethod extends Model
     /**
      * 该支付方式扣完百分比+固定手续费后到账金额仍 >= 0 所需的最小订单金额（USD）。
      * fee_percent 存的是百分比数值（如 3.5 表示 3.5%），公式：fee_fixed / (1 - fee_percent/100)。
-     * 百分比费率 >= 100% 时无解（怎么收都会倒贴），返回 null。
+     * 法币费率为 100% 且固定费为零时，无手续费导致的最低金额；无可行金额时返回 null。
      */
     public function minTransactionAmount(?int $merchantId = null): ?string
     {
         $settings = $merchantId === null
             ? ['fee_percent' => (string) $this->fee_percent, 'fee_fixed' => (string) $this->fee_fixed]
             : $this->financialSettingsForMerchant($merchantId);
-        $remainingRatio = bcsub('1', bcdiv($settings['fee_percent'], '100', 8), 8);
 
+        if ($this->payment_type === 'fiat' && bccomp($settings['fee_percent'], '100', 4) === 0) {
+            return bccomp($settings['fee_fixed'], '0', 2) === 0 ? '0.00' : null;
+        }
+
+        $remainingRatio = bcsub('1', bcdiv($settings['fee_percent'], '100', 8), 8);
         if (bccomp($remainingRatio, '0', 8) <= 0) {
             return null;
         }

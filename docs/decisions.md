@@ -928,3 +928,9 @@ WordPress 继续从匿名 HTTPS 更新源取得清单和同源版本包。允许
 2026-12-09 在当前工作区实现，扩展 [D-88](#d-88-新-btc-地址先订阅再按派生高度补查)。新分配的地址在派生前记录链头，创建并核实订阅后，按地址补查派生区块至新的链头，再核对结束区块和订阅健康。发现来款先行核验，完整覆盖且没有冲突才显示二维码。ETH 同时查询普通转账与内部转账。TRC20 使用派生时刻及结束区块的毫秒边界。若链重组导致已记录的哈希失效，带派生锚的地址扩大补查范围，之后继续覆盖该范围。[付款准备](../app/Services/CryptoCheckoutService.php) · [历史补查](../app/Services/CryptoHistoryScanService.php)
 
 HMAC 按实际 API Key 同步。共享缓存记录同步成功的密钥版本摘要，最多复用 24 小时。新监控持久化首次创建标记，发送请求前消耗标记。请求结果不确定、进程中断或升级遗留的监控，按原回调地址和订阅身份核对远端。旧地址恢复和重新报价先补查原地址。首次退订后第 3、7 天的全单补查继续覆盖先前的区块，以发现延迟进入索引的转账。[订阅处理](../app/Services/CryptoAddressMonitorService.php) · [补查调度](../app/Services/CryptoAddressCheckService.php)
+
+## D-92 法币渠道支持全额交易手续费
+
+2026-12-10 按业务要求，法币渠道及其商户独立配置的交易费率上限为 100%。固定手续费为 0 时，顾客支付订单应付金额，百分比手续费等于折算后的 USD 成交额，付款成功后记录金额为 0.00 USD 的商户收入流水。有正固定费时，总手续费超过成交额，该渠道无法承接该单。[下单费用快照](../app/Services/OrderFinancialService.php) · [付款入账](../app/Services/BalanceService.php)
+
+区块链渠道的费率上限仍为 99.9999%，链上报价要求扣费后有正数净额。商户通用默认费率会复制到新分配的两类渠道，因此也保留 99.9999% 上限。[支付方式](../app/Models/PaymentMethod.php) · [独立配置](../app/Services/MerchantPaymentSettingsService.php) · [链上报价](../app/Services/CryptoQuoteService.php)

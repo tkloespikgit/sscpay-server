@@ -32,10 +32,12 @@ class CryptoPaymentMethodTest extends TestCase
         Livewire::test(CreatePaymentMethod::class)->fillForm([
             'merchant_id' => $this->merchant->id, 'method_code' => 'crypto_create', 'method_name' => 'ETH payments',
             'payment_type' => 'crypto', 'config_map_id' => $map->id, 'config' => CryptoConfigurationTest::publicConfig(),
+            'fee_percent' => '99.9999',
         ])->call('create')->assertHasNoFormErrors();
 
         $method = PaymentMethod::query()->where('method_code', 'crypto_create')->sole();
         $this->assertSame('crypto', $method->payment_type);
+        $this->assertSame('99.9999', $method->fee_percent);
         $this->assertSame(CryptoConfigurationTest::publicConfig(), $method->config);
         $this->assertNull($method->domain_client_sk);
         $this->assertFalse($method->sync_logistics);
@@ -54,6 +56,35 @@ class CryptoPaymentMethodTest extends TestCase
 
         $this->assertSame('Updated ETH', $method->refresh()->method_name);
         $this->assertSame(CryptoConfigurationTest::publicConfig(), $method->config);
+        Http::assertNothingSent();
+    }
+
+    public function test_fiat_payment_method_accepts_a_fee_of_exactly_one_hundred_percent(): void
+    {
+        $this->arrangeAdmin();
+        $method = $this->makePaymentMethod('fiat-fees');
+        Http::fake(['*' => Http::response(['code' => 0, 'data' => ['config_id' => 'test-config']])]);
+
+        $page = Livewire::test(EditPaymentMethod::class, ['record' => $method->id]);
+        $page->fillForm(['fee_percent' => '100.0001'])->call('save')->assertHasFormErrors(['fee_percent' => 'max']);
+        $page->fillForm(['fee_percent' => '100.0000'])->call('save')->assertHasNoFormErrors();
+
+        $this->assertSame('100.0000', $method->fresh()->fee_percent);
+    }
+
+    public function test_crypto_payment_method_rejects_a_fee_of_one_hundred_percent_on_creation(): void
+    {
+        $this->arrangeAdmin();
+        $map = PaymentMethodConfigMap::query()->where('name', 'Crypto / Ethereum')->sole();
+        Http::preventStrayRequests();
+
+        Livewire::test(CreatePaymentMethod::class)->fillForm([
+            'merchant_id' => $this->merchant->id, 'method_code' => 'crypto_fees', 'method_name' => 'ETH',
+            'payment_type' => 'crypto', 'config_map_id' => $map->id, 'config' => CryptoConfigurationTest::publicConfig(),
+            'fee_percent' => '100.0000',
+        ])->call('create')->assertHasFormErrors(['fee_percent' => 'max']);
+
+        $this->assertDatabaseMissing('payment_methods', ['method_code' => 'crypto_fees']);
         Http::assertNothingSent();
     }
 
