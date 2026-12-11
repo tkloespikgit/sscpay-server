@@ -177,10 +177,20 @@ class ResourceViewPermissionsTest extends TestCase
         Queue::fake();
 
         Livewire::test(ListReplaceKeywords::class)
-            ->assertActionHidden(TestAction::make('import')->table())
-            ->mountAction(TestAction::make('import')->table())->assertActionNotMounted();
+            ->assertActionHidden('import')
+            ->mountAction('import')->assertActionNotMounted();
         $this->assertDatabaseCount('replace_keywords', 0);
         Queue::assertNothingPushed();
+    }
+
+    public function test_keyword_manager_can_open_the_import_from_the_page_header(): void
+    {
+        $user = User::factory()->create(['merchant_id' => $this->merchant->id, 'status' => true]);
+        $user->givePermissionTo(Permissions::REPLACE_KEYWORDS_MANAGE);
+
+        Livewire::actingAs($user)->test(ListReplaceKeywords::class)
+            ->assertActionVisible('import')
+            ->mountAction('import')->assertActionMounted('import');
     }
 
     /** @return array<string, array{array<string, string>}> */

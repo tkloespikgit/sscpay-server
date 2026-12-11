@@ -48,6 +48,11 @@ class ApplicationResource extends Resource
         return __('admin.nav.merchant_settings');
     }
 
+    public static function getNavigationLabel(): string
+    {
+        return __('admin.application.nav_label');
+    }
+
     public static function getModelLabel(): string
     {
         return __('admin.application.model_label');
@@ -190,16 +195,14 @@ class ApplicationResource extends Resource
     public static function table(Table $table): Table
     {
         return $table
-            ->headerActions([static::apiDocumentationAction()])
             ->columns([
-                TextColumn::make('name')->label(__('admin.application.fields.name'))->searchable(),
                 // 商户用户自己看到的应用本来就只属于自己商户，这一列只对平台侧账号
                 // （超管、商户级管理员）有意义，见 isPlatformStaff()。
                 TextColumn::make('merchant.name')->label(__('admin.application.fields.merchant'))
                     ->visible(fn () => (bool) auth()->user()?->isPlatformStaff())
                     ->searchable(),
+                TextColumn::make('name')->label(__('admin.application.fields.name'))->searchable(['name', 'website']),
                 TextColumn::make('app_id')->label(__('admin.application.fields.app_id'))->copyable()->searchable(),
-                TextColumn::make('website')->label(__('admin.application.fields.website'))->searchable(),
                 IconColumn::make('is_order_email_enabled')->label(__('admin.application.fields.is_order_email_enabled'))->boolean(),
                 IconColumn::make('is_shipment_sync_enabled')->label(__('admin.application.fields.is_shipment_sync_enabled'))->boolean(),
                 TextColumn::make('sender_email')->label(__('admin.mail_credentials.fields.sender_email'))->placeholder('—')->toggleable(isToggledHiddenByDefault: true),

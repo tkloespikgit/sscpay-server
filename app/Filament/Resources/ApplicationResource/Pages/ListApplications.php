@@ -13,6 +13,7 @@ class ListApplications extends ListRecords
     protected function getHeaderActions(): array
     {
         return [
+            ApplicationResource::apiDocumentationAction(),
             CreateAction::make(),
         ];
     }

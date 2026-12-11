@@ -100,6 +100,8 @@ class MerchantCreationDefaultsTest extends TestCase
         Http::preventStrayRequests();
 
         $page = Livewire::test(OnboardMerchant::class)
+            ->assertFormFieldExists('app_is_order_email_enabled')
+            ->assertFormFieldDoesNotExist('app_payment_link_mail_template')
             ->fillForm([
                 'merchant_name' => 'Northwind Outfitters',
                 'admin_name' => 'New Merchant Administrator',
@@ -127,6 +129,8 @@ class MerchantCreationDefaultsTest extends TestCase
         $this->assertSame($merchant->id, $application->merchant_id);
         $this->assertSame('New Merchant Application', $application->name);
         $this->assertSame('https://shop.example.com', $application->website);
+        $this->assertTrue($application->is_order_email_enabled);
+        $this->assertNull($application->payment_link_mail_template);
         $this->assertNotEmpty($application->app_id);
         $this->assertNotEmpty($application->api_key);
         Http::assertNothingSent();
@@ -207,6 +211,7 @@ class MerchantCreationDefaultsTest extends TestCase
                 'admin_password' => 'merchant-test-password',
                 'app_name' => 'Financial Defaults Application',
                 'app_website' => 'https://shop.example.com',
+                'app_is_order_email_enabled' => false,
                 ...$defaults,
             ])
             ->call('create')
@@ -216,6 +221,7 @@ class MerchantCreationDefaultsTest extends TestCase
         $merchant = Merchant::query()->sole();
         $this->assertSame('Merchant With Financial Defaults', $merchant->name);
         $this->assertSame($defaults, $merchant->only(array_keys($defaults)));
+        $this->assertFalse(Application::query()->sole()->is_order_email_enabled);
         $this->assertDatabaseCount('merchant_payment_settings', 0);
         Http::assertNothingSent();
     }

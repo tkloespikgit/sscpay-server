@@ -2,7 +2,6 @@
 
 namespace App\Filament\Resources;
 
-use App\Filament\Imports\ReplaceKeywordImporter;
 use App\Filament\Resources\ReplaceKeywordResource\Pages;
 use App\Models\Merchant;
 use App\Models\ReplaceKeyword;
@@ -10,7 +9,6 @@ use App\Models\User;
 use App\Support\Permissions;
 use Filament\Actions\DeleteAction;
 use Filament\Actions\EditAction;
-use Filament\Actions\ImportAction;
 use Filament\Actions\ViewAction;
 use Filament\Forms\Components\Select;
 use Filament\Forms\Components\TextInput;
@@ -29,6 +27,8 @@ class ReplaceKeywordResource extends Resource
     protected static ?string $model = ReplaceKeyword::class;
 
     protected static string|\BackedEnum|null $navigationIcon = 'heroicon-o-language';
+
+    protected static ?int $navigationSort = 10;
 
     protected static string|\UnitEnum|null $navigationGroup = null;
 
@@ -95,10 +95,6 @@ class ReplaceKeywordResource extends Resource
                 TextColumn::make('replacement')->label(__('admin.replace_keyword.fields.replacement'))->searchable(),
                 TextColumn::make('created_at')->label(__('admin.replace_keyword.fields.created_at'))->dateTime()->sortable(),
             ]))
-            ->headerActions([
-                ImportAction::make()->importer(ReplaceKeywordImporter::class)
-                    ->authorize(fn (): bool => static::canCreate()),
-            ])
             ->recordActions([
                 ViewAction::make()->authorize(fn (ReplaceKeyword $record): bool => static::canView($record)),
                 EditAction::make()->authorize(fn (ReplaceKeyword $record): bool => static::canEdit($record)),

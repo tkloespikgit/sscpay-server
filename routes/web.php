@@ -8,7 +8,6 @@ use App\Http\Controllers\HomeController;
 use App\Http\Controllers\PaymentPageController;
 use App\Http\Controllers\PluginDownloadController;
 use App\Http\Controllers\PurchaseOrderController;
-use App\Http\Controllers\StaticConfigShowcaseController;
 use App\Http\Controllers\WooCommerceAuthorizationController;
 use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Support\Facades\Route;
@@ -76,7 +75,3 @@ Route::get('/plugins/updates/v1/{slug}', [PluginDownloadController::class, 'upda
 Route::get('/plugins/{slug}/{version}/download', [PluginDownloadController::class, 'download'])
     ->where('slug', '[a-z0-9-]+')->where('version', '[0-9]+\.[0-9]+\.[0-9]+')
     ->middleware('throttle:60,1')->name('plugins.download');
-
-// 静态配置演示。不挂 auth 中间件，原因同争议附件：没有全局 login 路由。
-// 未登录或无权由控制器返回 403。页面不在 public/，避免被 Web 服务器直接托管。
-Route::get('/showcase', StaticConfigShowcaseController::class)->name('showcase.merchant-admin');

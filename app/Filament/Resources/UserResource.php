@@ -51,6 +51,8 @@ class UserResource extends Resource
 
     protected static string|\BackedEnum|null $navigationIcon = 'heroicon-o-users';
 
+    protected static ?int $navigationSort = 0;
+
     protected static string|\UnitEnum|null $navigationGroup = null;
 
     public static function getNavigationGroup(): ?string
@@ -150,12 +152,12 @@ class UserResource extends Resource
     {
         return $table
             ->columns([
+                TextColumn::make('merchant.name')->label(__('admin.user.fields.merchant'))->placeholder(__('admin.user.placeholders.platform')),
                 TextColumn::make('name')->label(__('admin.user.fields.name'))->searchable(),
                 TextColumn::make('email')
                     ->label(__('admin.user.fields.account'))
                     ->formatStateUsing(fn (string $state): string => User::accountFromEmail($state))
                     ->searchable(),
-                TextColumn::make('merchant.name')->label(__('admin.user.fields.merchant'))->placeholder(__('admin.user.placeholders.platform')),
                 TextColumn::make('roles.name')->label(__('admin.user.fields.roles'))->badge(),
                 IconColumn::make('status')->label(__('admin.user.fields.status'))->boolean(),
                 TextColumn::make('created_at')->label(__('admin.user.fields.created_at'))->dateTime()->sortable(),

@@ -9,7 +9,6 @@ use App\Models\User;
 use App\Support\Permissions;
 use DOMDocument;
 use DOMXPath;
-use Filament\Actions\Testing\TestAction;
 use Filament\Facades\Filament;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
@@ -39,12 +38,14 @@ class ApiDocumentationLinkTest extends TestCase
         Http::preventStrayRequests();
         Queue::fake();
 
-        Livewire::actingAs($this->administrator())
+        $page = Livewire::actingAs($this->administrator())
             ->test(ListApplications::class)
             ->assertOk()
-            ->assertActionVisible(TestAction::make('apiDocumentation')->table())
-            ->assertActionHasUrl(TestAction::make('apiDocumentation')->table(), route('api.documentation', ['locale' => $documentLocale]))
-            ->assertActionShouldOpenUrlInNewTab(TestAction::make('apiDocumentation')->table());
+            ->assertActionVisible('apiDocumentation')
+            ->assertActionHasUrl('apiDocumentation', route('api.documentation', ['locale' => $documentLocale]))
+            ->assertActionShouldOpenUrlInNewTab('apiDocumentation');
+
+        $this->assertDocumentationLink($page->html(), $documentLocale);
 
         Http::assertNothingSent();
         Queue::assertNothingPushed();
