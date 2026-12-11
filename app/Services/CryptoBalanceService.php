@@ -262,6 +262,7 @@ final class CryptoBalanceService
                 $data[$field.'_before_units'] = $data[$field.'_after_units'] = $value;
             }
             CryptoPaymentResolution::query()->create($data);
+            CryptoCheckoutGuard::markOrderForReview($order);
             foreach (CryptoCheckoutGuard::requests($order) as $request) {
                 $request->update(['status' => 'review', 'review_reason' => 'manual_recheck', 'history_checked_at' => null,
                     'history_next_attempt_at' => null, 'settlement_next_attempt_at' => now()]);
@@ -308,7 +309,7 @@ final class CryptoBalanceService
                 && ! CryptoCheckoutGuard::requests($order)->contains(fn ($r) => $r->status === 'review' || $r->review_reason !== null)) {
                 throw new BalanceOperationException(__('crypto.review.errors.unchanged'));
             }
-            if (! $income && (! in_array($order->status, ['pending', 'expired'], true) || $order->paid_at !== null || $evidence['gross'] === '0' || ! $evidence['last_event'])) {
+            if (! $income && (! CryptoCheckoutGuard::canCreditOrder($order, manual: true) || $evidence['gross'] === '0' || ! $evidence['last_event'])) {
                 throw new BalanceOperationException(__('crypto.review.errors.state'));
             }
             if ($income && ($order->paid_at === null || $income->network !== $request->network || $income->asset !== $request->asset)) {
@@ -404,7 +405,7 @@ final class CryptoBalanceService
                 return $existing;
             }
 
-            if ($order->payment_type !== 'crypto' || $order->status !== 'pending' || $order->paid_at !== null
+            if (! CryptoCheckoutGuard::canCreditOrder($order) || $fresh->review_reason !== null
                 || ! in_array($fresh->status, ['confirming', 'confirmed'], true)) {
                 throw new DomainException('Request is not eligible for automatic crypto credit.');
             }

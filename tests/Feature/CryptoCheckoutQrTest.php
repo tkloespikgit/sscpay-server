@@ -37,7 +37,7 @@ class CryptoCheckoutQrTest extends TestCase
         $standard = $asset === 'USDT' ? 'erc20' : null;
         $this->getJson($this->endpoint($monitor))->assertOk()->assertJsonPath('state', 'ready')
             ->assertJsonPath('network', $network)
-            ->assertJsonPath('network_label', __('crypto.networks.'.$network))
+            ->assertJsonPath('network_label', __('crypto.finance.networks.'.$network, [], 'en'))
             ->assertJsonPath('asset_label', $standard === null ? $asset : __('crypto.checkout.asset_with_standard', [
                 'asset' => $asset, 'standard' => __('crypto.checkout.standards.'.$standard),
             ]))
@@ -69,6 +69,7 @@ class CryptoCheckoutQrTest extends TestCase
     public function test_payment_page_titles_the_loading_card_with_the_merchant_order_number(): void
     {
         [$monitor] = $this->readyCheckout('bitcoin-testnet', 'BTC', 8, '51000', 'tb1qexample');
+        app()->setLocale('zh_CN');
         $monitor->paymentRequest->order->update([
             'merchant_order_no' => 'SHOP-0042 <Retail>',
             'order_no' => 'PLATFORM-220',
@@ -77,10 +78,11 @@ class CryptoCheckoutQrTest extends TestCase
         ]);
 
         $this->get('/payment/tok-monitor-order')->assertOk()
-            ->assertSee('<title>SHOP-0042 &lt;Retail&gt; — '.e(__('crypto.checkout.title')).'</title>', false)
+            ->assertSee('<html lang="en">', false)
+            ->assertSee('<title>SHOP-0042 &lt;Retail&gt; — Blockchain payment</title>', false)
             ->assertSee('<bdi>SHOP-0042 &lt;Retail&gt;</bdi>', false)
             ->assertSee('CAD 67.20')
-            ->assertSee(__('crypto.checkout.preparing'))
+            ->assertSee('Preparing your payment details…')
             ->assertDontSee('PLATFORM-220')
             ->assertDontSee('tb1qexample')
             ->assertDontSee('0.00051000');
@@ -92,14 +94,13 @@ class CryptoCheckoutQrTest extends TestCase
     public function test_tron_displays_an_address_qr_and_exact_amount_without_a_wallet_confirmation_flow(string $network): void
     {
         [$monitor] = $this->readyCheckout($network, 'USDT', 6, '9007199254740993', self::TRON_ADDRESS);
+        app()->setLocale('zh_CN');
 
         $this->getJson($this->endpoint($monitor))->assertOk()->assertJsonPath('state', 'ready')
             ->assertJsonPath('network', $network)
-            ->assertJsonPath('network_label', __('crypto.networks.'.$network))
+            ->assertJsonPath('network_label', $network === 'tron-mainnet' ? 'TRON mainnet' : 'TRON Shasta testnet')
             ->assertJsonPath('asset', 'USDT')
-            ->assertJsonPath('asset_label', __('crypto.checkout.asset_with_standard', [
-                'asset' => 'USDT', 'standard' => __('crypto.checkout.standards.trc20'),
-            ]))
+            ->assertJsonPath('asset_label', 'USDT (TRC20)')
             ->assertJsonPath('address', self::TRON_ADDRESS)
             ->assertJsonPath('qr_type', 'address')->assertJsonPath('payment_uri', self::TRON_ADDRESS)
             ->assertJsonPath('qr', (new QRCode)->render(self::TRON_ADDRESS))
@@ -142,6 +143,7 @@ class CryptoCheckoutQrTest extends TestCase
     public function test_unpayable_orders_hide_the_address_and_payment_qr(string $state): void
     {
         [$monitor, $checkout] = $this->readyCheckout('tron-mainnet', 'USDT', 6, '123456789', self::TRON_ADDRESS);
+        app()->setLocale('zh_CN');
         match ($state) {
             'checking' => $checkout->update(['status' => 'checking']),
             'review' => $monitor->paymentRequest->update(['review_reason' => 'manual_review']),
@@ -154,6 +156,7 @@ class CryptoCheckoutQrTest extends TestCase
         }
 
         $this->getJson($this->endpoint($monitor))->assertOk()->assertJsonPath('state', $state)
+            ->assertJsonPath('message', __('crypto.checkout.states.'.$state, [], 'en'))
             ->assertJsonPath('address', null)->assertJsonPath('qr', null)->assertJsonPath('qr_type', null)
             ->assertJsonPath('payment_uri', null)->assertJsonMissingPath('tron_payment');
     }
@@ -162,6 +165,18 @@ class CryptoCheckoutQrTest extends TestCase
     {
         return ['checking' => ['checking'], 'expired' => ['expired'], 'review' => ['review'],
             'paid' => ['paid'], 'unavailable' => ['unavailable']];
+    }
+
+    public function test_verifying_and_review_orders_show_english_instructions_and_withhold_payment_details(): void
+    {
+        [$monitor] = $this->readyCheckout('tron-mainnet', 'USDT', 6, '123456789', self::TRON_ADDRESS);
+        foreach (['crypto_verifying' => ['confirming', 'crypto.checkout.verifying'], 'crypto_review' => ['review', 'crypto.checkout.states.review']] as $status => [$state, $message]) {
+            $monitor->paymentRequest->order->update(['status' => $status]);
+            app()->setLocale('zh_CN');
+            $this->getJson($this->endpoint($monitor))->assertOk()->assertJsonPath('state', $state)
+                ->assertJsonPath('message', __($message, [], 'en'))->assertJsonPath('can_requote', false)
+                ->assertJsonPath('address', null)->assertJsonPath('payment_uri', null)->assertJsonPath('qr', null);
+        }
     }
 
     private function readyCheckout(string $network, string $asset, int $decimals, string $units, string $address, bool $withContract = true, bool $withGenesis = true): array

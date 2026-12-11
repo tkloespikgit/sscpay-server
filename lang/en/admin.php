@@ -997,6 +997,8 @@ return [
         ],
         'statuses' => [
             'pending' => 'Pending Payment',
+            'crypto_verifying' => 'Awaiting blockchain confirmation',
+            'crypto_review' => 'Pending review',
             'paid' => 'Awaiting Shipment',
             'pending_settlement' => 'Pending Settlement',
             'shipped' => 'Shipped',
@@ -1025,6 +1027,11 @@ return [
             'pending' => 'Pending Sync',
             'synced' => 'Synced',
             'failed' => 'Sync Failed',
+        ],
+        'reference_badges' => [
+            'order_no' => 'System',
+            'merchant_order_no' => 'Merchant',
+            'transaction_id' => 'Channel',
         ],
         'columns' => [
             'order_no' => 'Order No.',

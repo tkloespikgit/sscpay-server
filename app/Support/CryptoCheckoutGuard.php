@@ -27,14 +27,29 @@ final class CryptoCheckoutGuard
             && (bool) CryptoRuntimeSettings::get('settlement_enabled');
     }
 
-    public static function available(Order $order): bool
+    public static function available(Order $order, bool $allowVerifying = false): bool
     {
-        return self::operational() && $order->payment_type === 'crypto' && $order->status === 'pending' && $order->paid_at === null
+        return self::operational() && self::canCreditOrder($order) && ($allowVerifying || $order->status === 'pending')
             && $order->created_at->gt(now()->subDays((int) SystemConfig::get('payment_link.expire_days', 7)))
             && (bool) $order->merchant?->status && (bool) $order->application?->status
             && PaymentMethod::query()->forMerchant($order->merchant_id)->whereKey($order->payment_method_id)
                 ->where('payment_type', 'crypto')->where('is_active', true)
                 ->whereHas('configMap', fn ($query) => $query->where('payment_type', 'crypto')->where('is_active', true))->exists();
+    }
+
+    public static function canCreditOrder(Order $order, bool $manual = false): bool
+    {
+        return $order->payment_type === 'crypto' && $order->paid_at === null
+            && (in_array($order->status, ['pending', Order::STATUS_CRYPTO_VERIFYING], true)
+                || ($manual && in_array($order->status, ['expired', Order::STATUS_CRYPTO_REVIEW], true)));
+    }
+
+    /** Called under the merchant and order locks so paid or cancelled orders keep their lifecycle state. */
+    public static function markOrderForReview(Order $order): void
+    {
+        if ($order->status !== Order::STATUS_CRYPTO_REVIEW && self::canCreditOrder($order, manual: true)) {
+            $order->update(['status' => Order::STATUS_CRYPTO_REVIEW]);
+        }
     }
 
     /** @return Collection<int, CryptoPaymentRequest> */

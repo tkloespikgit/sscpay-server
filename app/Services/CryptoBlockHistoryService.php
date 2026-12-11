@@ -51,12 +51,49 @@ final class CryptoBlockHistoryService
         if (! is_array($info) || ! in_array($info['chain'] ?? null, $chains, true) || ($info['initialblockdownload'] ?? null) !== false) {
             throw new DomainException('UTXO scan head is unavailable.');
         }
-        $header = $this->header($network, $this->integer($info['blocks'] ?? null));
-        if ($header['hash'] !== $this->hash($info['bestblockhash'] ?? null)) {
+        $hash = $this->hash($info['bestblockhash'] ?? null);
+        $header = $this->utxoHeader($this->chains->utxo($network, 'getblock', [$hash, 1]));
+        if ($header['hash'] !== $hash || $header['height'] !== $this->integer($info['blocks'] ?? null)) {
             throw new DomainException('UTXO scan head changed.');
         }
 
         return $header;
+    }
+
+    public function canonicalHash(string $network, int $height): string
+    {
+        if ($height < 0) {
+            throw new DomainException('Invalid scan height.');
+        }
+        if (str_starts_with($network, 'bitcoin-') || str_starts_with($network, 'litecoin-')) {
+            return $this->hash($this->chains->utxo($network, 'getblockhash', [$height]));
+        }
+
+        return $this->header($network, $height)['hash'];
+    }
+
+    /** Shared scheduling hints only. Each transaction is independently checked before confirming it.
+     * @return array{tip: int, finalized: int}
+     */
+    public function confirmationHeights(string $network): array
+    {
+        if (str_starts_with($network, 'ethereum-')) {
+            $tip = $this->evm->read($network, 'eth_getBlockByNumber', ['latest', false], quickProbe: true);
+            $finalized = $this->evm->read($network, 'eth_getBlockByNumber', ['finalized', false], quickProbe: true);
+
+            return ['tip' => CryptoEvm::integer($tip['number'] ?? null), 'finalized' => CryptoEvm::integer($finalized['number'] ?? null)];
+        }
+        if (str_starts_with($network, 'tron-')) {
+            $tip = $this->chains->tron($network, 'wallet', 'getnowblock', quickProbe: true);
+            $solidified = $this->chains->tron($network, 'walletsolidity', 'getnowblock', quickProbe: true);
+
+            return ['tip' => $this->integer($tip['block_header']['raw_data']['number'] ?? null),
+                'finalized' => $this->integer($solidified['block_header']['raw_data']['number'] ?? null)];
+        }
+        $info = $this->chains->utxo($network, 'getblockchaininfo', quickProbe: true);
+        $tip = $this->integer($info['blocks'] ?? null);
+
+        return ['tip' => $tip, 'finalized' => $tip];
     }
 
     /** @return array{height: int, hash: string, parent: string, time: CarbonImmutable} */

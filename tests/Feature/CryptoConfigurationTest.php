@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Models\PaymentMethodConfigMap;
 use App\Services\CryptoPaymentConfigurationService;
 use App\Support\CryptoPublicKey;
+use Database\Factories\CryptoPublicAccountFactory;
 use Database\Seeders\CryptoPaymentTemplatesSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Validation\ValidationException;
@@ -19,14 +20,14 @@ class CryptoConfigurationTest extends TestCase
     use RefreshDatabase;
 
     /** Public example key from Tatum's address API reference, not a production wallet. */
-    public const XPUB = 'xpub6EsCk1uU6cJzqvP9CdsTiJwT2rF748YkPnhv5Qo8q44DG7nn2vbyt48YRsNSUYS44jFCW9gwvD9kLQu9AuqXpTpM1c5hgg9PsuBLdeNncid';
+    public const XPUB = CryptoPublicAccountFactory::EXAMPLE_XPUB;
 
     public static function publicConfig(): array
     {
         return [
             'config_version' => '1', 'network' => 'ethereum-sepolia', 'asset' => 'ETH', 'extended_public_key' => self::XPUB,
-            'derivation_profile' => 'tatum-v3-ethereum-v1', 'recovery_address_0' => '0x'.str_repeat('a', 40),
-            'recovery_address_1' => '0x'.str_repeat('b', 40), 'confirmation_policy' => 'ethereum-configured-v1',
+            'derivation_profile' => 'tatum-v3-ethereum-v1', 'recovery_address_0' => CryptoPublicAccountFactory::ETH_ADDRESSES[0],
+            'recovery_address_1' => strtolower(CryptoPublicAccountFactory::ETH_ADDRESSES[1]), 'confirmation_policy' => 'ethereum-configured-v1',
         ];
     }
 
@@ -68,7 +69,7 @@ class CryptoConfigurationTest extends TestCase
             'unsupported network' => [['network' => 'unsupported'], 'config.extended_public_key'],
             'private extended key' => [['extended_public_key' => 'xprv'.str_repeat('a', 107)], 'config.extended_public_key'],
             'wrong profile' => [['derivation_profile' => 'arbitrary'], 'config.extended_public_key'],
-            'same recovery addresses' => [['recovery_address_1' => '0x'.str_repeat('a', 40)], 'config.recovery_address_1'],
+            'same recovery addresses' => [['recovery_address_1' => CryptoPublicAccountFactory::ETH_ADDRESSES[0]], 'config.recovery_address_1'],
             'native contract' => [['contract_address' => '0x'.str_repeat('c', 40)], 'config.contract_address'],
         ];
     }

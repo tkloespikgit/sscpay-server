@@ -13,6 +13,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Concerns\CreatesTestOrders;
 use Tests\TestCase;
 
@@ -20,6 +21,23 @@ class OrderStatusApiCompatibilityTest extends TestCase
 {
     use CreatesTestOrders;
     use RefreshDatabase;
+
+    #[TestWith([Order::STATUS_CRYPTO_VERIFYING, 'confirming'])]
+    #[TestWith([Order::STATUS_CRYPTO_REVIEW, 'review'])]
+    public function test_uncredited_crypto_orders_keep_the_merchant_pending_contract(string $progress, string $checkoutState): void
+    {
+        $this->createMerchantAndApplication();
+        $order = $this->makeOrder('CHAIN-1', 'SHOP-1', ['payment_type' => 'crypto', 'status' => $progress]);
+
+        $this->signedRequest('/api/order/query', ['order_no' => $order->order_no])->assertOk()
+            ->assertJsonPath('data.status', 'pending')
+            ->assertJsonPath('data.order_status', 'pending')
+            ->assertJsonPath('data.payment_status', 'pending')
+            ->assertJsonPath('data.crypto_payment.state', $checkoutState)
+            ->assertJsonPath('data.crypto_payment.address', null)
+            ->assertJsonPath('data.paid_at', null);
+        $this->assertDatabaseCount('order_notification_attempts', 0);
+    }
 
     public function test_query_preserves_the_paid_contract_and_exposes_independent_progress(): void
     {

@@ -1,26 +1,9 @@
 @php
-    use Filament\Support\Colors\Color;
-
     $order = $getRecord();
     $references = [
-        [
-            'label' => __('admin.order.columns.order_no'),
-            'value' => $order->order_no,
-            'class' => 'fi-ta-text-item fi-size-sm',
-            'color' => $order->activeDisputeEvent ? 'light-dark(var(--danger-700), var(--danger-300))' : null,
-        ],
-        [
-            'label' => __('admin.order.columns.merchant_order_no'),
-            'value' => $order->merchant_order_no,
-            'class' => 'fi-ta-text-description',
-            'color' => 'light-dark('.Color::Teal[700].', '.Color::Teal[300].')',
-        ],
-        [
-            'label' => __('admin.order.columns.transaction_id'),
-            'value' => $order->transaction_id,
-            'class' => 'fi-ta-text-description',
-            'color' => 'light-dark(var(--info-700), var(--info-300))',
-        ],
+        'order_no' => $order->order_no,
+        'merchant_order_no' => $order->merchant_order_no,
+        'transaction_id' => $order->transaction_id,
     ];
 @endphp
 
@@ -38,18 +21,26 @@
         },
     }"
 >
-    @foreach ($references as $reference)
-        @if (filled($reference['value']))
+    @foreach ($references as $field => $value)
+        @if (filled($value))
             <button
                 type="button"
-                class="{{ $reference['class'] }}"
-                title="{{ $reference['label'] }}"
-                aria-label="{{ $reference['label'] }} {{ $reference['value'] }}"
-                data-copy-value="{{ $reference['value'] }}"
-                style="align-self: flex-start; cursor: pointer; text-align: start;{{ $reference['color'] ? ' color: '.$reference['color'].';' : '' }}"
+                @class([
+                    'fi-ta-text-description' => $field === 'merchant_order_no',
+                    'fi-ta-text-item fi-size-sm' => $field !== 'merchant_order_no',
+                ])
+                title="{{ __("admin.order.columns.$field") }}"
+                aria-label="{{ __("admin.order.columns.$field") }} {{ $value }}"
+                data-copy-value="{{ $value }}"
+                style="display: inline-flex; align-items: center; align-self: flex-start; gap: 0.375rem; cursor: pointer; text-align: start;"
                 x-on:click.stop="copy($el.dataset.copyValue).then(message => $tooltip(message, { theme: $store.theme, timeout: 2000 }))"
             >
-                {{ $reference['value'] }}
+                <x-filament::badge size="sm" :color="$field === 'order_no' && $order->activeDisputeEvent ? 'danger' : 'gray'">
+                    {{ __("admin.order.reference_badges.$field") }}
+                </x-filament::badge>
+                <span @style(['color: light-dark(black, white)' => $field === 'order_no'])>
+                    {{ mb_strlen($value) > 32 ? mb_substr($value, 0, 32).'…' : $value }}
+                </span>
             </button>
         @endif
     @endforeach

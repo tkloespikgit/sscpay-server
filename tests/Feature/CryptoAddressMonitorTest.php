@@ -4,15 +4,21 @@ namespace Tests\Feature;
 
 use App\Models\CryptoAddressCheck;
 use App\Models\CryptoAddressMonitor;
+use App\Models\CryptoCheckout;
 use App\Models\CryptoWebhookReceipt;
 use App\Models\SystemConfig;
 use App\Services\CryptoAddressMonitorService;
 use DomainException;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Sleep;
+use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
+use RuntimeException;
 use Tests\Concerns\CreatesCryptoMonitor;
 use Tests\TestCase;
 
@@ -40,7 +46,8 @@ class CryptoAddressMonitorTest extends TestCase
         $this->assertSame('2026-11-11 12:15:00', $expiry->toDateTimeString());
         $this->assertSame($expiry->toDateTimeString(), $monitor->expires_at->toDateTimeString());
         $this->assertSame('preparing', $monitor->paymentRequest->status);
-        Http::assertSentCount(5);
+        Http::assertSentCount(4);
+        Http::assertNotSent(fn (Request $r): bool => $r->method() === 'GET' && parse_url($r->url(), PHP_URL_PATH) === '/v4/subscription');
         Http::assertSent(fn (Request $r): bool => $r->method() === 'POST' && $r['type'] === 'ADDRESS_EVENT'
             && $r['attr']['chain'] === 'ethereum-sepolia' && $r->hasHeader('x-api-key', 'test-testnet-credential'));
     }
@@ -53,19 +60,113 @@ class CryptoAddressMonitorTest extends TestCase
         $this->assertTrue(app(CryptoAddressMonitorService::class)->synchronize($this->merchant->id, $monitor->id));
 
         $this->assertSame('active', $monitor->refresh()->status);
-        Http::assertSentCount(6);
+        Http::assertSentCount(5);
         $this->assertCount(1, Http::recorded(fn (Request $r): bool => $r->method() === 'POST'));
     }
 
-    public function test_existing_remote_alert_is_adopted_before_creating_a_new_one(): void
+    #[DataProvider('recoverableCreateStates')]
+    public function test_existing_remote_alert_is_adopted_before_creating_a_new_one(string $status): void
     {
         $monitor = $this->createCryptoMonitor();
+        $monitor->update(['first_create_pending' => false, 'status' => $status]);
         $this->fakeProvider($monitor, false, true);
 
         $this->assertTrue(app(CryptoAddressMonitorService::class)->synchronize($this->merchant->id, $monitor->id));
 
         $this->assertSame('alert-1', $monitor->refresh()->subscription_id);
         Http::assertNotSent(fn (Request $r): bool => $r->method() === 'POST');
+    }
+
+    public static function recoverableCreateStates(): array
+    {
+        return ['legacy preparing' => ['preparing'], 'worker stopped after POST' => ['creating'], 'prior error' => ['error']];
+    }
+
+    public function test_worker_recovery_adopts_a_remote_subscription_after_the_create_response_is_lost(): void
+    {
+        $monitor = $this->createCryptoMonitor();
+        $this->fakeProvider($monitor, stopAfterCreate: true);
+        $service = app(CryptoAddressMonitorService::class);
+        try {
+            $service->synchronize($monitor->merchant_id, $monitor->id);
+            $this->fail('Expected worker interruption before the remote ID was saved.');
+        } catch (RuntimeException $exception) {
+            $this->assertSame('Worker interrupted after remote creation.', $exception->getMessage());
+        }
+
+        $this->assertFalse($monitor->refresh()->first_create_pending);
+        $this->assertNull($monitor->subscription_id);
+        $this->assertTrue($service->synchronize($monitor->merchant_id, $monitor->id));
+        $this->assertSame('alert-1', $monitor->refresh()->subscription_id);
+        Http::assertSent(fn (Request $r): bool => $r->method() === 'GET' && parse_url($r->url(), PHP_URL_PATH) === '/v4/subscription');
+    }
+
+    public function test_attempted_monitor_cannot_be_marked_for_another_first_create(): void
+    {
+        $monitor = $this->createCryptoMonitor();
+        $monitor->update(['first_create_pending' => false]);
+        $this->expectException(LogicException::class);
+        try {
+            $monitor->update(['first_create_pending' => true]);
+        } finally {
+            $this->assertFalse($monitor->fresh()->first_create_pending);
+        }
+    }
+
+    public function test_waiting_for_shared_hmac_configuration_preserves_the_unattempted_monitor(): void
+    {
+        $monitor = $this->createCryptoMonitor();
+        $this->fakeProvider($monitor);
+        Sleep::fake(syncWithCarbon: true);
+        $lock = Cache::lock('crypto:tatum:subscription-hmac:'.$monitor->credential_fingerprint.':lock', 30);
+        $this->assertTrue($lock->get());
+        $service = app(CryptoAddressMonitorService::class);
+
+        try {
+            $service->synchronize($monitor->merchant_id, $monitor->id);
+            $this->fail('Expected contention on the HMAC configuration lock.');
+        } catch (LockTimeoutException) {
+            $this->assertTrue($monitor->refresh()->first_create_pending);
+            $this->assertSame('preparing', $monitor->status);
+            $this->assertSame(0, $monitor->attempts);
+            Http::assertNothingSent();
+        } finally {
+            $lock->release();
+        }
+        $this->assertTrue($service->synchronize($monitor->merchant_id, $monitor->id));
+        $this->assertSame('active', $monitor->fresh()->status);
+    }
+
+    #[DataProvider('exhaustedCheckoutSubscriptions')]
+    public function test_maintenance_after_checkout_exhaustion_preserves_existing_monitoring(
+        string $quoteStatus, bool $remoteExists, string $monitorStatus, int $creates, int $hmacUpdates
+    ): void {
+        $monitor = $this->createCryptoMonitor(['status' => $quoteStatus]);
+        $request = $monitor->paymentRequest;
+        $checkout = CryptoCheckout::factory()->create([
+            ...$request->only(['merchant_id', 'order_id', 'payment_method_id']), 'current_request_id' => $request->id,
+            'status' => 'failed', 'error_code' => 'preparation_exhausted', 'preparation_failures' => 4, 'next_attempt_at' => null,
+        ]);
+        $monitor->update(['status' => 'error', 'last_error_code' => 'create_result_uncertain']);
+        $this->fakeProvider($monitor, alreadyExists: $remoteExists);
+
+        $this->artisan('crypto:maintain-subscriptions')->assertSuccessful();
+        $this->artisan('crypto:maintain-subscriptions')->assertSuccessful();
+
+        $this->assertSame($monitorStatus, $monitor->fresh()->status);
+        $this->assertSame('failed', $checkout->fresh()->status);
+        $this->assertCount($creates, Http::recorded(fn (Request $r): bool => $r->method() === 'POST'));
+        $this->assertCount($hmacUpdates, Http::recorded(fn (Request $r): bool => $r->method() === 'PUT'));
+        $this->assertDatabaseCount('crypto_address_checks', $monitorStatus === 'cold' ? 2 : 0);
+    }
+
+    public static function exhaustedCheckoutSubscriptions(): array
+    {
+        return [
+            'unpublished, confirmed absent' => ['preparing', false, 'cold', 0, 0],
+            'unpublished, remote create succeeded' => ['preparing', true, 'active', 0, 1],
+            'previously published, still payable' => ['ready', false, 'active', 1, 1],
+        ];
     }
 
     public function test_bitcoin_alias_recovers_existing_identity_error_without_creating_another_subscription(): void
@@ -394,12 +495,12 @@ class CryptoAddressMonitorTest extends TestCase
             'cold_scan_to_block' => 1001, 'cold_scan_to_hash' => str_repeat('b', 64), 'cold_scan_checked_at' => now()]);
     }
 
-    private function fakeProvider(CryptoAddressMonitor $monitor, bool $uncertainPost = false, bool $alreadyExists = false, bool $failedDelete = false, array $alertOverrides = []): void
+    private function fakeProvider(CryptoAddressMonitor $monitor, bool $uncertainPost = false, bool $alreadyExists = false, bool $failedDelete = false, array $alertOverrides = [], bool $stopAfterCreate = false): void
     {
         Http::preventStrayRequests();
         $exists = $alreadyExists;
         $alert = array_replace_recursive($this->alertData($monitor), $alertOverrides);
-        Http::fake(['https://api.tatum.io/v4/subscription*' => function (Request $r) use (&$exists, $alert, $uncertainPost, $failedDelete) {
+        Http::fake(['https://api.tatum.io/v4/subscription*' => function (Request $r) use (&$exists, $alert, $uncertainPost, $failedDelete, $stopAfterCreate) {
             if (str_ends_with($r->url(), '/chains')) {
                 return Http::response($this->alertCapabilities());
             }
@@ -408,6 +509,9 @@ class CryptoAddressMonitorTest extends TestCase
             }
             if ($r->method() === 'POST') {
                 $exists = true;
+                if ($stopAfterCreate) {
+                    throw new RuntimeException('Worker interrupted after remote creation.');
+                }
 
                 return $uncertainPost ? Http::response([], 503) : Http::response(['id' => 'alert-1']);
             }

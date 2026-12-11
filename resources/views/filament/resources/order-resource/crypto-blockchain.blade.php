@@ -106,9 +106,29 @@
                             <dd>{!! $cryptoColor($event['status_color'], $event['status']) !!}</dd>
                         </div>
                         <div>
+                            <dt>{{ __('crypto.order.block_time') }}</dt>
+                            <dd>{{ $event['block_time'] }}</dd>
+                        </div>
+                        <div>
+                            <dt>{{ __('crypto.order.confirmations') }}</dt>
+                            <dd>{{ $event['confirmations'] }}</dd>
+                        </div>
+                        <div>
                             <dt>{{ __('crypto.order.chain_verified_at') }}</dt>
                             <dd>{{ $event['verified'] }}</dd>
                         </div>
+                        @if ($event['last_checked'] !== null)
+                            <div>
+                                <dt>{{ __('crypto.order.last_checked') }}</dt>
+                                <dd>{{ $event['last_checked'] }}</dd>
+                            </div>
+                        @endif
+                        @if ($event['next_check'] !== null)
+                            <div>
+                                <dt>{{ __('crypto.order.next_check') }}</dt>
+                                <dd>{{ $event['next_check'] }}</dd>
+                            </div>
+                        @endif
                         <div>
                             <dt>{{ __('crypto.order.chain_confirmed_at') }}</dt>
                             <dd>{{ $event['confirmed'] }}</dd>

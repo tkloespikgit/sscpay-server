@@ -7,6 +7,7 @@ use App\Models\CryptoPaymentRequest;
 use App\Models\CryptoWebhookReceipt;
 use App\Services\CryptoHistoryScanService;
 use App\Support\CryptoCheckoutGuard;
+use Carbon\CarbonImmutable;
 use DomainException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
@@ -84,6 +85,73 @@ class CryptoHistoryScanTest extends TestCase
         $this->assertSame(0, $payment->fresh()->history_from_block);
         $this->query($payment);
         $this->assertSame([0, 0], $from);
+    }
+
+    public function test_tron_restarts_an_old_cursor_at_the_frozen_millisecond_and_rechecks_from_genesis_after_a_reorg(): void
+    {
+        $network = 'tron-shasta';
+        $address = 'TNPeeaaFB7K9cmo4uQpcU32zGK8G1NYqeL';
+        $contract = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+        $genesis = str_repeat('0', 16).str_repeat('1', 48);
+        $start = str_pad('64', 16, '0', STR_PAD_LEFT).str_repeat('a', 48);
+        $tip = str_pad('65', 16, '0', STR_PAD_LEFT).str_repeat('b', 48);
+        $startMs = CarbonImmutable::parse('2026-11-11 12:00:00')->getTimestampMs() - 2877;
+        $payment = $this->createCryptoMonitor([
+            'network' => $network, 'asset' => 'USDT', 'decimals' => 6,
+            'quote_snapshot' => ['payment_config_snapshot' => ['network' => $network, 'asset' => 'USDT', 'contract_address' => $contract],
+                'derivation_block_hash' => $start, 'derivation_block_time_ms' => $startMs,
+                'verification_policy' => ['version' => 'tron-solidified-v1', 'minimum_confirmations' => 1, 'genesis_hash' => $genesis]],
+        ], ['network' => $network, 'address' => $address])->paymentRequest;
+        $payment->update(['history_query_state' => ['id' => 'legacy', 'from' => 100, 'to' => 101, 'from_time' => intdiv($startMs, 1000),
+            'to_time' => now()->timestamp, 'to_hash' => $tip, 'stage' => 0, 'cursor' => 'old-next']]);
+        $this->setCryptoSettings(['crypto.history_max_head_age_seconds' => '300']);
+        $endMs = $startMs + 3156;
+        $bounds = [];
+        $txid = str_repeat('c', 64);
+        Http::preventStrayRequests();
+        Http::fake(function (Request $request) use (&$tip, &$bounds, $genesis, $start, $startMs, $endMs, $address, $contract, $txid) {
+            if (str_contains($request->url(), '/trc20?')) {
+                $this->assertArrayNotHasKey('next', $request->data());
+                $bounds[] = [(int) $request['minTimestamp'], (int) $request['maxTimestamp']];
+
+                return Http::response(['transactions' => (int) $request['minTimestamp'] === 0
+                    ? [['txID' => $txid, 'type' => 'Transfer', 'to' => $address, 'tokenInfo' => ['address' => $contract]]] : []]);
+            }
+            $height = str_ends_with($request->url(), '/getnowblock') ? 101 : $request['num'];
+
+            return Http::response(['blockID' => match ($height) {
+                0 => $genesis, 100 => $start, 101 => $tip
+            },
+                'block_header' => ['raw_data' => ['number' => $height, 'parentHash' => $start, 'timestamp' => $height === 100 ? $startMs : $endMs]]]);
+        });
+
+        $this->query($payment);
+        $tip = str_pad('65', 16, '0', STR_PAD_LEFT).str_repeat('f', 48);
+        $this->query($payment);
+        $this->query($payment);
+
+        $this->assertSame([[$startMs, $endMs], [0, $endMs], [0, $endMs]], $bounds);
+        $this->assertDatabaseHas('crypto_webhook_receipts', ['crypto_payment_request_id' => $payment->id, 'transaction_hash' => $txid, 'status' => 'pending']);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_evm_normalizes_the_saved_hash_and_discovers_an_earlier_transfer_on_a_replacement_chain(bool $reorg): void
+    {
+        $hash = $reorg ? str_repeat('f', 64) : substr($this->historyHash(100), 2);
+        [$monitor, $rpc] = $this->historyFixture(requestOverrides: ['quote_snapshot' => [
+            'derivation_block_hash' => $hash,
+            'payment_config_snapshot' => ['network' => 'ethereum-sepolia', 'asset' => 'ETH'],
+            'verification_policy' => ['version' => 'evm-finalized-v1', 'minimum_confirmations' => 3, 'internal_transfers' => true],
+        ]]);
+        $txid = str_repeat('e', 64);
+        $this->addHistoryTransfer($rpc, $monitor, 99, $txid, '1', internal: true);
+        $this->fakeHistoryRpc($rpc);
+
+        $this->query($monitor->paymentRequest);
+
+        $this->assertSame($reorg ? 0 : 100, $monitor->paymentRequest->fresh()->history_from_block);
+        $this->assertSame($reorg, CryptoWebhookReceipt::query()->where('transaction_hash', $txid)->exists());
     }
 
     public function test_targeted_history_completes_native_and_internal_pages_without_walking_blocks(): void

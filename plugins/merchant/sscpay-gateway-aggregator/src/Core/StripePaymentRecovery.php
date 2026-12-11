@@ -11,20 +11,6 @@ if (!defined('ABSPATH')) {
 
 final class StripePaymentRecovery
 {
-    /** 只使用建单时引用的注册配置。内联配置的历史订单没有这层绑定。 */
-    public static function boundConfig(array $transaction): array
-    {
-        $configId = $transaction['gateway_config_id'] ?? null;
-        if ($transaction['payment_method'] !== 'stripe' || !$configId) {
-            throw new RuntimeException('旧单缺少已绑定的 Stripe 网关配置');
-        }
-        $resolved = GatewayConfigManager::resolve((int) $configId);
-        if ($resolved['row']['payment_method'] !== 'stripe') {
-            throw new RuntimeException('旧单绑定的网关配置已不属于 Stripe');
-        }
-        return $resolved['config'];
-    }
-
     /** 本地引用决定要查的会话。Webhook 的订单元数据只用于查找，不能作为实收依据。 */
     public static function confirm(array $transaction, string $externalRef, StripeGateway $gateway, ?array $event = null): array
     {

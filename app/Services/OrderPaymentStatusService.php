@@ -17,6 +17,7 @@ use App\Models\OrderNotificationAttempt;
 use App\Models\PaymentMethod;
 use App\Services\PaymentGateway\Exceptions\PaymentGatewayException;
 use App\Services\PaymentGateway\PaymentGatewayService;
+use App\Support\CryptoCheckoutGuard;
 use App\Support\OrderTelegramSummary;
 use App\Support\TelegramNotificationKind;
 use Illuminate\Support\Carbon;
@@ -279,7 +280,7 @@ class OrderPaymentStatusService
     /** Caller holds merchant/order/request locks and has credited the ledger in this same transaction. */
     public function confirmCryptoPayment(Order $order, CryptoPaymentRequest $request, CryptoLedgerEntry $ledger, CryptoChainEvent $lastTransfer, bool $acceptExpired = false): void
     {
-        if (DB::transactionLevel() < 1 || $order->payment_type !== 'crypto' || ! in_array($order->status, $acceptExpired ? ['pending', 'expired'] : ['pending'], true) || $order->paid_at !== null
+        if (DB::transactionLevel() < 1 || ! CryptoCheckoutGuard::canCreditOrder($order, manual: $acceptExpired)
             || $request->status !== 'credited' || $request->credited_at === null
             || (int) $request->merchant_id !== (int) $order->merchant_id || (int) $request->order_id !== (int) $order->id
             || (int) $ledger->merchant_id !== (int) $order->merchant_id || (int) $ledger->order_id !== (int) $order->id

@@ -24,12 +24,18 @@ final class CryptoCheckoutPresenter
         $state = 'checking';
         if ($order->paid_at !== null) {
             $state = 'paid';
+        } elseif ($order->status === Order::STATUS_CRYPTO_REVIEW) {
+            $state = 'review';
+        } elseif ($order->status === Order::STATUS_CRYPTO_VERIFYING) {
+            $state = 'confirming';
         } elseif (! CryptoCheckoutGuard::available($order) || ! $checkout) {
             $state = 'unavailable';
         } elseif ($requests->contains(fn ($request) => $request->status === 'review' || $request->review_reason !== null)) {
             $state = 'review';
         } elseif ($requests->contains(fn ($request) => CryptoCheckoutGuard::hasEvidence($request))) {
             $state = $current?->status === 'partial' ? 'partial' : 'confirming';
+        } elseif ($checkout->status === 'failed') {
+            $state = 'failed';
         } elseif ($current && $checkout->status === 'expired' && ! $current->expires_at->isFuture()) {
             $state = 'expired';
         } elseif ($current && $checkout->status === 'ready' && $checkout->ready_at !== null && $checkout->handoff_at !== null
@@ -46,7 +52,8 @@ final class CryptoCheckoutPresenter
         $paymentUri = $address ? $this->paymentUri($current, $address) : null;
 
         return [
-            'state' => $state, 'message' => __('crypto.checkout.states.'.$state),
+            'state' => $state, 'message' => $state === 'confirming' && $order->status === Order::STATUS_CRYPTO_VERIFYING
+                ? __('crypto.checkout.verifying') : __('crypto.checkout.states.'.$state),
             'request_id' => $current?->id, 'can_requote' => $state === 'expired',
             'network' => $current?->network, 'network_label' => $this->networkLabel($current),
             'asset' => $current?->asset, 'asset_label' => $current ? $this->assetLabel($current) : null,
@@ -65,7 +72,7 @@ final class CryptoCheckoutPresenter
 
     private function networkLabel(?CryptoPaymentRequest $request): ?string
     {
-        return $request === null ? null : __('crypto.networks.'.$request->network);
+        return $request === null ? null : __('crypto.finance.networks.'.$request->network);
     }
 
     private function assetLabel(CryptoPaymentRequest $request): string

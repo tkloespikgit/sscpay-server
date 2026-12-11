@@ -85,6 +85,25 @@ class CryptoTronVerificationTest extends TestCase
         return ['depth' => ['depth'], 'solid height' => ['solid height'], 'no solid receipt' => ['no solid receipt']];
     }
 
+    public function test_solidified_tip_triggers_early_reverification_of_the_solid_receipt(): void
+    {
+        [, $receipt, $rpc] = $this->arrangeReceipt();
+        $rpc['solidHead'] = $this->block(99, now()->getTimestampMs());
+        $receipt->update(['verification_attempts' => 5]);
+        $this->fakeRpc($rpc);
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+        $this->assertTrue($receipt->fresh()->next_attempt_at->gt(now()->addMinutes(10)));
+        $this->travel(1)->minutes();
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+        $this->assertCount(0, Http::recorded(fn (Request $request): bool => str_contains($request->url(), '/walletsolidity/gettransactioninfobyid')));
+
+        $rpc['solidHead'] = $this->block(100, now()->getTimestampMs());
+        $this->travel(1)->minutes();
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+        $this->assertSame('verified', $receipt->fresh()->status);
+        $this->assertCount(1, Http::recorded(fn (Request $request): bool => str_contains($request->url(), '/walletsolidity/gettransactioninfobyid')));
+    }
+
     public function test_multiple_token_logs_keep_their_transaction_local_indexes(): void
     {
         [, $receipt, $rpc] = $this->arrangeReceipt();

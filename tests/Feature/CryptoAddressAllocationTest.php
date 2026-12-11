@@ -10,11 +10,14 @@ use App\Models\PaymentMethodConfigMap;
 use App\Models\SystemConfig;
 use App\Services\CryptoAddressAllocationService;
 use App\Services\CryptoPaymentRequestService;
+use App\Support\CryptoPublicKey;
+use Database\Factories\CryptoPublicAccountFactory;
 use Database\Seeders\CryptoPaymentTemplatesSeeder;
 use DomainException;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\Concerns\CreatesTestOrders;
 use Tests\TestCase;
 
@@ -23,6 +26,52 @@ class CryptoAddressAllocationTest extends TestCase
     use CreatesTestOrders;
     use RefreshDatabase;
 
+    #[DataProvider('mainnetTemplates')]
+    public function test_each_mainnet_payment_template_allocates_its_first_address_locally(string $template, string $assetKey, array $addresses, ?string $contract = null): void
+    {
+        Http::preventStrayRequests();
+        $config = [
+            'extended_public_key' => CryptoPublicAccountFactory::EXAMPLE_XPUB,
+            'recovery_address_0' => $addresses[0], 'recovery_address_1' => $addresses[1],
+        ];
+        if ($contract !== null) {
+            $config['contract_address'] = $contract;
+        }
+        [$order, $method] = $this->arrangeOrder($template, $config);
+
+        $allocation = app(CryptoAddressAllocationService::class)->allocate($order->merchant_id, $order->id, $method->id, 'mainnet-template-allocation');
+
+        $this->assertSame($assetKey, $allocation->network.':'.$allocation->asset);
+        $this->assertNotNull($allocation->recovery_checked_at);
+        $this->assertSame(2, $allocation->derivation_index);
+        $this->assertSame($addresses[2], $allocation->address);
+        Http::assertNothingSent();
+    }
+
+    /** @return array<string, array{0: string, 1: string, 2: list<string>, 3?: string}> */
+    public static function mainnetTemplates(): array
+    {
+        return [
+            'BTC' => ['Bitcoin', 'bitcoin-mainnet:BTC', [
+                'bc1qneyzrl8xlug9nuxw64sp8qv02p8xuas325508c',
+                'bc1qk5vxamev2fphlak6ds6p84n8udqhzw774qs8np',
+                'bc1quk2cf8k3tc2g60m2gwhdxm5hefuh6afrk764zj',
+            ]],
+            'LTC' => ['Litecoin', 'litecoin-mainnet:LTC', [
+                'LZesSPqjB3VZjcZYZm4Kr45Fk3HfgnmQvN',
+                'LbjVqbJsNz8dkq3s1E8fmfW6wduYxNDgUA',
+                'Lg9t7qaKCtaEuaLaBkM7tCFyhbP7GcKYPj',
+            ]],
+            'ETH' => ['Ethereum', 'ethereum-mainnet:ETH', CryptoPublicAccountFactory::ETH_ADDRESSES],
+            'USDT ERC20' => ['USDT ERC20', 'ethereum-mainnet:USDT', CryptoPublicAccountFactory::ETH_ADDRESSES, '0xdAC17F958D2ee523a2206206994597C13D831ec7'],
+            'USDT TRC20' => ['USDT TRC20', 'tron-mainnet:USDT', [
+                'TKx5h9DWZs5uAtZMwzWPJza5SyXLgHHKk7',
+                'TYvPfQCfirfsjQaMkorQCBDfpqGETkEruq',
+                'TDLrpUrzByHafXweMh1hFjmqarLruC6EYn',
+            ], 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'],
+        ];
+    }
+
     public function test_same_source_across_channels_has_one_counter_and_allocations_are_idempotent(): void
     {
         [$order, $method] = $this->arrangeOrder();
@@ -30,7 +79,7 @@ class CryptoAddressAllocationTest extends TestCase
         $secondMethod->method_code = 'eth-second';
         $secondMethod->save();
         $secondOrder = $this->makeOrder('second-order', 'second-order', ['payment_type' => 'crypto', 'payment_method_id' => $secondMethod->id]);
-        $this->fakeDerivation();
+        Http::preventStrayRequests();
         $service = app(CryptoAddressAllocationService::class);
 
         $first = $service->allocate($this->merchant->id, $order->id, $method->id, 'first-allocation-key');
@@ -40,52 +89,54 @@ class CryptoAddressAllocationTest extends TestCase
         $this->assertSame($first->id, $repeat->id);
         $this->assertSame(2, $first->derivation_index);
         $this->assertSame(3, $second->derivation_index);
-        $this->assertSame('0x'.str_repeat('c', 40), $first->address);
-        $this->assertSame('0x'.str_repeat('d', 40), $second->address);
+        $this->assertSame(CryptoPublicAccountFactory::ETH_ADDRESSES[2], $first->address);
+        $this->assertSame(CryptoPublicAccountFactory::ETH_ADDRESSES[3], $second->address);
         $this->assertDatabaseCount('crypto_public_accounts', 1);
         $this->assertDatabaseCount('crypto_address_allocations', 2);
         $this->assertSame(4, CryptoPublicAccount::query()->sole()->next_index);
-        Http::assertSentCount(6);
+        Http::assertNothingSent();
     }
 
-    public function test_timeout_preserves_reserved_index_and_retry_uses_it_again(): void
+    public function test_retry_finishes_an_existing_reservation_with_its_original_index_and_snapshot(): void
     {
         [$order, $method] = $this->arrangeOrder();
         Http::preventStrayRequests();
-        Http::fake(['https://api.tatum.io/v3/ethereum/address/*' => Http::sequence()->push([], 401)
-            ->push(['address' => '0x'.str_repeat('a', 40)])
-            ->push(['address' => '0x'.str_repeat('b', 40)])
-            ->push(['address' => '0x'.str_repeat('c', 40)])]);
-        $service = app(CryptoAddressAllocationService::class);
-        try {
-            $service->allocate($this->merchant->id, $order->id, $method->id, 'retry-allocation-key');
-            $this->fail('Failed derivation was accepted.');
-        } catch (DomainException) {
-            $this->assertSame('reserved', CryptoAddressAllocation::query()->sole()->status);
-            $this->assertSame(3, CryptoPublicAccount::query()->sole()->next_index);
-        }
-        $allocation = $service->allocate($this->merchant->id, $order->id, $method->id, 'retry-allocation-key');
+        $source = CryptoPublicAccount::factory()->create([
+            'fingerprint' => CryptoPublicKey::fingerprint('ethereum', CryptoPublicAccountFactory::EXAMPLE_XPUB),
+            'next_index' => 3,
+        ]);
+        $reserved = CryptoAddressAllocation::factory()->create([
+            'merchant_id' => $order->merchant_id, 'order_id' => $order->id, 'payment_method_id' => $method->id,
+            'crypto_public_account_id' => $source->id, 'public_config_snapshot' => $method->config,
+        ]);
+        $method->update(['config' => array_replace($method->config, ['recovery_address_0' => '0x'.str_repeat('f', 40)])]);
 
+        $allocation = app(CryptoAddressAllocationService::class)->allocate($order->merchant_id, $order->id, $method->id, $reserved->allocation_key);
+
+        $this->assertSame($reserved->id, $allocation->id);
         $this->assertSame(2, $allocation->derivation_index);
-        $this->assertSame(3, CryptoPublicAccount::query()->sole()->next_index);
+        $this->assertSame(CryptoPublicAccountFactory::ETH_ADDRESSES[2], $allocation->address);
+        $this->assertSame(3, $source->fresh()->next_index);
         $this->assertDatabaseCount('crypto_address_allocations', 1);
+        Http::assertNothingSent();
     }
 
     public function test_local_recovery_mismatch_never_produces_a_payable_or_bound_address(): void
     {
         [$order, $method] = $this->arrangeOrder();
         Http::preventStrayRequests();
-        Http::fake(['https://api.tatum.io/v3/ethereum/address/*' => Http::response(['address' => '0x'.str_repeat('f', 40)])]);
+        $method->update(['config' => array_replace($method->config, ['recovery_address_1' => '0x'.str_repeat('f', 40)])]);
 
         try {
             app(CryptoAddressAllocationService::class)->allocate($this->merchant->id, $order->id, $method->id, 'mismatch-allocation-key');
             $this->fail('Incompatible recovery was accepted.');
-        } catch (DomainException) {
+        } catch (DomainException $error) {
+            $this->assertSame('Local public derivation does not match recovery_address_1.', $error->getMessage());
             $this->assertSame('reserved', CryptoAddressAllocation::query()->sole()->status);
             $this->assertNull(CryptoAddressAllocation::query()->sole()->address);
             $this->assertDatabaseCount('crypto_addresses', 0);
             $this->assertDatabaseCount('crypto_payment_requests', 0);
-            Http::assertSentCount(1);
+            Http::assertNothingSent();
         }
     }
 
@@ -93,7 +144,8 @@ class CryptoAddressAllocationTest extends TestCase
     {
         $this->freezeTime();
         [$order, $method] = $this->arrangeOrder();
-        $this->fakeDerivation();
+        Http::preventStrayRequests();
+        $this->setCryptoSettings(['crypto.api_key' => 'price-key']);
         SystemConfig::set('crypto.quote_markup_percent', '2');
         SystemConfig::set('crypto.quote_ttl_seconds', '900');
         SystemConfig::set('crypto.max_market_price_age_seconds', '60');
@@ -109,12 +161,12 @@ class CryptoAddressAllocationTest extends TestCase
         $this->assertSame($request->id, $differentKey->id);
         $this->assertSame('preparing', $request->status);
         $this->assertSame('40800000000000000', $request->due_units);
-        $this->assertSame('0x'.str_repeat('c', 40), $request->cryptoAddress->address);
+        $this->assertSame(CryptoPublicAccountFactory::ETH_ADDRESSES[2], $request->cryptoAddress->address);
         $this->assertSame(100, $request->cryptoAddress->scan_from_block);
         $this->assertSame(CryptoAddressAllocation::query()->sole()->id, $request->cryptoAddress->crypto_address_allocation_id);
         $this->assertDatabaseCount('crypto_payment_requests', 1);
         $this->assertDatabaseCount('crypto_ledger_entries', 0);
-        Http::assertSentCount(4);
+        Http::assertSentCount(1);
     }
 
     public function test_cross_merchant_allocation_is_not_found_before_any_remote_call(): void
@@ -129,10 +181,35 @@ class CryptoAddressAllocationTest extends TestCase
         }
     }
 
+    public function test_retry_of_a_tron_allocation_keeps_its_first_network_height_hash_and_milliseconds(): void
+    {
+        [$template, , $addresses, $contract] = self::mainnetTemplates()['USDT TRC20'];
+        [$order, $method] = $this->arrangeOrder($template, ['extended_public_key' => CryptoPublicAccountFactory::EXAMPLE_XPUB,
+            'recovery_address_0' => $addresses[0], 'recovery_address_1' => $addresses[1], 'contract_address' => $contract]);
+        $service = app(CryptoAddressAllocationService::class);
+        $key = 'tron-frozen-anchor';
+        $hash = str_repeat('a', 64);
+        try {
+            $service->allocate($order->merchant_id, $order->id, $method->id, $key, 100, $hash, 1000123, 'tron-shasta');
+            $this->fail('An anchor read on a different network was reserved.');
+        } catch (DomainException $error) {
+            $this->assertSame('Invalid address derivation anchor.', $error->getMessage());
+            $this->assertDatabaseCount('crypto_address_allocations', 0);
+        }
+        $service->allocate($order->merchant_id, $order->id, $method->id, $key, 100, $hash, 1000123, 'tron-mainnet');
+
+        $recovered = $service->allocate($order->merchant_id, $order->id, $method->id, $key, 101, str_repeat('b', 64), 1003123, 'tron-mainnet');
+
+        $this->assertSame(100, $recovered->derivation_block_height);
+        $this->assertSame($hash, $recovered->derivation_block_hash);
+        $this->assertSame(1000123, $recovered->derivation_block_time_ms);
+        $this->assertDatabaseCount('crypto_address_allocations', 1);
+    }
+
     public function test_counter_cannot_be_rewound(): void
     {
         [$order, $method] = $this->arrangeOrder();
-        $this->fakeDerivation();
+        Http::preventStrayRequests();
         app(CryptoAddressAllocationService::class)->allocate($this->merchant->id, $order->id, $method->id, 'counter-allocation-key');
         $this->expectException(\LogicException::class);
 
@@ -140,26 +217,19 @@ class CryptoAddressAllocationTest extends TestCase
     }
 
     /** @return array{0: Order, 1: PaymentMethod} */
-    private function arrangeOrder(): array
+    private function arrangeOrder(string $template = 'Ethereum', ?array $config = null): array
     {
         $this->createMerchantAndApplication();
         $this->seed(CryptoPaymentTemplatesSeeder::class);
-        $this->setCryptoSettings(['crypto.testnet_key' => 'test-key', 'crypto.api_key' => 'price-key']);
+        $map = PaymentMethodConfigMap::query()->where('name', 'Crypto / '.$template)->sole();
         $method = PaymentMethod::create([
-            'merchant_id' => $this->merchant->id, 'method_code' => 'eth', 'method_name' => 'ETH', 'payment_type' => 'crypto',
-            'is_active' => true, 'config_map_id' => PaymentMethodConfigMap::query()->where('name', 'Crypto / Ethereum')->sole()->id,
-            'config' => CryptoConfigurationTest::publicConfig(), 'fee_percent' => '1', 'fee_fixed' => '0',
+            'merchant_id' => $this->merchant->id, 'method_code' => 'crypto-allocation', 'method_name' => $template, 'payment_type' => 'crypto',
+            'is_active' => true, 'config_map_id' => $map->id,
+            'config' => array_replace(array_column($map->fields, 'default', 'key'), $config ?? CryptoConfigurationTest::publicConfig()),
+            'fee_percent' => '1', 'fee_fixed' => '0',
         ]);
         $order = $this->makeOrder('allocation-order', 'allocation-order', ['payment_type' => 'crypto', 'payment_method_id' => $method->id]);
 
         return [$order, $method];
-    }
-
-    private function fakeDerivation(): void
-    {
-        Http::preventStrayRequests();
-        foreach ([0 => 'a', 1 => 'b', 2 => 'c', 3 => 'd'] as $index => $letter) {
-            Http::fake(['https://api.tatum.io/v3/ethereum/address/*/'.$index.'*' => Http::response(['address' => '0x'.str_repeat($letter, 40)])]);
-        }
     }
 }

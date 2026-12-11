@@ -2,6 +2,7 @@
 
 namespace App\Support;
 
+use App\Models\CryptoCheckout;
 use DomainException;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
@@ -12,8 +13,16 @@ use LogicException;
 use PDOException;
 use Throwable;
 
-final class CryptoCheckoutFailure
+final class CryptoCheckoutFailure extends DomainException
 {
+    public readonly bool $exhausted;
+
+    public function __construct(public readonly int $preparationFailures, Throwable $previous)
+    {
+        $this->exhausted = $preparationFailures > CryptoCheckout::MAX_PREPARATION_RETRIES;
+        parent::__construct($this->exhausted ? 'Crypto checkout preparation retries exhausted.' : 'Crypto checkout preparation will retry.', previous: $previous);
+    }
+
     /**
      * @return array{step: string, cause: string, exception: string, source: string, provider_http_status?: int}
      */

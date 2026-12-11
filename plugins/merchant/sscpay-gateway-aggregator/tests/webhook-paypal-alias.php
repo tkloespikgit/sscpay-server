@@ -14,6 +14,7 @@ namespace {
 
     define('ABSPATH', dirname(__DIR__) . '/');
     define('ARRAY_A', 'ARRAY_A');
+    define('PGA_ENCRYPTION_KEY', base64_encode(random_bytes(32)));
     function wp_json_encode($value) { return json_encode($value); }
 
     function current_time($type, $gmt = false)
@@ -33,6 +34,9 @@ namespace PaymentGatewayAggregator\Tests {
         public static $orders = [];
         public static $logs = [];
         public static $remoteDispute;
+        public static $payPalOrders = [];
+        public static $payPalLookups = [];
+        public static $afterPayPalLookup;
 
         public static function reset($method = 'paypal_js', $reference = 'ORDER-001')
         {
@@ -41,6 +45,8 @@ namespace PaymentGatewayAggregator\Tests {
             self::$decrypts = self::$updates = 0;
             self::$verifications = self::$callbacks = self::$orders = self::$logs = [];
             self::$remoteDispute = null;
+            self::$payPalOrders = self::$payPalLookups = [];
+            self::$afterPayPalLookup = null;
             self::$rows = ['S-001' => [
                 's_order_id' => 'S-001',
                 'wp_order_id' => 1,
@@ -64,6 +70,7 @@ namespace PaymentGatewayAggregator\Tests {
         public $prefix = 'isolated_';
         public $events = [];
         public $references = [];
+        public $configurations = [];
         public $last_error = '';
         private $snapshot;
 
@@ -79,7 +86,7 @@ namespace PaymentGatewayAggregator\Tests {
             if (strpos($sql, 'SHOW TABLE STATUS') === 0) {
                 return array_map(function ($suffix) {
                     return ['Name' => $this->prefix . $suffix, 'Engine' => 'InnoDB'];
-                }, ['payment_transactions', 'payment_session_references', 'payment_webhook_events', 'payment_callback_queue']);
+                }, ['payment_transactions', 'payment_session_references', 'payment_webhook_events', 'payment_callback_queue', 'payment_gateway_configs']);
             }
             throw new \RuntimeException('Unexpected multi lookup');
         }
@@ -124,6 +131,9 @@ namespace PaymentGatewayAggregator\Tests {
         public function get_row($prepared, $format)
         {
             [$sql, $args] = $prepared;
+            if (strpos($sql, 'SELECT * FROM isolated_payment_gateway_configs') === 0) {
+                return $this->configurations[$args[0]] ?? null;
+            }
             if (strpos($sql, 'SELECT * FROM isolated_payment_session_references') === 0) {
                 return $this->references[$args[0]] ?? null;
             }
@@ -185,6 +195,9 @@ namespace PaymentGatewayAggregator\Core {
         public static function decryptGatewayConfig(array $transaction)
         {
             Fixture::$decrypts++;
+            if (is_string($transaction['gateway_config'])) {
+                return ConfigEncryptor::decrypt($transaction['gateway_config']);
+            }
             return $transaction['gateway_config'];
         }
 
@@ -238,6 +251,18 @@ namespace PaymentGatewayAggregator\Gateways {
 
     class PayPalRestClient
     {
+        public static function getOrder(array $config, $orderId)
+        {
+            Fixture::$payPalLookups[] = [$config['client_id'], $orderId];
+            if (!isset(Fixture::$payPalOrders[$config['client_id']][$orderId])) {
+                throw new \RuntimeException('Order unavailable to this PayPal account');
+            }
+            if (Fixture::$afterPayPalLookup !== null) {
+                (Fixture::$afterPayPalLookup)();
+            }
+            return Fixture::$payPalOrders[$config['client_id']][$orderId];
+        }
+
         public static function verifyWebhookSignature(array $config, array $headers, $rawBody)
         {
             Fixture::$verifications[] = compact('config', 'headers', 'rawBody');
@@ -249,6 +274,9 @@ namespace PaymentGatewayAggregator\Gateways {
 
 namespace {
     use PaymentGatewayAggregator\Core\GatewayFactory;
+    use PaymentGatewayAggregator\Core\ConfigEncryptor;
+    use PaymentGatewayAggregator\Core\OrderStatusReconciler;
+    use PaymentGatewayAggregator\Core\PaymentSessionReferences;
     use PaymentGatewayAggregator\Core\WebhookRouter;
     use PaymentGatewayAggregator\Tests\Fixture;
 
@@ -338,6 +366,26 @@ namespace {
         Fixture::$rows['S-001']['status'] = $status;
     }
 
+    function unreadablePayPalOrder(string $method): array
+    {
+        global $wpdb;
+        Fixture::reset($method);
+        Fixture::$rows['S-001']['gateway_config'] = 'v2:damaged-test-snapshot';
+        Fixture::$rows['S-001']['gateway_config_id'] = 7;
+        $config = ['mode' => 'sandbox', 'client_id' => 'original-app',
+            'client_secret' => 'test-only', 'webhook_id' => 'current-webhook'];
+        $wpdb->configurations[7] = ['id' => 7, 'status' => 'active', 'payment_method' => $method,
+            'config_encrypted' => ConfigEncryptor::encrypt($config)];
+        $amount = ['value' => '12.34', 'currency_code' => 'USD'];
+        Fixture::$payPalOrders['original-app']['ORDER-001'] = [
+            'id' => 'ORDER-001', 'status' => 'COMPLETED', 'intent' => 'CAPTURE',
+            'purchase_units' => [['amount' => $amount, 'payments' => ['captures' => [[
+                'id' => 'CAPTURE-001', 'status' => 'COMPLETED', 'final_capture' => true, 'amount' => $amount,
+            ]]]]],
+        ];
+        return ['paypal-transmission-sig' => 'signed-current-webhook'];
+    }
+
     function stripeDisputeEvent($type = 'charge.dispute.created', $status = 'needs_response', $amount = 321, $currency = 'usd', $reference = 'pi_test_001')
     {
         return json_encode([
@@ -391,6 +439,77 @@ namespace {
 
     $tests = [];
     foreach (['paypal_js', 'paypal_rest'] as $method) {
+        $tests['old-order query and signed redelivery share one payment for ' . $method] = function () use ($method) {
+            $headers = unreadablePayPalOrder($method);
+            $order = OrderStatusReconciler::reconcile(Fixture::$rows['S-001'], true);
+            same('paid', $order['status'], 'Verified capture recovers the old order');
+            same('CAPTURE-001', $order['transaction_id'], 'Original Capture ID stored');
+            same('v2:damaged-test-snapshot', $order['gateway_config'], 'Order snapshot preserved');
+            same([['original-app', 'ORDER-001']], Fixture::$payPalLookups, 'Bound current credentials read the original order');
+            same(200, WebhookRouter::handle('paypal', paypalEvent(), $headers)['http_status'], 'Signed redelivery accepted');
+            same(1, count(Fixture::$callbacks), 'One payment notification');
+            same([['markPaid', [1, 'CAPTURE-001']]], Fixture::$orders, 'One WooCommerce payment');
+        };
+
+        $tests['public reconciliation and unverified events cannot recover ' . $method] = function () use ($method) {
+            $headers = unreadablePayPalOrder($method);
+            OrderStatusReconciler::reconcile(Fixture::$rows['S-001']);
+            same(400, WebhookRouter::handle('paypal', paypalEvent(), ['paypal-transmission-sig' => 'wrong'])['http_status'], 'Signature required');
+            same(500, WebhookRouter::handle('paypal', paypalEvent('PAYMENT.CAPTURE.DENIED'), $headers)['http_status'], 'Recovery limited to capture success');
+            same([], Fixture::$payPalLookups, 'No lookup without authenticated query or valid signature');
+            noWrites();
+        };
+
+        $tests['recovery never searches another binding for ' . $method] = function () use ($method) {
+            global $wpdb;
+            foreach (['unbound', 'revoked', 'wrong-method', 'other-account'] as $reason) {
+                unreadablePayPalOrder($method);
+                if ($reason === 'unbound') { Fixture::$rows['S-001']['gateway_config_id'] = null; }
+                if ($reason === 'revoked') { $wpdb->configurations[7]['status'] = 'revoked'; }
+                if ($reason === 'wrong-method') { $wpdb->configurations[7]['payment_method'] = $method === 'paypal_js' ? 'paypal_rest' : 'paypal_js'; }
+                if ($reason === 'other-account') { $wpdb->configurations[7]['config_encrypted'] = ConfigEncryptor::encrypt(['client_id' => 'other-app']); }
+                OrderStatusReconciler::reconcile(Fixture::$rows['S-001'], true);
+                same($reason === 'other-account' ? [['other-app', 'ORDER-001']] : [], Fixture::$payPalLookups, $reason);
+                noWrites();
+            }
+        };
+
+        $tests['verified capture on a saved earlier order uses its original reference for ' . $method] = function () use ($method) {
+            $headers = unreadablePayPalOrder($method);
+            PaymentSessionReferences::remember(Fixture::$rows['S-001'], ['external_ref' => 'ORDER-001']);
+            Fixture::$rows['S-001']['payment_intent'] = 'NEW-ORDER';
+            same(200, WebhookRouter::handle('paypal', paypalEvent(), $headers)['http_status'], 'Earlier capture accepted');
+            same([['original-app', 'ORDER-001']], Fixture::$payPalLookups, 'Only earlier order looked up');
+            same('paid', Fixture::$rows['S-001']['status'], 'Earlier capture confirmed');
+            same('ORDER-001', Fixture::$rows['S-001']['payment_intent'], 'Earlier paid attempt retained');
+            same(1, count(Fixture::$callbacks), 'One payment notification');
+        };
+
+        $tests['revocation during lookup leaves a verified event retryable for ' . $method] = function () use ($method) {
+            global $wpdb;
+            $headers = unreadablePayPalOrder($method);
+            Fixture::$afterPayPalLookup = static function () use ($wpdb): void {
+                $wpdb->configurations[7]['status'] = 'revoked';
+            };
+            same(500, WebhookRouter::handle('paypal', paypalEvent(), $headers)['http_status'], 'Concurrent revocation requests retry');
+            noWrites();
+            Fixture::$afterPayPalLookup = null;
+            $wpdb->configurations[7]['status'] = 'active';
+            same(200, WebhookRouter::handle('paypal', paypalEvent(), $headers)['http_status'], 'Restored binding allows retry');
+            same('paid', Fixture::$rows['S-001']['status'], 'Redelivery applies verified capture');
+            same(1, count(Fixture::$callbacks), 'Recovery sends one notification');
+        };
+
+        $tests['lookup cannot apply a stale confirmation after the order changes for ' . $method] = function () use ($method) {
+            unreadablePayPalOrder($method);
+            Fixture::$afterPayPalLookup = static function (): void {
+                Fixture::$rows['S-001']['payment_intent'] = 'REPLACEMENT-ORDER';
+            };
+            $order = OrderStatusReconciler::reconcile(Fixture::$rows['S-001'], true);
+            same('REPLACEMENT-ORDER', $order['payment_intent'], 'Latest order reference returned');
+            noWrites();
+        };
+
         $tests['shared alias completes ' . $method] = function () use ($method) {
             global $wpdb;
             Fixture::reset($method);

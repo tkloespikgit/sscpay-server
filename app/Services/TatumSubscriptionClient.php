@@ -15,6 +15,7 @@ use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use InvalidArgumentException;
+use SensitiveParameter;
 
 /** Subscription management only. No signing, transaction broadcast, or balance accounting. */
 final class TatumSubscriptionClient
@@ -28,16 +29,31 @@ final class TatumSubscriptionClient
 
     public function assertCredentialsConfigured(string $environment): void
     {
-        $this->key($environment);
-        $this->hmacSecret($environment);
+        $this->hmacSecret($environment, $this->key($environment));
     }
 
-    public function enableHmac(string $environment): void
+    public function enableHmac(string $environment, bool $force = false): void
     {
-        $response = $this->request('PUT', '/v4/subscription', $environment, ['hmacSecret' => $this->hmacSecret($environment)]);
-        if ($response->status() !== 204) {
-            throw new DomainException('Tatum HMAC setup failed.', $response->status());
-        }
+        $credential = $this->key($environment);
+        $key = 'crypto:tatum:subscription-hmac:'.hash('sha256', $credential);
+        Cache::lock($key.':lock', 30)->block(5, function () use ($key, $credential, $environment, $force): void {
+            if ($this->key($environment) !== $credential) {
+                throw new DomainException('Tatum API credential changed during HMAC synchronization.');
+            }
+            $secret = $this->hmacSecret($environment, $credential);
+            $version = hash_hmac('sha256', $secret, $credential);
+            if (! $force && Cache::get($key) === $version) {
+                return;
+            }
+
+            // A timed-out PUT may have changed the remote secret.
+            Cache::forget($key);
+            $response = $this->request('PUT', '/v4/subscription', $credential, ['hmacSecret' => $secret]);
+            if ($response->status() !== 204) {
+                throw new DomainException('Tatum HMAC setup failed.', $response->status());
+            }
+            Cache::put($key, $version, 86400);
+        });
     }
 
     public function create(CryptoAddressMonitor $monitor): string
@@ -49,7 +65,7 @@ final class TatumSubscriptionClient
         if ($this->supportsFinality($monitor)) {
             $body['finality'] = 'final';
         }
-        $response = $this->request('POST', '/v4/subscription', $monitor->environment, $body, ['type' => $monitor->environment]);
+        $response = $this->request('POST', '/v4/subscription', $this->key($monitor->environment), $body, ['type' => $monitor->environment]);
         if (! in_array($response->status(), [200, 201], true)) {
             throw new DomainException('Tatum subscription creation was not confirmed.', $response->status());
         }
@@ -74,7 +90,7 @@ final class TatumSubscriptionClient
                     return $cached;
                 }
                 try {
-                    $response = $this->request('GET', '/v4/subscription/chains', $monitor->environment);
+                    $response = $this->request('GET', '/v4/subscription/chains', $this->key($monitor->environment));
                     $chains = $response->json('chains');
                     if (! $response->successful() || ! is_array($chains) || ! array_is_list($chains)) {
                         throw new DomainException('Tatum alert capabilities lookup failed.', $response->status());
@@ -108,7 +124,7 @@ final class TatumSubscriptionClient
     public function get(string $environment, string $id): ?array
     {
         $this->validateId($id);
-        $response = $this->request('GET', '/v4/subscription/'.$id, $environment, [], ['type' => $environment]);
+        $response = $this->request('GET', '/v4/subscription/'.$id, $this->key($environment), [], ['type' => $environment]);
         if ($this->absent($response)) {
             return null;
         }
@@ -123,7 +139,7 @@ final class TatumSubscriptionClient
     public function cancel(string $environment, string $id): void
     {
         $this->validateId($id);
-        $response = $this->request('DELETE', '/v4/subscription/'.$id, $environment, [], ['type' => $environment]);
+        $response = $this->request('DELETE', '/v4/subscription/'.$id, $this->key($environment), [], ['type' => $environment]);
         if ($response->status() !== 204 && ! $this->absent($response)) {
             throw new DomainException('Tatum subscription cancellation was not confirmed.');
         }
@@ -150,7 +166,7 @@ final class TatumSubscriptionClient
     {
         $matches = [];
         for ($page = 0; $page < 3; $page++) {
-            $response = $this->request('GET', '/v4/subscription', $monitor->environment, [], [
+            $response = $this->request('GET', '/v4/subscription', $this->key($monitor->environment), [], [
                 'pageSize' => 50, 'offset' => $page * 50, 'address' => $this->address($monitor),
                 'type' => 'ADDRESS_EVENT', 'chain' => TatumAlertChain::name($monitor->network),
             ]);
@@ -243,11 +259,19 @@ final class TatumSubscriptionClient
         return $key;
     }
 
-    private function hmacSecret(string $environment): string
+    private function hmacSecret(string $environment, #[SensitiveParameter] string $credential): string
     {
         $secret = CryptoRuntimeSettings::get($environment.'_hmac_secret');
         if (! is_string($secret) || strlen($secret) < 16 || strlen($secret) > 100) {
             throw new DomainException('Tatum HMAC secret is not configured.');
+        }
+        $otherEnvironment = $environment === 'mainnet' ? 'testnet' : 'mainnet';
+        $otherKey = CryptoRuntimeSettings::get($otherEnvironment === 'mainnet' ? 'api_key' : 'testnet_key');
+        if ($otherKey === $credential) {
+            $otherSecret = CryptoRuntimeSettings::get($otherEnvironment.'_hmac_secret');
+            if (filled($otherSecret) && $otherSecret !== $secret) {
+                throw new DomainException('A shared Tatum API credential requires the same HMAC secret in both environments.');
+            }
         }
 
         return $secret;
@@ -275,9 +299,9 @@ final class TatumSubscriptionClient
     /** @param array<string, mixed> $body
      * @param  array<string, int|string>  $query
      */
-    private function request(string $method, string $path, string $environment, array $body = [], array $query = []): Response
+    private function request(string $method, string $path, #[SensitiveParameter] string $credential, #[SensitiveParameter] array $body = [], array $query = []): Response
     {
-        $request = Http::acceptJson()->withHeaders(['x-api-key' => $this->key($environment)])
+        $request = Http::acceptJson()->withHeaders(['x-api-key' => $credential])
             ->connectTimeout(2)->timeout(3)->withoutRedirecting();
         if ($method === 'GET' || ($method === 'PUT' && $path === '/v4/subscription')) {
             $request->retry(2, TatumHttpRetry::delay(...), TatumHttpRetry::shouldRetry(...), throw: false);

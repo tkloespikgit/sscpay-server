@@ -62,7 +62,9 @@ class BitcoinCheckoutRecoveryTest extends TestCase
 
         $quote = CryptoPaymentRequest::query()->where('order_id', $order->id)->sole();
         $this->assertSame(100, $quote->cryptoAddress->scan_from_block);
-        $this->assertCount(3, Http::recorded(fn (Request $request): bool => str_contains($request->url(), '/v3/bitcoin/address/')));
+        $this->assertDatabaseCount('crypto_address_allocations', 1);
+        $this->assertSame($provider['address'], $quote->cryptoAddress->address);
+        $this->assertSame(2, $quote->cryptoAddress->derivation_index);
         Http::assertSent(fn (Request $request): bool => str_contains($request->url(), '/transaction/history/utxos')
             && (int) $request['blockFrom'] === 100 && (int) $request['blockTo'] === 102);
         $this->assertDatabaseHas('crypto_webhook_receipts', ['crypto_payment_request_id' => $quote->id, 'transaction_hash' => $txid]);

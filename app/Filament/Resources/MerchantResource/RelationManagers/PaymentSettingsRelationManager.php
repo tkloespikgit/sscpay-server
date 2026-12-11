@@ -59,12 +59,13 @@ class PaymentSettingsRelationManager extends RelationManager
             ->label(__('admin.payment_method.model_label'))
             ->options(fn () => PaymentMethod::query()->forMerchant($this->getOwnerRecord()->id)->pluck('method_name', 'id'))
             ->searchable()
+            ->live()
             ->required()
             ->disabled(fn (?MerchantPaymentSetting $record): bool => $record !== null)
             ->dehydrated()
             ->columnSpanFull()];
 
-        return $schema->components([...$fields, ...MerchantPaymentSettingsForm::overrideFields()])->columns(2);
+        return $schema->components([...$fields, ...MerchantPaymentSettingsForm::overrideFields($this->getOwnerRecord()->id)])->columns(2);
     }
 
     public function table(Table $table): Table

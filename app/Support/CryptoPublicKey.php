@@ -3,13 +3,14 @@
 namespace App\Support;
 
 use InvalidArgumentException;
+use SensitiveParameter;
 
-/** Parses public BIP32 metadata only; never accepts private extended keys or seeds. */
+/** Base58Check encoding and public BIP32 key validation. */
 final class CryptoPublicKey
 {
     private const ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
-    public static function payload(string $key): string
+    public static function payload(#[SensitiveParameter] string $key): string
     {
         if (! preg_match('/^(xpub|tpub)[1-9A-HJ-NP-Za-km-z]{107}$/D', $key)) {
             throw new InvalidArgumentException('Only a Base58Check public extended key is accepted.');
@@ -34,23 +35,12 @@ final class CryptoPublicKey
         return $payload;
     }
 
-    /** Tatum's Litecoin testnet parser accepts ttub (0436f6e1), not a Bitcoin testnet tpub. */
-    public static function litecoinTestnetKey(string $key): string
-    {
-        $payload = self::payload($key);
-        if (! str_starts_with($key, 'tpub') || bin2hex(substr($payload, 0, 4)) !== '043587cf') {
-            throw new InvalidArgumentException('Litecoin testnet derivation requires a tpub.');
-        }
-
-        return self::encode("\x04\x36\xf6\xe1".substr($payload, 4));
-    }
-
-    public static function fingerprint(string $family, string $key): string
+    public static function fingerprint(string $family, #[SensitiveParameter] string $key): string
     {
         return hash('sha256', $family.':'.bin2hex(substr(self::payload($key), 13)));
     }
 
-    private static function encode(string $payload): string
+    public static function base58Check(string $payload): string
     {
         $body = $payload.substr(hash('sha256', hash('sha256', $payload, true), true), 0, 4);
         $zeros = strspn($body, "\x00");

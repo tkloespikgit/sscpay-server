@@ -53,8 +53,14 @@ class Order extends Model
 
     public const STATUS_PENDING_SETTLEMENT = 'pending_settlement';
 
+    public const STATUS_CRYPTO_VERIFYING = 'crypto_verifying';
+
+    public const STATUS_CRYPTO_REVIEW = 'crypto_review';
+
+    public const CRYPTO_UNPAID_STATUSES = [self::STATUS_CRYPTO_VERIFYING, self::STATUS_CRYPTO_REVIEW];
+
     /**
-     * "从未收到过钱"的状态：订单要么还没支付，要么支付没成功。
+     * 尚未确认支付成功的订单状态。链上收款在核验或审核期间尚未入账。
      *
      * 其补集就是"曾经支付成功过"的状态族：paid / shipped / completed /
      * partially_refunded / disputing / dispute_review / refunded / chargeback。
@@ -69,7 +75,7 @@ class Order extends Model
      * 已退款/已拒付也计入：钱当天确实过了通道，通道风险已经产生。不计入的话，
      * 退款会变相把通道额度"还"回来，拒付更是风险信号而非放量理由。
      */
-    public const NEVER_PAID_STATUSES = ['pending', 'failed', 'cancelled', 'expired'];
+    public const NEVER_PAID_STATUSES = ['pending', 'failed', 'cancelled', 'expired', ...self::CRYPTO_UNPAID_STATUSES];
 
     protected $attributes = ['payment_type' => 'fiat'];
 

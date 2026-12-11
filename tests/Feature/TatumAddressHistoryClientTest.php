@@ -88,10 +88,11 @@ class TatumAddressHistoryClientTest extends TestCase
         Http::fakeSequence()->push(['transactions' => [['txID' => str_repeat('c', 64), 'type' => 'Transfer',
             'to' => $address, 'tokenInfo' => ['address' => $contract]]], 'next' => 'cursor-page-2'])->push(['transactions' => []]);
         $client = app(TatumAddressHistoryClient::class);
-        $this->assertSame(['hashes' => [str_repeat('c', 64)], 'next' => 'cursor-page-2'], $client->page($request, $this->range()));
-        $this->assertNull($client->page($request, $this->range(cursor: 'cursor-page-2'))['next']);
+        $range = [...$this->range(), 'from_time_ms' => 1000123, 'to_time_ms' => 2000789];
+        $this->assertSame(['hashes' => [str_repeat('c', 64)], 'next' => 'cursor-page-2'], $client->page($request, $range));
+        $this->assertNull($client->page($request, [...$range, 'cursor' => 'cursor-page-2'])['next']);
         Http::assertSent(fn ($r): bool => ($r->data()['next'] ?? null) === 'cursor-page-2' && $r['contractAddress'] === $contract
-            && (int) $r['minTimestamp'] === 1000000 && (int) $r['maxTimestamp'] === 2000000
+            && (int) $r['minTimestamp'] === 1000123 && (int) $r['maxTimestamp'] === 2000789
             && $r->hasHeader('x-api-key', 'public-test-network'));
     }
 
@@ -104,6 +105,18 @@ class TatumAddressHistoryClientTest extends TestCase
         $this->expectException(DomainException::class);
         $this->expectExceptionMessage('TRON address history requires the start block timestamp.');
         app(TatumAddressHistoryClient::class)->page($request, $range);
+    }
+
+    public function test_trc20_cannot_accept_an_empty_history_for_an_inverted_block_time_range(): void
+    {
+        $request = $this->payment('tron-shasta', 'USDT', 'TNPeeaaFB7K9cmo4uQpcU32zGK8G1NYqeL', 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t');
+        $this->expectException(DomainException::class);
+        $this->expectExceptionMessage('Invalid TRON address history time range.');
+        try {
+            app(TatumAddressHistoryClient::class)->page($request, [...$this->range(), 'from_time_ms' => 1001, 'to_time_ms' => 1000]);
+        } finally {
+            Http::assertNothingSent();
+        }
     }
 
     #[DataProvider('invalidPages')]

@@ -10,9 +10,11 @@
 
 Tatum 回调、按地址历史线索及 EVM／UTXO／TRON 核验复用既有链上服务。2026-11-18 起取消持续扫块：首次退订后第 3／7 天各安排一轮整单地址补查，每 3 小时派发；付款链接重开和后台手动查询按需执行，见 [D-65](decisions.md#d-65-退订后两轮地址补查替代持续扫块)。`CryptoSettlementService` 将净额加密余额、账本、订单付款事实和首次通知一起提交；同单其他请求有款或补查未完成时阻止自动入账。法币余额与网关状态入口保持隔离。真实 Tatum／钱包、MySQL 并发及长期地址规模尚未验收；订单展示与异常款处理已增加，归集工具与教程网页待完成，不能据模拟测试开放生产收款。边界见[方案第 6.12 节](blockchain-payment-plan.md#612-统一下单付款页与重开第七批默认关闭)。
 
-回调核验按交易合并本轮开始前已排队的收件，保留每份投递证据；之后新到的回调仍触发新观察，历史查询也可重新核查规范链。新 EVM／TRON 订阅按 Tatum 链能力选择 `finality=final`，能力缓存 24 小时；接口失败或结构不符时短缓存一分钟并沿用普通通知。BTC／LTC 不发送该参数。通知接口使用自己的链名：莱特币主网／测试网为 `litecoin-core-mainnet`／`litecoin-core-testnet`，Shasta 为 `tron-testnet`。创建、回查、能力表和回调按这些名字核对；库内网络名、地址派生和创世块配置保持不变。确认数仍按原请求快照核验，未确认及失败重试从 BTC 600 秒、LTC 150 秒、其他网络 60 秒起步，指数退避最多一小时。未完成收件达到首次接收后 24 小时或 48 次观察即转 `verification_exhausted` 人工复核；延迟消费的零次收件仍先查一次。手动地址补查可更新已停止收件的核验结果，但请求保留复核状态，须沿用人工核账流程。见 [D-67](decisions.md#d-67-回调交易核验合并与有界重试)。
+回调核验按交易合并本轮开始前已排队的收件，保留每份投递证据；之后新到的回调仍触发新观察，历史查询也可重新核查规范链。新 EVM／TRON 订阅按 Tatum 链能力选择 `finality=final`，能力缓存 24 小时；接口失败或结构不符时短缓存一分钟并沿用普通通知。BTC／LTC 不发送该参数。通知接口使用自己的链名：莱特币主网／测试网为 `litecoin-core-mainnet`／`litecoin-core-testnet`，Shasta 为 `tron-testnet`。创建、回查、能力表和回调按这些名字核对；库内网络名、地址派生和创世块配置保持不变。确认数沿用报价冻结的门槛。每分钟任务按有待确认交易的网络读取链头，到达目标高度后提前重查交易，最终性、收款地址和金额仍由逐笔核验确定。按时足额入块后可以跨天等待。未识别或无法持续核实的线索仍有重试上限。见 [D-93](decisions.md#d-93-区分报价入块期限和确认等待时间)。
 
-运行配置统一由 `CryptoRuntimeSettings` 从 `system_configs` 读取；`APP_URL` 仍为部署环境配置。新增 29 个运行参数覆盖 Tatum 主／测试网凭证、回调域名、开关、确认数、链身份、测试合约及地址／行情请求超时。`SystemConfig.secret_value` 使用 Laravel encrypted cast；密钥不进入普通值列、模型序列化或表单回显，共享缓存只保存密文，事务内读取不缓存未提交值。保存由 `CryptoRuntimeSettingsService` 重查超管权限、校验并清除缓存；凭证编辑与新监控创建使用配置行锁，仍有非冷订阅时拒绝替换相关凭证。新订阅自动同步新 HMAC；原回调域名和确认策略保持快照。仅关闭新下单开关后，已有付款页、监听、补查及入账继续运行。首次升级一次性导入旧环境／配置缓存，之后不再回退 `.env`；部署和 BTC 测试填写见[部署说明](../doc/deployment.md#32-区块链系统配置与升级)。
+普通订单以 `crypto_verifying`（核验中）展示已核实的足额来款，以 `crypto_review`（待审核）展示未入账异常款。两者都属于未付款状态，商户查询返回 `pending`，英文付款页停止出示付款地址。普通订单列表可按这两种状态和核验已满 24 小时筛选。已入账后发生证据冲突时，列表显示「待审核 · 已入账」，保留原付款事实。平台人员可在订单详情查看审核原因、各笔交易入块时间及确认进度。
+
+运行配置统一由 `CryptoRuntimeSettings` 从 `system_configs` 读取；`APP_URL` 仍为部署环境配置。新增 29 个运行参数覆盖 Tatum 主／测试网凭证、回调域名、开关、确认数、链身份、测试合约及地址／行情请求超时。`SystemConfig.secret_value` 使用 Laravel encrypted cast；密钥不进入普通值列、模型序列化或表单回显，共享缓存只保存密文，事务内读取不缓存未提交值。保存由 `CryptoRuntimeSettingsService` 重查超管权限、校验并清除缓存；凭证编辑与新监控创建使用配置行锁，仍有非冷订阅时拒绝替换相关凭证。新订阅按实际 API Key 复用已成功同步的 HMAC 版本，缓存有效期 24 小时，换密钥后重新同步。原回调域名和确认策略保持快照。仅关闭新下单开关后，已有付款页、监听、补查及入账继续运行。首次升级一次性导入旧环境／配置缓存，之后不再回退 `.env`；部署和 BTC 测试填写见[部署说明](../doc/deployment.md#32-区块链系统配置与升级)。
 
 第八批增加四个共享后台入口：`CryptoAssetBalanceResource`（总额／占用／可申请）、`CryptoLedgerEntryResource`（实收／服务费／净额凭证）、`CryptoChainEventResource`（链上事件及确认／重组状态）、`CryptoWithdrawalResource`（申请／审核／人工核销）。`CryptoFinanceAccess` 按当前账号、权限及商户归属显式过滤，观察者和匿名请求不能读取；`CryptoBalanceService` 是全部加密余额变动入口。申请占用本金与同币种费用上限，审批不扣总额，人工核销扣本金与实际费用并释放余款；每次资金操作复用 TOTP，独立追加 `crypto_withdrawal_events`。本期只记录未经链上验证的线下凭证，不签名、不广播、不实际出款；见[方案第 9.3 节](blockchain-payment-plan.md#93-当前后台实现第八批仅人工账务核销)。
 
@@ -64,6 +66,8 @@ flowchart TD
 PayPal 和 Stripe 付款站在原入站 webhook 上保留原始字节。首次确认实际收款后，付款站另行排队获取 PayPal Order 或 Stripe Session 与成功 Charge。平台调度 [GatewayPayerReceiptSync](../app/Services/GatewayPayerReceiptSync.php) 从已配置付款站分批领取，逐条提交后确认；[GatewayPayerReceiptService](../app/Services/GatewayPayerReceiptService.php) 核对订单归属及本次收款引用后保存独立来源快照。原成功通知、退款凭证和商户入账继续由各自入口处理。详见[归档协议](../doc/wordpress/s-system-payment-status-notify.md#付款用户资料归档)。
 
 付款站网关 `1.18.4` 支持逐单核实 Stripe 历史收款。订单凭证快照解密失败时，平台主动查单或已验签的付款成功事件可使用该笔交易原先绑定、目前仍启用的 Stripe 配置，向 Stripe 查回本站已记录的 Checkout Session。渠道确认已实收、金额和币种与订单一致、交易引用吻合且无退款或争议迹象时，沿用原有付款状态同步流程。旧单保留原凭证快照，缺少绑定或核实证据的款项留待核对。见[付款站升级说明](../plugins/merchant/sscpay-gateway-aggregator/UPGRADE.md)。
+
+付款站网关 `1.18.5` 将逐单核实扩展到 PayPal JS 和 REST。平台主动查单或付款站收到已验签的成功扣款事件时，若历史凭证快照解密失败，付款站使用该笔交易原先绑定、目前启用的 PayPal 配置，查询本站已记录的 PayPal Order 并核对实际扣款。核实成功后走现有付款状态同步与入账流程。操作见[付款站升级说明](../plugins/merchant/sscpay-gateway-aggregator/UPGRADE.md)。
 
 平台和商户后台的订单详情在「付款人资料」中展示渠道返回的资料，订单原有的「客户信息」继续展示建单资料。查看已关联的 webhook 原文时，服务端重新核对订单范围与渠道归属。访问边界见 [D-83](decisions.md#d-83-订单付款人资料按渠道归属授权)。
 
@@ -215,7 +219,9 @@ API 文档页覆盖创建订单、查询订单、上传物流、商户网站物�
 
 链上渠道使用同一选路与幂等入口，只有全部链上运行开关开启时才加入候选。指定链上渠道仍限定商户授权，三个回跳地址改与订单应用 `website` 比对；指定法币渠道继续比对渠道 `domain`。组内不同资产不会在付款页再切换，建议按网络／资产配置独立支付组。链上订单 `exchange_rate = original_exchange_rate`，汇损字段为零，`converted_amount` 为原汇率 USD 参考值；法币手续费／净额字段为零且 `settlement_mode=NULL`，真正费用和净额在链上请求与账本。
 
-`/payment/{token}` 的链上页面验证平台 Host 与链接有效期，已付款仍可显示结果。`GET /payment/{token}/crypto` 只读状态；同路径 POST 经 CSRF 与独立 token/IP 限流提交 `open` 或 `requote`，必须携带当前 `request_id`。`crypto_checkouts` 保存不可改写费率快照、当前请求和可恢复进度；`crypto:prepare-checkouts` 每十秒分批执行。新 BTC 地址在派生前冻结区块高度和哈希，先建立订阅，再从该高度（含）做交接补查。恢复已有地址先补查监听空档。展示地址前需要所有历史请求补查完整、远端订阅健康、交接补查完成且无款项冲突。页面不输出 xpub、配置或提供商凭证。
+链上收款地址由服务端从专用接收分支的扩展公钥本地派生。地址分配服务先预留索引，再用该分配的快照核对钱包恢复地址 0、1，最后生成订单地址。五类支付方式共用此流程。行情、链头、订阅及链上核验继续使用 Tatum。[地址派生服务](../app/Services/CryptoAddressDerivationService.php) · [D-90](decisions.md#d-90-服务器本地派生链上收款地址)
+
+`/payment/{token}` 的链上页面验证平台 Host 与链接有效期，已付款仍可显示结果。`GET /payment/{token}/crypto` 只读状态；同路径 POST 经 CSRF 与独立 token/IP 限流提交 `open` 或 `requote`，必须携带当前 `request_id`。`crypto_checkouts` 保存不可改写费率快照、当前请求和可恢复进度；`crypto:prepare-checkouts` 每十秒分批执行。BTC、LTC、ETH、ERC20 和 TRC20 新分配的地址在派生前冻结区块高度和哈希，TRON 同时冻结毫秒时间。先建立并核实订阅，再从派生区块（含）补查到订阅后的链头。首次创建结果不明时按原回调地址查询远端订阅。恢复已有地址先补查监听空档。展示地址前需要所有历史请求补查完整、远端订阅健康、交接补查完成且无款项冲突。页面不输出 xpub、配置或提供商凭证。见 [D-91](decisions.md#d-91-五类链上收款共用一次订阅交接补查)。
 
 ## 4. 支付状态与账务
 
@@ -299,9 +305,9 @@ API 创建、查询及上传物流统一保留兼容 `status`（待结算映射�
 | `orders:sync-pending-status` | 每分钟扫描，防重叠；最近 48 小时待支付订单在创建满 30/90 分钟各补查一次，最多两次 |
 | `combined-orders:expire` | 每分钟，防重叠；停止到期父单的新付款，不取消或释放未决远端支付 |
 | `order-notifications:process-due` | 每分钟，防重叠 |
-| `crypto:prepare-checkouts --limit=5` | 每十秒后台处理下单准备／页面重开／显式重新报价；默认关闭，商户与订单锁、订单级缓存互斥及持久重试 |
+| `crypto:prepare-checkouts --limit=5` | 每十秒后台处理付款准备、重开和显式重新报价，默认关闭，按订单加锁。首次失败后最多重试 3 次，耗尽后停止该单的付款准备。见 [D-89](decisions.md#d-89-每单链上付款准备最多重试三次) |
 | `crypto:maintain-subscriptions --limit=5` | 每分钟、后台、防重叠／多调度节点互斥；默认关闭，订阅代次锁和接管条件仍独立校验 |
-| `crypto:verify-receipts --limit=25` | 默认关闭，每分钟消费到期 pending／confirming 收件；同请求同交易合并本轮已排队核验，按网络退避，24 小时／48 次后转复核；保留请求锁、45 秒启动预算及 RPC 超时，最终确认后停止正常轮询 |
+| `crypto:verify-receipts --limit=25` | 默认关闭。每分钟按网络链头唤醒达到目标高度的交易，并消费到期收件。同请求同交易合并核验，正常等确认可跨天，无法核实的线索按预算转审核 |
 | `crypto:check-addresses --limit=1000` | 每 3 小时派发退订 +72／+168 小时的订单地址补查；default 队列分页执行，失败最多 3 次；`--initialize` 仅补旧数据计划 |
 | `crypto:scan-history {network} --merchant=ID --request=ID --limit=100` | 仅供定点排障，按地址查询；不再自动调度，必须指定商户和付款请求 |
 | `crypto:settle-payments --limit=100` | 每分钟后台处理入账待办；完整覆盖＋核验后原子提交余额／订单／通知，默认关闭 |

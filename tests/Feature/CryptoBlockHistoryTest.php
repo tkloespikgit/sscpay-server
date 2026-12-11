@@ -10,6 +10,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Concerns\CreatesCryptoHistory;
 use Tests\TestCase;
 
@@ -57,6 +58,20 @@ class CryptoBlockHistoryTest extends TestCase
         $this->assertSame(100, $head['height']);
         $this->assertSame($block['hash'], $head['hash']);
         $this->assertSame($block['time'], $head['time']->getTimestamp());
+        Http::assertSentCount(2);
+    }
+
+    #[TestWith(['hash'])]
+    #[TestWith(['height'])]
+    public function test_utxo_head_rejects_a_block_that_does_not_match_the_tip(string $field): void
+    {
+        [$block, $genesis] = $this->utxoFixture();
+        $block[$field] = $field === 'hash' ? str_repeat('f', 64) : 99;
+        $this->fakeUtxo('litecoin-mainnet', $block, $genesis);
+        $this->expectException(DomainException::class);
+        $this->expectExceptionMessage('UTXO scan head changed.');
+
+        app(CryptoBlockHistoryService::class)->head('litecoin-mainnet');
     }
 
     public static function acceptedUtxoFutureTimes(): array

@@ -6,9 +6,11 @@ use App\Services\TatumSubscriptionClient;
 use DomainException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Sleep;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Concerns\CreatesCryptoMonitor;
 use Tests\TestCase;
 
@@ -176,6 +178,114 @@ class TatumSubscriptionClientTest extends TestCase
         Http::assertSent(fn (Request $request): bool => $request->method() === 'PUT'
             && $request['hmacSecret'] === 'test-testnet-webhook-secret-123456');
         Sleep::assertSequence([Sleep::for(1)->second()]);
+    }
+
+    public function test_hmac_setup_is_shared_for_the_same_credential_and_refreshes_after_a_day(): void
+    {
+        $this->createCryptoMonitor();
+        $this->setCryptoSettings(['crypto.api_key' => 'test-testnet-credential',
+            'crypto.mainnet_hmac_secret' => 'test-testnet-webhook-secret-123456']);
+        Http::preventStrayRequests();
+        Http::fake(['https://api.tatum.io/v4/subscription' => Http::response('', 204)]);
+        $client = app(TatumSubscriptionClient::class);
+
+        $client->enableHmac('testnet');
+        $client->enableHmac('mainnet');
+        Http::assertSentCount(1);
+        $this->travel(1)->day();
+        $client->enableHmac('mainnet');
+        Http::assertSentCount(2);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_a_waiting_hmac_sync_rechecks_the_current_credential_and_secret(bool $rotateCredential): void
+    {
+        $oldCredential = 'first-testnet-credential';
+        $newCredential = $rotateCredential ? 'second-testnet-credential' : $oldCredential;
+        $this->setCryptoSettings(['crypto.testnet_key' => $oldCredential, 'crypto.testnet_hmac_secret' => 'first-testnet-hmac-secret']);
+        Http::preventStrayRequests();
+        Http::fake(['https://api.tatum.io/v4/subscription' => Http::response('', 204)]);
+        $client = app(TatumSubscriptionClient::class);
+        $lock = Cache::lock('crypto:tatum:subscription-hmac:'.hash('sha256', $oldCredential).':lock', 30);
+        $this->assertTrue($lock->get());
+        Sleep::fake(syncWithCarbon: true);
+        Sleep::whenFakingSleep(function () use ($lock, $client, $newCredential): void {
+            $this->setCryptoSettings(['crypto.testnet_key' => $newCredential, 'crypto.testnet_hmac_secret' => 'latest-testnet-hmac-secret']);
+            $lock->release();
+            $client->enableHmac('testnet');
+        });
+
+        try {
+            $client->enableHmac('testnet', force: true);
+            $this->assertFalse($rotateCredential);
+        } catch (DomainException $exception) {
+            $this->assertTrue($rotateCredential);
+            $this->assertSame('Tatum API credential changed during HMAC synchronization.', $exception->getMessage());
+        }
+
+        Http::assertSentCount($rotateCredential ? 1 : 2);
+        Http::assertNotSent(fn (Request $request): bool => ! $request->hasHeader('x-api-key', $newCredential)
+            || $request['hmacSecret'] !== 'latest-testnet-hmac-secret');
+    }
+
+    public function test_failed_hmac_rotation_does_not_reuse_an_old_success_when_the_secret_is_restored(): void
+    {
+        $this->createCryptoMonitor();
+        Http::preventStrayRequests();
+        Http::fake(['https://api.tatum.io/v4/subscription' => Http::sequence()->push('', 204)->push([], 403)->push('', 204)]);
+        $client = app(TatumSubscriptionClient::class);
+        $client->enableHmac('testnet');
+        $this->setCryptoSettings(['crypto.testnet_hmac_secret' => 'replacement-hmac-secret-12345']);
+
+        try {
+            $client->enableHmac('testnet');
+            $this->fail('Unconfirmed HMAC synchronization was accepted.');
+        } catch (DomainException $exception) {
+            $this->assertSame(403, $exception->getCode());
+        }
+        $this->setCryptoSettings(['crypto.testnet_hmac_secret' => 'test-testnet-webhook-secret-123456']);
+        $client->enableHmac('testnet');
+        $client->enableHmac('testnet');
+
+        Http::assertSentCount(3);
+    }
+
+    public function test_conflicting_secrets_on_a_shared_api_key_cannot_replace_the_active_hmac(): void
+    {
+        $this->createCryptoMonitor();
+        $this->setCryptoSettings(['crypto.api_key' => 'test-testnet-credential']);
+        Http::preventStrayRequests();
+        $this->expectException(DomainException::class);
+        $this->expectExceptionMessage('A shared Tatum API credential requires the same HMAC secret');
+        try {
+            app(TatumSubscriptionClient::class)->enableHmac('mainnet');
+        } finally {
+            Http::assertNothingSent();
+        }
+    }
+
+    public function test_operator_can_resynchronize_a_cached_hmac_without_processing_a_monitor(): void
+    {
+        $monitor = $this->createCryptoMonitor();
+        Http::preventStrayRequests();
+        Http::fake(['https://api.tatum.io/v4/subscription' => Http::sequence()->push('', 204)->push([], 403)->push('', 204)]);
+        $client = app(TatumSubscriptionClient::class);
+        $client->enableHmac('testnet');
+
+        $this->artisan('crypto:maintain-subscriptions --sync-hmac=invalid')->assertExitCode(2);
+        $this->artisan('crypto:maintain-subscriptions --sync-hmac')->assertExitCode(2);
+        Http::assertSentCount(1);
+        $this->artisan('crypto:maintain-subscriptions --sync-hmac=testnet')->assertFailed();
+        $this->artisan('crypto:maintain-subscriptions --sync-hmac=testnet')->expectsOutput('HMAC synchronized for testnet.')->assertSuccessful();
+        $client->enableHmac('testnet');
+        $this->setCryptoSettings(['crypto.subscriptions_enabled' => false]);
+        $this->artisan('crypto:maintain-subscriptions --sync-hmac=testnet')->assertFailed();
+
+        Http::assertSentCount(3);
+        $this->assertTrue($monitor->refresh()->first_create_pending);
+        $this->assertSame('preparing', $monitor->status);
+        $this->assertNull($monitor->subscription_id);
     }
 
     public function test_subscription_lookup_waits_for_provider_rate_limit(): void

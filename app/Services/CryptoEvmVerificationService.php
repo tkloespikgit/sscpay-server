@@ -15,7 +15,7 @@ final class CryptoEvmVerificationService
     public function __construct(private readonly TatumEvmRpcClient $rpc) {}
 
     /**
-     * @return array{state: string, confirmed: bool, block?: array{hash: string, height: int, time: CarbonImmutable}, transfers: list<array{position: string, units: string}>}
+     * @return array{state: string, confirmed: bool, confirmations?: int, block?: array{hash: string, height: int, time: CarbonImmutable}, transfers: list<array{position: string, units: string}>}
      */
     public function observe(string $network, string $asset, string $address, string $transactionHash, ?string $contract, int $minimumConfirmations, bool $includeInternal = false): array
     {
@@ -120,7 +120,8 @@ final class CryptoEvmVerificationService
             || ($finalizedHeight === $height && strtolower($finalized['hash']) !== $blockHash)) {
             throw new DomainException('RPC head and canonical receipt disagree.');
         }
-        $observation['confirmed'] = $latestHeight - $height + 1 >= $minimumConfirmations && $finalizedHeight >= $height;
+        $observation['confirmations'] = $latestHeight - $height + 1;
+        $observation['confirmed'] = $observation['confirmations'] >= $minimumConfirmations && $finalizedHeight >= $height;
         $canonical = $this->rpc->read($network, 'eth_getBlockByNumber', [$receipt['blockNumber'], false]);
         if (! is_array($canonical) || CryptoEvm::integer($canonical['number'] ?? null) !== $height) {
             throw new DomainException('Canonical block recheck is unavailable.');

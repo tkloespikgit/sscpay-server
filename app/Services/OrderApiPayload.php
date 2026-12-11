@@ -37,10 +37,11 @@ class OrderApiPayload
     public function status(Order $order): array
     {
         $order->loadMissing(['settlement', 'shipping']);
+        $status = in_array($order->status, Order::CRYPTO_UNPAID_STATUSES, true) ? 'pending' : $order->status;
 
         return [
-            'status' => $order->status === 'pending_settlement' ? 'paid' : $order->status,
-            'order_status' => $order->status,
+            'status' => $status === 'pending_settlement' ? 'paid' : $status,
+            'order_status' => $status,
             'settlement_status' => $order->settlement?->status,
             'shipping_status' => $order->shipping ? 'shipped' : 'unshipped',
         ];
@@ -55,7 +56,7 @@ class OrderApiPayload
         return [
             'sequence' => $order->combined_sequence, 'order_no' => $order->order_no,
             'merchant_order_no' => $order->merchant_order_no, ...$status,
-            'payment_status' => $order->paid_at !== null ? 'paid' : $order->status,
+            'payment_status' => $order->paid_at !== null ? 'paid' : $status['order_status'],
             'currency' => $order->currency, 'amount' => (string) $order->amount,
             'converted_currency' => $order->converted_currency, 'converted_amount' => (string) $order->converted_amount,
             'payment_method' => $order->payment_method, 'paid_at' => $order->paid_at?->toIso8601String(),

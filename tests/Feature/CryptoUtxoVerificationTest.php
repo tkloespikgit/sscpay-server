@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\CryptoChainEvent;
 use App\Models\CryptoWebhookReceipt;
+use App\Models\Order;
 use App\Services\CryptoQuoteService;
 use App\Services\CryptoReceiptVerificationService;
 use App\Services\TatumWebhookService;
@@ -71,6 +72,7 @@ class CryptoUtxoVerificationTest extends TestCase
 
         $this->assertSame('review', $receipt->fresh()->status);
         $this->assertSame('manual_review_required', $receipt->fresh()->last_error_code);
+        $this->assertSame('late_or_mismatched_transfer', $monitor->paymentRequest->fresh()->review_reason);
         $events = CryptoChainEvent::query()->orderBy('id')->get();
         $this->assertSame(['100000001', '2'], $events->pluck('amount_units')->all());
         foreach ($events as $event) {
@@ -78,7 +80,7 @@ class CryptoUtxoVerificationTest extends TestCase
             $this->assertNotNull($event->verified_at);
             $this->assertNotNull($event->confirmed_at);
         }
-        $this->assertSame('pending', $monitor->paymentRequest->order->fresh()->status);
+        $this->assertSame(Order::STATUS_CRYPTO_REVIEW, $monitor->paymentRequest->order->fresh()->status);
         $this->assertDatabaseCount('crypto_ledger_entries', 0);
         $this->assertDatabaseCount('merchant_balance_transactions', 0);
     }
@@ -150,6 +152,28 @@ class CryptoUtxoVerificationTest extends TestCase
         $this->assertTrue($this->process($receipt));
         $this->assertSame('pending', $receipt->fresh()->status);
         $this->assertDatabaseCount('crypto_chain_events', 0);
+    }
+
+    public function test_bitcoin_tip_wakes_a_verified_output_as_soon_as_it_reaches_the_frozen_depth(): void
+    {
+        [, $receipt, $rpc] = $this->arrangeReceipt(options: ['units' => 99999998]);
+        $rpc['head']['blocks'] = 100;
+        $this->fakeRpc($rpc);
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+        $this->assertSame(102, $receipt->fresh()->confirmation_target_height);
+        $this->assertSame(1, $receipt->fresh()->observed_confirmations);
+
+        $rpc['head']['blocks'] = 101;
+        $this->travel(1)->minutes();
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+        $this->assertSame(1, $receipt->fresh()->verification_attempts);
+
+        $rpc['head']['blocks'] = 102;
+        $this->travel(1)->minutes();
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+        $this->assertSame(3, $receipt->fresh()->observed_confirmations);
+        $this->assertSame('verified', $receipt->fresh()->status);
+        $this->assertSame(2, $receipt->fresh()->verification_attempts);
     }
 
     public function test_reorg_revokes_old_events_and_reinclusion_reuses_output_identity(): void

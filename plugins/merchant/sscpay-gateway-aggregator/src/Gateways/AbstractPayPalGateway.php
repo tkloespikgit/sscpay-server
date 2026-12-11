@@ -439,6 +439,54 @@ abstract class AbstractPayPalGateway extends PaymentBase
             $refund['amount']['currency_code'] ?? null, $refs, $refund['update_time'] ?? $time, $status, $extra);
     }
 
+    /** 只读查询本站保存的 Order，核实单笔足额扣款；不发起授权或扣款。 */
+    public function confirmCapturedOrder(string $orderId, array $transaction): array
+    {
+        if (!preg_match('/\A[A-Za-z0-9_-]{1,255}\z/', $orderId)) {
+            throw new \RuntimeException('缺少有效的 PayPal Order 编号');
+        }
+        try {
+            $order = PayPalRestClient::getOrder($this->config, $orderId);
+        } catch (\RuntimeException $error) {
+            throw new \RuntimeException('PayPal 收款核对无法读取原 Order');
+        }
+        $units = $order['purchase_units'] ?? null;
+        if (($order['id'] ?? null) !== $orderId || ($order['intent'] ?? null) !== 'CAPTURE'
+            || ($order['status'] ?? null) !== 'COMPLETED' || !is_array($units) || count($units) !== 1) {
+            throw new \RuntimeException('PayPal 原订单未完成或付款单元不匹配');
+        }
+
+        $unit = $units[0] ?? [];
+        $payments = $unit['payments'] ?? [];
+        $captures = $payments['captures'] ?? [];
+        if (!is_array($captures) || count($captures) !== 1 || !empty($payments['refunds']) || !empty($payments['authorizations'])) {
+            throw new \RuntimeException('PayPal 原订单没有唯一扣款或已有售后记录');
+        }
+        $capture = $captures[0] ?? [];
+        $captureId = $capture['id'] ?? null;
+        if (!is_string($captureId) || !preg_match('/\A[A-Za-z0-9_-]{1,255}\z/', $captureId)
+            || ($capture['status'] ?? null) !== 'COMPLETED' || ($capture['final_capture'] ?? true) !== true
+            || ($this->paymentParents($capture)['order'] ?? $orderId) !== $orderId) {
+            throw new \RuntimeException('PayPal Capture 无法确认原订单已完成扣款');
+        }
+
+        $currency = $transaction['currency'];
+        $amount = RefundEvidence::principal($transaction['amount'], $currency);
+        if ($amount === null || ($unit['amount']['currency_code'] ?? null) !== $currency
+            || ($capture['amount']['currency_code'] ?? null) !== $currency
+            || RefundEvidence::principal($unit['amount']['value'] ?? null, $currency) !== $amount
+            || RefundEvidence::principal($capture['amount']['value'] ?? null, $currency) !== $amount
+            || (CurrencyManager::isZeroDecimal($currency) && substr($amount, -3) !== '.00')) {
+            throw new \RuntimeException('PayPal Order 或 Capture 的金额与币种与本地订单不符');
+        }
+        $invoice = LineItemBuilder::invoiceNumber($transaction);
+        if ($invoice !== '' && ($unit['invoice_id'] ?? null) !== mb_substr($invoice, 0, 127)) {
+            throw new \RuntimeException('PayPal 账单号与本地订单不符');
+        }
+
+        return ['transaction_id' => $captureId, 'amount_minor' => CurrencyManager::toMinorUnit($amount, $currency), 'currency' => $currency];
+    }
+
     /** Read the complete authenticated Orders v2 response for the winning capture. */
     public function queryPaymentEvidence(array $transaction): \Generator
     {

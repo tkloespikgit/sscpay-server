@@ -126,7 +126,7 @@ trait CreatesCryptoFinance
 
     protected function newReviewPayment(string $gross, bool $late = false, bool $withEvent = true): CryptoPaymentRequest
     {
-        $order = $this->makeOrder((string) Str::uuid(), (string) Str::uuid(), [
+        $order = $this->makeOrder((string) Str::ulid(), (string) Str::uuid(), [
             'payment_type' => 'crypto', 'payment_method_id' => $this->creditedRequest->payment_method_id,
             'settlement_amount' => '0', 'converted_amount' => '100',
         ]);

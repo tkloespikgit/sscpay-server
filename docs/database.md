@@ -116,7 +116,7 @@ php artisan db:seed --class=PaymentFailureSettingsSeeder --force --no-interactio
 | `currency`、`subtotal`、`shipping_fee`、`discount`、`tax`、`amount` | 订单原币种金额；公式容差当前为 0.01，商品小计按两位小数核对 |
 | `converted_currency`、`converted_amount`、各 `*_converted` | 下单时折算金额，结算基准 USD；成交额统计使用 `converted_amount`。列精度 `decimal(15,2)`，按两位小数保存 |
 | `original_exchange_rate`、`exchange_rate`、`surcharge_*` | 市场汇率、实际汇率与汇损快照；不能用当前汇率回算历史单 |
-| `fee_percent_amount`、`fee_fixed_amount`、`settlement_amount` | 首次建单保存的交易手续费与净入账快照；百分比手续费与净额保留两位小数，千分位直接舍去，不四舍五入，也不取整到整数美元；重试不重算，支付入账使用 `settlement_amount` |
+| `fee_percent_amount`、`fee_fixed_amount`、`settlement_amount` | 首次建单保存手续费与净入账快照，百分比手续费与净额按两位小数截断。支付入账使用 `settlement_amount`，重试沿用快照。法币费率为 100% 且固定费为 0 时，净入账为 0.00，支付成功仍写入 `order_paid` 流水。[D-92](decisions.md#d-92-法币渠道支持全额交易手续费) |
 | `settlement_mode`、`settlement_days` | 首次建单优先保存该商户/渠道的独立起算方式与周期，空值回退商户默认；重试不重算，NULL 标记历史单，不补建结算记录 |
 | `reserve_percent`、`reserve_days`、`refund_fee_snapshot`、`chargeback_fee_snapshot` | 首次建单保存的保证金及反向手续费快照；重试不重算，历史反向手续费快照为 NULL 时沿用原渠道规则 |
 | `refunded_amount` | 累计退款原币种金额，不是 USD |
@@ -183,7 +183,7 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 
 ## 4. 状态、资金与审计
 
-`Order::NEVER_PAID_STATUSES = ['pending', 'failed', 'cancelled', 'expired']`。`paidEver()` 取其补集，包含待结算、发货、完成、部分退款、退款、拒付、网关争议和人工争议审核状态。新增状态会影响风控和统计，必须同步审查这个口径。
+`Order::NEVER_PAID_STATUSES` 包含 `pending`、`failed`、`cancelled`、`expired`、`crypto_verifying` 和 `crypto_review`。`paidEver()` 取其补集，包含待结算、发货、完成、部分退款、退款、拒付、网关争议和人工争议审核状态。新增状态会影响风控和统计，必须同步审查这个口径。
 
 订单主状态由 `OrderLifecycleService` 根据独立事实推导：支付后起算为 `pending_settlement`，发货后起算为 `paid/shipped`，只有真实结算记录 `settled` 才推进为 `completed`；部分退款等售后优先保留。`completed` 不阻止网关争议、退款或拒付。主动查询 `paid` 只更新支付事实，不擦除退款/拒付台账、人工审核或已完成结算，首次支付/失败时间不重置，也不重放首次入账或通知。详见 [D-29](decisions.md#d-29-订单主状态由结算与售后事实统一推导)。
 
@@ -342,7 +342,7 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 
 模型实例更新禁止重写地址、请求绑定与报价、已记录事件身份／金额及账务流水，审计关联外键删除采用 RESTRICT。未添加数据库触发器；直接 SQL 或绕过模型事件的批量写入不属于允许的业务入口。迁移 `down()` 会删除新增表和类型列，已有审计数据后属于破坏性回滚，生产优先向前修复。
 
-第二批迁移 [公钥源与地址分配](../database/migrations/2026_11_11_171059_create_crypto_public_accounts_and_allocations.php) 新增 `crypto_public_accounts` 和 `crypto_address_allocations`，并为 `crypto_addresses` 增加可空且唯一的 `crypto_address_allocation_id` 外键。源指纹使用链族＋BIP32 chain code／压缩公钥的规范身份，不按标签、资产、渠道或主测试网络拆独立计数；全局技术表不作为商户 Resource 暴露。计数默认从 2 开始，0／1 留作本地恢复校验，消耗后不可回退。新 BTC 分配在预留派生索引的事务内冻结 `derivation_block_height` 和 `derivation_block_hash`。创建报价时分别复制到永久地址的 `scan_from_block` 和报价快照的 `derivation_block_hash`。旧预留的两个字段留空。分配记录按商户隔离，分配键及源＋索引唯一，派生地址哈希唯一，保存网络／资产和只读配置快照；HTTP 前提交预留，失败保留预留，不能回收给其他订单。
+第二批迁移 [公钥源与地址分配](../database/migrations/2026_11_11_171059_create_crypto_public_accounts_and_allocations.php) 新增 `crypto_public_accounts` 和 `crypto_address_allocations`，并为 `crypto_addresses` 增加可空且唯一的 `crypto_address_allocation_id` 外键。源指纹使用链族＋BIP32 chain code／压缩公钥的规范身份，不按标签、资产、渠道或主测试网络拆独立计数；全局技术表不作为商户 Resource 暴露。计数默认从 2 开始，0／1 留作本地恢复校验，消耗后不可回退。五类链上收款都在预留派生索引的事务内冻结 `derivation_block_height` 和 `derivation_block_hash`。创建报价时分别复制到永久地址的 `scan_from_block` 和报价快照的 `derivation_block_hash`。TRON 另保存 [`derivation_block_time_ms`](../database/migrations/2026_12_09_222558_add_derivation_block_time_to_crypto_address_allocations.php)，按派生区块的毫秒时间查询。升级前缺失的字段保持空值。已预留的地址重试时沿用原始起点。旧预留缺少区块哈希且尚未生成报价时从高度 0 补查。分配记录按商户隔离，分配键及源＋索引唯一，派生地址哈希唯一，保存网络／资产和只读配置快照；预留提交后，服务端按快照中的网络、公钥和恢复地址在本地派生。旧的待派生记录复用原分配键和索引，已派生记录直接使用原地址。
 
 `PaymentMethodConfigMap.fields` 新增受控 `type`（文本／下拉）、`options` 与 `default` 元数据，旧模板缺类型继续按文本渲染。五类初始模板由专用 `CryptoPaymentTemplatesSeeder` 补缺，不覆盖旧模板、不创建支付方式。本次未在业务库运行 Seeder；在隔离环境完成所需新迁移后，可执行 `php artisan db:seed --class=CryptoPaymentTemplatesSeeder --no-interaction` 准备模板。它不替代 Tatum 凭证、系统报价参数或实际钱包恢复验收。
 
@@ -359,7 +359,11 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 
 第四批 [核验跟踪迁移](../database/migrations/2026_11_11_193729_add_verification_tracking_to_crypto_webhook_receipts.php) 只为收件表增加 `verification_attempts`（默认 0）、`last_checked_at`、`next_attempt_at`、`last_error_code`（均可空）和状态＋下次时间索引。原始投递证据继续不可变；状态为 pending／confirming／verified／ignored／review，最后三者不由正常调度持续轮询，review 留待审核入口实现。迁移 down 会丢失核验重试审计字段，生产优先向前修复。
 
-2026-11-18 的核验优化沿用这些字段，不新增迁移。同商户、同请求、同交易且在本轮 RPC 前已存在的待处理收件共用观察结果，各自的 `verification_attempts` 记录参与次数；不同 body 的摘要、线索及来源保持不变。之后新到的收件不复用旧观察。未完成收件在 48 次观察或首次接收后 24 小时转 `review`／`verification_exhausted`，清空下一次时间，并将尚无其他复核原因的请求设为同名复核；零次、积压超时收件仍允许首次核查。新一轮地址补查确认成功或判定无收入时，可更新先前因耗尽预算而停止的收件结果；其他复核原因不被覆盖，请求仍须人工处理。规则和测试见 [D-67](decisions.md#d-67-回调交易核验合并与有界重试)。
+2026-11-18 的核验优化沿用这些字段，不新增迁移。同商户、同请求、同交易且在本轮 RPC 前已存在的待处理收件共用观察结果，各自的 `verification_attempts` 记录参与次数；不同 body 的摘要、线索及来源保持不变。之后新到的收件不复用旧观察。未完成收件在 48 次观察或首次接收后 24 小时转 `review`／`verification_exhausted`，清空下一次时间，并将尚无其他复核原因的请求设为同名复核；零次、积压超时收件仍允许首次核查。新一轮地址补查确认成功或判定无收入时，可更新先前因耗尽预算而停止的收件结果；其他复核原因不被覆盖，请求仍须人工处理。该规则最初覆盖所有收件。自 2026-12-11 起，按时足额入块、仅等待确认的收件改按 [D-93](decisions.md#d-93-区分报价入块期限和确认等待时间) 持续跟踪。
+
+[确认进度迁移](../database/migrations/2026_12_11_113438_add_confirmation_targets_to_crypto_webhook_receipts_table.php) 在收件上保存本次核实的入块高度 `confirmation_block_height`、目标高度 `confirmation_target_height`、确认数 `observed_confirmations` 和连续失败次数 `confirmation_failures`。目标高度等于入块高度加冻结的最低确认数减一。旧收件的空高度由后续核验补全。`confirmed_at` 是系统核实达到门槛的时间，`block_time` 用于判断报价是否按时。
+
+[订单回填](../database/migrations/2026_12_11_113458_backfill_crypto_order_review_states.php) 将未支付且已有复核事项的待付款或过期链上订单标为 `crypto_review`，有部分来款或确认进度的待付款订单重新进入结算评估。余额和历史复核原因保留原值。存在在途新状态时，回滚会中止以保护这些订单。
 
 新准备请求的报价 JSON 增加公用配置快照与冻结的以太坊核验策略，确认数来自独立环境配置，缺配置不在消费时回填。公钥配置快照不得整体暴露到公开付款页。ETH 直接转入位置为 `native:0`，ERC20 为 `log:{全区块日志索引}`；发现规范链变化时保留原经济事件、撤销确认并标孤块，重新入块时同身份同金额可更新规范区块字段。金额冲突不覆盖原金额，转审核；第六批增加持续规范链检查，资金逆向调整和人工审核界面仍未接通。详见[方案第 6.9 节](blockchain-payment-plan.md#69-当前以太坊核验与收件消费第四批未开放收款)。
 
@@ -379,10 +383,13 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 - `crypto_address_checks` 保存商户、订单、`kind`（day3/day7/manual/recheck）、`check_key`、首次取消／到期时间、请求人、状态、运行次数／失败次数、派发／开始／完成／重试时间、固定错误码和结果。唯一键 `(order_id, check_key)` 固定两轮计划；到期及商户订单索引支持有界调度。三次失败后保留 error，不再自动派发；分页续跑不算失败。任务身份与计划不可改写，审核记录不可通过模型删除。
 - `crypto_payment_requests.history_query_state` 为可空 JSON，保存查询 UUID、固定起止高度、链头哈希与时间、阶段和分页位置。BTC 按高度查询，新进度省略 `from_time`，旧进度仍可续查。TRON 按时间范围查询，需要起始区块时间。旧 `history_to_*` 改为上次完整地址查询的链头，`history_checked_at` 为本轮开始时间；完成后不再设置下一次持续扫描时间，`history_recent_blocks` 不再维护全链窗口。交接开始时写入带唯一 `restart` 标记的待查状态，使更早的分页失效。`history_from_block` 保存最近完成查询的起始高度。带派生锚的 BTC 地址遇重组会从高度 0 扩大查询，并沿用扩大后的范围。
 - 本地查询收件使用 `signature_mode=address_history` 和请求＋查询 UUID＋交易哈希摘要；不是 HMAC 通知。`crypto_address_monitor_id` 改为可空，允许从未订阅的历史地址核查；实际回调仍必须匹配真实监控。事件与独立账本唯一约束不变，不用地址余额差额记账。
+- [`first_create_pending`](../database/migrations/2026_12_09_222552_add_first_create_pending_to_crypto_address_monitors_table.php) 对旧记录默认为 false。系统创建新监控时写入 true，首次向提供商创建订阅前置为 false。工作进程中断后按已保存的回调 UUID 核对订阅。
 - `cancelled_at` 记录监控转为冷地址的时间。报价已不可付款时，成功退订或查实远端没有本代订阅都会登记该时间。整单最早的 `cancelled_at` 决定第 3、7 天的补查日期。`deploy.sh` 调用 `crypto:check-addresses --initialize` 幂等补齐缺少的计划。两轮都逾期时执行第 7 天，第 3 天记录 `covered_by_check_id`；恢复订阅不重置计划。
 - 空数据可以回滚；存在补查审计或无监控的收件时，`down()` 在改表前拒绝，避免丢弃资金核查证据。生产保留数据向前修复。MySQL DDL／并发仍需在隔离 MySQL 验证，不能把 SQLite 回归当作生产迁移验收。
 
 第七批新增[收款流程附表迁移](../database/migrations/2026_11_11_232321_create_crypto_checkouts_table.php)：`crypto_checkouts.order_id` 唯一，显式保存 `merchant_id/payment_method_id` 和不可改写的 `fee_snapshot`（约定百分比费率、固定 USD 费）；`current_request_id` 指向当前报价，`action/phase/status` 与 `requested_at/handoff_at/ready_at/next_attempt_at/error_code` 保存首次打开、重开和交接进度。新单的 `status=unopened`、`next_attempt_at=NULL`，首次有效的 `open` 会写入 `checking/allocate` 并刷新 `requested_at`。创建报价及更新当前请求指针同事务提交，中断后沿用已预留的派生索引和请求。请求表新增唯一可空自关联 `replaces_request_id`，旧请求、地址、订阅及收件全部保留。
+
+`crypto_checkouts.preparation_failures` 按订单累计准备失败次数。第 4 次失败时写入 `status=failed`、`error_code=preparation_exhausted` 并清空 `next_attempt_at`。旧表只保存最近一次失败标记，[计数迁移](../database/migrations/2026_12_09_165930_add_preparation_failures_to_crypto_checkouts_table.php) 将带 `preparation_retry` 标记的订单记为 1 次，其余从 0 次起算。
 
 链上订单继续保存原币种 `amount/original_amount`，折扣幂等不变；`exchange_rate` 等于 `original_exchange_rate`，汇损百分比／每单位汇损／总汇损均为零，`converted_amount` 仅为原始汇率 USD 参考值。现有 `fee_percent_amount/fee_fixed_amount/settlement_amount` 写零，`settlement_mode=NULL`，不表示商户净入账为零；币数量应读当前请求的 `due_units/fee_units/net_units`，已入账读独立账本。第八批提供独立余额、入账凭证和链上明细；第九批订单列表及详情已按资产展示，筛选汇总读取原凭证或最新接受／调整记录。
 

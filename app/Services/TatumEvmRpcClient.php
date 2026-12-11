@@ -14,7 +14,7 @@ use JsonException;
 final class TatumEvmRpcClient
 {
     /** @param list<mixed> $params */
-    public function read(string $network, string $method, array $params = []): mixed
+    public function read(string $network, string $method, array $params = [], bool $quickProbe = false): mixed
     {
         if (! in_array($network, ['ethereum-mainnet', 'ethereum-sepolia'], true)
             || ! in_array($method, ['eth_chainId', 'eth_getTransactionByHash', 'eth_getTransactionReceipt', 'eth_getBlockByNumber',
@@ -27,8 +27,8 @@ final class TatumEvmRpcClient
         }
         try {
             $response = Http::acceptJson()->withHeaders(['x-api-key' => $key])
-                ->connectTimeout(2)->timeout(5)->withoutRedirecting()
-                ->retry(2, TatumHttpRetry::delay(...), TatumHttpRetry::shouldRetry(...))
+                ->connectTimeout(2)->timeout($quickProbe ? 2 : 5)->withoutRedirecting()
+                ->retry($quickProbe ? 1 : 2, TatumHttpRetry::delay(...), TatumHttpRetry::shouldRetry(...))
                 ->post('https://'.$network.'.gateway.tatum.io/', ['jsonrpc' => '2.0', 'id' => 1, 'method' => $method, 'params' => $params])->throw();
             if (! $response->successful() || strlen($response->body()) > 4 * 1024 * 1024) {
                 throw new DomainException('Tatum EVM RPC response was rejected.');

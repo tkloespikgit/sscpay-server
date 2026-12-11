@@ -235,9 +235,12 @@ class ViewOrder extends ViewRecord
                             ->state(function (Order $record): string {
                                 $order = $this->cryptoOrder($record);
 
-                                return $order->cryptoIncome === null
-                                    ? __('crypto.order.uncredited')
-                                    : CryptoOrderDisplay::state($order);
+                                return match (true) {
+                                    CryptoOrderDisplay::creditedInReview($order) => __('crypto.order.credited_review'),
+                                    in_array($order->status, Order::CRYPTO_UNPAID_STATUSES, true) => __('admin.order.statuses.'.$order->status),
+                                    $order->cryptoIncome === null => __('crypto.order.uncredited'),
+                                    default => CryptoOrderDisplay::state($order),
+                                };
                             })
                             ->color(function (Order $record): ?string {
                                 $order = $this->cryptoOrder($record);
@@ -631,6 +634,7 @@ class ViewOrder extends ViewRecord
                 'cryptoIncome.cryptoPaymentRequest',
                 'cryptoRequests.cryptoAddress',
                 'cryptoRequests.chainEvents',
+                'cryptoRequests.webhookReceipts:id,crypto_payment_request_id,transaction_hash,status,last_checked_at,next_attempt_at,observed_confirmations,confirmation_block_height,confirmation_target_height',
                 'cryptoChainEvents.cryptoPaymentRequest.cryptoAddress',
                 'latestCryptoResolution',
                 'latestCryptoRequest',
@@ -641,7 +645,7 @@ class ViewOrder extends ViewRecord
     }
 
     /**
-     * @return array{groups: list<array{id: int, title: string, expanded: bool, address: ?string, quoted: string, expires: string, status: string, status_color: ?string, reason: ?string, review_summary: ?string, transfer_summary: string, events: list<array{hash: string, amount: string, status: string, status_color: ?string, verified: string, confirmed: string}>}>}
+     * @return array{groups: list<array{id: int, title: string, expanded: bool, address: ?string, quoted: string, expires: string, status: string, status_color: ?string, reason: ?string, review_summary: ?string, transfer_summary: string, events: list<array{hash: string, amount: string, status: string, status_color: ?string, block_time: string, confirmations: string, last_checked: ?string, next_check: ?string, verified: string, confirmed: string}>}>}
      */
     private function cryptoTable(Order $record): array
     {
@@ -656,6 +660,8 @@ class ViewOrder extends ViewRecord
                 $isLatest = $request->id === $latestId;
 
                 $events = $request->chainEvents->sortBy('id')->values();
+                $receipts = $request->webhookReceipts->sortByDesc('last_checked_at')->groupBy('transaction_hash');
+                $required = $request->quote_snapshot['verification_policy']['minimum_confirmations'] ?? null;
                 $confirmed = $events->filter(fn (CryptoChainEvent $event): bool => CryptoFinanceDisplay::eventStatus($event) === 'confirmed')->count();
                 $transferSummary = match (true) {
                     $events->isEmpty() => trans_choice('crypto.order.quote_transfer_count', 0),
@@ -680,15 +686,35 @@ class ViewOrder extends ViewRecord
                     'reason' => $request->review_reason,
                     'review_summary' => self::cryptoQuoteReviewSummary($request),
                     'transfer_summary' => $transferSummary,
-                    'events' => $events->map(function (CryptoChainEvent $event): array {
+                    'events' => $events->map(function (CryptoChainEvent $event) use ($receipts, $required): array {
                         $status = CryptoFinanceDisplay::eventStatus($event);
+                        $deliveries = $receipts->get($event->transaction_hash, collect());
+                        $latest = $deliveries->first();
+                        $observed = $event->orphaned_at === null && $latest?->confirmation_block_height === $event->block_height
+                            ? $latest?->observed_confirmations : null;
+                        $progress = match (true) {
+                            $required === null => '—',
+                            $observed === null => __('crypto.order.confirmation_required', ['required' => $required]),
+                            default => __('crypto.order.confirmation_progress', ['observed' => $observed, 'required' => $required]),
+                        };
+                        $next = $deliveries->whereIn('status', ['pending', 'confirming'])->min('next_attempt_at');
+                        $nextCheck = $status === 'confirming' && $latest?->confirmation_target_height !== null
+                            ? __('crypto.order.confirmation_height', ['height' => $latest->confirmation_target_height])
+                            : null;
+                        if ($next !== null) {
+                            $nextCheck = implode(' · ', array_filter([$nextCheck, $this->chainTime($next)]));
+                        }
 
                         return [
                             'hash' => $event->transaction_hash,
                             'amount' => CryptoFinanceDisplay::amount($event, $event->amount_units),
                             'status' => __('crypto.finance.chain_states.'.$status),
                             'status_color' => $this->chainStatusColor($status),
+                            'block_time' => $this->chainTime($event->block_time),
+                            'confirmations' => $progress,
                             'verified' => $this->chainTime($event->verified_at),
+                            'last_checked' => $latest?->last_checked_at ? $this->chainTime($latest->last_checked_at) : null,
+                            'next_check' => $nextCheck,
                             'confirmed' => $this->chainTime($event->confirmed_at),
                         ];
                     })->all(),

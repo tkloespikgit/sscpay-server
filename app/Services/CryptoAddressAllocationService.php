@@ -11,40 +11,38 @@ use App\Models\Order;
 use App\Models\PaymentMethod;
 use App\Support\CryptoAssetRegistry;
 use App\Support\CryptoPublicKey;
-use App\Support\CryptoRuntimeSettings;
 use DomainException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
 final class CryptoAddressAllocationService
 {
-    public function __construct(private readonly CryptoPaymentConfigurationService $configuration, private readonly TatumReadClient $tatum, private readonly CryptoAssetRegistry $assets) {}
+    public function __construct(private readonly CryptoPaymentConfigurationService $configuration, private readonly CryptoAddressDerivationService $derivation, private readonly CryptoAssetRegistry $assets) {}
 
-    /** Reserves before HTTP. Failures consume no new index on retry and never release an existing reservation. */
-    public function allocate(int $merchantId, int $orderId, int $methodId, string $allocationKey, ?int $blockHeight = null, ?string $blockHash = null): CryptoAddressAllocation
+    /** Commits the index before deriving the address. Failures consume no new index on retry and never release an existing reservation. */
+    public function allocate(int $merchantId, int $orderId, int $methodId, string $allocationKey, ?int $blockHeight = null, ?string $blockHash = null, ?int $blockTimeMs = null, ?string $blockNetwork = null): CryptoAddressAllocation
     {
         if (! preg_match('/^[a-zA-Z0-9_-]{16,64}$/D', $allocationKey)) {
             throw new DomainException('Invalid address allocation idempotency key.');
         }
-        $allocation = $this->reserve($merchantId, $orderId, $methodId, $allocationKey, $blockHeight, $blockHash);
+        $allocation = $this->reserve($merchantId, $orderId, $methodId, $allocationKey, $blockHeight, $blockHash, $blockTimeMs, $blockNetwork);
         if ($allocation->status === 'derived') {
             return $allocation;
         }
-        $lockSeconds = max(30, 6 * (int) CryptoRuntimeSettings::get('timeout', 10) + 15);
 
-        return Cache::lock('crypto-derive:'.$allocation->id, $lockSeconds)->block(5, function () use ($merchantId, $allocation): CryptoAddressAllocation {
+        return Cache::lock('crypto-derive:'.$allocation->id, 30)->block(5, function () use ($merchantId, $allocation): CryptoAddressAllocation {
             $fresh = CryptoAddressAllocation::query()->forMerchant($merchantId)->findOrFail($allocation->id);
             if ($fresh->status === 'derived') {
                 return $fresh;
             }
             $snapshot = $fresh->public_config_snapshot;
             foreach ([0, 1] as $index) {
-                $recovered = $this->tatum->deriveAddress($fresh->network, $snapshot['extended_public_key'], $index);
+                $recovered = $this->derivation->deriveAddress($fresh->network, $snapshot['extended_public_key'], $index, $snapshot['recovery_address_0']);
                 if ($this->assets->addressKey($fresh->network, $recovered) !== $this->assets->addressKey($fresh->network, $snapshot['recovery_address_'.$index])) {
-                    throw new DomainException('Public derivation does not match the locally recovered addresses.');
+                    throw new DomainException('Local public derivation does not match recovery_address_'.$index.'.');
                 }
             }
-            $address = $this->tatum->deriveAddress($fresh->network, $snapshot['extended_public_key'], $fresh->derivation_index);
+            $address = $this->derivation->deriveAddress($fresh->network, $snapshot['extended_public_key'], $fresh->derivation_index, $snapshot['recovery_address_0']);
             $key = $this->assets->addressKey($fresh->network, $address);
 
             return DB::transaction(function () use ($merchantId, $fresh, $address, $key): CryptoAddressAllocation {
@@ -62,9 +60,9 @@ final class CryptoAddressAllocationService
         });
     }
 
-    private function reserve(int $merchantId, int $orderId, int $methodId, string $key, ?int $blockHeight, ?string $blockHash): CryptoAddressAllocation
+    private function reserve(int $merchantId, int $orderId, int $methodId, string $key, ?int $blockHeight, ?string $blockHash, ?int $blockTimeMs, ?string $blockNetwork): CryptoAddressAllocation
     {
-        return DB::transaction(function () use ($merchantId, $orderId, $methodId, $key, $blockHeight, $blockHash): CryptoAddressAllocation {
+        return DB::transaction(function () use ($merchantId, $orderId, $methodId, $key, $blockHeight, $blockHash, $blockTimeMs, $blockNetwork): CryptoAddressAllocation {
             Merchant::query()->withoutGlobalScopes()->lockForUpdate()->findOrFail($merchantId);
             $order = Order::query()->withoutGlobalScopes()->where('merchant_id', $merchantId)->lockForUpdate()->findOrFail($orderId);
             $method = PaymentMethod::query()->forMerchant($merchantId)->where('is_active', true)->lockForUpdate()->findOrFail($methodId);
@@ -83,8 +81,13 @@ final class CryptoAddressAllocationService
             }
             $data = $this->configuration->validate($method->only(['payment_type', 'config_map_id', 'config']), $method);
             $config = $data['config'];
-            if ($blockHash !== null && ($config['asset'] !== 'BTC' || $blockHeight === null || $blockHeight < 0 || ! preg_match('/^[a-f0-9]{64}$/D', $blockHash))) {
-                throw new DomainException('Invalid Bitcoin derivation anchor.');
+            if ($blockHash !== null) {
+                $networkMatches = $blockNetwork === null ? $config['asset'] === 'BTC' : $blockNetwork === $config['network'];
+                $needsTimestamp = str_starts_with($config['network'], 'tron-');
+                if (! $networkMatches || $blockHeight === null || $blockHeight < 0 || ! preg_match('/^[a-f0-9]{64}$/D', $blockHash)
+                    || ($needsTimestamp && ($blockTimeMs === null || $blockTimeMs < 1))) {
+                    throw new DomainException('Invalid address derivation anchor.');
+                }
             }
             $family = explode('-', $config['network'], 2)[0];
             $fingerprint = CryptoPublicKey::fingerprint($family, $config['extended_public_key']);
@@ -104,6 +107,7 @@ final class CryptoAddressAllocationService
                 'crypto_public_account_id' => $source->id, 'allocation_key' => $key, 'derivation_index' => $index,
                 'network' => $config['network'], 'asset' => $config['asset'], 'status' => 'reserved',
                 'derivation_block_height' => $blockHash === null ? null : $blockHeight, 'derivation_block_hash' => $blockHash,
+                'derivation_block_time_ms' => $blockHash === null ? null : $blockTimeMs,
                 'public_config_snapshot' => $config,
             ]);
         }, 3);

@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\Carrier;
 use App\Models\CombinedOrder;
+use App\Models\Order;
 use App\Models\OrderNotificationAttempt;
 use App\Models\OrderShipmentSync;
 use App\Services\CombinedOrderService;
@@ -33,6 +34,26 @@ class OpenCartV2ContractTest extends TestCase
     public static function gateways(): array
     {
         return OpenCartGatewayTest::gateways();
+    }
+
+    public function test_chain_verification_and_review_keep_the_shared_store_payment_state_pending(): void
+    {
+        $this->setupCombinedPayments();
+        $order = $this->makeOrder('CRYPTO-42', 'OC-42', ['payment_type' => 'crypto']);
+        $record = [
+            'merchant_order_no' => $order->merchant_order_no, 'remote_order_no' => $order->order_no,
+            'currency' => $order->currency, 'amount' => $order->amount, 'state' => [],
+        ];
+
+        foreach (Order::CRYPTO_UNPAID_STATUSES as $status) {
+            $order->update(['status' => $status]);
+            $body = $this->signedCombinedRequest('/api/order/query', ['order_no' => $order->order_no])->assertOk()->json('data');
+            $record['state'] = PaymentState::apply($record, $body, 'query');
+
+            $this->assertSame('pending', $record['state']['stage']);
+            $this->assertFalse($record['state']['paid_once']);
+            $this->assertSame('0.00', $record['state']['paid_amount']);
+        }
     }
 
     #[DataProvider('gateways')]

@@ -3,10 +3,13 @@
 namespace App\Filament\Support;
 
 use App\Models\MerchantPaymentSetting;
+use App\Models\PaymentMethod;
+use Closure;
 use Filament\Forms\Components\Select;
 use Filament\Forms\Components\TextInput;
 use Filament\Schemas\Components\Component;
 use Filament\Schemas\Components\Section;
+use Filament\Schemas\Components\Utilities\Get;
 
 class MerchantPaymentSettingsForm
 {
@@ -14,19 +17,21 @@ class MerchantPaymentSettingsForm
     {
         return Section::make(__('payment_finance.defaults_title'))
             ->description(__('payment_finance.defaults_description'))
-            ->schema(self::fields(true))
+            ->schema(self::fields(true, PaymentMethod::maxFeePercent(null)))
             ->columns(2)
             ->columnSpanFull();
     }
 
     /** @return list<Component> */
-    public static function overrideFields(): array
+    public static function overrideFields(int $merchantId): array
     {
-        return self::fields(false);
+        return self::fields(false, fn (Get $get): string => PaymentMethod::maxFeePercent(
+            PaymentMethod::query()->forMerchant($merchantId)->whereKey((int) $get('payment_method_id'))->value('payment_type')
+        ));
     }
 
     /** @return list<Component> */
-    private static function fields(bool $defaults): array
+    private static function fields(bool $defaults, string|Closure $maxFeePercent): array
     {
         $fields = [];
 
@@ -47,7 +52,7 @@ class MerchantPaymentSettingsForm
             }
 
             if (in_array($field, ['fee_percent', 'reserve_percent'], true)) {
-                $input->maxValue($field === 'fee_percent' ? 99.9999 : 100)
+                $input->maxValue($field === 'fee_percent' ? $maxFeePercent : 100)
                     ->suffix('%')
                     ->rules(['decimal:0,4']);
             } elseif ($field === 'reserve_days') {
