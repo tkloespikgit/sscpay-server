@@ -22,10 +22,22 @@ final class RefundInbox
         $source = null;
         if ($transaction) {
             $actual = $transaction['payment_method'];
-            $config = TransactionManager::decryptGatewayConfig($transaction);
+            $bound = false;
+            try {
+                $config = TransactionManager::decryptGatewayConfig($transaction);
+            } catch (\RuntimeException $exception) {
+                if (!in_array($actual, ['paypal_js', 'paypal_rest', 'stripe'], true)) { throw $exception; }
+                $config = GatewayConfigManager::resolveForTransaction($transaction);
+                $bound = true;
+            }
             if (self::verified($actual, $body, $headers, $config)) {
-                $source = ['config_source' => 'transaction', 'config_id' => (int) $transaction['id']];
+                $source = $bound
+                    ? ['config_source' => 'registered', 'config_id' => (int) $transaction['gateway_config_id']]
+                    : ['config_source' => 'transaction', 'config_id' => (int) $transaction['id']];
                 $method = $actual;
+            } elseif ($bound) {
+                if ($receipt) { $receipt->markInvalid(); }
+                return ['success' => false, 'http_status' => 400, 'code' => WebhookRouter::CODE_SIGNATURE_INVALID, 'message' => 'Invalid refund signature'];
             }
         }
         if (!$source) {
@@ -190,23 +202,25 @@ final class RefundInbox
             $refs = RefundDriver::references($method, $body);
             $transaction = $row['s_order_id'] !== ''
                 ? TransactionManager::findBySOrderId($row['s_order_id']) : self::locate($method, $refs);
-            if ($transaction) { self::checkConfig($row, $transaction); }
+            $boundId = $transaction ? self::checkConfig($row, $transaction) : null;
             $result = RefundDriver::read($method, $body, [], $config, $transaction);
             if (!$transaction) {
                 $refs = array_merge($refs, $result['evidence']['payment_refs'] ?? []);
                 foreach ($result['refunds'] as $refund) { $refs = array_merge($refs, $refund['payment_refs']); }
                 $transaction = self::locate($method, $refs);
                 if ($transaction) {
-                    self::checkConfig($row, $transaction);
+                    $boundId = self::checkConfig($row, $transaction);
                     if (empty($result['refunds'])) {
                         $result = RefundDriver::read($method, $body, [], $config, $transaction);
                     }
                 }
             }
             if ($transaction && !empty($transaction['paid_at'])) {
-                self::rememberQueryFailures($transaction, $config, $result['evidence']['observations'] ?? []);
+                self::rememberQueryFailures($transaction, $config, $result['evidence']['observations'] ?? [], $boundId);
             }
             $matched = null;
+            $failedId = null;
+            $failedPayment = null;
             $evidence = $result['evidence'];
             if (!$transaction && $method === 'antom' && in_array($result['kind'], ['pending', 'lookup'], true) && !empty($evidence['refund_id'])) {
                 $matched = self::findIsolatedAntomRefund($row, $config, $evidence, $where, $scanAdvanced);
@@ -228,19 +242,25 @@ final class RefundInbox
                     if (isset($evidence['livemode']) && $evidence['livemode'] !== (PaymentBase::resolveMode($config) === PaymentBase::MODE_LIVE)) {
                         throw new \UnexpectedValueException('退款失败通知的环境与支付配置不符');
                     }
-                    $update = array_merge($update, self::failedNotice($method, $row['config_hash'], $evidence['refund_id']));
+                    $original = !empty($transaction['transaction_id']) && in_array($transaction['transaction_id'], $evidence['payment_refs'] ?? [], true);
+                    if ($boundId !== null && !$original) {
+                        throw new \UnexpectedValueException('退款失败通知与原收款引用不符');
+                    }
+                    $failedId = $evidence['refund_id'];
+                    $failedPayment = $original ? $transaction : null;
                 }
             } else {
                 if (!$transaction || empty($transaction['paid_at'])) { throw new \RuntimeException('等待匹配已付款交易'); }
                 $finalStatus = 'completed';
                 if (in_array($result['kind'], ['pending', 'lookup'], true) && empty($result['refunds'])) {
                     $lookup = RefundDriver::query($method, $config, $transaction);
-                    self::rememberQueryFailures($transaction, $config, $lookup['evidence']['observations'] ?? []);
+                    self::rememberQueryFailures($transaction, $config, $lookup['evidence']['observations'] ?? [], $boundId);
                     $expected = $result['evidence']['refund_id'] ?? null;
                     $found = $expected !== null && in_array($expected, array_column($lookup['refunds'], 'refund_id'), true);
-                    RefundRecords::record($transaction, $config, $lookup['refunds']);
+                    RefundRecords::record($transaction, $config, $lookup['refunds'], $boundId);
                     foreach ($lookup['evidence']['observations'] ?? [] as $observation) {
                         if ($expected !== null && ($observation['refund_id'] ?? null) === $expected
+                            && ($boundId === null || in_array($transaction['transaction_id'], $observation['payment_refs'] ?? [], true))
                             && ($observation['kind'] ?? null) === 'failed') {
                             $finalStatus = 'failed';
                         }
@@ -248,7 +268,7 @@ final class RefundInbox
                     if (!$found && $finalStatus !== 'failed') { throw new \RuntimeException('等待渠道确认退款明细'); }
                 } else {
                     if (!$result['refunds']) { throw new \RuntimeException('渠道未提供实际退款明细'); }
-                    self::recordNotice($method, $transaction, $config, $result['refunds']);
+                    self::recordNotice($method, $transaction, $config, $result['refunds'], $boundId);
                 }
                 if (!empty($result['evidence']['observations'])) {
                     foreach ($result['evidence']['observations'] as $observation) {
@@ -259,9 +279,22 @@ final class RefundInbox
                 }
                 $update = ['status' => $finalStatus, 'verified_body' => null, 's_order_id' => $transaction['s_order_id']];
                 if ($finalStatus === 'failed') {
-                    $update = array_merge($update, self::failedNotice($method, $row['config_hash'], $expected));
+                    $failedId = $expected;
+                    $failedPayment = $transaction;
                 }
             }
+            $finish = static function () use ($wpdb, $table, $update, $where, $row, $method, $failedId, $failedPayment) {
+                if ($failedId !== null) {
+                    $update = array_merge($update, self::failedNotice($method, $row['config_hash'], $failedId, $failedPayment));
+                }
+                if ($wpdb->update($table, $update, $where) === false) { throw new \RuntimeException('退款收件处理结果保存失败'); }
+            };
+            if ($boundId !== null) {
+                self::withBoundPayment($transaction, $boundId, $row['config_hash'], $finish);
+            } else {
+                $finish();
+            }
+            return;
         } catch (\Throwable $exception) {
             $delay = $scanAdvanced ? 60 : min(21600, 60 * (2 ** min(9, $attempt - 1)));
             $update = ['next_attempt_at' => gmdate('Y-m-d H:i:s', time() + $delay), 'last_error' => get_class($exception)];
@@ -278,7 +311,33 @@ final class RefundInbox
     }
 
     /** A later authenticated provider query can also confirm failure after a success was observed. */
-    public static function rememberQueryFailures(array $order, array $config, array $observations): void
+    public static function rememberQueryFailures(array $order, array $config, array $observations, ?int $boundId = null): void
+    {
+        if (!$observations) { return; }
+        if ($boundId !== null) {
+            self::withBoundPayment($order, $boundId, ConfigEncryptor::fingerprint($config), static function () use ($order, $config, $observations, $boundId) {
+                self::recordQueryFailures($order, $config, $observations, $boundId);
+            });
+            return;
+        }
+        self::recordQueryFailures($order, $config, $observations, null);
+    }
+
+    private static function withBoundPayment(array $order, int $configId, string $hash, callable $write): void
+    {
+        global $wpdb;
+        if ($wpdb->query('START TRANSACTION') === false) { throw new \RuntimeException('无法开始退款事务'); }
+        try {
+            RefundRecords::lockBoundPayment($order, $configId, $hash);
+            $write();
+            if ($wpdb->query('COMMIT') === false) { throw new \RuntimeException('退款事务提交失败'); }
+        } catch (\Throwable $exception) {
+            $wpdb->query('ROLLBACK');
+            throw $exception;
+        }
+    }
+
+    private static function recordQueryFailures(array $order, array $config, array $observations, ?int $boundId): void
     {
         global $wpdb;
         $table = $wpdb->prefix . 'payment_refund_inbox';
@@ -294,21 +353,36 @@ final class RefundInbox
             $seen = $wpdb->get_var($wpdb->prepare("SELECT id FROM {$table} WHERE receipt_key=%s", $key));
             if ($wpdb->last_error) { throw new \RuntimeException('已核实的退款失败记录读取失败'); }
             if ($seen !== null) { continue; }
-            $facts = self::failedNotice($order['payment_method'], $hash, $item['refund_id']);
+            $facts = self::failedNotice($order['payment_method'], $hash, $item['refund_id'], $order);
             $result = $wpdb->query($wpdb->prepare(
                 "INSERT INTO {$table} (receipt_key,failed_source,payment_method,config_source,config_id,config_hash,s_order_id,status,last_error,next_attempt_at,created_at)
-                 VALUES (%s,%s,%s,'transaction',%d,%s,%s,%s,%s,UTC_TIMESTAMP(),UTC_TIMESTAMP())
+                 VALUES (%s,%s,%s,%s,%d,%s,%s,%s,%s,UTC_TIMESTAMP(),UTC_TIMESTAMP())
                  ON DUPLICATE KEY UPDATE id=LAST_INSERT_ID(id)",
-                $key, $source, $order['payment_method'], $order['id'], $hash, $order['s_order_id'], $facts['status'] ?? 'failed', $facts['last_error'] ?? ''
+                $key, $facts['failed_source'], $order['payment_method'], $boundId === null ? 'transaction' : 'registered',
+                $boundId ?? $order['id'], $hash, $order['s_order_id'], $facts['status'] ?? 'failed', $facts['last_error'] ?? ''
             ));
             if ($result === false) { throw new \RuntimeException('已核实的退款失败记录保存失败'); }
         }
     }
 
-    private static function failedNotice(string $method, string $configHash, string $id): array
+    private static function failedNotice(string $method, string $configHash, string $id, ?array $transaction): array
     {
         $update = ['failed_source' => RefundRecords::sourceHash($method, $configHash, $id)];
         $prior = RefundRecords::findConfirmed($method, $configHash, $id);
+        if (!$prior && $transaction && in_array($method, ['stripe', 'paypal_js', 'paypal_rest'], true)) {
+            // The immutable success may have been recorded using an earlier key for this payment.
+            global $wpdb;
+            $key = hash('sha256', $transaction['s_order_id'] . "\0" . $id);
+            $record = $wpdb->get_row($wpdb->prepare("SELECT source_hash,payload FROM {$wpdb->prefix}payment_refunds WHERE refund_key=%s", $key), ARRAY_A);
+            if ($wpdb->last_error) { throw new \RuntimeException('原单退款凭证读取失败'); }
+            if ($record) {
+                $prior = json_decode($record['payload'], true, 512, JSON_THROW_ON_ERROR);
+                if ($prior['payment_reference'] !== $transaction['transaction_id'] || $prior['payment_method'] !== $transaction['payment_method']) {
+                    throw new \UnexpectedValueException('退款失败通知与已确认付款冲突');
+                }
+                $update['failed_source'] = $record['source_hash'];
+            }
+        }
         if ($prior) {
             $reason = '渠道对已确认的同一退款报告失败，请核对已投递的退款与资金流水';
             $update += ['status' => 'review', 's_order_id' => $prior['s_order_id'], 'last_error' => $reason];
@@ -317,7 +391,7 @@ final class RefundInbox
         return $update;
     }
 
-    private static function recordNotice(string $method, array $transaction, array $config, array $refunds): void
+    private static function recordNotice(string $method, array $transaction, array $config, array $refunds, ?int $boundId): void
     {
         $original = $transaction['transaction_id'] ?? '';
         $session = $transaction['payment_intent'] ?? '';
@@ -341,7 +415,7 @@ final class RefundInbox
                 }
             }
         }
-        RefundRecords::record($transaction, $config, $refunds);
+        RefundRecords::record($transaction, $config, $refunds, $boundId);
     }
 
     /** Standard Antom refund notices omit the payment ID. Only a signed inquiryPayment can prove the parent. */
@@ -408,11 +482,24 @@ final class RefundInbox
         return $config;
     }
 
-    private static function checkConfig(array $row, array $transaction): void
+    private static function checkConfig(array $row, array $transaction): ?int
     {
+        $boundId = null;
+        try {
+            $config = TransactionManager::decryptGatewayConfig($transaction);
+        } catch (\RuntimeException $exception) {
+            if (!in_array($transaction['payment_method'], ['stripe', 'paypal_js', 'paypal_rest'], true)
+                || $row['config_source'] !== 'registered' || $row['payment_method'] !== $transaction['payment_method']
+                || (int) $row['config_id'] !== (int) ($transaction['gateway_config_id'] ?? 0)) {
+                throw $exception;
+            }
+            $config = GatewayConfigManager::resolveForTransaction($transaction);
+            $boundId = (int) $row['config_id'];
+        }
         if (!in_array($transaction['payment_method'], self::methods($row['payment_method']), true)
-            || !hash_equals($row['config_hash'], ConfigEncryptor::fingerprint(TransactionManager::decryptGatewayConfig($transaction)))) {
+            || !hash_equals($row['config_hash'], ConfigEncryptor::fingerprint($config))) {
             throw new \UnexpectedValueException('退款验签账户与交易快照不符');
         }
+        return $boundId;
     }
 }

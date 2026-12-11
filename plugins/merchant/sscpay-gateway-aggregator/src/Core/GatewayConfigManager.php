@@ -162,7 +162,11 @@ class GatewayConfigManager
         if (!$configId) {
             throw new \RuntimeException('旧单缺少已绑定的网关配置');
         }
-        $resolved = self::resolve((int) $configId, $forUpdate);
+        try {
+            $resolved = self::resolve((int) $configId, $forUpdate);
+        } catch (\RuntimeException $error) {
+            throw new \RuntimeException('订单绑定的当前网关配置不可用，请在平台原支付方式重新同步配置并确认已启用。', 0, $error);
+        }
         if ($resolved['row']['payment_method'] !== $transaction['payment_method']) {
             throw new \RuntimeException('旧单绑定的网关配置与支付方式不符');
         }

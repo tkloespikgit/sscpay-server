@@ -12,6 +12,11 @@ function spawn_cron() {}
 function sanitize_text_field($value) { return $value; }
 function wp_unslash($value) { return $value; }
 function get_option($key, $default = false) { return $key === 'pga_db_version' ? ($GLOBALS['refundSchemaVersion'] ?? '1.7.0') : $default; }
+function get_transient($key) { return 'fixture-token'; }
+function is_wp_error($response) { return false; }
+function wp_remote_retrieve_response_code($response) { return 200; }
+function wp_remote_retrieve_body($response) { return $response['body']; }
+function wp_remote_post($url, $options) { return ($GLOBALS['paypalVerification'])($url, $options); }
 
 use PaymentGatewayAggregator\Core\ConfigEncryptor;
 use PaymentGatewayAggregator\Core\PaymentEvidence;
@@ -26,12 +31,14 @@ final class FixtureStripeGateway extends \PaymentGatewayAggregator\Gateways\Stri
     public static $items = [];
     public static $queries = 0;
     public static $fail = false;
+    public static $onQuery;
     protected function refundClient()
     {
         return (object) ['refunds' => new class {
             public function all(array $options, array $context)
             {
                 FixtureStripeGateway::$queries++;
+                if (FixtureStripeGateway::$onQuery) { (FixtureStripeGateway::$onQuery)(); }
                 if (FixtureStripeGateway::$fail) { throw new RuntimeException('Offline'); }
                 $rows = array_values(array_filter(FixtureStripeGateway::$items, static function ($row) use ($options) {
                     $field = isset($options['charge']) ? 'charge' : 'payment_intent';
@@ -85,7 +92,7 @@ function signedRefundBody(string $body, bool $signed = true)
 }
 $wpdb = new PluginTestDatabase([
     'payment_evidence' => 'id INTEGER PRIMARY KEY,delivery_id TEXT UNIQUE,query_key TEXT UNIQUE,envelope TEXT,quarantined INTEGER DEFAULT 1,state TEXT,available_at TEXT,created_at TEXT',
-    'payment_transactions' => 'id INTEGER PRIMARY KEY, s_order_id TEXT, payment_method TEXT, amount TEXT, currency TEXT, paid_at TEXT, status TEXT, payment_intent TEXT, transaction_id TEXT, gateway_config TEXT, updated_at TEXT',
+    'payment_transactions' => 'id INTEGER PRIMARY KEY, s_order_id TEXT, payment_method TEXT, amount TEXT, currency TEXT, paid_at TEXT, status TEXT, payment_intent TEXT, transaction_id TEXT, gateway_config TEXT, gateway_config_id INTEGER, updated_at TEXT',
     'payment_refund_inbox' => "id INTEGER PRIMARY KEY, receipt_key TEXT UNIQUE, failed_source TEXT, payment_method TEXT, config_source TEXT, config_id INTEGER, config_hash TEXT, s_order_id TEXT, verified_body TEXT, status TEXT, attempts INTEGER DEFAULT 0, lookup_cursor INTEGER DEFAULT 0, next_attempt_at TEXT, created_at TEXT,last_error TEXT DEFAULT ''",
     'payment_refunds' => 'id INTEGER PRIMARY KEY, refund_key TEXT UNIQUE, source_hash TEXT UNIQUE, amount NUMERIC, s_order_id TEXT, payload TEXT',
     'payment_callback_queue' => 'id INTEGER PRIMARY KEY, s_order_id TEXT, event_type TEXT, payload TEXT, retry_count INTEGER, max_retries INTEGER, next_retry_at TEXT, status TEXT, created_at TEXT, updated_at TEXT',
@@ -227,4 +234,79 @@ try {
 } catch (UnexpectedValueException $expected) {
     sameRefund(['AR1'], array_column(RefundRecords::forOrder('A1'), 'refund_id'), 'Historic refund ID cannot be used as original payment');
 }
-echo "PASS partial and cumulative refunds, signed deliveries, atomic outbox, replay, conflicts, incomplete queries and orphan recovery\n";
+// A rotated API credential preserves the endpoint signing secret and the original payment.
+$wpdb->insert('test_payment_gateway_configs', ['id' => 9, 'payment_method' => 'stripe', 'status' => 'active',
+    'config_encrypted' => ConfigEncryptor::encrypt(['mode' => 'sandbox', 'webhook_secret' => 'fixture_webhook', 'secret_key' => 'rotated-fixture'])]);
+$wpdb->insert('test_payment_transactions', ['s_order_id' => 'S-bound', 'payment_method' => 'stripe', 'currency' => 'USD', 'amount' => '100.00',
+    'status' => 'paid', 'paid_at' => gmdate('Y-m-d H:i:s'), 'payment_intent' => 'cs_bound', 'transaction_id' => 'pi_bound',
+    'gateway_config' => $config, 'gateway_config_id' => 9]);
+stripeRefundNotice('evt_before_failure', 're_before_failure', 400, 'pi_bound', true, 'failed');
+stripeRefundNotice('evt_before_paid', 're_before_paid', 500, 'pi_bound');
+$wpdb->update('test_payment_transactions', ['gateway_config' => 'unreadable-fixture'], ['s_order_id' => 'S-bound']);
+$priorCount = count($wpdb->get_col('SELECT id FROM test_payment_refund_inbox'));
+sameRefund(400, stripeRefundNotice('evt_bound_bad', 're_bound', 200, 'pi_bound', false)['http_status'], 'Invalid signed input rejected on bound config');
+sameRefund($priorCount, count($wpdb->get_col('SELECT id FROM test_payment_refund_inbox')), 'Rejected fallback has no receipt');
+sameRefund(200, stripeRefundNotice('evt_bound_ok', 're_bound', 200, 'pi_bound')['http_status'], 'Bound config accepts the signed refund');
+stripeRefundNotice('evt_bound_replay', 're_bound', 200, 'pi_bound');
+sameRefund(['re_before_paid', 're_bound'], array_column(RefundRecords::forOrder('S-bound'), 'refund_id'), 'Bound refund recorded once');
+sameRefund('registered', $wpdb->get_var("SELECT config_source FROM test_payment_refund_inbox ORDER BY id DESC LIMIT 1"), 'Retry records the bound source');
+stripeRefundNotice('evt_revive_old', 're_before_failure', 400, 'pi_bound');
+sameRefund('review', $wpdb->get_var('SELECT status FROM test_payment_refund_inbox ORDER BY id DESC LIMIT 1'), 'Earlier failed refund blocks replay under rotated credentials');
+stripeRefundNotice('evt_late_failure', 're_before_paid', 500, 'pi_bound', true, 'failed');
+sameRefund(true, RefundRecords::hasFailedNotice('S-bound', 're_before_paid'), 'Later verified failure holds the original outbox item across rotation');
+sameRefund(['re_bound'], array_column(RefundRecords::forOrder('S-bound'), 'refund_id'), 'Conflicting and failed refunds unavailable for delivery');
+$wpdb->update('test_payment_transactions', ['paid_at' => null], ['s_order_id' => 'S-bound']);
+stripeRefundNotice('evt_retry_bound', 're_retry_bound', 700, 'pi_bound');
+sameRefund('pending', $wpdb->get_var('SELECT status FROM test_payment_refund_inbox ORDER BY id DESC LIMIT 1'), 'Verified bound receipt waits durably for payment');
+$wpdb->update('test_payment_transactions', ['paid_at' => gmdate('Y-m-d H:i:s')], ['s_order_id' => 'S-bound']);
+$wpdb->update('test_payment_gateway_configs', ['status' => 'revoked'], ['id' => 9]);
+$wpdb->pdo->exec("UPDATE test_payment_refund_inbox SET next_attempt_at='2000-01-01' WHERE status='pending'");
+RefundInbox::retryDue();
+sameRefund(['re_bound'], array_column(RefundRecords::forOrder('S-bound'), 'refund_id'), 'Revocation stops pending receipt before financial writes');
+$wpdb->update('test_payment_gateway_configs', ['status' => 'active'], ['id' => 9]);
+$wpdb->pdo->exec("UPDATE test_payment_refund_inbox SET next_attempt_at='2000-01-01' WHERE status='pending'");
+RefundInbox::retryDue();
+sameRefund(['re_bound', 're_retry_bound'], array_column(RefundRecords::forOrder('S-bound'), 'refund_id'), 'Retry verifies the bound config and applies the refund');
+$wpdb->update('test_payment_transactions', ['gateway_config_id' => null], ['s_order_id' => 'S-bound']);
+sameRefund(503, stripeRefundNotice('evt_no_bound', 're_no_bound', 700, 'pi_bound')['http_status'], 'Missing binding cannot use an account-wide default');
+$wpdb->update('test_payment_transactions', ['gateway_config_id' => 9], ['s_order_id' => 'S-bound']);
+FixtureStripeGateway::$items = [['id' => 're_race', 'status' => 'failed', 'charge' => 'ch_bound', 'payment_intent' => 'pi_bound',
+    'currency' => 'usd', 'amount' => 700, 'balance_transaction' => ['created' => time()]]];
+FixtureStripeGateway::$onQuery = static function () use ($wpdb) {
+    $wpdb->update('test_payment_transactions', ['gateway_config_id' => null], ['s_order_id' => 'S-bound']);
+};
+sameRefund(200, stripeRefundNotice('evt_race', 're_race', 700, 'pi_bound', true, 'pending')['http_status'], 'Verified receipt survives concurrent change during PSP query');
+FixtureStripeGateway::$onQuery = null;
+sameRefund('pending', $wpdb->get_var('SELECT status FROM test_payment_refund_inbox ORDER BY id DESC LIMIT 1'), 'Unbound in-flight observation retries without financial writes');
+sameRefund(null, $wpdb->get_var('SELECT failed_source FROM test_payment_refund_inbox ORDER BY id DESC LIMIT 1'), 'Unbound in-flight observation cannot suppress a refund');
+$wpdb->update('test_payment_transactions', ['gateway_config_id' => 9], ['s_order_id' => 'S-bound']);
+$wpdb->tableEngines['test_payment_gateway_configs'] = 'MyISAM';
+$wpdb->pdo->exec("UPDATE test_payment_refund_inbox SET next_attempt_at='2000-01-01' WHERE status='pending'");
+RefundInbox::retryDue();
+sameRefund(null, $wpdb->get_var('SELECT failed_source FROM test_payment_refund_inbox ORDER BY id DESC LIMIT 1'), 'Nontransactional config table blocks recovered observations');
+$wpdb->tableEngines['test_payment_gateway_configs'] = 'InnoDB';
+$wpdb->pdo->exec("UPDATE test_payment_refund_inbox SET next_attempt_at='2000-01-01' WHERE status='pending'");
+RefundInbox::retryDue();
+$failureSource = $wpdb->get_row('SELECT config_source,config_id,status FROM test_payment_refund_inbox ORDER BY id DESC LIMIT 1', ARRAY_A);
+sameRefund(['config_source' => 'registered', 'config_id' => 9, 'status' => 'failed'], $failureSource, 'Queried failure retains its verified registered credential');
+
+$paypalConfig = ConfigEncryptor::encrypt(['mode' => 'sandbox', 'client_id' => 'fixture-client', 'webhook_id' => 'bound-webhook']);
+$wpdb->insert('test_payment_gateway_configs', ['id' => 10, 'payment_method' => 'paypal_js', 'status' => 'active', 'config_encrypted' => $paypalConfig]);
+$wpdb->insert('test_payment_transactions', ['s_order_id' => 'P-bound', 'payment_method' => 'paypal_js', 'currency' => 'USD', 'amount' => '100.00',
+    'status' => 'paid', 'paid_at' => gmdate('Y-m-d H:i:s'), 'payment_intent' => 'ORDER1', 'transaction_id' => 'CAP1',
+    'gateway_config' => 'unreadable-fixture', 'gateway_config_id' => 10]);
+$paypalEvent = ['id' => 'WH-BOUND', 'event_type' => 'PAYMENT.CAPTURE.REFUNDED', 'resource_type' => 'refund', 'resource' => [
+    'id' => 'REF1', 'status' => 'COMPLETED', 'amount' => ['value' => '1.37', 'currency_code' => 'USD'], 'update_time' => '2026-05-20T12:00:00Z',
+    'supplementary_data' => ['related_ids' => ['order_id' => 'ORDER1', 'capture_id' => 'CAP1']],
+]];
+$paypalVerification = static function ($url, $options) use ($paypalEvent) {
+    sameRefund('https://api-m.sandbox.paypal.com/v1/notifications/verify-webhook-signature', $url, 'Verify using bound PayPal environment');
+    $data = json_decode($options['body'], true);
+    sameRefund('bound-webhook', $data['webhook_id'], 'Verify using bound PayPal webhook');
+    sameRefund($paypalEvent, $data['webhook_event'], 'Original PayPal event submitted for verification');
+    return ['body' => '{"verification_status":"SUCCESS"}'];
+};
+$headers = array_fill_keys(['paypal-transmission-id', 'paypal-transmission-time', 'paypal-cert-url', 'paypal-auth-algo', 'paypal-transmission-sig'], 'fixture');
+sameRefund(200, WebhookRouter::handle('paypal', json_encode($paypalEvent), $headers)['http_status'], 'PayPal alias uses original method for refunds');
+sameRefund(['1.37'], array_column(RefundRecords::forOrder('P-bound'), 'amount'), 'Verified PayPal refund for original capture is recorded');
+echo "PASS partial and cumulative refunds, signed deliveries, atomic outbox, replay, credential recovery, conflicts, incomplete queries and orphan recovery\n";

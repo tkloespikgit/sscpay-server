@@ -69,6 +69,8 @@ PayPal 和 Stripe 付款站在原入站 webhook 上保留原始字节。首次�
 
 付款站网关 `1.18.5` 将逐单核实扩展到 PayPal JS 和 REST。平台主动查单或付款站收到已验签的成功扣款事件时，若历史凭证快照解密失败，付款站使用该笔交易原先绑定、目前启用的 PayPal 配置，查询本站已记录的 PayPal Order 并核对实际扣款。核实成功后走现有付款状态同步与入账流程。操作见[付款站升级说明](../plugins/merchant/sscpay-gateway-aggregator/UPGRADE.md)。
 
+从付款站网关 `1.18.6` 起，PayPal JS、PayPal REST 和 Stripe 在历史快照无法读取时，也可以用原订单绑定且仍启用的当前配置验证其他渠道通知。成功付款沿用渠道查单与金额核实，其他事件按通知类型核对交易引用。原支付方式重新同步后继续使用原配置编号。操作见[付款站升级说明](../plugins/merchant/sscpay-gateway-aggregator/UPGRADE.md)。
+
 平台和商户后台的订单详情在「付款人资料」中展示渠道返回的资料，订单原有的「客户信息」继续展示建单资料。查看已关联的 webhook 原文时，服务端重新核对订单范围与渠道归属。访问边界见 [D-83](decisions.md#d-83-订单付款人资料按渠道归属授权)。
 
 法币退款走独立的逐笔通知。付款侧网关插件保存已验签的渠道退款凭证和投递任务，向同一签名入口发送 `payment_refund`。本系统 [GatewayRefundService](../app/Services/GatewayRefundService.php) 绑定原交易、查验重复及冲突，随后通过 [BalanceService](../app/Services/BalanceService.php) 扣款。原币累计决定部分或全额退款，定时任务 `orders:settle-due` 同时重试未完成凭证。旧版整单退款状态只触发核对。见[逐笔退款协议](../doc/wordpress/s-system-payment-status-notify.md#逐笔退款通知)。

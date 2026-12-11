@@ -6,6 +6,7 @@ final class PluginTestDatabase
     public $last_error = '';
     public $insert_id;
     public $pdo;
+    public $tableEngines = [];
     public function __construct(array $schema)
     {
         $this->pdo = new PDO('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
@@ -34,7 +35,13 @@ final class PluginTestDatabase
         return $this->pdo->exec(preg_replace('/DATE_ADD\(UTC_TIMESTAMP\(\),\s*INTERVAL ([0-9]+) MINUTE\)/', "datetime('now','+$1 minutes')", $sql));
     }
     public function get_col($sql) { return $this->pdo->query($sql)->fetchAll(PDO::FETCH_COLUMN); }
-    public function get_row($sql, $format) { return $this->pdo->query($sql)->fetch(PDO::FETCH_ASSOC) ?: null; }
+    public function get_row($sql, $format)
+    {
+        if (preg_match("/^SHOW TABLE STATUS WHERE Name = '(\w+)'$/", $sql, $match)) {
+            return ['Engine' => $this->tableEngines[$match[1]] ?? 'InnoDB'];
+        }
+        return $this->pdo->query(str_replace(' FOR UPDATE', '', $sql))->fetch(PDO::FETCH_ASSOC) ?: null;
+    }
     public function get_results($sql, $format) { return $this->pdo->query($sql)->fetchAll(PDO::FETCH_ASSOC); }
     public function get_var($sql)
     {

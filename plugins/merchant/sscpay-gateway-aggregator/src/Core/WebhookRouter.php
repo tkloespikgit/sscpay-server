@@ -11,6 +11,7 @@
 namespace PaymentGatewayAggregator\Core;
 
 use PaymentGatewayAggregator\Gateways\RefundDriver;
+use PaymentGatewayAggregator\Gateways\StripeGateway;
 use PaymentGatewayAggregator\Models\WebhookEvent;
 
 if (!defined('ABSPATH')) {
@@ -126,15 +127,12 @@ class WebhookRouter
             if ($transaction['payment_method'] !== 'stripe') {
                 return self::result(false, 400, self::CODE_UNSUPPORTED_GATEWAY, 'Payment gateway does not match transaction');
             }
-            $recoverCapture = false;
+            $usingBoundConfig = false;
             try {
                 $config = TransactionManager::decryptGatewayConfig($transaction);
             } catch (\RuntimeException $e) {
-                if (!in_array($data['type'], ['payment_intent.succeeded', 'checkout.session.completed', 'checkout.session.async_payment_succeeded'], true)) {
-                    throw $e;
-                }
                 $config = GatewayConfigManager::resolveForTransaction($transaction);
-                $recoverCapture = true;
+                $usingBoundConfig = true;
             }
             $gateway = GatewayFactory::create('stripe', $config);
             if (!$gateway->verifyCallbackSignature($rawBody, $headers, $config)) {
@@ -142,20 +140,45 @@ class WebhookRouter
                 return self::result(false, 400, self::CODE_SIGNATURE_INVALID, 'Signature verification failed');
             }
             if ($receipt) { $receipt->markVerified(); }
+            if ($usingBoundConfig && isset($data['livemode']) && $data['livemode'] !== StripeGateway::evidenceLivemode($config)) {
+                throw new \RuntimeException('Stripe 通知与原绑定配置的环境不符');
+            }
             $event = $gateway->parseCallbackEvent($rawBody, $headers);
-            return self::processTransactionalEvent($transaction, $externalRef, $config, $receipt, static function (array $fresh) use ($rawBody, $headers, $externalRef, $event, $gateway, $recoverCapture): array {
-                if ($recoverCapture) {
-                    return StripePaymentRecovery::confirm($fresh, $externalRef, $gateway, $event);
+            return self::processTransactionalEvent($transaction, $externalRef, $config, $receipt, static function (array $fresh) use ($rawBody, $headers, $externalRef, $event, $gateway, $usingBoundConfig, $data): array {
+                if ($usingBoundConfig) {
+                    return self::resolveBoundStripeEvent($fresh, $externalRef, $gateway, $data['type'], $event);
                 }
                 if (self::isDisputeEvent($event['event_status'])) {
                     return self::refreshStripeDispute($gateway, $event, $rawBody, $headers);
                 }
                 return $event;
-            });
+            }, $usingBoundConfig);
         } catch (\Throwable $e) {
             LogManager::error($transaction['s_order_id'] ?? LogManager::SYSTEM_ORDER_ID, 'Stripe Webhook处理失败，保留重试：' . $e->getMessage(), ['payment_method' => 'stripe']);
             return self::result(false, 500, self::CODE_PROCESSING_FAILED, 'Webhook processing failed; retry required');
         }
+    }
+
+    private static function resolveBoundStripeEvent(array $transaction, string $externalRef, StripeGateway $gateway, string $type, array $event): array
+    {
+        if ($event['event_status'] === 'paid') {
+            return StripePaymentRecovery::confirm($transaction, $externalRef, $gateway, $event);
+        }
+
+        [$sessionId, $savedPaymentId] = self::boundWebhookAttempt($transaction, $externalRef);
+        $eventPaymentId = $event['transaction_id'];
+        if (strpos($type, 'checkout.session.') === 0) {
+            $matches = $sessionId && $event['external_ref'] === $sessionId && (!$savedPaymentId || $eventPaymentId === $savedPaymentId);
+        } elseif ($savedPaymentId) {
+            $matches = $eventPaymentId === $savedPaymentId;
+        } else {
+            // 元数据可协助定位订单，只有 Stripe 能确认未登记的 PI 属于哪个会话。
+            $matches = $sessionId && $eventPaymentId && $gateway->findCheckoutSessionForPaymentIntent($eventPaymentId) === $sessionId;
+        }
+        if (!$matches) {
+            throw new \RuntimeException('Stripe 通知的支付引用与原付款会话不符');
+        }
+        return self::isDisputeEvent($event['event_status']) ? $gateway->refreshDisputeEvent($event) : $event;
     }
 
     /** 平台查单在订单快照失效时，使用与入站通知相同的事务同步实收结果。 */
@@ -169,7 +192,7 @@ class WebhookRouter
                 return StripePaymentRecovery::confirm($fresh, $sessionId, $gateway);
             }
             return PayPalCaptureRecovery::confirm($fresh, $sessionId, $gateway);
-        }, $transaction['payment_method'] !== 'stripe');
+        }, true);
         if (!$result['success']) {
             throw new \RuntimeException($result['message']);
         }
@@ -193,10 +216,10 @@ class WebhookRouter
             try {
                 if ($verifyBinding) {
                     if (TransactionManager::findBySOrderId($fresh['s_order_id'], true) !== $fresh) {
-                        throw new \RuntimeException('核实扣款期间订单已变更，请重试');
+                        throw new \RuntimeException('核实通知或收款期间订单已变更，请重试');
                     }
                     if (GatewayConfigManager::resolveForTransaction($transaction, true) !== $config) {
-                        throw new \RuntimeException('核实扣款期间绑定的网关凭证已变更，请重试');
+                        throw new \RuntimeException('核实通知或收款期间绑定的网关凭证已变更，请重试');
                     }
                 }
                 $result = self::applyVerifiedEvent($transaction['payment_method'], $transaction, $externalRef, $config, $event, $receipt, true);
@@ -374,7 +397,7 @@ class WebhookRouter
         try {
             $config = TransactionManager::decryptGatewayConfig($transaction);
         } catch (\RuntimeException $e) {
-            if ($isPayPalWebhook && (json_decode($rawBody, true)['event_type'] ?? '') === 'PAYMENT.CAPTURE.COMPLETED') {
+            if ($isPayPalWebhook) {
                 return self::recoverPayPalWebhook($transaction, $externalRef, $rawBody, $headers, $receipt);
             }
             LogManager::error($transaction['s_order_id'], 'Webhook处理时解密网关配置失败：' . $e->getMessage(), [
@@ -408,14 +431,50 @@ class WebhookRouter
             if ($receipt) { $receipt->markVerified(); }
             $event = $gateway->parseCallbackEvent($rawBody, $headers);
             return self::processTransactionalEvent($transaction, $externalRef, $config, $receipt, static function (array $fresh) use ($externalRef, $gateway, $event): array {
-                return PayPalCaptureRecovery::confirm($fresh, $externalRef, $gateway, $event);
+                if ($event['event_status'] === 'paid') {
+                    return PayPalCaptureRecovery::confirm($fresh, $externalRef, $gateway, $event);
+                }
+                [, $capture] = self::boundWebhookAttempt($fresh, $externalRef);
+                if (!is_string($event['event_id']) || trim($event['event_id']) === '') {
+                    throw new \RuntimeException('PayPal 通知缺少事件编号');
+                }
+                if ($event['event_status'] === 'failed'
+                    && (!is_string($event['transaction_id']) || trim($event['transaction_id']) === ''
+                        || ($capture && $capture !== $event['transaction_id']))) {
+                    throw new \RuntimeException('PayPal 扣款失败通知缺少匹配的 Capture 编号');
+                }
+                if (self::isDisputeEvent($event['event_status'])
+                    && (!$capture || $capture !== $event['transaction_id']
+                        || !in_array($fresh['status'], ['paid', 'disputing', 'refunded', 'confused'], true))) {
+                    throw new \RuntimeException('PayPal 争议或撤销通知缺少匹配的已收款交易');
+                }
+                return $event;
             }, true);
         } catch (\Throwable $e) {
-            LogManager::error($transaction['s_order_id'], 'PayPal 旧单扣款核实失败，保留重试：' . $e->getMessage(), [
+            LogManager::error($transaction['s_order_id'], 'PayPal 使用订单当前绑定配置核实通知失败，保留重试：' . $e->getMessage(), [
                 'payment_method' => $transaction['payment_method'],
             ]);
             return self::result(false, 500, self::CODE_PROCESSING_FAILED, 'Webhook processing failed; retry required');
         }
+    }
+
+    /** @return array{0:?string, 1:?string} 交易原先保存的付款会话及渠道交易号。 */
+    private static function boundWebhookAttempt(array $transaction, string $externalRef): array
+    {
+        $reference = PaymentSessionReferences::findReference($externalRef);
+        if ($reference && $reference['s_order_id'] === $transaction['s_order_id']) {
+            $sessionId = $reference['session_ref'];
+            $paymentId = PaymentSessionReferences::decodeSessionData($reference)['transaction_id'] ?? null;
+        } elseif (!$reference && in_array($externalRef, [$transaction['payment_intent'], $transaction['transaction_id'] ?? null], true)) {
+            $sessionId = $transaction['payment_intent'];
+            $paymentId = null;
+        } else {
+            throw new \RuntimeException('通知的支付引用未绑定到该订单');
+        }
+        if ($sessionId === $transaction['payment_intent'] && !empty($transaction['transaction_id'])) {
+            $paymentId = $transaction['transaction_id'];
+        }
+        return [$sessionId, $paymentId];
     }
 
     private static function applyVerifiedEvent(string $paymentMethod, array $transaction, string $externalRef, array $config, array $event, ?PaymentEvidence $receipt, bool $transactional = false): array

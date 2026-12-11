@@ -61,16 +61,18 @@ final class RefundRecords
         return array_map(static function ($payload) { return json_decode($payload, true, 512, JSON_THROW_ON_ERROR); }, $rows ?: []);
     }
 
-    public static function record(array $transaction, array $config, array $refunds): void
+    public static function record(array $transaction, array $config, array $refunds, ?int $boundId = null): void
     {
         if (!$refunds) { return; }
         self::assertReady();
         $orderId = $transaction['s_order_id'];
-        $created = PaymentSessionReferences::withOrderLock($orderId, static function () use ($orderId, $config, $refunds): bool {
+        $expected = $transaction;
+        $created = PaymentSessionReferences::withOrderLock($orderId, static function () use ($orderId, $config, $refunds, $boundId, $expected): bool {
             global $wpdb;
             $transaction = TransactionManager::findBySOrderId($orderId);
-            if (!$transaction || empty($transaction['paid_at'])
-                || ConfigEncryptor::fingerprint(TransactionManager::decryptGatewayConfig($transaction)) !== ConfigEncryptor::fingerprint($config)) {
+            $configHash = ConfigEncryptor::fingerprint($config);
+            if (!$transaction || empty($transaction['paid_at']) || ($boundId === null
+                && ConfigEncryptor::fingerprint(TransactionManager::decryptGatewayConfig($transaction)) !== $configHash)) {
                 throw new \UnexpectedValueException('退款支付交易或渠道快照未确认');
             }
             $created = false;
@@ -78,8 +80,11 @@ final class RefundRecords
             foreach ($refunds as $refund) {
                 if ($wpdb->query('START TRANSACTION') === false) { throw new \RuntimeException('无法开始退款事务'); }
                 try {
+                    if ($boundId !== null) {
+                        $transaction = self::lockBoundPayment($expected, $boundId, $configHash);
+                    }
                     $payload = self::payload($transaction, $config, $refund);
-                    $saved = self::save($payload, ConfigEncryptor::fingerprint($config));
+                    $saved = self::save($payload, $configHash, $boundId !== null);
                     $table = $wpdb->prefix . 'payment_refunds';
                     $full = $wpdb->get_var($wpdb->prepare(
                         "SELECT SUM(amount) >= CAST(%s AS DECIMAL(18,4)) FROM {$table} WHERE s_order_id=%s", $transaction['amount'], $orderId
@@ -99,6 +104,28 @@ final class RefundRecords
             return $created;
         });
         if ($created) { QueueManager::wakeWorker(); }
+    }
+
+    /** Called inside the write transaction after provider HTTP has finished. */
+    public static function lockBoundPayment(array $expected, int $configId, string $hash): array
+    {
+        global $wpdb;
+        $order = TransactionManager::findBySOrderId($expected['s_order_id'], true);
+        if (!$order || (int) $order['gateway_config_id'] !== $configId
+            || !in_array($order['payment_method'], ['stripe', 'paypal_js', 'paypal_rest'], true)) {
+            throw new \RuntimeException('退款处理期间原订单的绑定配置已变更');
+        }
+        foreach (['payment_method', 'transaction_id', 'payment_intent', 'gateway_config', 'paid_at', 'amount', 'currency'] as $field) {
+            if ($order[$field] !== $expected[$field]) { throw new \RuntimeException('退款处理期间原付款已变更'); }
+        }
+        if (ConfigEncryptor::fingerprint(GatewayConfigManager::resolveForTransaction($order, true)) !== $hash) {
+            throw new \RuntimeException('退款处理期间原订单的绑定凭证已变更');
+        }
+        $table = $wpdb->get_row($wpdb->prepare('SHOW TABLE STATUS WHERE Name = %s', $wpdb->prefix . 'payment_gateway_configs'), ARRAY_A);
+        if (!$table || strcasecmp($table['Engine'] ?? '', 'InnoDB') !== 0) {
+            throw new \RuntimeException('退款核实要求已绑定的网关配置表使用 InnoDB');
+        }
+        return $order;
     }
 
     private static function payload(array $transaction, array $config, array $refund): array
@@ -130,14 +157,29 @@ final class RefundRecords
         ];
     }
 
-    private static function save(array $payload, string $configHash): bool
+    private static function save(array $payload, string $configHash, bool $usingBoundConfig): bool
     {
         global $wpdb;
         $table = $wpdb->prefix . 'payment_refunds';
         $key = hash('sha256', $payload['s_order_id'] . "\0" . $payload['refund_id']);
         $sourceHash = self::sourceHash($payload['payment_method'], $configHash, $payload['refund_id']);
         $inbox = $wpdb->prefix . 'payment_refund_inbox';
-        $failed = $wpdb->get_var($wpdb->prepare("SELECT id FROM {$inbox} WHERE failed_source=%s LIMIT 1", $sourceHash));
+        $sources = [$sourceHash];
+        if (in_array($payload['payment_method'], ['stripe', 'paypal_js', 'paypal_rest'], true)) {
+            // Failed receipts store the refund ID hashed with the credentials in use at verification.
+            // Check earlier fingerprints for this payment, including unassociated failures on fallback.
+            $methods = $payload['payment_method'] === 'stripe' ? ['stripe', 'stripe'] : ['paypal_js', 'paypal_rest'];
+            $hashes = $wpdb->get_col($wpdb->prepare(
+                "SELECT DISTINCT config_hash FROM {$inbox} WHERE s_order_id IN (%s,%s) AND payment_method IN (%s,%s)
+                 AND failed_source IS NOT NULL AND config_hash<>%s", $payload['s_order_id'], $usingBoundConfig ? '' : $payload['s_order_id'],
+                $methods[0], $methods[1], $configHash
+            ));
+            if ($wpdb->last_error) { throw new \RuntimeException('历史退款终态读取失败'); }
+            foreach ($hashes as $hash) {
+                $sources[] = self::sourceHash($payload['payment_method'], $hash, $payload['refund_id']);
+            }
+        }
+        $failed = $wpdb->get_var($wpdb->prepare("SELECT id FROM {$inbox} WHERE failed_source IN (" . implode(',', array_fill(0, count($sources), '%s')) . ") LIMIT 1", ...$sources));
         if ($wpdb->last_error) { throw new \RuntimeException('退款终态读取失败'); }
         if ($failed !== null) { throw new \UnexpectedValueException('同一退款存在已核实的失败通知，请核对渠道终态与已入账资金'); }
         $prior = $wpdb->get_var($wpdb->prepare("SELECT payload FROM {$table} WHERE refund_key=%s FOR UPDATE", $key));

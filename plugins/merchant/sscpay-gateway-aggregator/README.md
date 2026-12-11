@@ -401,9 +401,11 @@ restart 分支（前端脚本测试需要可运行的 Node.js，可通过 `NODE_
   `.../wp-json/payment-plugin/v1/webhook/paypal`、`.../webhook/paypal_js`、
   `.../webhook/paypal_rest` 继续兼容；插件按交易记录选择实际通道和订单配置验签，
   同一事件通过这些入口投递时统一去重。
-  修改现有Webhook的URL时保留原Webhook ID，订单验签使用创建订单时保存的`webhook_id`。
+  修改现有 Webhook 的 URL 时保留原 Webhook ID。
 - Airwallex / Antom：同理，在各自商户后台把webhook/notify地址配置为
   `.../wp-json/payment-plugin/v1/webhook/airwallex` 和 `.../wp-json/payment-plugin/v1/webhook/antom`。
+
+PayPal 和 Stripe 的订单通知优先使用建单时保存的配置验签。若旧订单的凭证快照无法解密，付款站可使用该订单原先绑定、目前仍启用的配置验签。PayPal 使用对应应用的 `webhook_id`，Stripe 使用该端点的 `webhook_secret`。重新同步配置及重发事件的步骤见[升级说明](UPGRADE.md)。
 
 ## 目录结构速览
 

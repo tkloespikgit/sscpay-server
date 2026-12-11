@@ -452,12 +452,94 @@ namespace {
         };
 
         $tests['public reconciliation and unverified events cannot recover ' . $method] = function () use ($method) {
-            $headers = unreadablePayPalOrder($method);
+            unreadablePayPalOrder($method);
             OrderStatusReconciler::reconcile(Fixture::$rows['S-001']);
-            same(400, WebhookRouter::handle('paypal', paypalEvent(), ['paypal-transmission-sig' => 'wrong'])['http_status'], 'Signature required');
-            same(500, WebhookRouter::handle('paypal', paypalEvent('PAYMENT.CAPTURE.DENIED'), $headers)['http_status'], 'Recovery limited to capture success');
+            foreach (['PAYMENT.CAPTURE.COMPLETED', 'PAYMENT.CAPTURE.DENIED'] as $type) {
+                same(400, WebhookRouter::handle('paypal', paypalEvent($type), ['paypal-transmission-sig' => 'wrong'])['http_status'], 'Signature required for ' . $type);
+            }
             same([], Fixture::$payPalLookups, 'No lookup without authenticated query or valid signature');
             noWrites();
+        };
+
+        $tests['bound webhook processes a denied capture once for ' . $method] = function () use ($method) {
+            global $wpdb;
+            $headers = unreadablePayPalOrder($method);
+            $body = paypalEvent('PAYMENT.CAPTURE.DENIED');
+            same(200, WebhookRouter::handle('paypal', $body, $headers)['http_status'], 'Signed denial accepted');
+            same(200, WebhookRouter::handle($method, $body, $headers)['http_status'], 'Redelivery accepted');
+            same('failed', Fixture::$rows['S-001']['status'], 'Denial fails the original order');
+            same([$method . ':WH-001'], array_keys($wpdb->events), 'One denial across callback URLs');
+            same([['markFailed', [1]]], Fixture::$orders, 'One WooCommerce failure');
+            same(1, count(Fixture::$callbacks), 'One failure notification');
+        };
+
+        $tests['a denied capture cannot replace a recorded failure for ' . $method] = function () use ($method) {
+            $headers = unreadablePayPalOrder($method);
+            Fixture::$rows['S-001']['status'] = 'failed';
+            Fixture::$rows['S-001']['transaction_id'] = 'ORIGINAL-CAPTURE';
+            $result = WebhookRouter::handle('paypal', paypalEvent('PAYMENT.CAPTURE.DENIED'), $headers);
+
+            same(true, $result['http_status'] >= 400, 'Different Capture rejected on the same Order');
+            same('ORIGINAL-CAPTURE', Fixture::$rows['S-001']['transaction_id'], 'Original Capture preserved');
+            noWrites('failed');
+        };
+
+        $tests['a denial without a capture ID cannot fail a payment for ' . $method] = function () use ($method) {
+            $headers = unreadablePayPalOrder($method);
+            $event = json_decode(paypalEvent('PAYMENT.CAPTURE.DENIED'), true);
+            unset($event['resource']['id']);
+            $result = WebhookRouter::handle('paypal', json_encode($event), $headers);
+
+            same(true, $result['http_status'] >= 400, 'Missing Capture rejected despite a known Order');
+            noWrites();
+        };
+
+        $tests['bound webhook acknowledges a pending capture without marking payment for ' . $method] = function () use ($method) {
+            $headers = unreadablePayPalOrder($method);
+            $result = WebhookRouter::handle('paypal', paypalEvent('PAYMENT.CAPTURE.PENDING'), $headers);
+            same(200, $result['http_status'], 'Verified pending event acknowledged');
+            same('pending', Fixture::$rows['S-001']['status'], 'Payment remains pending');
+            same([], Fixture::$orders, 'No WooCommerce payment effect');
+            same([], Fixture::$callbacks, 'No payment notification');
+        };
+
+        $tests['bound webhook processes a dispute on the paid capture for ' . $method] = function () use ($method) {
+            $headers = unreadablePayPalOrder($method);
+            Fixture::$rows['S-001']['status'] = 'paid';
+            Fixture::$rows['S-001']['paid_at'] = current_time('mysql', true);
+            Fixture::$rows['S-001']['transaction_id'] = 'CAPTURE-001';
+            $body = paypalDisputeEvent('CUSTOMER.DISPUTE.CREATED');
+
+            same(200, WebhookRouter::handle($method, $body, $headers)['http_status'], 'Signed dispute accepted');
+            same('disputing', Fixture::$rows['S-001']['status'], 'Dispute applied to original capture');
+            same('CAPTURE-001', Fixture::$rows['S-001']['transaction_id'], 'Payment identity preserved');
+            same([], Fixture::$orders, 'No new WooCommerce payment');
+            same(1, count(Fixture::$callbacks), 'One dispute notification');
+        };
+
+        $tests['bound webhook rejects a reversal for another capture on the order for ' . $method] = function () use ($method) {
+            $headers = unreadablePayPalOrder($method);
+            Fixture::$rows['S-001']['status'] = 'paid';
+            Fixture::$rows['S-001']['paid_at'] = current_time('mysql', true);
+            Fixture::$rows['S-001']['transaction_id'] = 'CAPTURE-001';
+            $body = paypalDisputeEvent('PAYMENT.CAPTURE.REVERSED', '3.21', 'USD', 'OTHER-CAPTURE');
+
+            same(true, WebhookRouter::handle('paypal', $body, $headers)['http_status'] >= 400, 'Order ID alone cannot reverse another capture');
+            noWrites('paid');
+        };
+
+        $tests['a revoked binding leaves the denied capture retryable for ' . $method] = function () use ($method) {
+            global $wpdb;
+            $headers = unreadablePayPalOrder($method);
+            $wpdb->configurations[8] = array_merge($wpdb->configurations[7], ['id' => 8]);
+            $wpdb->configurations[7]['status'] = 'revoked';
+            $body = paypalEvent('PAYMENT.CAPTURE.DENIED');
+
+            same(true, WebhookRouter::handle('paypal', $body, $headers)['http_status'] >= 400, 'Revocation blocks even with another active registration');
+            noWrites();
+            $wpdb->configurations[7]['status'] = 'active';
+            same(200, WebhookRouter::handle('paypal', $body, $headers)['http_status'], 'Restoring the binding permits redelivery');
+            same('failed', Fixture::$rows['S-001']['status'], 'Retried denial applied');
         };
 
         $tests['recovery never searches another binding for ' . $method] = function () use ($method) {

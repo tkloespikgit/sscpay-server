@@ -51,6 +51,7 @@ namespace PaymentGatewayAggregator\Tests\StripeReliability {
         public static $registryConfigs = [];
         public static $capturedSessions = [];
         public static $disputeFailures = [];
+        public static $afterDisputeLookup;
 
         public static function reset($status = 'pending')
         {
@@ -68,6 +69,7 @@ namespace PaymentGatewayAggregator\Tests\StripeReliability {
             self::$remoteFailure = false;
             self::$configSnapshots = self::$sessionResponses = self::$sessionFailures = [];
             self::$registryConfigs = self::$disputeFailures = [];
+            self::$afterDisputeLookup = null;
             self::$capturedSessions = [];
             $wpdb->transactions['S-001'] = [
                 'id' => 1, 's_order_id' => 'S-001', 'wp_order_id' => 1,
@@ -178,7 +180,7 @@ namespace PaymentGatewayAggregator\Tests\StripeReliability {
             $this->lookups[] = [$sql, $args];
             if (strpos($sql, 'SHOW TABLE STATUS') === 0) {
                 $rows = [];
-                foreach (['payment_transactions', 'payment_session_references', 'payment_webhook_events', 'payment_callback_queue'] as $suffix) {
+                foreach (['payment_transactions', 'payment_session_references', 'payment_webhook_events', 'payment_callback_queue', 'payment_gateway_configs'] as $suffix) {
                     $rows[] = ['Name' => $this->prefix . $suffix,
                         'Engine' => $this->nonTransactionalTable && $suffix === 'payment_transactions' ? 'MyISAM' : 'InnoDB'];
                 }
@@ -312,6 +314,9 @@ namespace PaymentGatewayAggregator\Tests\StripeReliability {
                 throw new \RuntimeException('Injected Stripe API failure');
             }
             if (!Fixture::$remoteDispute) { throw new \RuntimeException('Unconfigured dispute response'); }
+            if (Fixture::$afterDisputeLookup !== null) {
+                (Fixture::$afterDisputeLookup)();
+            }
             return (object) Fixture::$remoteDispute;
         }
     }
@@ -790,6 +795,100 @@ namespace {
         same('pi_regression', Fixture::row()['transaction_id'], 'Identity of the confirmed payment persisted');
         same([['retrieve', 'cs_test_session', 'sk_test_synced']], Fixture::$remoteCalls, 'Signed webhook verified by querying the original Session');
         same(200, send(paidEvent())['http_status'], 'Webhook redelivery is idempotent'); paidOnce();
+    };
+    $tests['bound Session handles an unpaid completion followed by a failed payment once'] = function () {
+        global $wpdb;
+        prepareUnreadableStripeOrder();
+        $processing = event('checkout.session.completed', ['payment_status' => 'unpaid'], 'evt_processing');
+        same(200, send($processing)['http_status'], 'Unpaid Session acknowledged with the bound credentials');
+        same('pending', Fixture::row()['status'], 'Awaiting payment');
+        same('cs_test_session', PaymentSessionReferences::findReference('pi_regression')['session_ref'] ?? null, 'Unpaid Session records its PI');
+        noEffects();
+
+        $failure = event('payment_intent.payment_failed', [], 'evt_failed');
+        same(400, send($failure, 'another-endpoint-secret')['http_status'], 'Wrong signing secret rejected');
+        same(['stripe:evt_processing'], array_keys($wpdb->events), 'Unsigned failure not consumed');
+        same(200, send($failure)['http_status'], 'Signed PI failure accepted');
+        same(200, send($failure)['http_status'], 'Duplicate failure acknowledged');
+        same('failed', Fixture::row()['status'], 'Known PI failed');
+        same(1, count(Fixture::$orders), 'WooCommerce failed once');
+        same(1, count(Fixture::$callbacks), 'One failure notification');
+    };
+    $tests['bound configuration must match the signed Stripe event environment'] = function () {
+        global $wpdb;
+        prepareUnreadableStripeOrder();
+        $body = json_decode(event('checkout.session.async_payment_failed'), true);
+        $body['livemode'] = true;
+
+        same(true, send(json_encode($body))['http_status'] >= 400, 'Live event cannot fail a test payment');
+        same('pending', Fixture::row()['status'], 'Mode mismatch preserves payment');
+        same([], $wpdb->events, 'Mode mismatch does not consume the event');
+        noEffects();
+        $body['livemode'] = false;
+        same(200, send(json_encode($body))['http_status'], 'Test-mode notice accepted');
+        same('failed', Fixture::row()['status'], 'Matched environment updates the order');
+    };
+    $tests['merchant hints cannot attach a different failed PI to the bound Session'] = function () {
+        global $wpdb;
+        foreach ([
+            ['payment_details' => ['order_reference' => 'cs_test_session']],
+            ['metadata' => ['pga_attempt_key' => 'attempt-regression-001']],
+        ] as $hint) {
+            prepareUnreadableStripeOrder();
+            PaymentSessionReferences::remember(Fixture::row());
+            $body = event('payment_intent.payment_failed', ['id' => 'pi_other'] + $hint, 'evt_other_pi');
+            Fixture::$sessionResponses['sk_test_synced'] = [(object) ['id' => 'cs_other', 'payment_intent' => 'pi_other']];
+
+            same(true, send($body)['http_status'] >= 400, 'A signed hint alone cannot identify the original payment');
+            same('pending', Fixture::row()['status'], 'Other PI cannot fail this order');
+            same([], $wpdb->events, 'Conflicting PI does not consume the event');
+            same(null, PaymentSessionReferences::findReference('pi_other'), 'Other PI never attached to this order');
+            noEffects();
+
+            Fixture::$sessionResponses['sk_test_synced'] = [(object) ['id' => 'cs_test_session', 'payment_intent' => 'pi_regression']];
+            same(200, send(event('payment_intent.payment_failed', $hint))['http_status'], 'Matching provider Session confirms PI ownership');
+            same('failed', Fixture::row()['status'], 'Verified PI failure applied');
+            same(1, count(Fixture::$callbacks), 'One verified failure notification');
+        }
+    };
+    $tests['bound dispute rechecks its current credentials before committing'] = function () {
+        global $wpdb;
+        prepareUnreadableStripeOrder();
+        $wpdb->transactions['S-001']['status'] = 'paid';
+        $wpdb->transactions['S-001']['paid_at'] = '2026-11-09 00:00:00';
+        $wpdb->transactions['S-001']['transaction_id'] = 'pi_regression';
+        $body = event('charge.dispute.created');
+        Fixture::$remoteDispute = json_decode($body, true)['data']['object'];
+        Fixture::$afterDisputeLookup = static function (): void {
+            Fixture::$registryConfigs[11]['status'] = 'revoked';
+        };
+
+        same(true, send($body)['http_status'] >= 400, 'Concurrent revocation preserves retry');
+        same('paid', Fixture::row()['status'], 'Payment status preserved');
+        same([], $wpdb->events, 'Revoked binding does not consume the dispute');
+        noEffects();
+        Fixture::$afterDisputeLookup = null;
+        Fixture::$registryConfigs[11]['status'] = 'active';
+        same(200, send($body)['http_status'], 'Active binding accepts redelivery');
+        same('disputing', Fixture::row()['status'], 'Verified dispute applied');
+        same(1, count(Fixture::$callbacks), 'One dispute notification');
+    };
+    $tests['other registrations cannot supply dispute evidence for an unreadable order'] = function () {
+        global $wpdb;
+        prepareUnreadableStripeOrder();
+        $wpdb->transactions['S-001']['status'] = 'paid';
+        $wpdb->transactions['S-001']['paid_at'] = '2026-11-09 00:00:00';
+        $wpdb->transactions['S-001']['transaction_id'] = 'pi_regression';
+        Fixture::$registryConfigs[12] = ['id' => 12, 'payment_method' => 'stripe', 'status' => 'active', 'config_encrypted' => 'other-config'];
+        Fixture::$configSnapshots['other-config'] = configForApiKey('sk_test_other');
+        Fixture::$disputeFailures['sk_test_synced'] = true;
+        $body = event('charge.dispute.created');
+        Fixture::$remoteDispute = json_decode($body, true)['data']['object'];
+
+        same(true, send($body)['http_status'] >= 400, 'Bound account dispute lookup remains retryable');
+        same(false, in_array('sk_test_other', array_column(Fixture::$remoteCalls, 2), true), 'Unbound API key never queried');
+        same('paid', Fixture::row()['status'], 'Payment preserved');
+        same([], $wpdb->events, 'Dispute not consumed'); noEffects();
     };
     $tests['recovery uses the saved historical Session when a later attempt has replaced it'] = function () {
         global $wpdb;
