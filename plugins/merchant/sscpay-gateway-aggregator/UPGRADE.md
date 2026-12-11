@@ -3,6 +3,18 @@
 这份文档配合 `src/Core/Migrator.php`、`src/Core/UpdateChecker.php` 和
 `sscpay-gateway-aggregator.php` 一起看。
 
+## 1.18.5 核实 PayPal 旧订单收款
+
+PayPal JS 或 REST 订单已在 PayPal 扣款，但付款站日志提示「网关凭证解密失败」时，可按单恢复。
+
+1. 在原支付方式上同步同一 PayPal 应用、同一环境（正式或沙盒）的有效配置，并确认原绑定配置已启用。
+2. 将实际收款的 WordPress 付款站插件升级至 `1.18.5` 或更高版本。在平台订单详情点击「查询订单」，付款站会使用这笔交易原先绑定的配置，向 PayPal 查询已记录的 PayPal Order ID。
+3. 若收到款项的是同一笔交易较早的 PayPal Order，可在原 PayPal 应用中将该笔 `PAYMENT.CAPTURE.COMPLETED` 事件重发到付款站。付款站先验签，再查询该事件对应的 PayPal Order 并核对扣款。
+
+付款站向 PayPal 只读查询收款记录。原 Order 和唯一一笔 Capture 都须为 `COMPLETED`，金额、币种及交易引用须与本地订单一致。PayPal 返回退款记录，或付款站已记录退款、争议或拒付时，需在原 PayPal 账户人工核对。原绑定配置缺失或查不到原 Order 时也需人工核对。
+
+核实成功后，回到平台订单详情确认支付状态与渠道交易号。如果付款站交易已是 `failed` 或 `cancelled`，请按原状态处理流程人工核对实收。
+
 ## 1.18.4 用已同步的 Stripe 账号核实旧订单收款
 
 旧订单提示「网关凭证解密失败」时，在原支付方式上同步同一 Stripe 账号、同一测试或正式环境的配置。付款站升级后，在平台订单列表的该单操作或订单详情页点「查询订单」，可核实该单当前的 Checkout Session。若订单曾重新发起支付，款项收在较早的会话中，请在 Stripe 重发那次付款的成功事件，付款站验签后会核实对应会话。

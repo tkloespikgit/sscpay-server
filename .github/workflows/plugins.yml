@@ -80,6 +80,8 @@ jobs:
           php plugins/merchant/sscpay-gateway-aggregator/tests/payment-evidence-lookups.php
           php plugins/merchant/sscpay-gateway-aggregator/tests/payment-expiry.php
           php plugins/merchant/sscpay-gateway-aggregator/tests/stripe-webhook-reliability.php
+          php plugins/merchant/sscpay-gateway-aggregator/tests/paypal-capture-recovery.php
+          php plugins/merchant/sscpay-gateway-aggregator/tests/webhook-paypal-alias.php
       - name: Test concurrent refund and payer evidence deliveries on MySQL
         env:
           DB_CONNECTION: mysql

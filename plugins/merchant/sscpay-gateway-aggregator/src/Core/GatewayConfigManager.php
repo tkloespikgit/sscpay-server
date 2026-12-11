@@ -104,13 +104,13 @@ class GatewayConfigManager
      * @param int $configId
      * @return array|null 不含明文的行
      */
-    public static function findById($configId)
+    public static function findById($configId, bool $forUpdate = false)
     {
         global $wpdb;
         $table = self::table();
 
         $row = $wpdb->get_row(
-            $wpdb->prepare("SELECT * FROM {$table} WHERE id = %d", $configId),
+            $wpdb->prepare("SELECT * FROM {$table} WHERE id = %d" . ($forUpdate ? ' FOR UPDATE' : ''), $configId),
             ARRAY_A
         );
 
@@ -141,9 +141,9 @@ class GatewayConfigManager
      * @return array{config:array,row:array}
      * @throws \RuntimeException 配置不存在或已吊销（Controller据此返回错误码10011）
      */
-    public static function resolve($configId)
+    public static function resolve($configId, bool $forUpdate = false)
     {
-        $row = self::findById($configId);
+        $row = self::findById($configId, $forUpdate);
 
         if (!$row || $row['status'] !== self::STATUS_ACTIVE) {
             throw new \RuntimeException('GATEWAY_CONFIG_NOT_FOUND');
@@ -153,6 +153,20 @@ class GatewayConfigManager
             'config' => ConfigEncryptor::decrypt($row['config_encrypted']),
             'row' => $row,
         ];
+    }
+
+    /** 旧单的替代凭证必须来自该单原先绑定、目前仍启用的同种支付方式。 */
+    public static function resolveForTransaction(array $transaction, bool $forUpdate = false): array
+    {
+        $configId = $transaction['gateway_config_id'] ?? null;
+        if (!$configId) {
+            throw new \RuntimeException('旧单缺少已绑定的网关配置');
+        }
+        $resolved = self::resolve((int) $configId, $forUpdate);
+        if ($resolved['row']['payment_method'] !== $transaction['payment_method']) {
+            throw new \RuntimeException('旧单绑定的网关配置与支付方式不符');
+        }
+        return $resolved['config'];
     }
 
     /**

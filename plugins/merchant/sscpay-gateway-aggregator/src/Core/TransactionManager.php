@@ -93,13 +93,13 @@ class TransactionManager
      * @param string $sOrderId
      * @return array|null
      */
-    public static function findBySOrderId($sOrderId)
+    public static function findBySOrderId($sOrderId, bool $forUpdate = false)
     {
         global $wpdb;
         $table = self::table();
 
         $row = $wpdb->get_row(
-            $wpdb->prepare("SELECT * FROM {$table} WHERE s_order_id = %s", $sOrderId),
+            $wpdb->prepare("SELECT * FROM {$table} WHERE s_order_id = %s" . ($forUpdate ? ' FOR UPDATE' : ''), $sOrderId),
             ARRAY_A
         );
 
