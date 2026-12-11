@@ -69,7 +69,7 @@ class OrderStatsAggregatorTest extends TestCase
         $row = OrderDailyStat::query()->sole();
         $this->assertSame(8, $row->paid_orders);
         $this->assertSame('800.00', (string) $row->paid_amount);
-        $this->assertSame(12, $row->created_orders);
+        $this->assertSame(14, $row->created_orders);
         $this->assertSame(3, $row->unpaid_terminal_orders);
     }
 

@@ -4,12 +4,14 @@ namespace Tests\Feature;
 
 use App\Events\OrderStatusChanged;
 use App\Jobs\SendOrderNotificationJob;
+use App\Models\CryptoAddress;
 use App\Models\CryptoAssetBalance;
 use App\Models\CryptoChainEvent;
 use App\Models\CryptoCheckout;
 use App\Models\CryptoLedgerEntry;
 use App\Models\CryptoPaymentRequest;
 use App\Models\CryptoWebhookReceipt;
+use App\Models\Order;
 use App\Models\OrderNotificationAttempt;
 use App\Services\CryptoQuoteService;
 use App\Services\CryptoSettlementService;
@@ -91,6 +93,10 @@ class CryptoSettlementTest extends TestCase
                 break;
             case 'unconfirmed': $event->update(['confirmed_at' => null]);
                 break;
+            case 'verification retry':
+                $event->update(['confirmed_at' => null]);
+                CryptoWebhookReceipt::query()->sole()->update(['status' => 'confirming', 'last_error_code' => 'verification_failed', 'next_attempt_at' => now()->addMinutes(5)]);
+                break;
             case 'unverified': $event->update(['verified_at' => null]);
                 break;
             case 'orphan': $event->update(['orphaned_at' => now(), 'confirmed_at' => null]);
@@ -112,17 +118,23 @@ class CryptoSettlementTest extends TestCase
         }
 
         $this->assertSame($outcome, app(CryptoSettlementService::class)->settle($request->merchant_id, $request->id));
+        if (in_array($case, ['unconfirmed', 'verification retry', 'incomplete address query'], true)) {
+            $this->assertTrue($request->fresh()->settlement_next_attempt_at->equalTo(now()->addMinute()));
+        }
 
         $this->assertDatabaseCount('crypto_ledger_entries', 0);
         $this->assertDatabaseCount('crypto_asset_balances', 0);
         $this->assertDatabaseCount('order_notification_attempts', 0);
         $this->assertNull($request->order->fresh()->paid_at);
+        if ($case === 'cancelled order') {
+            $this->assertSame('cancelled', $request->order->fresh()->status);
+        }
     }
 
     public static function unsafeEvidence(): array
     {
         $cases = [];
-        foreach (['incomplete address query', 'unconfirmed', 'unverified', 'orphan', 'pending receipt'] as $case) {
+        foreach (['incomplete address query', 'unconfirmed', 'verification retry', 'unverified', 'orphan', 'pending receipt'] as $case) {
             $cases[$case] = [$case, 'waiting'];
         }
         foreach (['late', 'before quote', 'receipt review', 'cancelled order', 'overpaid'] as $case) {
@@ -132,7 +144,7 @@ class CryptoSettlementTest extends TestCase
         return $cases;
     }
 
-    public function test_split_payment_stays_partial_then_credits_exact_combined_amount_after_confirmations(): void
+    public function test_verified_short_payment_stays_in_review_even_if_a_later_transfer_completes_the_amount(): void
     {
         [$monitor, $rpc] = $this->historyFixture();
         $rpc['blocks'][100]['transactions'] = [];
@@ -140,7 +152,9 @@ class CryptoSettlementTest extends TestCase
         $this->fakeHistoryRpc($rpc);
         Queue::fake();
         $this->completeDiscoveryAndVerification();
-        $this->assertSame('partial', app(CryptoSettlementService::class)->settle($monitor->merchant_id, $monitor->crypto_payment_request_id));
+        $this->assertSame('review', app(CryptoSettlementService::class)->settle($monitor->merchant_id, $monitor->crypto_payment_request_id));
+        $this->assertSame('underpayment', $monitor->paymentRequest->fresh()->review_reason);
+        $this->assertSame(Order::STATUS_CRYPTO_REVIEW, $monitor->paymentRequest->order->fresh()->status);
         $this->assertDatabaseCount('crypto_ledger_entries', 0);
         $this->travel(61)->seconds();
         $rpc['head'] = 105;
@@ -148,10 +162,75 @@ class CryptoSettlementTest extends TestCase
         $this->addHistoryTransfer($rpc, $monitor, 103, str_repeat('e', 64), '20400000000000000');
         $this->completeDiscoveryAndVerification();
 
-        $this->assertSame('credited', app(CryptoSettlementService::class)->settle($monitor->merchant_id, $monitor->crypto_payment_request_id));
+        $this->assertSame('review', app(CryptoSettlementService::class)->settle($monitor->merchant_id, $monitor->crypto_payment_request_id));
         $this->assertDatabaseCount('crypto_chain_events', 2);
-        $this->assertSame('40800000000000000', CryptoLedgerEntry::query()->sole()->gross_units);
-        $this->assertSame('40392000000000000', CryptoAssetBalance::query()->sole()->balance_units);
+        $this->assertDatabaseCount('crypto_ledger_entries', 0);
+        $this->assertNull($monitor->paymentRequest->order->fresh()->paid_at);
+    }
+
+    public function test_amount_is_classified_after_both_transfers_found_in_one_scan_have_been_verified(): void
+    {
+        [$monitor, $rpc] = $this->historyFixture();
+        $rpc['blocks'][100]['transactions'] = [];
+        $this->addHistoryTransfer($rpc, $monitor, 100, str_repeat('c', 64), '20400000000000000');
+        $this->addHistoryTransfer($rpc, $monitor, 101, str_repeat('e', 64), '20400000000000000');
+        $rpc['head'] = $rpc['finalized'] = 103;
+        $this->fakeHistoryRpc($rpc);
+        Queue::fake();
+        $request = $monitor->paymentRequest;
+        $this->artisan('crypto:scan-history', ['network' => $request->network, '--merchant' => $request->merchant_id, '--request' => $request->id])->assertSuccessful();
+        $this->artisan('crypto:verify-receipts', ['--limit' => 1])->assertSuccessful();
+        $this->artisan('crypto:settle-payments')->assertSuccessful();
+        $this->assertSame('pending', $request->order->fresh()->status);
+        $this->assertDatabaseCount('crypto_ledger_entries', 0);
+
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+        $this->artisan('crypto:settle-payments')->assertSuccessful();
+        $this->assertSame('paid', $request->order->fresh()->status);
+        $this->assertSame($request->due_units, CryptoLedgerEntry::query()->sole()->gross_units);
+    }
+
+    public function test_unconfirmed_payments_to_two_quotes_require_review_even_when_neither_is_fully_paid(): void
+    {
+        [$monitor] = $this->historyFixture();
+        $first = $monitor->paymentRequest;
+        $secondAddress = CryptoAddress::factory()->create([
+            ...$first->only(['merchant_id', 'order_id', 'payment_method_id', 'network']),
+            'address' => '0x'.str_repeat('e', 40),
+        ]);
+        $second = CryptoPaymentRequest::factory()->create([
+            ...$first->only(['merchant_id', 'order_id', 'payment_method_id', 'network', 'asset', 'decimals', 'quote_snapshot', 'due_units', 'fee_units', 'net_units']),
+            'crypto_address_id' => $secondAddress->id, 'replaces_request_id' => $first->id,
+        ]);
+        foreach ([$first, $second] as $request) {
+            CryptoChainEvent::factory()->create(['merchant_id' => $request->merchant_id, 'crypto_payment_request_id' => $request->id,
+                'block_height' => 100, 'amount_units' => '1', 'verified_at' => now(), 'confirmed_at' => null]);
+        }
+
+        $settlement = app(CryptoSettlementService::class);
+        $this->assertSame('review', $settlement->settle($first->merchant_id, $first->id));
+        $this->assertSame('review', $settlement->settle($second->merchant_id, $second->id));
+        $this->assertSame('multiple_requests_received', $first->fresh()->review_reason);
+        $this->assertSame('multiple_requests_received', $second->fresh()->review_reason);
+        $this->assertSame(Order::STATUS_CRYPTO_REVIEW, $first->order->fresh()->status);
+        $this->assertDatabaseCount('crypto_ledger_entries', 0);
+    }
+
+    public function test_expired_order_requires_review_only_after_payment_evidence_arrives(): void
+    {
+        [$monitor] = $this->historyFixture();
+        $request = $monitor->paymentRequest;
+        $request->order->update(['status' => 'expired']);
+
+        $this->assertSame('waiting', app(CryptoSettlementService::class)->settle($request->merchant_id, $request->id));
+        $this->assertSame('expired', $request->order->fresh()->status);
+        $this->assertNull($request->fresh()->review_reason);
+
+        CryptoChainEvent::factory()->create(['merchant_id' => $request->merchant_id, 'crypto_payment_request_id' => $request->id,
+            'block_height' => 100, 'amount_units' => $request->due_units, 'verified_at' => now(), 'confirmed_at' => now()]);
+        $this->assertSame('review', app(CryptoSettlementService::class)->settle($request->merchant_id, $request->id));
+        $this->assertSame(Order::STATUS_CRYPTO_REVIEW, $request->order->fresh()->status);
+        $this->assertDatabaseCount('crypto_ledger_entries', 0);
     }
 
     public function test_notification_record_failure_rolls_back_balance_ledger_request_and_order_then_can_retry(): void
@@ -211,15 +290,41 @@ class CryptoSettlementTest extends TestCase
     public function test_on_time_transfer_can_finish_confirming_after_quote_expires(): void
     {
         [$monitor, $rpc] = $this->historyFixture();
+        $request = $monitor->paymentRequest;
+        $blockTime = $request->created_at->toImmutable()->addMinutes(5);
+        $this->travelTo($blockTime);
+        $rpc['head'] = 100;
+        $rpc['finalized'] = 99;
+        $rpc['blocks'][100]['timestamp'] = '0x'.dechex($blockTime->getTimestamp());
         $this->fakeHistoryRpc($rpc);
         Queue::fake();
         $this->completeDiscoveryAndVerification();
-        $this->travel(16)->minutes();
-        $rpc['head'] = 103;
-        $rpc['blocks'][103]['timestamp'] = '0x'.dechex(now()->getTimestamp());
-        $this->completeDiscoveryAndVerification();
 
-        $this->assertSame('credited', app(CryptoSettlementService::class)->settle($monitor->merchant_id, $monitor->crypto_payment_request_id));
+        $this->travelTo($request->expires_at->addSecond());
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+        $this->artisan('crypto:settle-payments')->assertSuccessful();
+        $event = CryptoChainEvent::query()->sole();
+        $this->assertSame($request->due_units, $event->amount_units);
+        $this->assertNull($event->confirmed_at);
+        $this->assertSame('confirming', $request->fresh()->status);
+        $this->assertSame(Order::STATUS_CRYPTO_VERIFYING, $request->order->fresh()->status);
+        $this->assertNull($request->fresh()->settlement_next_attempt_at);
+        $this->assertDatabaseCount('crypto_ledger_entries', 0);
+
+        $this->travelTo($blockTime->addHours(4));
+        $rpc['head'] = 102;
+        $rpc['finalized'] = 100;
+        $rpc['blocks'][101]['timestamp'] = '0x'.dechex(now()->subSeconds(12)->getTimestamp());
+        $rpc['blocks'][102]['timestamp'] = '0x'.dechex(now()->getTimestamp());
+        $this->artisan('crypto:settle-payments')->expectsOutput('Processed 0 payment request(s); 0 failed.')->assertSuccessful();
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+        $this->assertTrue($request->fresh()->settlement_next_attempt_at->equalTo(now()));
+        $this->artisan('crypto:settle-payments')->assertSuccessful();
+        $this->artisan('crypto:settle-payments')->assertSuccessful();
+
+        $this->assertTrue($event->fresh()->confirmed_at->equalTo(now()));
+        $this->assertSame('credited', $request->fresh()->status);
+        $this->assertTrue($request->order->fresh()->paid_at->equalTo($blockTime));
         $this->assertDatabaseCount('crypto_ledger_entries', 1);
     }
 

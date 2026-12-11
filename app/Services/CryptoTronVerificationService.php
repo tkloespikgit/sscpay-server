@@ -13,7 +13,7 @@ final class CryptoTronVerificationService
 
     public function __construct(private readonly TatumChainReadClient $rpc) {}
 
-    /** @return array{state: string, confirmed: bool, block?: array{hash: string, height: int, time: CarbonImmutable}, transfers: list<array{position: string, units: string}>} */
+    /** @return array{state: string, confirmed: bool, confirmations?: int, solid_receipt_missing?: bool, block?: array{hash: string, height: int, time: CarbonImmutable}, transfers: list<array{position: string, units: string}>} */
     public function observe(string $network, string $address, string $txid, string $contract, string $genesis, int $minimum): array
     {
         if (! in_array($network, ['tron-mainnet', 'tron-shasta'], true) || $minimum < 1 || $minimum > 100000) {
@@ -78,14 +78,15 @@ final class CryptoTronVerificationService
         if ($head['height'] < $height || $solidHead['height'] > $head['height']) {
             throw new DomainException('TRON chain views disagree.');
         }
-        if ($minimum <= $head['height'] - $height + 1 && $solidHead['height'] >= $height) {
+        $observation['confirmations'] = $head['height'] - $height + 1;
+        if ($minimum <= $observation['confirmations'] && $solidHead['height'] >= $height) {
             $solidBlock = $this->block($this->rpc->tron($network, 'walletsolidity', 'getblockbynum', ['num' => $height]));
             if ($solidBlock['hash'] !== $header['hash'] || $solidBlock['height'] !== $height || $solidBlock['timestamp'] !== $timestamp) {
                 return ['state' => 'reorg', 'confirmed' => false, 'transfers' => []];
             }
             $solidInfo = $this->rpc->tron($network, 'walletsolidity', 'gettransactioninfobyid', ['value' => $txid]);
             if ($solidInfo === []) {
-                return $observation;
+                return [...$observation, 'solid_receipt_missing' => true];
             }
             if ($this->hash($solidInfo['id'] ?? null) !== $txid || ($solidInfo['blockNumber'] ?? null) !== $height
                 || ($solidInfo['blockTimeStamp'] ?? null) !== $timestamp || ($solidInfo['receipt']['result'] ?? null) !== 'SUCCESS'

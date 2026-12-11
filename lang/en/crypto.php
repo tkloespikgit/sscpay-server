@@ -12,6 +12,15 @@ return [
         'states' => ['pending' => 'Pending', 'running' => 'Querying', 'completed' => 'Completed', 'error' => 'Failed'],
     ],
     'order' => [
+        'credited_review' => 'Pending review · Already credited',
+        'verification_overdue' => 'Awaiting blockchain confirmation for 24 hours or more',
+        'block_time' => 'Time included in block',
+        'confirmations' => 'Confirmations',
+        'confirmation_progress' => ':observed of :required',
+        'confirmation_required' => ':required required',
+        'last_checked' => 'Last verification attempt',
+        'next_check' => 'Next verification',
+        'confirmation_height' => 'Target block #:height',
         'uncredited' => 'Not credited',
         'preparing' => 'Preparing quote',
         'denomination' => 'Receipt asset / network',
@@ -48,6 +57,9 @@ return [
         'quote_transfer_progress' => ':confirmed of :total transfers confirmed',
         'confirmed_transfer_count' => '{1} :count confirmed transfer|[0,*] :count confirmed transfers',
         'review_reasons' => [
+            'canonical_block_changed' => 'A blockchain reorganization affected the observed transfer',
+            'economic_event_changed' => 'The on-chain amount differs from the previous verification',
+            'underpayment' => 'Payment below the quoted amount',
             'additional_payment' => 'Additional transfer after credit',
             'overpayment' => 'Overpayment requires review',
             'expired_underpayment' => 'Quote expired with a short payment',
@@ -249,6 +261,7 @@ return [
         ],
     ],
     'checkout' => [
+        'verifying' => 'Your full payment was detected on the blockchain. We are waiting for confirmation. You do not need to send another payment.',
         'title' => 'Blockchain payment', 'original' => 'Order amount',
         'due' => 'Amount to send', 'address' => 'Payment address', 'countdown' => 'Quote time left',
         'progress' => 'Payment received', 'received' => 'Received', 'not_received' => 'Not received',

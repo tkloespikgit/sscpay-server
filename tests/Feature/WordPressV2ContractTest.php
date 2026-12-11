@@ -34,6 +34,33 @@ class WordPressV2ContractTest extends TestCase
     }
 
     #[DataProvider('channels')]
+    public function test_chain_verification_and_review_keep_the_store_order_unpaid(string $channel): void
+    {
+        $this->setupCombinedPayments();
+        $order = $this->makeOrder('CRYPTO-42', 'WC-42', ['payment_type' => 'crypto']);
+        require_once dirname(__DIR__).'/Support/WordPressRuntime.php';
+        $GLOBALS['wordpress_orders'] = [];
+        $GLOBALS['wpdb'] = new \WordPressTestDatabase;
+        $prefix = 'SSCPay_'.ucfirst($channel);
+        $gateway = (new ReflectionClass($prefix.'_Gateway'))->newInstanceWithoutConstructor();
+        $gateway->id = 'sscpay_'.$channel;
+        $storeOrder = new \WC_Order(42, $gateway->id, '100.00');
+        $storeOrder->meta = ['_sscpay_merchant_order_no' => $order->merchant_order_no, '_sscpay_order_no' => $order->order_no];
+        $storeOrder->save();
+        $state = $prefix.'_Order_State';
+
+        foreach (Order::CRYPTO_UNPAID_STATUSES as $status) {
+            $order->update(['status' => $status]);
+            $body = $this->signedCombinedRequest('/api/order/query', ['order_no' => $order->order_no])->assertOk()->json('data');
+            $result = $this->pluginCall(fn () => $state::apply($gateway, wc_get_order(42), $body, 'query'));
+
+            $this->assertNotInstanceOf(\WP_Error::class, $result);
+            $this->assertTrue(wc_get_order(42)->has_status('pending'));
+            $this->assertSame(0, wc_get_order(42)->paidCalls);
+        }
+    }
+
+    #[DataProvider('channels')]
     public function test_storefront_checkout_sends_the_browser_address_to_the_receiving_woo_order(string $channel): void
     {
         $this->setupCombinedPayments();

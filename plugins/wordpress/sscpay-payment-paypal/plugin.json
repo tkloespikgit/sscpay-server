@@ -1,15 +1,15 @@
 {
     "slug": "sscpay-payment-paypal",
     "name": "SSCPay Payment — PayPal",
-    "version": "1.2.2",
+    "version": "1.2.3",
     "platform": "wordpress",
     "api_version": "2.0",
-    "protocol_hash": "79ed2c69c2450fc0906e16deb01b471fbc04ce9e2ad5d7882dea502b56609dd1",
+    "protocol_hash": "603efc431d613eee5a7477b21724f48edcc57ab0d06b33465e4a2b4858a4bca9",
     "requires": "6.0",
     "requires_php": "7.4",
     "tested": "",
     "wc_requires": "8.0",
     "description": "WooCommerce PayPal支付插件，支持普通订单与组合付款。",
-    "changelog": "服务端按已付款订单计算渠道日、月累计金额和每日笔数。待付款的普通订单和组合付款子单不占用这些限额。兼容现有 API v1/v2 和支付渠道配置。",
+    "changelog": "链上付款核验中或待审核时，商城继续显示待付款。实际入账后沿用原支付成功通知。",
     "imported_commit": "fde6757fcfee648e75f40a0d05769f3701415e2d"
 }

@@ -176,7 +176,7 @@ class OrderStatsAggregator
                 ->where('status', 'failed')
                 ->where(fn (Builder $event): Builder => $this->whereEventBetween($event, 'failed_at', $from, $to)))
                 ->orWhere(fn (Builder $other): Builder => $other
-                    ->whereIn('status', array_values(array_diff(Order::NEVER_PAID_STATUSES, ['pending', 'failed'])))
+                    ->whereIn('status', ['cancelled', 'expired'])
                     ->whereBetween('created_at', [$from, $to]));
         })->selectRaw(implode(',', self::DIMENSIONS).', COUNT(*) as c')
             ->groupBy(self::DIMENSIONS)->get();

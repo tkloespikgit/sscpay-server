@@ -28,7 +28,6 @@ class SettleCryptoPayments extends Command
             return self::INVALID;
         }
         $requests = CryptoPaymentRequest::query()->withoutGlobalScopes()
-            ->where(fn ($query) => $query->where('status', '!=', 'review')->orWhereNotNull('credited_at'))
             ->where(fn ($due) => $due->where('settlement_next_attempt_at', '<=', now())
                 ->orWhere(fn ($paid) => $paid->whereNotNull('credited_at')->whereHas('order', fn ($orders) => $orders->withoutGlobalScopes()
                     ->whereHas('notificationAttempts', fn ($attempts) => $attempts->withoutGlobalScopes()

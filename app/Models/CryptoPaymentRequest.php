@@ -77,4 +77,9 @@ class CryptoPaymentRequest extends Model
     {
         return $this->hasMany(CryptoChainEvent::class);
     }
+
+    public function webhookReceipts(): HasMany
+    {
+        return $this->hasMany(CryptoWebhookReceipt::class);
+    }
 }

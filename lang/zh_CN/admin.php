@@ -995,6 +995,8 @@ return [
         ],
         'statuses' => [
             'pending' => '待支付',
+            'crypto_verifying' => '核验中',
+            'crypto_review' => '待审核',
             'paid' => '待发货',
             'pending_settlement' => '待结算',
             'shipped' => '已发货',
@@ -1023,6 +1025,11 @@ return [
             'pending' => '待同步',
             'synced' => '已同步',
             'failed' => '同步失败',
+        ],
+        'reference_badges' => [
+            'order_no' => '系统',
+            'merchant_order_no' => '商户',
+            'transaction_id' => '渠道',
         ],
         'columns' => [
             'order_no' => '订单号',

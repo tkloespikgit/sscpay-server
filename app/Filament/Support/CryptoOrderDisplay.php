@@ -56,6 +56,12 @@ final class CryptoOrderDisplay
             .__('crypto.order.markup', ['rate' => $quote['markup_percent']]);
     }
 
+    public static function creditedInReview(Order $order): bool
+    {
+        return $order->payment_type === 'crypto' && $order->paid_at !== null && $order->cryptoIncome !== null
+            && $order->cryptoRequests->contains(fn ($request) => $request->status === 'review' || $request->review_reason !== null);
+    }
+
     public static function state(Order $order): string
     {
         if ($order->cryptoRequests->contains(fn ($r) => $r->review_reason !== null || $r->status === 'review')) {

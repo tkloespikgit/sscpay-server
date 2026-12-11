@@ -183,7 +183,7 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 
 ## 4. 状态、资金与审计
 
-`Order::NEVER_PAID_STATUSES = ['pending', 'failed', 'cancelled', 'expired']`。`paidEver()` 取其补集，包含待结算、发货、完成、部分退款、退款、拒付、网关争议和人工争议审核状态。新增状态会影响风控和统计，必须同步审查这个口径。
+`Order::NEVER_PAID_STATUSES` 包含 `pending`、`failed`、`cancelled`、`expired`、`crypto_verifying` 和 `crypto_review`。`paidEver()` 取其补集，包含待结算、发货、完成、部分退款、退款、拒付、网关争议和人工争议审核状态。新增状态会影响风控和统计，必须同步审查这个口径。
 
 订单主状态由 `OrderLifecycleService` 根据独立事实推导：支付后起算为 `pending_settlement`，发货后起算为 `paid/shipped`，只有真实结算记录 `settled` 才推进为 `completed`；部分退款等售后优先保留。`completed` 不阻止网关争议、退款或拒付。主动查询 `paid` 只更新支付事实，不擦除退款/拒付台账、人工审核或已完成结算，首次支付/失败时间不重置，也不重放首次入账或通知。详见 [D-29](decisions.md#d-29-订单主状态由结算与售后事实统一推导)。
 
@@ -359,7 +359,11 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 
 第四批 [核验跟踪迁移](../database/migrations/2026_11_11_193729_add_verification_tracking_to_crypto_webhook_receipts.php) 只为收件表增加 `verification_attempts`（默认 0）、`last_checked_at`、`next_attempt_at`、`last_error_code`（均可空）和状态＋下次时间索引。原始投递证据继续不可变；状态为 pending／confirming／verified／ignored／review，最后三者不由正常调度持续轮询，review 留待审核入口实现。迁移 down 会丢失核验重试审计字段，生产优先向前修复。
 
-2026-11-18 的核验优化沿用这些字段，不新增迁移。同商户、同请求、同交易且在本轮 RPC 前已存在的待处理收件共用观察结果，各自的 `verification_attempts` 记录参与次数；不同 body 的摘要、线索及来源保持不变。之后新到的收件不复用旧观察。未完成收件在 48 次观察或首次接收后 24 小时转 `review`／`verification_exhausted`，清空下一次时间，并将尚无其他复核原因的请求设为同名复核；零次、积压超时收件仍允许首次核查。新一轮地址补查确认成功或判定无收入时，可更新先前因耗尽预算而停止的收件结果；其他复核原因不被覆盖，请求仍须人工处理。规则和测试见 [D-67](decisions.md#d-67-回调交易核验合并与有界重试)。
+2026-11-18 的核验优化沿用这些字段，不新增迁移。同商户、同请求、同交易且在本轮 RPC 前已存在的待处理收件共用观察结果，各自的 `verification_attempts` 记录参与次数；不同 body 的摘要、线索及来源保持不变。之后新到的收件不复用旧观察。未完成收件在 48 次观察或首次接收后 24 小时转 `review`／`verification_exhausted`，清空下一次时间，并将尚无其他复核原因的请求设为同名复核；零次、积压超时收件仍允许首次核查。新一轮地址补查确认成功或判定无收入时，可更新先前因耗尽预算而停止的收件结果；其他复核原因不被覆盖，请求仍须人工处理。该规则最初覆盖所有收件。自 2026-12-11 起，按时足额入块、仅等待确认的收件改按 [D-93](decisions.md#d-93-区分报价入块期限和确认等待时间) 持续跟踪。
+
+[确认进度迁移](../database/migrations/2026_12_11_113438_add_confirmation_targets_to_crypto_webhook_receipts_table.php) 在收件上保存本次核实的入块高度 `confirmation_block_height`、目标高度 `confirmation_target_height`、确认数 `observed_confirmations` 和连续失败次数 `confirmation_failures`。目标高度等于入块高度加冻结的最低确认数减一。旧收件的空高度由后续核验补全。`confirmed_at` 是系统核实达到门槛的时间，`block_time` 用于判断报价是否按时。
+
+[订单回填](../database/migrations/2026_12_11_113458_backfill_crypto_order_review_states.php) 将未支付且已有复核事项的待付款或过期链上订单标为 `crypto_review`，有部分来款或确认进度的待付款订单重新进入结算评估。余额和历史复核原因保留原值。存在在途新状态时，回滚会中止以保护这些订单。
 
 新准备请求的报价 JSON 增加公用配置快照与冻结的以太坊核验策略，确认数来自独立环境配置，缺配置不在消费时回填。公钥配置快照不得整体暴露到公开付款页。ETH 直接转入位置为 `native:0`，ERC20 为 `log:{全区块日志索引}`；发现规范链变化时保留原经济事件、撤销确认并标孤块，重新入块时同身份同金额可更新规范区块字段。金额冲突不覆盖原金额，转审核；第六批增加持续规范链检查，资金逆向调整和人工审核界面仍未接通。详见[方案第 6.9 节](blockchain-payment-plan.md#69-当前以太坊核验与收件消费第四批未开放收款)。
 

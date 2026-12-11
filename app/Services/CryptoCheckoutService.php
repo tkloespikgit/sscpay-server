@@ -111,7 +111,7 @@ final class CryptoCheckoutService
                 return;
             }
             $checkout->update(['next_attempt_at' => now()->addSeconds(30), 'error_code' => null]);
-            if (! CryptoCheckoutGuard::available($order)) {
+            if (! CryptoCheckoutGuard::available($order, allowVerifying: $checkout->current_request_id !== null)) {
                 $checkout->update(['status' => $order->paid_at ? 'paid' : 'blocked', 'next_attempt_at' => null]);
 
                 return;

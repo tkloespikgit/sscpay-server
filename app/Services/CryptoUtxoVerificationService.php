@@ -12,7 +12,7 @@ final class CryptoUtxoVerificationService
 {
     public function __construct(private readonly TatumChainReadClient $rpc, private readonly CryptoAssetRegistry $assets) {}
 
-    /** @return array{state: string, confirmed: bool, block?: array{hash: string, height: int, time: CarbonImmutable}, transfers: list<array{position: string, units: string}>} */
+    /** @return array{state: string, confirmed: bool, confirmations?: int, block?: array{hash: string, height: int, time: CarbonImmutable}, transfers: list<array{position: string, units: string}>} */
     public function observe(string $network, string $asset, string $address, string $txid, string $genesis, int $minimum): array
     {
         if (! in_array($network, ['bitcoin-mainnet', 'bitcoin-testnet', 'litecoin-mainnet', 'litecoin-testnet'], true)
@@ -113,7 +113,8 @@ final class CryptoUtxoVerificationService
         if ($this->hash($this->rpc->utxo($network, 'getblockhash', [$height])) !== $blockHash) {
             return ['state' => 'reorg', 'confirmed' => false, 'transfers' => []];
         }
-        $observation['confirmed'] = $minimum <= $finalInfo['blocks'] - $height + 1;
+        $observation['confirmations'] = $finalInfo['blocks'] - $height + 1;
+        $observation['confirmed'] = $minimum <= $observation['confirmations'];
 
         return $observation;
     }

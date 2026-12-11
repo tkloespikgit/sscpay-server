@@ -52,6 +52,9 @@ class CryptoPaymentReconciliationTest extends TestCase
     public function test_manual_acceptance_uses_confirmed_actual_amounts_and_frozen_fee(string $gross, bool $late, string $fee, string $net): void
     {
         $request = $this->newReviewPayment($gross, $late);
+        $request->update(['settlement_next_attempt_at' => now()]);
+        $this->artisan('crypto:settle-payments')->assertSuccessful();
+        $this->assertSame(Order::STATUS_CRYPTO_REVIEW, $request->order->fresh()->status);
         $before = $this->assetBalance->balance_units;
         $resolution = $this->reconcileCrypto($request);
         $this->assertSame('accept', $resolution->action);

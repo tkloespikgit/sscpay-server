@@ -9,6 +9,7 @@ use App\Models\CryptoPaymentRequest;
 use App\Models\Merchant;
 use App\Models\Order;
 use App\Models\SystemConfig;
+use App\Support\CryptoCheckoutGuard;
 use App\Support\CryptoRuntimeSettings;
 use Carbon\CarbonImmutable;
 use DomainException;
@@ -178,9 +179,8 @@ final class CryptoAddressMonitorService
             }
             $request = CryptoPaymentRequest::query()->forMerchant($monitor->merchant_id)->findOrFail($monitor->crypto_payment_request_id);
             $order = Order::query()->withoutGlobalScopes()->where('merchant_id', $monitor->merchant_id)->findOrFail($request->order_id);
-            $payable = $request->expires_at->isFuture() && $request->credited_at === null
-                && $order->status === 'pending' && $order->paid_at === null;
-            $mayCreate = $payable && ($request->status !== 'preparing' || ! CryptoCheckout::query()
+            $payable = $request->expires_at->isFuture() && $request->credited_at === null && CryptoCheckoutGuard::canCreditOrder($order);
+            $mayCreate = $payable && (! in_array($request->status, ['preparing', 'confirming'], true) || ! CryptoCheckout::query()
                 ->forMerchant($monitor->merchant_id)->where('order_id', $order->id)
                 ->where('current_request_id', $request->id)->where('status', 'failed')->exists());
             $id = $monitor->subscription_id;

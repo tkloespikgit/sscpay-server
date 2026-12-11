@@ -139,9 +139,9 @@ class DashboardOrderStatsAlignmentTest extends TestCase
 
         $rows = OrderResource::currencyStats(Livewire::test(ListOrders::class)->instance());
 
-        // 命中总额包含从未成交的订单（12 张 × 100），已支付小计只算 8 张
-        $this->assertSame(12, (int) $rows->sum('orders_count'));
-        $this->assertSame(1200.0, (float) $rows->sum('total_converted_amount'));
+        // 命中总额包含从未成交的订单（14 张 × 100），已支付小计只算 8 张
+        $this->assertSame(14, (int) $rows->sum('orders_count'));
+        $this->assertSame(1400.0, (float) $rows->sum('total_converted_amount'));
 
         $this->assertSame(8, (int) $rows->sum('paid_orders_count'));
         $this->assertSame(

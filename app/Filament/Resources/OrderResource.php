@@ -37,6 +37,7 @@ use Filament\Tables\Filters\Filter;
 use Filament\Tables\Filters\SelectFilter;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Collection;
 use Illuminate\Support\HtmlString;
 
@@ -100,7 +101,10 @@ class OrderResource extends Resource
             // shipping.tracking_number 列会自动触发 shipping 的预加载，这里额外带上
             // shipping.operator，避免点击"物流信息"弹窗时才现查触发懒加载；
             // paymentMethod 用于把 payment_method 列从 method_code 换成 method_name 展示。
-            ->modifyQueryUsing(fn (Builder $query) => $query->with(['shipping.operator', 'paymentMethod', 'activeDisputeEvent', 'cryptoRequests', 'latestCryptoAddressCheck', ...CryptoOrderDisplay::RELATIONS]))
+            ->modifyQueryUsing(fn (Builder $query): Builder => $query->with([
+                'shipping.operator', 'paymentMethod', 'activeDisputeEvent', 'latestCryptoAddressCheck', ...CryptoOrderDisplay::RELATIONS,
+                'cryptoRequests' => fn (HasMany $quotes): HasMany => $quotes->withExists(['chainEvents as verification_overdue' => self::overdueCryptoTransfers(...)]),
+            ]))
             ->columns([
                 ...static::merchantColumns(),
                 // 只展示应用名称（不带 app_id），但全局搜索依然同时命中 app_id，
@@ -132,11 +136,19 @@ class OrderResource extends Resource
                     ->copyable()
                     ->placeholder(__('admin.order.placeholders.none'))
                     ->toggleable(isToggledHiddenByDefault: true),
+                TextColumn::make('customer_email')->label(__('admin.order.columns.customer_email'))
+                    ->color('primary')
+                    ->action(static::viewCustomerInfoAction()),
 
                 TextColumn::make('status')->label(__('admin.order.columns.status'))
                     ->badge()
-                    ->formatStateUsing(fn (string $state) => __('admin.order.statuses.'.$state))
-                    ->color(fn (string $state): string => OrderStatusColor::get($state)),
+                    ->description(fn (Order $record): ?string => $record->payment_type === 'crypto' && $record->status === Order::STATUS_CRYPTO_VERIFYING
+                        && $record->cryptoRequests->contains('verification_overdue', true) ? __('crypto.order.verification_overdue') : null)
+                    ->formatStateUsing(fn (string $state, Order $record): string => CryptoOrderDisplay::creditedInReview($record)
+                        ? __('crypto.order.credited_review') : __('admin.order.statuses.'.$state))
+                    ->color(fn (string $state, Order $record): string => OrderStatusColor::get(
+                        CryptoOrderDisplay::creditedInReview($record) ? Order::STATUS_CRYPTO_REVIEW : $state
+                    )),
 
                 // 原币种实际应付居中；有折扣前差额时右下角小号删除线展示 original_amount。
                 // 用内联 style，避免依赖 Filament 主题未收录的 Tailwind utility。
@@ -159,9 +171,6 @@ class OrderResource extends Resource
                     ->state(fn (Order $record): ?string => auth()->user()?->isPlatformStaff()
                         ? ($record->paymentMethod?->method_name ?? $record->payment_method)
                         : ($record->paymentMethod?->merchantDisplayName() ?? $record->payment_method)),
-                TextColumn::make('customer_email')->label(__('admin.order.columns.customer_email'))
-                    ->color('primary')
-                    ->action(static::viewCustomerInfoAction()),
                 TextColumn::make('receipt_currency')->label(__('crypto.order.denomination'))
                     ->state(fn (Order $record): string => $record->payment_type === 'crypto' ? CryptoOrderDisplay::denomination($record) : 'USD')
                     ->toggleable(isToggledHiddenByDefault: true),
@@ -333,7 +342,11 @@ class OrderResource extends Resource
                     ->options(fn () => array_combine($platforms = Order::supportedPlatforms(), $platforms)),
 
                 // 多选：如"争议中 + 争议审核中 + 已拒付"这类需要一起盯的状态组合。
-                static::statusFilter(),
+                static::statusFilter(includeCrypto: true),
+                Filter::make('crypto_verification_overdue')
+                    ->label(__('crypto.order.verification_overdue'))
+                    ->query(fn (Builder $query): Builder => $query->where('payment_type', 'crypto')->where('status', Order::STATUS_CRYPTO_VERIFYING)
+                        ->whereHas('cryptoRequests.chainEvents', self::overdueCryptoTransfers(...))),
 
                 // 发货状态：以是否存在物流记录（order_shippings）为准，
                 // 不按订单 status 字段判断（订单可能已完成但补录物流等）。
@@ -908,10 +921,21 @@ class OrderResource extends Resource
             ->searchable();
     }
 
-    public static function statusFilter(): SelectFilter
+    private static function overdueCryptoTransfers(Builder $events): Builder
     {
-        return SelectFilter::make('status')->label(__('admin.order.filters.status'))->multiple()->options([
+        return $events->select('crypto_payment_request_id')->where('crypto_payment_requests.status', 'confirming')
+            ->whereNotNull('verified_at')->whereNull('orphaned_at')
+            ->groupBy('crypto_payment_request_id')->havingRaw('MAX(block_time) <= ?', [now()->subDay()]);
+    }
+
+    public static function statusFilter(bool $includeCrypto = false): SelectFilter
+    {
+        $filter = SelectFilter::make('status')->label(__('admin.order.filters.status'))->multiple()->options([
             'pending' => __('admin.order.statuses.pending'),
+            ...($includeCrypto ? [
+                Order::STATUS_CRYPTO_VERIFYING => __('admin.order.statuses.crypto_verifying'),
+                Order::STATUS_CRYPTO_REVIEW => __('admin.order.statuses.crypto_review'),
+            ] : []),
             'paid' => __('admin.order.statuses.paid'),
             'pending_settlement' => __('admin.order.statuses.pending_settlement'),
             'shipped' => __('admin.order.statuses.shipped'),
@@ -925,6 +949,26 @@ class OrderResource extends Resource
             'refunded' => __('admin.order.statuses.refunded'),
             'chargeback' => __('admin.order.statuses.chargeback'),
         ]);
+
+        if (! $includeCrypto) {
+            return $filter;
+        }
+
+        return $filter->query(function (Builder $query, array $data): Builder {
+            $statuses = $data['values'] ?? [];
+            if ($statuses === []) {
+                return $query;
+            }
+
+            return $query->where(function (Builder $matches) use ($statuses): void {
+                $matches->whereIn('orders.status', $statuses);
+                if (in_array(Order::STATUS_CRYPTO_REVIEW, $statuses, true)) {
+                    $matches->orWhere(fn (Builder $paid): Builder => $paid->where('payment_type', 'crypto')->whereNotNull('paid_at')
+                        ->whereHas('cryptoIncome')->whereHas('cryptoRequests', fn (Builder $requests): Builder => $requests
+                        ->where(fn (Builder $reasons): Builder => $reasons->where('status', 'review')->orWhereNotNull('review_reason'))));
+                }
+            });
+        });
     }
 
     public static function agentFilter(): SelectFilter

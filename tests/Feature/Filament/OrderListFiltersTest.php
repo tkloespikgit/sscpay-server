@@ -13,6 +13,8 @@ use App\Models\Order;
 use App\Models\User;
 use App\Services\LogisticsImportService;
 use App\Support\Permissions;
+use DOMDocument;
+use DOMXPath;
 use Filament\Facades\Filament;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Livewire\Livewire;
@@ -463,6 +465,32 @@ class OrderListFiltersTest extends TestCase
             ->assertCanSeeTableRecords([$order])
             ->toggleAllTableColumns()
             ->assertCanRenderTableColumn('transaction_id');
+    }
+
+    public function test_order_numbers_show_labeled_32_character_previews_and_copy_the_full_values(): void
+    {
+        $this->app->setLocale('zh_CN');
+        $systemNumber = str_repeat('12345678', 4);
+        $merchantPrefix = str_repeat('订单', 16);
+        $merchantNumber = $merchantPrefix.'9';
+        $hashPrefix = '0x'.str_repeat('abcdef', 5);
+        $hash = $hashPrefix.str_repeat('9', 34);
+        $order = $this->makeOrder($systemNumber, $merchantNumber, ['transaction_id' => $hash]);
+
+        $html = Livewire::test(ListOrders::class)->assertCanSeeTableRecords([$order])->html();
+        $document = new DOMDocument;
+        $document->loadHTML('<?xml encoding="UTF-8" ?>'.$html, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING);
+        $xpath = new DOMXPath($document);
+        $references = [];
+        foreach ($xpath->query('//button[@data-copy-value]') as $button) {
+            $references[$button->getAttribute('data-copy-value')] = $xpath->evaluate('normalize-space(.)', $button);
+        }
+
+        $this->assertSame([
+            $systemNumber => '系统 '.$systemNumber,
+            $merchantNumber => '商户 '.$merchantPrefix.'…',
+            $hash => '渠道 '.$hashPrefix.'…',
+        ], $references);
     }
 
     public function test_order_number_cell_omits_empty_third_party_transaction_id(): void

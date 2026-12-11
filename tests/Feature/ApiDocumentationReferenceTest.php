@@ -100,11 +100,11 @@ class ApiDocumentationReferenceTest extends TestCase
     }
 
     #[DataProvider('locales')]
-    public function test_the_status_appendix_keeps_its_existing_anchor_and_contains_every_application_order_status(string $locale, string $version): void
+    public function test_the_status_appendix_keeps_its_existing_anchor_and_contains_every_merchant_api_order_status(string $locale, string $version): void
     {
         $response = $this->get(route('api.documentation', ['locale' => $locale, 'version' => $version]))->assertOk();
         $rows = $this->rows($response->getContent(), 'order-statuses');
-        $expected = array_keys(Lang::get('admin.order.statuses', [], $locale));
+        $expected = array_diff(array_keys(Lang::get('admin.order.statuses', [], $locale)), Order::CRYPTO_UNPAID_STATUSES);
         $actual = array_column($rows, 0);
         sort($expected);
         sort($actual);

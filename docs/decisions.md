@@ -734,6 +734,8 @@ ETH 通过 Geth callTracer 补齐内部价值转移；整块 trace 必须完整�
 
 ## D-67 回调交易核验合并与有界重试
 
+2026-12-11 起，已按时足额入块且仅等待确认的收件改由 [D-93](#d-93-区分报价入块期限和确认等待时间) 持续跟踪。
+
 **状态：本次请求量优化的当前工作区实现，未提交、未部署（2026-11-18）。** 保留 D-35 的验签线索、RPC 核验及原请求最低确认数快照，收敛重复观察和无上限重试；不变更入账、权限或商户 API 协议。
 
 **订阅：** 新 EVM／TRON 订阅查询官方 `/v4/subscription/chains` 能力表，只有网络、环境及 `ADDRESS_EVENT` 匹配且 `finality=true` 才请求 `finality=final`。能力结果按凭证指纹加锁缓存一天；失败或结构不符时短缓存一分钟，沿用普通通知与同一套本地确认策略。BTC／LTC 不发送该选项，已有订阅不批量修改。接口能力及字段依据 [Tatum 链能力](https://docs.tatum.io/reference/getsupportedalertchains)、[创建订阅](https://docs.tatum.io/reference/createsubscriptionv4)。
@@ -934,3 +936,9 @@ HMAC 按实际 API Key 同步。共享缓存记录同步成功的密钥版本摘
 2026-12-10 按业务要求，法币渠道及其商户独立配置的交易费率上限为 100%。固定手续费为 0 时，顾客支付订单应付金额，百分比手续费等于折算后的 USD 成交额，付款成功后记录金额为 0.00 USD 的商户收入流水。有正固定费时，总手续费超过成交额，该渠道无法承接该单。[下单费用快照](../app/Services/OrderFinancialService.php) · [付款入账](../app/Services/BalanceService.php)
 
 区块链渠道的费率上限仍为 99.9999%，链上报价要求扣费后有正数净额。商户通用默认费率会复制到新分配的两类渠道，因此也保留 99.9999% 上限。[支付方式](../app/Models/PaymentMethod.php) · [独立配置](../app/Services/MerchantPaymentSettingsService.php) · [链上报价](../app/Services/CryptoQuoteService.php)
+
+## D-93 区分报价入块期限和确认等待时间
+
+2026-12-11 在当前工作区实现。报价期限限制链上入块时间。按时足额进入规范链的交易在「核验中」持续等待冻结的确认数，即使超过 24 小时也可自动入账。调度按网络共用链头，到达目标后重新核对交易和最终性。没有付款证据的回调和持续故障沿用有界重试。[收件核验](../app/Services/CryptoReceiptVerificationService.php) · [调度](../app/Console/Commands/VerifyCryptoReceipts.php)
+
+确认少付或超额、超期入块、同单不同报价地址收到款，以及规范链变化导致的证据冲突进入「待审核」。未决收件先核实再判断是否少付。人工处理复用整单证据快照、平台权限、TOTP 和账本审计。入账后的新冲突保留原付款时间与收入凭证，人工按实际差额处理。两种未入账状态对商户查询均映射为 `pending`。[结算](../app/Services/CryptoSettlementService.php) · [人工账务处理](../app/Services/CryptoBalanceService.php) · [商户查询](../app/Services/OrderApiPayload.php)

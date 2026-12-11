@@ -318,7 +318,7 @@ class CryptoEvmVerificationTest extends TestCase
 
     public function test_changed_amount_for_same_event_requires_special_review_not_late_payment_acceptance(): void
     {
-        [, $receipt, $rpc] = $this->arrangeReceipt();
+        [$monitor, $receipt, $rpc] = $this->arrangeReceipt();
         $this->fakeRpc($rpc);
         $this->assertTrue($this->process($receipt));
         $event = CryptoChainEvent::query()->sole();
@@ -327,6 +327,7 @@ class CryptoEvmVerificationTest extends TestCase
         $this->assertTrue($this->process($receipt));
         $this->assertSame('review', $receipt->fresh()->status);
         $this->assertSame('economic_event_changed', $receipt->fresh()->last_error_code);
+        $this->assertSame('economic_event_changed', $monitor->paymentRequest->fresh()->review_reason);
         $this->assertNotNull($event->fresh()->orphaned_at);
         $this->assertSame($event->amount_units, $event->fresh()->amount_units);
     }

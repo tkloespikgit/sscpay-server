@@ -3,7 +3,6 @@
 namespace App\Http\Controllers;
 
 use App\Http\Requests\OpenCryptoPaymentRequest;
-use App\Models\CheckoutLink;
 use App\Models\Order;
 use App\Models\SystemConfig;
 use App\Services\CryptoCheckoutPresenter;
@@ -44,16 +43,13 @@ class CryptoPaymentPageController extends Controller
 
     private function order(Request $request, string $token): Order
     {
+        app()->setLocale('en');
+
         abort_unless(strtolower($request->getHost()) === strtolower((string) parse_url(config('app.url'), PHP_URL_HOST)), 404);
 
-        $order = Order::query()->withoutGlobalScopes()->where('payment_type', 'crypto')->where('payment_link_token', $token)
+        return Order::query()->withoutGlobalScopes()->where('payment_type', 'crypto')->where('payment_link_token', $token)
             ->where('created_at', '>', now()->subDays((int) SystemConfig::get('payment_link.expire_days', 7)))
             ->firstOrFail();
-        if ($order->source === CheckoutLink::ORDER_SOURCE) {
-            app()->setLocale('en');
-        }
-
-        return $order;
     }
 
     private function headers(): array

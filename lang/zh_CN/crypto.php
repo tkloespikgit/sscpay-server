@@ -12,6 +12,15 @@ return [
         'states' => ['pending' => '等待查询', 'running' => '查询中', 'completed' => '查询完成', 'error' => '查询失败'],
     ],
     'order' => [
+        'credited_review' => '待审核 · 已入账',
+        'verification_overdue' => '链上核验已满 24 小时',
+        'block_time' => '交易入块时间',
+        'confirmations' => '链上确认数',
+        'confirmation_progress' => ':observed / :required',
+        'confirmation_required' => '需 :required 次确认',
+        'last_checked' => '最近核验时间',
+        'next_check' => '下次核验',
+        'confirmation_height' => '目标区块高度 :height',
         'uncredited' => '尚未入账',
         'preparing' => '等待生成报价',
         'denomination' => '入账币种／网络',
@@ -48,6 +57,9 @@ return [
         'quote_transfer_progress' => ':confirmed / :total 笔已确认',
         'confirmed_transfer_count' => ':count 笔已确认',
         'review_reasons' => [
+            'canonical_block_changed' => '已观察到的收款区块发生重组',
+            'economic_event_changed' => '同一笔链上收款的金额与先前核验结果不一致',
+            'underpayment' => '实收低于报价，需复核',
             'additional_payment' => '入账后收到额外转账',
             'overpayment' => '多付，需复核',
             'expired_underpayment' => '报价已过期，实收不足',
@@ -249,6 +261,7 @@ return [
         ],
     ],
     'checkout' => [
+        'verifying' => '已在链上检测到足额付款，正在等待网络确认。无需再次转账。',
         'title' => '区块链付款', 'original' => '订单原始金额',
         'due' => '应付数量', 'address' => '收款地址', 'countdown' => '报价剩余时间',
         'progress' => '到账进度', 'received' => '已收到', 'not_received' => '未收到',

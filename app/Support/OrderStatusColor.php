@@ -11,6 +11,8 @@ class OrderStatusColor
 
     public const DEFAULT_COLORS = [
         'pending' => 'gray',
+        'crypto_verifying' => 'warning',
+        'crypto_review' => 'danger',
         'paid' => 'info',
         'pending_settlement' => 'warning',
         'shipped' => 'warning',

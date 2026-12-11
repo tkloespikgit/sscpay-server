@@ -25,14 +25,19 @@ if (root) {
     }
 
     function rememberQuote({ request_id, expires_at, asset, asset_label, due_amount, network_label, address }) {
-        if (displayedQuote?.request_id === request_id) return;
+        if (displayedQuote?.request_id === request_id && displayedQuote.englishLabels) return;
 
-        displayedQuote = { request_id, expires_at, asset, asset_label, due_amount, network_label, address };
+        displayedQuote = { request_id, expires_at, asset, due_amount, address, englishLabels: { asset_label, network_label } };
         try {
             sessionStorage.setItem(storageKey, JSON.stringify(displayedQuote));
         } catch {
             // The open page can still show the previous quote when storage is disabled.
         }
+    }
+
+    function previousQuote(data) {
+        const labels = displayedQuote.request_id === data.request_id ? data : displayedQuote.englishLabels;
+        return { ...displayedQuote, asset_label: labels?.asset_label, network_label: labels?.network_label };
     }
 
     function clearCopyFeedback() {
@@ -125,7 +130,7 @@ if (root) {
             (expired && displayedQuote.request_id === data.request_id)
             || (checking && Date.parse(displayedQuote.expires_at) <= now)
         );
-        const previous = showPrevious ? displayedQuote : (expired && data.due_amount ? { ...data, address: null } : null);
+        const previous = showPrevious ? previousQuote(data) : (expired && data.due_amount ? { ...data, address: null } : null);
         const quote = payable ? data : previous;
 
         if (payable) rememberQuote(data);

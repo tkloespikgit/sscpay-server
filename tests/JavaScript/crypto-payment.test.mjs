@@ -179,6 +179,22 @@ test('准备重试耗尽后打开付款页只读状态，仍可查到后续到�
     assert.equal(page.element('payment-status').textContent, paid.message);
 });
 
+test('打开核验中或待审核订单只查询状态，到账后显示成功消息', async () => {
+    for (const state of ['confirming', 'review']) {
+        const waiting = { ...withoutPaymentDetails(ready, state), message: 'Do not send another payment.' };
+        const paid = { ...withoutPaymentDetails(ready, 'paid'), message: 'Payment received. Thank you.' };
+        const page = await checkout({ statuses: [waiting, paid] });
+        assert.equal(page.element('payment-status').textContent, waiting.message);
+        assert.equal(page.element('requote').hidden, true);
+        assert.equal(page.element('payment-address').value, '');
+        assert.equal(page.element('open-wallet').hidden, true);
+
+        await page.poll();
+        assert.equal(page.element('payment-status').textContent, paid.message);
+        assert.deepEqual(page.requests.map(([, options]) => options.method ?? 'GET'), ['GET', 'GET']);
+    }
+});
+
 test('状态接口失联时隐藏二维码和钱包入口', async () => {
     const page = await checkout({ initial: amountQr, statuses: [amountQr, amountQr, new Error('Offline')] });
     await page.poll();
@@ -269,6 +285,29 @@ test('刷新同一订单仍显示已看过的过期地址，其他订单无法�
     const other = await checkout({ initial: expired, storage, token: 'other', now: startedAt + 900000 });
     assert.equal(other.element('expired-address').textContent, '');
     assert.equal(other.element('expired-amount').textContent, amountQr.due_amount);
+});
+
+test('历史缓存保留过期报价的地址和金额，只使用该报价的英文标签', async () => {
+    const legacy = {
+        request_id: ready.request_id, expires_at: ready.expires_at, asset: ready.asset, due_amount: ready.due_amount,
+        address: ready.address, asset_label: 'USDT（TRC20）', network_label: 'crypto.networks.tron-mainnet',
+    };
+    const storage = new Map([['crypto-checkout:/payment/token/crypto', JSON.stringify(legacy)]]);
+    const expired = { ...withoutPaymentDetails(ready, 'expired'), network_label: 'TRON mainnet', asset_label: 'USDT (TRC20)' };
+    const checking = {
+        ...withoutPaymentDetails(amountQr, 'checking'), request_id: 2,
+        network_label: 'Ethereum mainnet', asset_label: 'USDT (ERC20)',
+    };
+    const page = await checkout({ statuses: [expired, expired, checking], storage, now: startedAt + 900000 });
+    assert.equal(page.element('quote-network').textContent, 'TRON mainnet');
+    assert.equal(page.element('quote-asset').textContent, 'USDT (TRC20)');
+    assert.equal(page.element('expired-address').textContent, legacy.address);
+
+    await page.poll();
+    assert.equal(page.element('quote-network').textContent, '');
+    assert.equal(page.element('quote-asset').textContent, 'USDT');
+    assert.equal(page.element('expired-address').textContent, legacy.address);
+    assert.equal(page.element('expired-amount').textContent, legacy.due_amount);
 });
 
 test('进度用已收到的精确数量计算，未付足一最小单位时也不会显示为收齐', async () => {

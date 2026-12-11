@@ -72,6 +72,30 @@ final class CryptoBlockHistoryService
         return $this->header($network, $height)['hash'];
     }
 
+    /** Shared scheduling hints only. Each transaction is independently checked before confirming it.
+     * @return array{tip: int, finalized: int}
+     */
+    public function confirmationHeights(string $network): array
+    {
+        if (str_starts_with($network, 'ethereum-')) {
+            $tip = $this->evm->read($network, 'eth_getBlockByNumber', ['latest', false], quickProbe: true);
+            $finalized = $this->evm->read($network, 'eth_getBlockByNumber', ['finalized', false], quickProbe: true);
+
+            return ['tip' => CryptoEvm::integer($tip['number'] ?? null), 'finalized' => CryptoEvm::integer($finalized['number'] ?? null)];
+        }
+        if (str_starts_with($network, 'tron-')) {
+            $tip = $this->chains->tron($network, 'wallet', 'getnowblock', quickProbe: true);
+            $solidified = $this->chains->tron($network, 'walletsolidity', 'getnowblock', quickProbe: true);
+
+            return ['tip' => $this->integer($tip['block_header']['raw_data']['number'] ?? null),
+                'finalized' => $this->integer($solidified['block_header']['raw_data']['number'] ?? null)];
+        }
+        $info = $this->chains->utxo($network, 'getblockchaininfo', quickProbe: true);
+        $tip = $this->integer($info['blocks'] ?? null);
+
+        return ['tip' => $tip, 'finalized' => $tip];
+    }
+
     /** @return array{height: int, hash: string, parent: string, time: CarbonImmutable} */
     public function header(string $network, int $height): array
     {

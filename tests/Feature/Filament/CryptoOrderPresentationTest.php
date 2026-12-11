@@ -18,6 +18,7 @@ use App\Models\CryptoChainEvent;
 use App\Models\CryptoLedgerEntry;
 use App\Models\CryptoPaymentRequest;
 use App\Models\CryptoPaymentResolution;
+use App\Models\CryptoWebhookReceipt;
 use App\Models\Merchant;
 use App\Models\Order;
 use App\Models\OrderDailyStat;
@@ -65,6 +66,75 @@ class CryptoOrderPresentationTest extends TestCase
         Livewire::test(ViewOrder::class, ['record' => $this->creditedRequest->order_id])->assertOk()
             ->assertSee('0.04039200 ETH')->assertSee('1 USD = 1 USD; 1 ETH = 2500 USD')
             ->assertSee(__('crypto.order.markup', ['rate' => '2']));
+    }
+
+    public function test_order_list_separates_crypto_verification_and_review_and_displays_the_customer_email(): void
+    {
+        $verifying = $this->newReviewPayment($this->creditedRequest->due_units);
+        $verifying->update(['status' => 'confirming', 'review_reason' => null]);
+        $verifying->order->update(['status' => Order::STATUS_CRYPTO_VERIFYING, 'customer_email' => 'buyer@example.test']);
+        $review = $this->newReviewPayment('100');
+        $review->order->update(['status' => Order::STATUS_CRYPTO_REVIEW]);
+        $this->creditedRequest->update(['status' => 'review', 'review_reason' => 'credited_chain_reorg']);
+
+        $page = Livewire::test(ListOrders::class)->assertOk()
+            ->assertTableColumnVisible('customer_email')->assertSee('buyer@example.test')
+            ->assertTableColumnFormattedStateSet('status', '核验中', $verifying->order)
+            ->assertTableColumnHasDescription('status', null, $verifying->order)
+            ->assertTableColumnHasDescription('status', null, $review->order)
+            ->filterTable('status', [Order::STATUS_CRYPTO_VERIFYING])
+            ->assertCanSeeTableRecords([$verifying->order])->assertCanNotSeeTableRecords([$review->order, $this->creditedRequest->order])
+            ->filterTable('status', [Order::STATUS_CRYPTO_REVIEW])
+            ->assertCanSeeTableRecords([$review->order, $this->creditedRequest->order])->assertCanNotSeeTableRecords([$verifying->order])
+            ->assertSee('待审核 · 已入账');
+
+        $verifying->chainEvents()->update(['block_time' => now()->subHours(25)]);
+        $page->removeTableFilters()
+            ->assertTableColumnHasDescription('status', '链上核验已满 24 小时', $verifying->order)
+            ->filterTable('crypto_verification_overdue')
+            ->assertCanSeeTableRecords([$verifying->order])->assertCanNotSeeTableRecords([$review->order, $this->creditedRequest->order]);
+        CryptoChainEvent::factory()->create([
+            'merchant_id' => $verifying->merchant_id, 'crypto_payment_request_id' => $verifying->id,
+            'verified_at' => now(), 'block_time' => now()->subHour(),
+        ]);
+        $page->call('$refresh')->assertCanNotSeeTableRecords([$verifying->order]);
+        $page->removeTableFilters()->assertTableColumnHasDescription('status', null, $verifying->order);
+    }
+
+    public function test_customer_email_follows_the_order_reference_by_default_in_both_panels(): void
+    {
+        $this->creditedRequest->order->update(['customer_email' => 'buyer@example.test']);
+        foreach (['admin' => $this->reviewer, 'merchant' => $this->requester] as $panel => $user) {
+            Filament::setCurrentPanel($panel);
+            $this->actingAs($user);
+            $page = Livewire::test(ListOrders::class)->assertOk()->assertSee('buyer@example.test');
+            $columns = array_keys($page->instance()->getTable()->getVisibleColumns());
+            $this->assertSame('customer_email', $columns[array_search('order_no', $columns, true) + 1]);
+        }
+    }
+
+    public function test_verification_details_use_the_latest_check_for_this_transaction(): void
+    {
+        $this->creditedRequest->quote_snapshot = [
+            ...$this->creditedRequest->quote_snapshot, 'verification_policy' => ['minimum_confirmations' => 6],
+        ];
+        $request = $this->newReviewPayment($this->creditedRequest->due_units);
+        $request->update(['status' => 'confirming', 'review_reason' => null]);
+        $request->order->update(['status' => Order::STATUS_CRYPTO_VERIFYING]);
+        $event = $request->chainEvents()->sole();
+        $event->update(['confirmed_at' => null]);
+        $target = $event->block_height + 5;
+        CryptoWebhookReceipt::factory()->create([
+            'merchant_id' => $request->merchant_id, 'crypto_payment_request_id' => $request->id,
+            'transaction_hash' => $event->transaction_hash, 'status' => 'confirming', 'last_checked_at' => now()->subMinute(),
+            'next_attempt_at' => now()->addMinutes(5), 'confirmation_block_height' => $event->block_height,
+            'confirmation_target_height' => $target, 'observed_confirmations' => 2,
+        ]);
+
+        Livewire::test(ViewOrder::class, ['record' => $request->order_id])->assertOk()
+            ->assertSee('核验中')->assertSee('交易入块时间')->assertSee($event->block_time->timezone(FilamentTimezone::get())->format('Y/m/d H:i:s'))
+            ->assertSee('链上确认数')->assertSee('2 / 6')
+            ->assertSee('最近核验时间')->assertSee('下次核验')->assertSee('目标区块高度 '.$target);
     }
 
     public function test_crypto_order_detail_shows_its_voucher_quotes_and_transfers(): void

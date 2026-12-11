@@ -12,6 +12,7 @@ use App\Models\CryptoLedgerEntry;
 use App\Models\CryptoPaymentRequest;
 use App\Models\CryptoWebhookReceipt;
 use App\Models\Merchant;
+use App\Models\Order;
 use App\Models\User;
 use App\Services\CryptoAddressCheckService;
 use App\Services\CryptoAddressMonitorService;
@@ -231,7 +232,7 @@ class CryptoAddressCheckTest extends TestCase
         $this->assertSame('40392000000000000', CryptoLedgerEntry::query()->sole()->amount_units);
     }
 
-    public function test_rechecks_orphan_an_unconfirmed_payment_then_credit_the_same_transfer_once_after_reinclusion(): void
+    public function test_rechecks_preserve_the_reincluded_transfer_for_review_after_an_observed_payment_is_orphaned(): void
     {
         [$monitor, $rpc] = $this->historyFixture('USDT');
         Queue::fake();
@@ -265,8 +266,9 @@ class CryptoAddressCheckTest extends TestCase
         $this->assertSame($event->id, CryptoChainEvent::query()->sole()->id);
         $this->assertNotNull($event->fresh()->confirmed_at);
         $this->assertNull($event->fresh()->orphaned_at);
-        $this->assertSame('paid', $order->fresh()->status);
-        $this->assertSame('100980000', CryptoLedgerEntry::query()->sole()->amount_units);
+        $this->assertSame(Order::STATUS_CRYPTO_REVIEW, $order->fresh()->status);
+        $this->assertSame('canonical_block_changed', $monitor->paymentRequest->fresh()->review_reason);
+        $this->assertDatabaseCount('crypto_ledger_entries', 0);
     }
 
     public function test_failure_does_not_complete_a_round_and_retry_resumes_without_duplicate_income(): void
