@@ -1,5 +1,9 @@
 @php
+    use Filament\Support\Facades\FilamentColor;
+    use Filament\Support\View\Components\ButtonComponent;
+
     $order = $getRecord();
+    $primaryButtonClasses = FilamentColor::getComponentClasses(ButtonComponent::make(), 'primary');
     $references = [
         'order_no' => $order->order_no,
         'merchant_order_no' => $order->merchant_order_no,
@@ -35,11 +39,21 @@
                 style="display: inline-flex; align-items: center; align-self: flex-start; gap: 0.375rem; cursor: pointer; text-align: start;"
                 x-on:click.stop="copy($el.dataset.copyValue).then(message => $tooltip(message, { theme: $store.theme, timeout: 2000 }))"
             >
-                <x-filament::badge size="sm" :color="$field === 'order_no' && $order->activeDisputeEvent ? 'danger' : 'gray'">
+                <x-filament::badge
+                    size="sm"
+                    :color="$field === 'order_no' && $order->activeDisputeEvent ? 'danger' : 'gray'"
+                    style="flex: none; min-inline-size: max-content;"
+                >
                     {{ __("admin.order.reference_badges.$field") }}
                 </x-filament::badge>
-                <span @style(['color: light-dark(black, white)' => $field === 'order_no'])>
-                    {{ mb_strlen($value) > 32 ? mb_substr($value, 0, 32).'…' : $value }}
+                <span
+                    @class($field === 'transaction_id' ? $primaryButtonClasses : [])
+                    @style([
+                        'color: light-dark(black, white)' => $field === 'order_no',
+                        'color: light-dark(var(--bg), var(--dark-bg))' => $field === 'transaction_id',
+                    ])
+                >
+                    {{ mb_strlen($value) > 32 ? mb_substr($value, 0, 10).'…'.mb_substr($value, -12) : $value }}
                 </span>
             </button>
         @endif

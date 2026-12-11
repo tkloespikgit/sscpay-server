@@ -467,14 +467,12 @@ class OrderListFiltersTest extends TestCase
             ->assertCanRenderTableColumn('transaction_id');
     }
 
-    public function test_order_numbers_show_labeled_32_character_previews_and_copy_the_full_values(): void
+    public function test_order_numbers_over_32_characters_show_both_ends_and_copy_the_full_values(): void
     {
         $this->app->setLocale('zh_CN');
         $systemNumber = str_repeat('12345678', 4);
-        $merchantPrefix = str_repeat('订单', 16);
-        $merchantNumber = $merchantPrefix.'9';
-        $hashPrefix = '0x'.str_repeat('abcdef', 5);
-        $hash = $hashPrefix.str_repeat('9', 34);
+        $merchantNumber = '商户编号甲乙丙丁戊己'.str_repeat('中', 11).'尾号0123456789';
+        $hash = '0x12345678'.str_repeat('a', 44).'fedcba987654';
         $order = $this->makeOrder($systemNumber, $merchantNumber, ['transaction_id' => $hash]);
 
         $html = Livewire::test(ListOrders::class)->assertCanSeeTableRecords([$order])->html();
@@ -488,8 +486,8 @@ class OrderListFiltersTest extends TestCase
 
         $this->assertSame([
             $systemNumber => '系统 '.$systemNumber,
-            $merchantNumber => '商户 '.$merchantPrefix.'…',
-            $hash => '渠道 '.$hashPrefix.'…',
+            $merchantNumber => '商户 商户编号甲乙丙丁戊己…尾号0123456789',
+            $hash => '渠道 0x12345678…fedcba987654',
         ], $references);
     }
 
