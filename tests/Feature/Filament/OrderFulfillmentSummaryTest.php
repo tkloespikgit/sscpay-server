@@ -5,13 +5,18 @@ namespace Tests\Feature\Filament;
 use App\Filament\Resources\OrderResource\Pages\ViewOrder;
 use App\Models\Carrier;
 use App\Models\Merchant;
+use App\Models\MerchantLogisticsTrackingSetting;
 use App\Models\OrderShipmentSync;
 use App\Models\OrderShipping;
+use App\Models\SystemConfig;
 use App\Models\User;
 use App\Services\LogisticsTracking\Drivers\SeventeenTrack\SeventeenTrackDriver;
 use App\Support\Permissions;
+use Filament\Actions\Testing\TestAction;
 use Filament\Facades\Filament;
+use Filament\Schemas\Components\Section;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Http;
 use Livewire\Livewire;
 use Tests\Concerns\CreatesTestOrders;
 use Tests\TestCase;
@@ -28,6 +33,69 @@ class OrderFulfillmentSummaryTest extends TestCase
         $this->createMerchantAndApplication();
         $this->actingAs(User::factory()->create(['is_super_admin' => true]));
         Filament::setCurrentPanel('admin');
+    }
+
+    public function test_order_details_sections_can_be_collapsed_independently(): void
+    {
+        $order = $this->makeOrder('FULFILL-SECTIONS', 'M-FULFILL-SECTIONS');
+        $page = Livewire::test(ViewOrder::class, ['record' => $order->getRouteKey()])
+            ->assertOk()
+            ->assertSee(__('admin.order.sections.related_details'));
+        $sections = collect($page->instance()->getSchema('infolist')->getFlatComponents(withActions: false, withHidden: true))
+            ->whereInstanceOf(Section::class);
+
+        $this->assertContains(__('admin.order.sections.settlement_summary'), $sections->map->getHeading());
+        foreach ($sections as $section) {
+            $this->assertTrue($section->isCollapsible(), (string) $section->getHeading());
+            $this->assertSame($section->getHeading() === __('admin.order.sections.customer_shipping'), $section->isCollapsed());
+        }
+
+        $this->assertTrue($page->instance()->getRelationManagersContentComponent()->isCollapsible());
+    }
+
+    public function test_tracking_query_requires_a_waybill_enabled_tracking_and_shipping_permission(): void
+    {
+        Http::fake();
+        $order = $this->makeOrder('FULFILL-POLL', 'M-FULFILL-POLL', [
+            'status' => 'paid', 'logistics_tracking_enabled' => true,
+        ]);
+        $action = TestAction::make('pollTrackingNow')->schemaComponent();
+
+        Livewire::test(ViewOrder::class, ['record' => $order->getRouteKey()])
+            ->assertActionDoesNotExist($action)
+            ->assertSee(__('admin.order.actions_shipping.record'));
+
+        SystemConfig::set('logistics_tracking.available_drivers', ['seventeen_track'], 'logistics');
+        MerchantLogisticsTrackingSetting::query()->create([
+            'merchant_id' => $order->merchant_id,
+            'driver' => 'seventeen_track',
+            'base_url' => 'https://api.17track.test/track/v2.4',
+            'api_token' => 'test-api-token',
+            'webhook_secret' => 'test-webhook-secret',
+            'webhook_token' => 'test-fulfillment-track-token',
+        ]);
+        $shipping = $order->shipping()->create([
+            'merchant_id' => $order->merchant_id, 'logistics_company' => 'ups',
+            'tracking_number' => '1Z-FULFILL-POLL', 'shipped_at' => now(), 'operator_id' => 0,
+        ]);
+        $page = Livewire::test(ViewOrder::class, ['record' => $order->getRouteKey()])
+            ->assertActionVisible($action);
+
+        $shipping->update(['tracking_number' => ' ']);
+        $page->mountAction($action)->assertActionNotMounted();
+
+        $shipping->update(['tracking_number' => '1Z-FULFILL-POLL']);
+        $order->update(['logistics_tracking_enabled' => false]);
+        Livewire::test(ViewOrder::class, ['record' => $order->getRouteKey()])->assertActionDoesNotExist($action);
+
+        $order->update(['logistics_tracking_enabled' => true]);
+        $reader = User::factory()->create(['merchant_id' => $order->merchant_id]);
+        $reader->givePermissionTo(Permissions::ORDERS_VIEW);
+        Filament::setCurrentPanel('merchant');
+        $this->actingAs($reader);
+        Livewire::test(ViewOrder::class, ['record' => $order->getRouteKey()])->assertActionDoesNotExist($action);
+
+        Http::assertNothingSent();
     }
 
     public function test_customer_address_and_tracking_link_render_in_one_block(): void
@@ -200,6 +268,8 @@ class OrderFulfillmentSummaryTest extends TestCase
         $this->assertStringContainsString('API', $html);
         $this->assertStringContainsString(__('admin.merchant_shipment_sync.statuses.failed'), $html);
         $this->assertStringContainsString('Merchant site timed out', $html);
+        $this->assertStringContainsString(__('admin.order.statuses.shipped').' · '.__('admin.merchant_shipment_sync.statuses.failed'), $html);
+        $this->assertMatchesRegularExpression('/isCollapsed:\s*true/', $html);
         $this->assertStringContainsString($flaggedAt->timezone(config('app.timezone'))->format('Y/m/d H:i:s'), $html);
     }
 }

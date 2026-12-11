@@ -4,6 +4,7 @@ namespace App\Filament\Resources\OrderResource\Pages;
 
 use App\Filament\Resources\LogisticsImportTaskResource;
 use App\Filament\Resources\OrderResource;
+use App\Filament\Support\HasOrderHeaderFilters;
 use App\Jobs\ProcessLogisticsImportJob;
 use App\Models\LogisticsImportTask;
 use App\Models\User;
@@ -16,6 +17,7 @@ use Filament\Notifications\Notification;
 use Filament\Resources\Pages\ListRecords;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\Storage;
+use Livewire\Attributes\Locked;
 use OverflowException;
 
 /**
@@ -24,7 +26,19 @@ use OverflowException;
  */
 class ListOrders extends ListRecords
 {
+    use HasOrderHeaderFilters;
+
     protected static string $resource = OrderResource::class;
+
+    #[Locked]
+    public bool $showOrderSummary = false;
+
+    public function toggleOrderSummary(): void
+    {
+        abort_unless(OrderResource::canViewAny(), 403);
+
+        $this->showOrderSummary = ! $this->showOrderSummary;
+    }
 
     protected function getHeaderActions(): array
     {

@@ -7,6 +7,7 @@ use App\Filament\Auth\Login;
 use App\Filament\Pages\AdminDashboard;
 use App\Filament\Resources\OrderResource;
 use App\Filament\Resources\OrderResource\Pages\ListOrders;
+use App\Filament\Support\OrderTableToolbar;
 use App\Http\Controllers\PluginDownloadController;
 use App\Services\CryptoOrderStatisticsService;
 use App\Support\CryptoFinanceAccess;
@@ -185,13 +186,17 @@ body, .fi-main, .fi-layout {
                 </style>
                 '
             )
-            // 订单列表页"本次查询统计"：TablesRenderHook::TOOLBAR_AFTER 在表格 Blade 模板里
-            // 调用时不带 scopes（见 vendor/filament/tables/resources/views/index.blade.php），
-            // 所以这里注册时也不能传 scopes 去卡表格实例——只能全局注册，
-            // 再用 Livewire::current() 在闭包里判断"当前渲染的是不是订单列表页"，
-            // 避免这段统计出现在其他资源的表格上。
+            ->renderHook(TablesRenderHook::HEADER_CELL, function (array $data): string {
+                $livewire = Livewire::current();
+
+                if ($data['isReordering'] || ! $livewire || ! method_exists($livewire, 'renderOrderHeaderFilter')) {
+                    return '';
+                }
+
+                return $livewire->renderOrderHeaderFilter($data['column']);
+            })
             ->renderHook(
-                TablesRenderHook::TOOLBAR_AFTER,
+                TablesRenderHook::TOOLBAR_REORDER_TRIGGER_BEFORE,
                 function (): string {
                     $livewire = Livewire::current();
 
@@ -199,11 +204,53 @@ body, .fi-main, .fi-layout {
                         return '';
                     }
 
-                    return view('filament.tables.order-currency-stats', [
+                    return view('filament.tables.order-list-summary-trigger', ['expanded' => $livewire->showOrderSummary])->render();
+                }
+            )
+            ->renderHook(
+                TablesRenderHook::TOOLBAR_COLUMN_MANAGER_TRIGGER_BEFORE,
+                function (): string {
+                    $table = OrderTableToolbar::inlineFiltersFor(Livewire::current());
+
+                    if ($table === null) {
+                        return '';
+                    }
+
+                    return $table->getFiltersTriggerAction()
+                        ->badge($table->getActiveFiltersCount())
+                        ->alpineClickHandler('areFiltersOpen = !areFiltersOpen')
+                        ->extraAttributes([
+                            'x-bind:aria-expanded' => 'areFiltersOpen.toString()',
+                            'aria-controls' => 'order-list-filters',
+                        ], merge: true)
+                        ->toHtml();
+                }
+            )
+            // TOOLBAR_AFTER 不传 scopes，通过当前 Livewire 页面限定筛选表单和统计的显示范围。
+            ->renderHook(
+                TablesRenderHook::TOOLBAR_AFTER,
+                function (): string {
+                    $livewire = Livewire::current();
+                    $table = OrderTableToolbar::inlineFiltersFor($livewire);
+
+                    if ($table === null) {
+                        return '';
+                    }
+
+                    $filters = view('filament.tables.order-list-filters', ['table' => $table])->render();
+
+                    if (! $livewire instanceof ListOrders) {
+                        return $filters;
+                    }
+
+                    $summary = $livewire->showOrderSummary ? [
                         'stats' => OrderResource::currencyStats($livewire),
+                        'showHeading' => false,
                         'cryptoStats' => CryptoFinanceAccess::allowed(CryptoFinanceAccess::user(), Permissions::CRYPTO_FINANCE_VIEW)
                             ? app(CryptoOrderStatisticsService::class)->summarize($livewire->getFilteredTableQuery()) : [],
-                    ])->render();
+                    ] : null;
+
+                    return $filters.view('filament.tables.order-list-summary', ['summary' => $summary])->render();
                 }
             )
             ->maxContentWidth('full')

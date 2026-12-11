@@ -5,7 +5,9 @@ namespace Tests\Feature;
 use App\Filament\Resources\ApplicationResource\Pages\EditApplication;
 use App\Filament\Resources\CombinedOrders\CombinedOrderResource;
 use App\Filament\Resources\CombinedOrders\Pages\ManageCombinedOrders;
+use App\Filament\Resources\CombinedOrders\Pages\ViewCombinedOrder;
 use App\Filament\Resources\OrderResource;
+use App\Filament\Resources\OrderResource\Pages\ListOrders;
 use App\Filament\Resources\PaymentGroupResource\Pages\CreatePaymentGroup;
 use App\Filament\Resources\PaymentGroupResource\Pages\EditPaymentGroup;
 use App\Models\Merchant;
@@ -15,6 +17,7 @@ use App\Services\PaymentGroupMethodService;
 use App\Support\Permissions;
 use Filament\Actions\Testing\TestAction;
 use Filament\Facades\Filament;
+use Filament\Schemas\Components\Section;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Validation\ValidationException;
@@ -38,32 +41,90 @@ class CombinedPaymentAdminTest extends TestCase
     public function test_parent_list_is_read_only_and_isolated_by_merchant(): void
     {
         $own = $this->combinedParent(['order_snapshot' => ['checkout_customer_ip' => '198.51.100.51']]);
+        $pendingChild = $this->makeOrder('COMBINED-CHILD-NEXT', 'COMBINED-CHILD-S002', [
+            'combined_order_id' => $own->id, 'combined_sequence' => 2, 'status' => 'pending',
+        ]);
         $child = $this->makeOrder('COMBINED-CHILD', 'COMBINED-CHILD-S001', [
-            'combined_order_id' => $own->id, 'combined_sequence' => 1,
+            'combined_order_id' => $own->id, 'combined_sequence' => 1, 'status' => 'paid', 'paid_at' => '2026-11-16 10:25:00',
+            'amount' => '42.35', 'currency' => 'USD',
         ]);
         $other = $this->combinedParent(['merchant_id' => Merchant::create(['name' => 'Other'])->id]);
         $user = User::factory()->create(['merchant_id' => $this->merchant->id, 'status' => true]);
         $user->givePermissionTo(Permissions::COMBINED_ORDERS_VIEW);
-        $page = Livewire::actingAs($user)->test(ManageCombinedOrders::class)
+        $url = CombinedOrderResource::getUrl('view', ['record' => $own]);
+        Livewire::actingAs($user)->test(ManageCombinedOrders::class)
             ->assertCanSeeTableRecords([$own])->assertCanNotSeeTableRecords([$other])
-            ->mountAction(TestAction::make('view')->table($own))
-            ->assertActionMounted(TestAction::make('view')->table($own));
-        $html = $page->instance()->getSchema($page->instance()->getMountedActionSchemaName())->toHtml();
+            ->assertActionHasUrl(TestAction::make('view')->table($own), $url);
+        $page = Livewire::test(ViewCombinedOrder::class, ['record' => $own->getRouteKey()])
+            ->assertOk()
+            ->assertSeeHtml('fi-in-table-repeatable')
+            ->assertSeeInOrder([$child->merchant_order_no, $pendingChild->merchant_order_no])
+            ->assertSee(__('combined.part', ['number' => 1]))
+            ->assertSee('42.35')
+            ->assertSee(__('admin.order.statuses.paid'))
+            ->assertSee(__('admin.order.fields.paid_at'));
+        $details = $page->instance()->getSchema('infolist');
+        $sections = collect($details->getFlatComponents(withActions: false))->whereInstanceOf(Section::class);
+        $this->assertSame([__('combined.admin.title'), __('combined.history')], $sections->map->getHeading()->values()->all());
+        foreach ($sections as $section) {
+            $this->assertTrue($section->isCollapsible());
+        }
+
+        $html = $details->toHtml();
         $this->assertStringContainsString($child->merchant_order_no, $html);
         $this->assertStringContainsString('198.51.100.51', $html);
         $this->assertStringNotContainsString(OrderResource::getUrl('view', ['record' => $child]), $html);
+        $this->get($url)->assertOk();
+        $this->get(CombinedOrderResource::getUrl('view', ['record' => $other]))->assertNotFound();
         $this->assertFalse(OrderResource::canView($child));
         $this->assertFalse(CombinedOrderResource::canView($other));
         $this->assertFalse(CombinedOrderResource::canEdit($own));
         $this->assertFalse(CombinedOrderResource::canDelete($own));
         $this->assertFalse(CombinedOrderResource::canCreate());
+
+        $unrelated = $this->makeOrder('COMBINED-UNRELATED', 'COMBINED-UNRELATED');
+        $allChildrenUrl = OrderResource::getUrl('index', [
+            'filters' => ['combined_payment' => ['combined_order_id' => $own->id]],
+        ]);
+        $oneChildUrl = OrderResource::getUrl('index', [
+            'filters' => ['combined_payment' => ['combined_order_id' => $own->id, 'child_order_no' => $child->order_no]],
+        ]);
+
+        $user->givePermissionTo(Permissions::ORDERS_VIEW);
+        $this->actingAs($user->fresh())->get(CombinedOrderResource::getUrl('index'))->assertOk()->assertSee($allChildrenUrl);
+        $this->get($url)->assertOk()->assertSee($allChildrenUrl)->assertSee($oneChildUrl);
+        $this->get($allChildrenUrl)->assertOk()
+            ->assertSee($child->merchant_order_no)
+            ->assertSee($pendingChild->merchant_order_no)
+            ->assertDontSee($unrelated->merchant_order_no);
+        $this->get($oneChildUrl)->assertOk()
+            ->assertSee($child->merchant_order_no)
+            ->assertDontSee($pendingChild->merchant_order_no)
+            ->assertDontSee($unrelated->merchant_order_no);
+        $this->get(OrderResource::getUrl('index'))->assertOk()
+            ->assertDontSee(__('combined.admin.order_no'))
+            ->assertDontSee(__('combined.admin.child_order_no'));
+
+        Livewire::test(ListOrders::class)
+            ->filterTable('combined_payment', ['combined_order_id' => $own->id, 'child_order_no' => $child->order_no])
+            ->assertCanSeeTableRecords([$child])
+            ->assertCanNotSeeTableRecords([$pendingChild, $unrelated])
+            ->call('resetTableFiltersForm')
+            ->assertCanSeeTableRecords([$child, $pendingChild, $unrelated]);
     }
 
     public function test_parent_list_requires_its_own_view_permission(): void
     {
+        $order = $this->combinedParent();
         $user = User::factory()->create(['merchant_id' => $this->merchant->id]);
         $user->givePermissionTo(Permissions::ORDERS_VIEW);
         Livewire::actingAs($user)->test(ManageCombinedOrders::class)->assertForbidden();
+        $this->get(CombinedOrderResource::getUrl('view', ['record' => $order]))->assertForbidden();
+
+        $user->givePermissionTo(Permissions::COMBINED_ORDERS_VIEW);
+        $this->actingAs($user->fresh())->get(CombinedOrderResource::getUrl('view', ['record' => $order]))
+            ->assertOk()
+            ->assertSee(__('combined.admin.no_payment_records'));
     }
 
     public function test_parent_list_rejects_guests_and_disabled_accounts_but_allows_super_admins(): void

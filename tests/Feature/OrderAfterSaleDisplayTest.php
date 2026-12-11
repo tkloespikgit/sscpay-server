@@ -237,6 +237,7 @@ class OrderAfterSaleDisplayTest extends TestCase
     {
         $this->prepareReader();
         app()->setLocale($locale);
+        Filament::bootCurrentPanel();
 
         Livewire::test(ManageRefundOrders::class)->assertSee($paidLabel)->assertSee($refundLabel);
         Livewire::test(ManageChargebackOrders::class)->assertSee($paidLabel)->assertSee($refundLabel)->assertSee($chargebackLabel);

@@ -84,6 +84,7 @@ class ViewOrder extends ViewRecord
     {
         return $schema->components([
             Section::make(__('admin.order.sections.order_info'))
+                ->collapsible()
                 ->schema([
                     Grid::make(4)->schema([
                         TextEntry::make('order_no')
@@ -128,7 +129,7 @@ class ViewOrder extends ViewRecord
                 ])
                 ->columnSpanFull(),
 
-            Section::make(__('admin.order.sections.amount_info'))->schema([
+            Section::make(__('admin.order.sections.amount_info'))->collapsible()->schema([
                 Grid::make(4)->schema([
                     TextEntry::make('amount')
                         ->label(__('admin.order.fields.original_transaction_amount'))
@@ -137,14 +138,13 @@ class ViewOrder extends ViewRecord
                         ->color('primary'),
                     TextEntry::make('settlement_amount')
                         ->label(__('admin.order.fields.settlement_amount'))
-                        ->state(fn (Order $record): ?string => $record->payment_type === 'crypto'
-                            ? (CryptoOrderDisplay::totals($record) === null ? null : CryptoOrderDisplay::amount($record))
-                            : ($record->settlement_amount === null ? null : '$'.number_format((float) $record->settlement_amount, 2)))
+                        ->state(fn (Order $record): ?string => $record->settlement_amount === null
+                            ? null
+                            : '$'.number_format((float) $record->settlement_amount, 2))
+                        ->visible(fn (Order $record): bool => $record->payment_type !== 'crypto')
                         ->placeholder('—')
                         ->weight(FontWeight::Bold)
                         ->color('success'),
-                    TextEntry::make('crypto_denomination')->label(__('crypto.order.denomination'))
-                        ->state(fn (Order $record): string => CryptoOrderDisplay::denomination($record))->visible(fn (Order $record): bool => $record->payment_type === 'crypto'),
                     TextEntry::make('settlement_mode')->visible(fn (Order $record): bool => $record->payment_type !== 'crypto')
                         ->label(__('settlement.fields.mode'))
                         ->formatStateUsing(fn (?string $state): ?string => match ($state) {
@@ -197,10 +197,9 @@ class ViewOrder extends ViewRecord
                         ->visible(fn (Order $record): bool => self::canSeeAmountBreakdown() && $record->payment_type !== 'crypto'),
                     TextEntry::make('fee_fixed_amount')->label(__('admin.order.fields.fee_fixed_amount'))->money('usd')
                         ->visible(fn (Order $record): bool => self::canSeeAmountBreakdown() && $record->payment_type !== 'crypto'),
-                    TextEntry::make('crypto_fee')->label(__('crypto.order.fee'))->state(fn (Order $record): string => CryptoOrderDisplay::amount($record, 'fee'))
-                        ->visible(fn (Order $record): bool => self::canSeeAmountBreakdown() && $record->payment_type === 'crypto'),
                 ]),
                 Section::make(__('admin.order.sections.settlement_summary'))
+                    ->collapsible()
                     ->visible(fn (Order $record): bool => $record->payment_type !== 'crypto')
                     ->visible(fn (Order $record): bool => $record->settlement?->status === OrderSettlement::STATUS_SETTLED)
                     ->schema([
@@ -211,21 +210,26 @@ class ViewOrder extends ViewRecord
             ])->columnSpanFull(),
 
             Section::make(__('crypto.order.voucher'))
+                ->key('cryptoVoucher')
+                ->collapsible()
                 ->visible(fn (Order $record): bool => $record->payment_type === 'crypto')
+                ->headerActions([
+                    CryptoPaymentReviewResource::reconcileAction(),
+                    CryptoPaymentReviewResource::recheckAction(),
+                ])
                 ->schema([
                     Grid::make(4)->schema([
-                        TextEntry::make('crypto_voucher_address')->label(__('crypto.order.receive_address'))
-                            ->state(fn (Order $record): ?string => $this->voucherAddress($this->cryptoOrder($record)))
-                            ->copyable()->placeholder('—')->columnSpan(2),
-                        TextEntry::make('crypto_voucher_hash')->label(__('crypto.finance.fields.transaction_hash'))
-                            ->state(fn (Order $record): ?string => $this->voucherHashes($this->cryptoOrder($record)))
-                            ->copyable()->placeholder('—')->columnSpan(2),
-                        TextEntry::make('crypto_voucher_quoted')->label(__('crypto.order.quoted_amount'))
-                            ->state(fn (Order $record): string => $this->voucherQuoted($this->cryptoOrder($record))),
                         TextEntry::make('crypto_voucher_received')->label(__('crypto.order.received_amount'))
                             ->state(fn (Order $record): string => $this->voucherReceived($this->cryptoOrder($record)))
                             ->weight(FontWeight::Bold)
                             ->color('success'),
+                        TextEntry::make('crypto_voucher_fee')->label(__('crypto.order.fee'))
+                            ->state(fn (Order $record): ?string => $this->voucherLedgerAmount($record, 'fee'))
+                            ->placeholder('—')
+                            ->visible(fn (): bool => self::canSeeAmountBreakdown()),
+                        TextEntry::make('crypto_voucher_net')->label(__('crypto.order.net'))
+                            ->state(fn (Order $record): ?string => $this->voucherLedgerAmount($record, 'net'))
+                            ->placeholder('—')->weight(FontWeight::Bold)->color('success'),
                         TextEntry::make('crypto_voucher_status')->label(__('admin.order.fields.status'))
                             ->weight(FontWeight::Bold)
                             ->state(function (Order $record): string {
@@ -247,6 +251,14 @@ class ViewOrder extends ViewRecord
                                     default => null,
                                 };
                             }),
+                        TextEntry::make('crypto_voucher_denomination')->label(__('crypto.order.denomination'))
+                            ->state(fn (Order $record): string => CryptoOrderDisplay::denomination($this->cryptoOrder($record))),
+                        TextEntry::make('crypto_voucher_transfers')->label(__('crypto.order.order_transfer_summary'))
+                            ->visible(fn (Order $record): bool => $this->cryptoOrder($record)->cryptoRequests->count() > 1)
+                            ->state(fn (Order $record): string => trans_choice(
+                                'crypto.order.confirmed_transfer_count',
+                                $this->confirmedCryptoTransfers($this->cryptoOrder($record))->count(),
+                            )),
                     ]),
                     View::make('filament.resources.order-resource.crypto-blockchain')
                         ->viewData(fn (Order $record): array => $this->cryptoTable($record))
@@ -255,6 +267,7 @@ class ViewOrder extends ViewRecord
                 ])->columnSpanFull(),
 
             Section::make(__('admin.order.after_sale.section'))
+                ->collapsible()
                 ->visible(fn (Order $record): bool => OrderAfterSaleService::hasRefund($this->afterSaleOrder($record))
                     || OrderAfterSaleService::isChargeback($this->afterSaleOrder($record)))
                 ->schema([
@@ -309,6 +322,7 @@ class ViewOrder extends ViewRecord
                 ])->columnSpanFull(),
 
             Section::make(__('admin.finance.refund.outstanding'))
+                ->collapsible()
                 ->visible(fn (Order $record): bool => $record->gatewayRefunds()->where('merchant_id', $record->merchant_id)->unsettled()->exists())
                 ->schema([
                     RepeatableEntry::make('unsettled_gateway_refunds')->hiddenLabel()
@@ -329,6 +343,7 @@ class ViewOrder extends ViewRecord
                 ])->columnSpanFull(),
 
             Section::make(__('admin.finance.refund.conflicts'))
+                ->collapsible()
                 ->visible(fn (Order $record): bool => DB::table('gateway_refund_conflicts')->where('order_id', $record->id)->exists())
                 ->schema([
                     RepeatableEntry::make('gateway_refund_conflicts')->hiddenLabel()
@@ -354,6 +369,8 @@ class ViewOrder extends ViewRecord
                 ])->columnSpanFull(),
 
             Section::make(__('admin.order.sections.customer_shipping'))
+                ->description(fn (Order $record): string => self::shippingSummary($record))
+                ->collapsed()
                 ->schema([
                     self::fulfillmentHeadingEntry('customer_block_heading', __('admin.order.sections.customer')),
                     Grid::make(4)->schema([
@@ -495,19 +512,16 @@ class ViewOrder extends ViewRecord
                         ->icon('heroicon-o-magnifying-glass')
                         ->color('gray')
                         ->size(Size::ExtraSmall)
-                        /*->visible(function (Order $record): bool {
-                            if (! auth()->user()?->can(Permissions::ORDERS_SHIP) || ! $record->shipping) {
-                                return false;
-                            }
-
-                            if (trim((string) $record->shipping->tracking_number) === '') {
-                                return false;
-                            }
-
-                            return app(LogisticsTrackingSyncService::class)->gatesAllow($record->shipping);
-                        })*/
+                        ->authorize(fn (Order $record): bool => $this->canPerformOrderAction($record, Permissions::ORDERS_SHIP))
+                        ->visible(fn (Order $record, LogisticsTrackingSyncService $sync): bool => $record->shipping !== null
+                            && filled($record->shipping->tracking_number)
+                            && $sync->gatesAllow($record->shipping))
                         ->action(function (Order $record, LogisticsTrackingSyncService $sync): void {
-                            $ok = $sync->pollTrackInfo($record->shipping);
+                            $this->authorizeOrderAction(Permissions::ORDERS_SHIP);
+
+                            $record->load('shipping');
+                            $shipping = $record->shipping;
+                            $ok = $shipping !== null && filled($shipping->tracking_number) && $sync->pollTrackInfo($shipping);
                             $this->record->refresh();
                             $this->record->load('shipping');
 
@@ -582,6 +596,7 @@ class ViewOrder extends ViewRecord
                 ])
                 ->columnSpanFull(),
             Section::make(__('admin.order.payer_details.section'))
+                ->collapsible()
                 ->visible(fn (Order $record, OrderPayerDetails $details): bool => $details->canView($record))
                 ->schema([
                     View::make('filament.resources.order-resource.payer-details')
@@ -613,12 +628,12 @@ class ViewOrder extends ViewRecord
     {
         if ($record->payment_type === 'crypto') {
             $record->loadMissing([
-                'cryptoIncome.cryptoPaymentRequest.cryptoAddress',
-                'cryptoIncome.cryptoPaymentRequest.chainEvents',
+                'cryptoIncome.cryptoPaymentRequest',
                 'cryptoRequests.cryptoAddress',
                 'cryptoRequests.chainEvents',
                 'cryptoChainEvents.cryptoPaymentRequest.cryptoAddress',
                 'latestCryptoResolution',
+                'latestCryptoRequest',
             ]);
         }
 
@@ -626,25 +641,46 @@ class ViewOrder extends ViewRecord
     }
 
     /**
-     * @return array{groups: list<array{address: ?string, quoted: string, expires: string, status: string, status_color: ?string, reason: ?string, events: list<array{hash: string, amount: string, status: string, status_color: ?string, verified: string, confirmed: string}>}>, showReviewReason: bool}
+     * @return array{groups: list<array{id: int, title: string, expanded: bool, address: ?string, quoted: string, expires: string, status: string, status_color: ?string, reason: ?string, review_summary: ?string, transfer_summary: string, events: list<array{hash: string, amount: string, status: string, status_color: ?string, verified: string, confirmed: string}>}>}
      */
     private function cryptoTable(Order $record): array
     {
         $order = $this->cryptoOrder($record);
 
+        $creditedId = $order->cryptoIncome?->crypto_payment_request_id;
+        $latestId = $order->cryptoRequests->max('id');
+
         return [
-            'showReviewReason' => $order->cryptoRequests->contains(
-                fn (CryptoPaymentRequest $request): bool => $request->status === 'review' || $request->review_reason !== null,
-            ),
-            'groups' => $order->cryptoRequests->sortBy('id')->values()->map(function (CryptoPaymentRequest $request): array {
+            'groups' => $order->cryptoRequests->sortBy('id')->values()->map(function (CryptoPaymentRequest $request) use ($creditedId, $latestId): array {
+                $isCredited = $request->id === $creditedId;
+                $isLatest = $request->id === $latestId;
+
+                $events = $request->chainEvents->sortBy('id')->values();
+                $confirmed = $events->filter(fn (CryptoChainEvent $event): bool => CryptoFinanceDisplay::eventStatus($event) === 'confirmed')->count();
+                $transferSummary = match (true) {
+                    $events->isEmpty() => trans_choice('crypto.order.quote_transfer_count', 0),
+                    $confirmed === $events->count() => trans_choice('crypto.order.confirmed_transfer_count', $confirmed),
+                    default => __('crypto.order.quote_transfer_progress', ['confirmed' => $confirmed, 'total' => $events->count()]),
+                };
+
                 return [
+                    'id' => $request->id,
+                    'title' => __('crypto.order.'.match (true) {
+                        $isCredited => 'credited_quote',
+                        $isLatest => 'latest_quote',
+                        default => 'historical_quote',
+                    }),
+                    'expanded' => $isCredited || ($creditedId === null && $isLatest)
+                        || $request->status === 'review' || $request->review_reason !== null,
                     'address' => $request->cryptoAddress?->address,
                     'quoted' => CryptoFinanceDisplay::amount($request, $request->due_units),
                     'expires' => $request->expires_at?->timezone(FilamentTimezone::get())->format('Y/m/d H:i:s') ?? '—',
                     'status' => $request->status ? __('crypto.finance.request_states.'.$request->status) : '—',
                     'status_color' => $this->quoteStatusColor($request->status),
                     'reason' => $request->review_reason,
-                    'events' => $request->chainEvents->sortBy('id')->values()->map(function (CryptoChainEvent $event): array {
+                    'review_summary' => self::cryptoQuoteReviewSummary($request),
+                    'transfer_summary' => $transferSummary,
+                    'events' => $events->map(function (CryptoChainEvent $event): array {
                         $status = CryptoFinanceDisplay::eventStatus($event);
 
                         return [
@@ -685,30 +721,6 @@ class ViewOrder extends ViewRecord
         };
     }
 
-    private function summaryQuote(Order $order): ?CryptoPaymentRequest
-    {
-        if ($order->cryptoRequests->count() === 1) {
-            return $order->cryptoRequests->first();
-        }
-        if ($order->cryptoIncome !== null) {
-            return $order->cryptoIncome->cryptoPaymentRequest;
-        }
-
-        return null;
-    }
-
-    private function voucherAddress(Order $order): ?string
-    {
-        return $this->summaryQuote($order)?->cryptoAddress?->address;
-    }
-
-    private function voucherQuoted(Order $order): string
-    {
-        $request = $this->summaryQuote($order);
-
-        return $request ? CryptoFinanceDisplay::amount($request, $request->due_units) : '—';
-    }
-
     private function voucherReceived(Order $order): string
     {
         if ($order->cryptoIncome !== null) {
@@ -718,50 +730,59 @@ class ViewOrder extends ViewRecord
         if ($latest === null) {
             return '—';
         }
-        $sum = '0';
-        foreach ($order->cryptoRequests as $request) {
-            if ($request->network !== $latest->network || $request->asset !== $latest->asset) {
-                continue;
-            }
-            foreach ($request->chainEvents as $event) {
-                if ($event->network !== $latest->network || $event->asset !== $latest->asset
-                    || CryptoFinanceDisplay::eventStatus($event) !== 'confirmed') {
-                    continue;
-                }
-                $sum = bcadd($sum, CryptoAmount::units($event->amount_units), 0);
-            }
-        }
+        $sum = $this->confirmedCryptoTransfers($order)->reduce(
+            fn (string $sum, CryptoChainEvent $event): string => bcadd($sum, CryptoAmount::units($event->amount_units), 0),
+            '0',
+        );
 
         return CryptoFinanceDisplay::amount($latest, $sum);
     }
 
-    private function voucherHashes(Order $order): ?string
+    private function voucherLedgerAmount(Order $order, string $field): ?string
     {
-        $income = $order->cryptoIncome;
-        $request = $income?->cryptoPaymentRequest;
-        if ($income === null || $request === null) {
-            return null;
-        }
-        $gross = CryptoAmount::units($income->gross_units);
-        $sum = '0';
-        $hashes = [];
-        foreach ($request->chainEvents->sortBy('id') as $event) {
-            if ($event->orphaned_at !== null || $event->confirmed_at === null
-                || $event->network !== $income->network || $event->asset !== $income->asset) {
-                continue;
-            }
-            if (bccomp($sum, $gross, 0) === 0) {
-                break;
-            }
-            $next = bcadd($sum, CryptoAmount::units($event->amount_units), 0);
-            if (bccomp($next, $gross, 0) === 1) {
-                return null;
-            }
-            $sum = $next;
-            $hashes[] = (string) $event->transaction_hash;
+        $order = $this->cryptoOrder($order);
+
+        return CryptoOrderDisplay::totals($order) === null ? null : CryptoOrderDisplay::amount($order, $field);
+    }
+
+    /** @return Collection<int, CryptoChainEvent> */
+    private function confirmedCryptoTransfers(Order $order): Collection
+    {
+        $context = $order->cryptoIncome ?? $order->cryptoRequests->sortByDesc('id')->first();
+        if ($context === null) {
+            return collect();
         }
 
-        return bccomp($sum, $gross, 0) === 0 && $hashes !== [] ? implode(', ', $hashes) : null;
+        return $order->cryptoRequests
+            ->filter(fn (CryptoPaymentRequest $request): bool => $request->network === $context->network && $request->asset === $context->asset)
+            ->flatMap(fn (CryptoPaymentRequest $request): Collection => $request->chainEvents)
+            ->filter(fn (CryptoChainEvent $event): bool => $event->network === $context->network
+                && $event->asset === $context->asset
+                && CryptoFinanceDisplay::eventStatus($event) === 'confirmed');
+    }
+
+    private static function cryptoQuoteReviewSummary(CryptoPaymentRequest $request): ?string
+    {
+        if ($request->review_reason === null) {
+            return $request->status === 'review' ? __('crypto.order.review') : null;
+        }
+
+        $key = 'crypto.order.review_reasons.'.$request->review_reason;
+
+        return trans()->has($key) ? __($key) : __('crypto.order.review');
+    }
+
+    private static function shippingSummary(Order $order): string
+    {
+        if (blank($order->shipping?->tracking_number)) {
+            return __('admin.order.placeholders.not_shipped');
+        }
+
+        $status = $order->latestShipmentSync?->status;
+
+        return __('admin.order.statuses.shipped').' · '.($status
+            ? __('admin.merchant_shipment_sync.statuses.'.$status)
+            : __('admin.merchant_shipment_sync.no_records'));
     }
 
     private static function fulfillmentHeadingEntry(string $name, string $label): TextEntry
@@ -1041,9 +1062,7 @@ class ViewOrder extends ViewRecord
     {
         return [
             OrderResource::queryStatusAction(),
-            OrderResource::queryCryptoAddressAction(),
-            CryptoPaymentReviewResource::reconcileAction(),
-            CryptoPaymentReviewResource::recheckAction(),
+            OrderResource::queryCryptoAddressAction()->label(__('crypto.address_check.query_chain')),
             $this->syncOrderEventsAction(),
             $this->openDisputeAction(),
             $this->viewActiveDisputeEventAction(),
@@ -1381,7 +1400,7 @@ class ViewOrder extends ViewRecord
             ->color('danger')
             // status=refunded 也放行：那是网关标记了退款但钱还没扣的历史订单，
             // 必须还能补录把账扣平（放行条件与 BalanceService::assertRefundable() 一致）。
-            ->authorize(fn (Order $record): bool => $this->canPerformOrderAction($record, Permissions::ORDERS_REFUND))
+            ->authorize(fn (Order $record): bool => $record->payment_type !== 'crypto' && $this->canPerformOrderAction($record, Permissions::ORDERS_REFUND))
             ->visible(fn ($record) => $this->canPerformOrderAction($record, Permissions::ORDERS_REFUND)
                 && in_array($record->status,
                     ['paid', 'pending_settlement', 'shipped', 'completed', 'partially_refunded', 'refunded'], true)
@@ -1443,7 +1462,7 @@ class ViewOrder extends ViewRecord
         return Action::make('resolveGatewayRefund')
             ->label(__('admin.finance.refund.reconcile'))
             ->icon('heroicon-o-document-magnifying-glass')
-            ->authorize(fn (Order $record): bool => $this->canPerformOrderAction($record, Permissions::ORDERS_REFUND))
+            ->authorize(fn (Order $record): bool => $record->payment_type !== 'crypto' && $this->canPerformOrderAction($record, Permissions::ORDERS_REFUND))
             ->visible(fn (Order $record): bool => $this->canPerformOrderAction($record, Permissions::ORDERS_REFUND) && $receipts($record)->exists())
             ->modalDescription(__('admin.finance.refund.unlinked'))
             ->schema(fn (Order $record): array => [
@@ -1488,7 +1507,7 @@ class ViewOrder extends ViewRecord
             ->requiresConfirmation()
             // status=chargeback 且没落过拒付流水的也放行：网关标记了拒付但钱还没扣的
             // 历史订单需要补录（放行条件与 BalanceService::assertChargebackable() 一致）。
-            ->authorize(fn (Order $record): bool => $this->canPerformOrderAction($record,
+            ->authorize(fn (Order $record): bool => $record->payment_type !== 'crypto' && $this->canPerformOrderAction($record,
                 Permissions::ORDERS_CHARGEBACK))
             ->visible(fn ($record) => $this->canPerformOrderAction($record, Permissions::ORDERS_CHARGEBACK)
                 && ! BalanceService::hasChargebackLedger($record)
@@ -1591,6 +1610,16 @@ class ViewOrder extends ViewRecord
         ];
 
         return $managers;
+    }
+
+    public function getRelationManagersContentComponent(): Section
+    {
+        return Section::make(__('admin.order.sections.related_details'))
+            ->key('orderRelatedDetails')
+            ->collapsible()
+            ->schema([parent::getRelationManagersContentComponent()])
+            ->visible(fn (): bool => $this->getCachedRelationManagers() !== [])
+            ->columnSpanFull();
     }
 
     /**

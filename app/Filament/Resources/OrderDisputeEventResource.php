@@ -5,6 +5,7 @@ namespace App\Filament\Resources;
 use App\Exceptions\BalanceOperationException;
 use App\Filament\Resources\OrderDisputeEventResource\Pages;
 use App\Filament\Support\FinanceSecurity;
+use App\Filament\Support\OrderTableToolbar;
 use App\Models\OrderDisputeEvent;
 use App\Models\PaymentMethod;
 use App\Services\OrderDisputeService;
@@ -16,7 +17,6 @@ use Filament\Forms\Components\TextInput;
 use Filament\Notifications\Notification;
 use Filament\Resources\Resource;
 use Filament\Tables\Columns\TextColumn;
-use Filament\Tables\Enums\FiltersLayout;
 use Filament\Tables\Filters\Filter;
 use Filament\Tables\Filters\SelectFilter;
 use Filament\Tables\Table;
@@ -33,6 +33,8 @@ class OrderDisputeEventResource extends Resource
     protected static ?string $model = OrderDisputeEvent::class;
 
     protected static string|\BackedEnum|null $navigationIcon = 'heroicon-o-exclamation-triangle';
+
+    protected static ?int $navigationSort = 10;
 
     public static function getNavigationGroup(): ?string
     {
@@ -56,8 +58,9 @@ class OrderDisputeEventResource extends Resource
 
     public static function table(Table $table): Table
     {
-        return $table
+        return OrderTableToolbar::configure($table)
             ->columns([
+                ...OrderResource::merchantColumns(merchantForSuperAdminOnly: true),
                 TextColumn::make('order_no')->label(__('admin.order_dispute_event.fields.order_no'))->searchable()->copyable(),
                 TextColumn::make('event_no')->label(__('admin.order_dispute_event.fields.event_no'))->searchable()->copyable(),
                 TextColumn::make('status')->label(__('admin.order_dispute_event.fields.status'))
@@ -69,19 +72,21 @@ class OrderDisputeEventResource extends Resource
                         default => 'gray',
                     }),
                 TextColumn::make('payment_method')->label(__('admin.order_dispute_event.fields.payment_method'))
-                    ->placeholder(__('admin.order_dispute_event.placeholders.none')),
+                    ->placeholder(__('admin.order_dispute_event.placeholders.none'))->toggleable(),
                 TextColumn::make('final_action')->label(__('admin.order_dispute_event.fields.final_action'))
                     ->badge()
-                    ->formatStateUsing(fn (string $state) => __('admin.order_dispute_event.final_actions.'.$state)),
-                TextColumn::make('frozen_amount')->label(__('admin.order_dispute_event.fields.frozen_amount'))->money('usd'),
-                TextColumn::make('due_at')->label(__('admin.order_dispute_event.fields.due_at'))->dateTime(),
+                    ->formatStateUsing(fn (string $state) => __('admin.order_dispute_event.final_actions.'.$state))->toggleable(),
+                TextColumn::make('frozen_amount')->label(__('admin.order_dispute_event.fields.frozen_amount'))->money('usd')->toggleable(),
+                TextColumn::make('due_at')->label(__('admin.order_dispute_event.fields.due_at'))->dateTime()->toggleable(),
                 TextColumn::make('openedBy.name')->label(__('admin.order_dispute_event.fields.opened_by'))
-                    ->placeholder(__('admin.order_dispute_event.placeholders.none')),
-                TextColumn::make('opened_at')->label(__('admin.order_dispute_event.fields.opened_at'))->dateTime()->sortable(),
+                    ->placeholder(__('admin.order_dispute_event.placeholders.none'))->toggleable(),
+                TextColumn::make('opened_at')->label(__('admin.order_dispute_event.fields.opened_at'))->dateTime()->sortable()->toggleable(),
                 TextColumn::make('closed_at')->label(__('admin.order_dispute_event.fields.closed_at'))->dateTime()
-                    ->placeholder(__('admin.order_dispute_event.placeholders.none')),
+                    ->placeholder(__('admin.order_dispute_event.placeholders.none'))->toggleable(),
             ])
             ->filters([
+                OrderResource::agentFilter()->visible(fn (): bool => (bool) auth()->user()?->is_super_admin),
+                OrderResource::merchantFilter()->visible(fn (): bool => (bool) auth()->user()?->is_super_admin),
                 Filter::make('order_no')
                     ->label(__('admin.order_dispute_event.filters.order_no'))
                     ->schema([
@@ -108,6 +113,7 @@ class OrderDisputeEventResource extends Resource
 
                 SelectFilter::make('payment_method')
                     ->label(__('admin.order_dispute_event.filters.payment_method'))
+                    ->multiple()
                     ->options(function () {
                         $user = auth()->user();
 
@@ -124,12 +130,11 @@ class OrderDisputeEventResource extends Resource
                             ->toArray();
                     }),
 
-                SelectFilter::make('status')->label(__('admin.order_dispute_event.filters.status'))->options([
+                SelectFilter::make('status')->label(__('admin.order_dispute_event.filters.status'))->multiple()->options([
                     OrderDisputeEvent::STATUS_PROCESSING => __('admin.order_dispute_event.statuses.processing'),
                     OrderDisputeEvent::STATUS_CLOSED => __('admin.order_dispute_event.statuses.closed'),
                 ]),
-            ], layout: FiltersLayout::AboveContent)
-            ->filtersFormColumns(3)
+            ])
             ->recordActions([
                 ViewAction::make(),
                 static::closeAction(),

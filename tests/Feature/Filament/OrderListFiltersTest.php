@@ -2,7 +2,11 @@
 
 namespace Tests\Feature\Filament;
 
+use App\Filament\Resources\ChargebackOrders\Pages\ManageChargebackOrders;
+use App\Filament\Resources\CombinedOrders\Pages\ManageCombinedOrders;
+use App\Filament\Resources\OrderDisputeEventResource\Pages\ListOrderDisputeEvents;
 use App\Filament\Resources\OrderResource\Pages\ListOrders;
+use App\Filament\Resources\RefundOrders\Pages\ManageRefundOrders;
 use App\Models\Application;
 use App\Models\Merchant;
 use App\Models\Order;
@@ -432,10 +436,79 @@ class OrderListFiltersTest extends TestCase
 
         Livewire::test(ListOrders::class)
             ->assertSuccessful()
-            ->assertSee('Settlement Amount (USD)')
+            ->assertSee('Net Credit')
             ->assertCanRenderTableColumn('settlement_amount')
-            ->assertTableColumnFormattedStateSet('settlement_amount', '$104.20', $order)
-            ->assertTableColumnStateSet('converted_amount', '107.80', $order);
+            ->assertTableColumnFormattedStateSet('settlement_amount', '104.20 USD', $order)
+            ->assertTableColumnDoesNotExist('converted_amount');
+    }
+
+    public function test_secondary_columns_can_be_restored_to_the_compact_order_list(): void
+    {
+        $order = $this->makeOrder('SSC-DEFAULT-COLUMNS', 'M-DEFAULT-COLUMNS', [
+            'transaction_id' => 'TX-OPTIONAL', 'customer_email' => 'optional@example.test',
+        ]);
+
+        Livewire::test(ListOrders::class)
+            ->assertCanSeeTableRecords([$order])
+            ->assertSeeHtmlInOrder([
+                'data-copy-value="SSC-DEFAULT-COLUMNS"',
+                'data-copy-value="M-DEFAULT-COLUMNS"',
+                'data-copy-value="TX-OPTIONAL"',
+            ])
+            ->assertSeeHtml('copy($el.dataset.copyValue)')
+            ->assertCanNotRenderTableColumn('transaction_id')
+            ->assertCanRenderTableColumn('customer_email')
+            ->assertSee('optional@example.test')
+            ->searchTable('TX-OPTIONAL')
+            ->assertCanSeeTableRecords([$order])
+            ->toggleAllTableColumns()
+            ->assertCanRenderTableColumn('transaction_id');
+    }
+
+    public function test_order_number_cell_omits_empty_third_party_transaction_id(): void
+    {
+        $order = $this->makeOrder('SSC-WITHOUT-TRANSACTION', 'M-WITHOUT-TRANSACTION', ['transaction_id' => null]);
+
+        Livewire::test(ListOrders::class)
+            ->assertCanSeeTableRecords([$order])
+            ->assertSeeHtmlInOrder(['SSC-WITHOUT-TRANSACTION', 'M-WITHOUT-TRANSACTION'])
+            ->assertDontSeeHtml('title="'.e(__('admin.order.columns.transaction_id')).'"');
+    }
+
+    public function test_order_summary_is_collapsed_by_default_and_uses_the_current_search_when_opened(): void
+    {
+        $this->makeOrder('SSC-SUMMARY-USD', 'M-SUMMARY-USD', ['amount' => '10.00', 'currency' => 'USD']);
+        $this->makeOrder('SSC-SUMMARY-EUR', 'M-SUMMARY-EUR', ['amount' => '23.00', 'currency' => 'EUR']);
+        Filament::bootCurrentPanel();
+
+        Livewire::test(ListOrders::class)
+            ->assertSet('showOrderSummary', false)
+            ->assertSeeHtmlInOrder([
+                'class="fi-ta-header-toolbar"',
+                e(__('admin.order.stats.heading')),
+                'aria-controls="order-list-summary"',
+                'aria-controls="order-list-filters"',
+                e(__('admin.order.actions.display_columns')),
+                'id="order-list-filters"',
+                e(__('filament-tables::table.filters.actions.reset.label')),
+                'id="order-list-summary"',
+            ])
+            ->assertSeeHtml('x-on:click="areFiltersOpen = !areFiltersOpen"')
+            ->assertSeeHtml('x-show="areFiltersOpen"')
+            ->assertDontSeeHtml('fi-ta-filters-modal')
+            ->assertDontSee(__('admin.order.stats.summary_scope'))
+            ->searchTable('SSC-SUMMARY-EUR')
+            ->call('toggleOrderSummary')
+            ->assertSee(__('admin.order.stats.summary_scope'))
+            ->assertSeeHtml('<div class="fi-ta-order-currency-stats')
+            ->assertDontSeeHtml('&lt;div class=&quot;fi-ta-order-currency-stats')
+            ->assertSee('23.00 EUR')
+            ->assertDontSee('10.00 USD')
+            ->searchTable('SSC-SUMMARY-USD')
+            ->assertSee('10.00 USD')
+            ->assertDontSee('23.00 EUR')
+            ->call('toggleOrderSummary')
+            ->assertDontSee(__('admin.order.stats.summary_scope'));
     }
 
     public function test_merchant_can_sort_orders_by_net_settlement_instead_of_converted_amount(): void
@@ -474,9 +547,106 @@ class OrderListFiltersTest extends TestCase
         $page = Livewire::test(ListOrders::class)
             ->assertSuccessful()
             ->assertTableColumnStateSet('settlement_amount', null, $missing)
-            ->assertTableColumnFormattedStateSet('settlement_amount', '$0.00', $zero);
+            ->assertTableColumnFormattedStateSet('settlement_amount', '0.00 USD', $zero);
 
         $this->assertSame(__('admin.order.placeholders.none'), $page->instance()->getTable()->getColumn('settlement_amount')->getPlaceholder());
+    }
+
+    #[TestWith([ManageCombinedOrders::class])]
+    #[TestWith([ListOrderDisputeEvents::class])]
+    #[TestWith([ListOrders::class])]
+    #[TestWith([ManageRefundOrders::class])]
+    #[TestWith([ManageChargebackOrders::class])]
+    public function test_super_admin_sees_agent_before_merchant_across_order_lists(string $pageClass): void
+    {
+        $this->actingAs(auth()->user()->refresh());
+        Filament::bootCurrentPanel();
+        $page = Livewire::test($pageClass)->assertOk()->assertTableColumnVisible('merchant.owner.name');
+        $this->assertSame(['merchant.owner.name', 'merchant.name'], array_slice(array_keys($page->instance()->getTable()->getColumns()), 0, 2));
+
+        $page->assertSeeHtmlInOrder([
+            'class="fi-ta-header-toolbar"',
+            'aria-controls="order-list-filters"',
+            e(__('admin.order.actions.display_columns')),
+            'id="order-list-filters"',
+            e(__('filament-tables::table.filters.actions.reset.label')),
+        ])
+            ->assertSeeHtml('x-on:click="areFiltersOpen = !areFiltersOpen"')
+            ->assertSeeHtml('x-show="areFiltersOpen"')
+            ->assertDontSeeHtml('fi-ta-filters-modal')
+            ->assertDontSeeHtml('fi-ta-filters-dropdown');
+
+        $headerFilters = match ($pageClass) {
+            ManageCombinedOrders::class => ['agent_id', 'merchant_id', 'application_id', 'status'],
+            ListOrderDisputeEvents::class => ['agent_id', 'merchant_id', 'status', 'payment_method'],
+            default => ['agent_id', 'merchant_id', 'application_id', 'status', 'payment_method'],
+        };
+
+        foreach ($headerFilters as $filterName) {
+            $page->assertSeeHtml('data-order-header-filter="'.$filterName.'"');
+            $this->assertTrue($page->instance()->getTable()->getFilter($filterName)->isMultiple());
+        }
+
+        $optionalColumn = match ($pageClass) {
+            ManageCombinedOrders::class, ListOrders::class => 'application.name',
+            ListOrderDisputeEvents::class => 'due_at',
+            default => 'transaction_id',
+        };
+
+        $this->assertFalse($page->instance()->isTableColumnToggledHidden($optionalColumn));
+        $page->toggleAllTableColumns(false);
+        $this->assertTrue($page->instance()->isTableColumnToggledHidden($optionalColumn));
+        $page->call('resetTableColumnManager');
+        $this->assertFalse($page->instance()->isTableColumnToggledHidden($optionalColumn));
+
+        $manager = User::factory()->create(['merchant_id' => null, 'is_super_admin' => false, 'status' => true]);
+        $this->merchant->update(['owner_id' => $manager->id]);
+        $manager->givePermissionTo([Permissions::ORDERS_VIEW, Permissions::COMBINED_ORDERS_VIEW, Permissions::ORDER_DISPUTES_VIEW]);
+        $this->actingAs($manager);
+
+        $managerPage = Livewire::test($pageClass)->assertTableColumnHidden('merchant.owner.name');
+
+        if ($pageClass === ListOrderDisputeEvents::class) {
+            $managerPage->assertTableColumnHidden('merchant.name');
+        } else {
+            $managerPage->assertTableColumnVisible('merchant.name');
+        }
+
+        $managerPage->call('applyOrderHeaderFilter', 'agent_id', 'platform')->assertForbidden();
+    }
+
+    public function test_order_header_filter_toggles_multiple_options_and_preserves_other_filter_drafts(): void
+    {
+        $paid = $this->makeOrder('HEADER-PAID', 'M-HEADER-PAID', ['status' => 'paid']);
+        $pending = $this->makeOrder('HEADER-PENDING', 'M-HEADER-PENDING', ['status' => 'pending']);
+        $failed = $this->makeOrder('HEADER-FAILED', 'M-HEADER-FAILED', ['status' => 'failed']);
+        Filament::bootCurrentPanel();
+
+        Livewire::test(ListOrders::class)
+            ->assertSeeHtml('data-order-header-filter="status"')
+            ->assertSeeHtml('wire:click="applyOrderHeaderFilter(&#039;status&#039;, &#039;paid&#039;)"')
+            ->assertCanSeeTableRecords([$paid, $pending, $failed])
+            ->set('tableDeferredFilters.order_no.order_no', 'draft')
+            ->call('applyOrderHeaderFilter', 'status', 'paid')
+            ->assertSet('tableFilters.status.values', ['paid'])
+            ->assertSet('tableDeferredFilters.order_no.order_no', 'draft')
+            ->assertCanSeeTableRecords([$paid])
+            ->assertCanNotSeeTableRecords([$pending, $failed])
+            ->call('applyOrderHeaderFilter', 'status', 'pending')
+            ->assertSet('tableFilters.status.values', ['paid', 'pending'])
+            ->assertSet('tableDeferredFilters.status.values', ['paid', 'pending'])
+            ->assertCanSeeTableRecords([$paid, $pending])
+            ->assertCanNotSeeTableRecords([$failed])
+            ->call('applyOrderHeaderFilter', 'status', 'paid')
+            ->assertSet('tableFilters.status.values', ['pending'])
+            ->assertCanSeeTableRecords([$pending])
+            ->assertCanNotSeeTableRecords([$paid, $failed])
+            ->call('applyOrderHeaderFilter', 'status', '')
+            ->assertSet('tableFilters.status.values', [])
+            ->assertSet('tableDeferredFilters.order_no.order_no', 'draft')
+            ->assertCanSeeTableRecords([$paid, $pending, $failed])
+            ->call('applyOrderHeaderFilter', 'status', 'unknown')
+            ->assertStatus(422);
     }
 
     public function test_agent_and_merchant_filters_are_last_and_limited_to_platform_staff(): void
@@ -497,7 +667,12 @@ class OrderListFiltersTest extends TestCase
 
         $page = Livewire::test(ListOrders::class)
             ->assertTableFilterVisible('agent_id')
-            ->assertTableFilterVisible('merchant_id');
+            ->assertTableFilterVisible('merchant_id')
+            ->assertCanRenderTableColumn('merchant.owner.name')
+            ->assertTableColumnStateSet('merchant.owner.name', 'Agent One', $agentOrder)
+            ->assertTableColumnStateSet('merchant.owner.name', null, $platformOrder)
+            ->assertSee(__('admin.merchant.placeholders.owner_platform'));
+        $this->assertSame(['merchant.owner.name', 'merchant.name'], array_slice(array_keys($page->instance()->getTable()->getColumns()), 0, 2));
         $names = array_map(
             fn ($filter) => $filter->getName(),
             array_values($page->instance()->getTable()->getFilters()),
@@ -509,21 +684,24 @@ class OrderListFiltersTest extends TestCase
             $page->instance()->getTable()->getFilter('agent_id')->getOptions()['platform'],
         );
 
-        $page->filterTable('agent_id', $agent->id)
+        $page->filterTable('agent_id', [$agent->id])
             ->assertCanSeeTableRecords([$agentOrder])
             ->assertCanNotSeeTableRecords([$platformOrder, $otherOrder])
-            ->filterTable('agent_id', 'platform')
+            ->call('applyOrderHeaderFilter', 'agent_id', 'platform')
+            ->assertCanSeeTableRecords([$platformOrder, $agentOrder])
+            ->assertCanNotSeeTableRecords([$otherOrder])
+            ->call('applyOrderHeaderFilter', 'agent_id', (string) $agent->id)
             ->assertCanSeeTableRecords([$platformOrder])
             ->assertCanNotSeeTableRecords([$agentOrder, $otherOrder])
             ->removeTableFilter('agent_id')
-            ->filterTable('merchant_id', $otherMerchant->id)
+            ->filterTable('merchant_id', [$otherMerchant->id])
             ->assertCanSeeTableRecords([$otherOrder])
             ->assertCanNotSeeTableRecords([$platformOrder, $agentOrder]);
 
         $agent->givePermissionTo(Permissions::ORDERS_VIEW);
         $this->actingAs($agent);
         Filament::setCurrentPanel('admin');
-        $managerPage = Livewire::test(ListOrders::class)->assertTableFilterVisible('agent_id');
+        $managerPage = Livewire::test(ListOrders::class)->assertTableFilterVisible('agent_id')->assertTableColumnHidden('merchant.owner.name');
         $this->assertSame(
             [$agent->id => 'Agent One'],
             $managerPage->instance()->getTable()->getFilter('agent_id')->getOptions(),
@@ -532,7 +710,7 @@ class OrderListFiltersTest extends TestCase
             [$agentMerchant->id => 'Agent Shop'],
             $managerPage->instance()->getTable()->getFilter('merchant_id')->getOptions(),
         );
-        $managerPage->filterTable('agent_id', $otherAgent->id)->assertCanNotSeeTableRecords([$agentOrder, $otherOrder, $platformOrder]);
+        $managerPage->filterTable('agent_id', [$otherAgent->id])->assertCanNotSeeTableRecords([$agentOrder, $otherOrder, $platformOrder]);
 
         $merchantUser = User::factory()->create(['merchant_id' => $this->merchant->id]);
         $merchantUser->givePermissionTo(Permissions::ORDERS_VIEW);
@@ -541,6 +719,7 @@ class OrderListFiltersTest extends TestCase
 
         Livewire::test(ListOrders::class)
             ->assertTableFilterHidden('agent_id')
-            ->assertTableFilterHidden('merchant_id');
+            ->assertTableFilterHidden('merchant_id')
+            ->assertTableColumnHidden('merchant.owner.name');
     }
 }
