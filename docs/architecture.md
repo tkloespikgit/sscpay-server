@@ -103,6 +103,7 @@ OpenCart 两代入口分别保留 MVC 类与命名空间结构，复用 `plugins
 | `/payment/{token}` | [routes/web.php](../routes/web.php)、`PaymentPageController` | 已存在订单的付款链接 |
 | `/c/{slug}` | [routes/checkout.php](../routes/checkout.php)、`CheckoutLinkController` | 可反复建单的公开收款链接，使用 web/session/CSRF 中间件 |
 | 争议附件 | `DisputeAttachmentController` | 控制器内检查访问权限，不因公开路由而公开文件 |
+| 争议回复未读 | `OrderDisputeEventResource`、`DisputeReplyReadService` | 侧栏统计可见的有未读争议数，列表显示每单未读数，时间线只确认当前页已加载的回复 |
 | 静态配置演示 `/showcase` | `StaticConfigShowcaseController`、`resources/views/showcase/merchant-admin.blade.php` | 不在 `public/`；控制器内鉴权，未登录或无权 403 |
 
 平台日志页仅由 `AdminPanelProvider` 注册并限制超级管理员访问。`RecentLogProvider` 复用日志插件解析器，在请求内缓存结果，绕过插件全量 Redis 缓存；按文件修改时间优先选择符合插件单文件上限且累计不超过 2 MiB 的日志，保留其中最新 1000 条。页面筛选和统计只覆盖这部分记录，完整历史仍在服务器日志中。`LogViewer` 关闭自动发现，避免被共享页面扫描加入商户后台。

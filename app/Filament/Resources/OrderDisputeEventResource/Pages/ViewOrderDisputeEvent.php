@@ -16,18 +16,23 @@ use Filament\Infolists\Components\ViewEntry;
 use Filament\Notifications\Notification;
 use Filament\Resources\Pages\ViewRecord;
 use Filament\Schemas\Components\Grid;
+use Filament\Schemas\Components\Group;
 use Filament\Schemas\Components\Section;
 use Filament\Schemas\Schema;
+use Livewire\Attributes\Url;
 
 class ViewOrderDisputeEvent extends ViewRecord
 {
     protected static string $resource = OrderDisputeEventResource::class;
 
+    #[Url(as: 'filters')]
+    public ?array $returnFilters = null;
+
     public function infolist(Schema $schema): Schema
     {
         return $schema->components([
             Section::make(__('admin.order_dispute_event.model_label'))->schema([
-                Grid::make(3)->schema([
+                Grid::make(2)->schema([
                     TextEntry::make('order_no')->label(__('admin.order_dispute_event.fields.order_no'))->copyable(),
                     TextEntry::make('event_no')->label(__('admin.order_dispute_event.fields.event_no'))->copyable(),
                     TextEntry::make('status')->label(__('admin.order_dispute_event.fields.status'))->badge()
@@ -52,30 +57,38 @@ class ViewOrderDisputeEvent extends ViewRecord
                 TextEntry::make('close_remark')->label(__('admin.order_dispute_event.fields.close_remark'))
                     ->placeholder(__('admin.order_dispute_event.placeholders.none'))
                     ->columnSpanFull(),
-            ]),
-
-            Section::make(__('admin.order_dispute_event.fields.reason'))->schema([
-                // reason 入库前已在 OrderDisputeService::open() 里做过 XSS 过滤
-                // （见 App\Support\RichTextSanitizer），这里直接渲染是安全的。
-                TextEntry::make('reason')->label('')->html()->columnSpanFull(),
-            ]),
-
-            // 自绘缩略图 + 灯箱（点击放大、左右翻页、下载），不用 ImageEntry：
-            // 那个组件只能渲染固定尺寸的 <img>，没有放大和下载入口。
-            // 自定义视图会顶掉 Entry 自带的 label 包装，所以标题挂在 Section 上。
-            Section::make(__('admin.order_dispute_event.fields.images'))
-                ->visible(fn ($record) => filled($record->images))
-                ->schema([
-                    ViewEntry::make('images')
-                        ->view('filament.components.dispute-images')
-                        ->columnSpanFull(),
-                ]),
+            ])->columnSpanFull(),
         ]);
+    }
+
+    public function content(Schema $schema): Schema
+    {
+        return $schema
+            ->record($this->getRecord())
+            ->columns(['default' => 1, 'xl' => 2])
+            ->components([
+                Group::make([
+                    $this->getInfolistContentComponent(),
+                    Section::make(__('admin.order_dispute_event.fields.reason'))->schema([
+                        TextEntry::make('reason')->label('')->html()->columnSpanFull(),
+                    ]),
+                    Section::make(__('admin.order_dispute_event.fields.images'))
+                        ->visible(fn (OrderDisputeEvent $record): bool => filled($record->images))
+                        ->schema([
+                            ViewEntry::make('images')
+                                ->view('filament.components.dispute-images')
+                                ->columnSpanFull(),
+                        ]),
+                ]),
+                $this->getRelationManagersContentComponent(),
+            ]);
     }
 
     protected function getHeaderActions(): array
     {
         return [
+            Action::make('backToDisputes')->label(__('admin.order_dispute_event.unread.back'))
+                ->color('gray')->url(fn (): string => OrderDisputeEventResource::getUrl('index', ['filters' => $this->returnFilters])),
             $this->replyAction(),
             OrderDisputeEventResource::closeAction(),
         ];
@@ -111,7 +124,7 @@ class ViewOrderDisputeEvent extends ViewRecord
                 }
 
                 Notification::make()->title(__('admin.order_dispute_event.notifications.replied'))->success()->send();
-                $this->redirect(static::getUrl(['record' => $this->record]));
+                $this->redirect(static::getUrl(['record' => $this->record, 'filters' => $this->returnFilters]));
             });
     }
 

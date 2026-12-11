@@ -1349,6 +1349,14 @@ return [
         'model_label' => 'Dispute Review Event',
         'model_label_plural' => 'Dispute Review Events',
         'nav_label' => 'Dispute Review',
+        'unread' => [
+            'navigation' => 'Disputes with unread replies: :count. Show these disputes',
+            'badge' => 'New replies: :count',
+            'marked' => 'New replies marked as read: :count',
+            'only' => 'Only disputes with new replies',
+            'latest_reply' => 'Last Reply',
+            'back' => 'Back to list',
+        ],
         'statuses' => [
             'processing' => 'Processing',
             'closed' => 'Closed',
@@ -1422,7 +1430,8 @@ return [
     'order_dispute_event_reply' => [
         'model_label' => 'Reply',
         'model_label_plural' => 'Replies',
-        'title' => 'Replies',
+        'title' => 'Reply timeline',
+        'empty' => 'No replies yet',
         'fields' => [
             'operator' => 'Replied By',
             'content' => 'Content',

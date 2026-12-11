@@ -8,6 +8,7 @@ use App\Filament\Support\FinanceSecurity;
 use App\Filament\Support\OrderTableToolbar;
 use App\Models\OrderDisputeEvent;
 use App\Models\PaymentMethod;
+use App\Services\DisputeReplyReadService;
 use App\Services\OrderDisputeService;
 use App\Support\Permissions;
 use Filament\Actions\Action;
@@ -56,13 +57,58 @@ class OrderDisputeEventResource extends Resource
         return __('admin.order_dispute_event.nav_label');
     }
 
+    public static function getNavigationItems(): array
+    {
+        $items = parent::getNavigationItems();
+
+        foreach ($items as $item) {
+            $item->badge(function (): ?string {
+                $viewer = DisputeReplyReadService::viewer();
+                $count = $viewer ? app(DisputeReplyReadService::class)->eventCount($viewer) : 0;
+
+                return $count > 0 ? (string) $count : null;
+            }, color: 'info')
+                ->badgeTooltip(fn (?string $badge): string => __('admin.order_dispute_event.unread.navigation', ['count' => $badge]))
+                ->extraAttributes([
+                    'data-dispute-unread-url' => static::getUrl('index', ['filters' => ['unread_replies' => ['isActive' => 1]]]),
+                    'data-dispute-unread-label' => __('admin.order_dispute_event.unread.navigation', ['count' => ':count']),
+                    'x-init' => 'window.configureDisputeUnreadNavigation($el)',
+                ]);
+        }
+
+        return $items;
+    }
+
+    public static function detailUrl(OrderDisputeEvent $record, ?array $filters): string
+    {
+        return static::getUrl('view', ['record' => $record, 'filters' => $filters]);
+    }
+
     public static function table(Table $table): Table
     {
         return OrderTableToolbar::configure($table)
+            ->modifyQueryUsing(function (Builder $query): Builder {
+                $query->withMax(['replies as latest_reply_at' => fn (Builder $replies): Builder => $replies
+                    ->whereColumn('order_dispute_event_replies.merchant_id', 'order_dispute_events.merchant_id')], 'created_at');
+
+                $viewer = DisputeReplyReadService::viewer();
+                $reads = app(DisputeReplyReadService::class);
+                $baseline = $viewer ? $reads->baseline() : null;
+
+                return $baseline === null ? $query : $query->withCount(['replies as unread_reply_count' => fn (Builder $replies): Builder => $reads
+                    ->unreadReplies($replies, $viewer, $baseline)
+                    ->whereColumn('order_dispute_event_replies.merchant_id', 'order_dispute_events.merchant_id')]);
+            })
             ->columns([
                 ...OrderResource::merchantColumns(merchantForSuperAdminOnly: true),
                 TextColumn::make('order_no')->label(__('admin.order_dispute_event.fields.order_no'))->searchable()->copyable(),
-                TextColumn::make('event_no')->label(__('admin.order_dispute_event.fields.event_no'))->searchable()->copyable(),
+                TextColumn::make('event_no')->label(__('admin.order_dispute_event.fields.event_no'))->searchable()->copyable()->disabledClick()
+                    ->extraAttributes(['class' => 'dispute-event-number'])
+                    ->description(fn (OrderDisputeEvent $record, Pages\ListOrderDisputeEvents $livewire) => $record->unread_reply_count > 0
+                        ? view('filament.resources.order-dispute-event.unread-reply-badge', [
+                            'count' => $record->unread_reply_count,
+                            'url' => static::detailUrl($record, $livewire->tableFilters),
+                        ]) : null),
                 TextColumn::make('status')->label(__('admin.order_dispute_event.fields.status'))
                     ->badge()
                     ->formatStateUsing(fn (string $state) => __('admin.order_dispute_event.statuses.'.$state))
@@ -81,10 +127,20 @@ class OrderDisputeEventResource extends Resource
                 TextColumn::make('openedBy.name')->label(__('admin.order_dispute_event.fields.opened_by'))
                     ->placeholder(__('admin.order_dispute_event.placeholders.none'))->toggleable(),
                 TextColumn::make('opened_at')->label(__('admin.order_dispute_event.fields.opened_at'))->dateTime()->sortable()->toggleable(),
+                TextColumn::make('latest_reply_at')->label(__('admin.order_dispute_event.unread.latest_reply'))->dateTime()->sortable()
+                    ->placeholder(__('admin.order_dispute_event.placeholders.none'))->toggleable(),
                 TextColumn::make('closed_at')->label(__('admin.order_dispute_event.fields.closed_at'))->dateTime()
                     ->placeholder(__('admin.order_dispute_event.placeholders.none'))->toggleable(),
             ])
             ->filters([
+                Filter::make('unread_replies')->label(__('admin.order_dispute_event.unread.only'))
+                    ->query(function (Builder $query): Builder {
+                        $viewer = DisputeReplyReadService::viewer();
+                        $reads = app(DisputeReplyReadService::class);
+                        $baseline = $viewer ? $reads->baseline() : null;
+
+                        return $baseline === null ? $query->whereRaw('1 = 0') : $reads->unreadEvents($query, $viewer, $baseline);
+                    }),
                 OrderResource::agentFilter()->visible(fn (): bool => (bool) auth()->user()?->is_super_admin),
                 OrderResource::merchantFilter()->visible(fn (): bool => (bool) auth()->user()?->is_super_admin),
                 Filter::make('order_no')
@@ -136,9 +192,10 @@ class OrderDisputeEventResource extends Resource
                 ]),
             ])
             ->recordActions([
-                ViewAction::make(),
+                ViewAction::make()->url(fn (OrderDisputeEvent $record, Pages\ListOrderDisputeEvents $livewire): string => static::detailUrl($record, $livewire->tableFilters)),
                 static::closeAction(),
             ])
+            ->recordUrl(fn (OrderDisputeEvent $record, Pages\ListOrderDisputeEvents $livewire): string => static::detailUrl($record, $livewire->tableFilters))
             ->defaultSort('opened_at', 'desc');
     }
 

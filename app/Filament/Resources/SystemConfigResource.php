@@ -7,6 +7,7 @@ use App\Filament\Support\SystemConfigForm;
 use App\Models\PaymentMethod;
 use App\Models\SystemConfig;
 use App\Services\CryptoRuntimeSettingsService;
+use App\Services\DisputeReplyReadService;
 use App\Services\MerchantRoleProvisioningService;
 use App\Services\TelegramNotificationRouter;
 use App\Services\TelegramNotificationSettings;
@@ -263,6 +264,7 @@ class SystemConfigResource extends Resource
                 MerchantRoleProvisioningService::TEMPLATE_CONFIG_KEY,
                 TelegramNotificationRouter::CONFIG_KEY,
                 TelegramNotificationSettings::CONFIG_KEY,
+                DisputeReplyReadService::BASELINE_CONFIG_KEY,
             ]);
     }
 
@@ -278,7 +280,7 @@ class SystemConfigResource extends Resource
 
     public static function canEdit(Model $record): bool
     {
-        return static::canViewAny();
+        return static::canViewAny() && $record->config_key !== DisputeReplyReadService::BASELINE_CONFIG_KEY;
     }
 
     public static function canDelete($record): bool

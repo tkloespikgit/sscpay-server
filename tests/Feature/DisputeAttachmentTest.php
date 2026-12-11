@@ -2,15 +2,25 @@
 
 namespace Tests\Feature;
 
+use App\Filament\Resources\OrderDisputeEventResource;
+use App\Filament\Resources\OrderDisputeEventResource\Pages\ListOrderDisputeEvents;
 use App\Filament\Resources\OrderDisputeEventResource\Pages\ViewOrderDisputeEvent;
+use App\Filament\Resources\OrderDisputeEventResource\RelationManagers\OrderDisputeEventRepliesRelationManager;
+use App\Filament\Resources\SystemConfigResource;
+use App\Filament\Resources\SystemConfigResource\Pages\EditSystemConfig;
 use App\Models\Merchant;
 use App\Models\Order;
 use App\Models\OrderDisputeEvent;
+use App\Models\OrderDisputeEventReply;
+use App\Models\SystemConfig;
 use App\Models\User;
+use App\Services\DisputeReplyReadService;
 use App\Support\DisputeAttachments;
 use App\Support\Permissions;
 use Filament\Facades\Filament;
+use Filament\Livewire\Sidebar;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Livewire\Livewire;
 use Tests\Concerns\CreatesTestOrders;
@@ -58,6 +68,144 @@ class DisputeAttachmentTest extends TestCase
             $this->url($event, download: true),
             DisputeAttachments::for($event)[0]['download'],
         );
+    }
+
+    public function test_reply_timeline_displays_newest_replies_first_with_their_own_attachments(): void
+    {
+        $event = $this->makeEvent([]);
+        $admin = $this->superAdmin();
+        $time = now()->startOfSecond();
+
+        foreach ([
+            ['<p>Later follow-up</p>', $time, []],
+            ['<p>Initial update</p>', $time->copy()->subMinute(), [self::IMAGE_PATH]],
+            ['<p>Final follow-up</p>', $time, []],
+        ] as [$content, $createdAt, $images]) {
+            $event->replies()->make([
+                'merchant_id' => $event->merchant_id,
+                'operator_id' => $admin->id,
+                'content' => $content,
+                'images' => $images,
+            ])->forceFill(['created_at' => $createdAt])->save();
+        }
+
+        Filament::setCurrentPanel('admin');
+
+        Livewire::actingAs($admin)
+            ->test(OrderDisputeEventRepliesRelationManager::class, ['ownerRecord' => $event, 'pageClass' => ViewOrderDisputeEvent::class])
+            ->assertSee(__('admin.order_dispute_event_reply.title'))
+            ->assertSee($admin->name)
+            ->assertSeeInOrder(['Final follow-up', 'Later follow-up', 'Initial update', 'evidence.jpg'])
+            ->assertSeeHtml('<time datetime="');
+    }
+
+    public function test_unread_badges_filter_disputes_and_ignore_own_and_preexisting_replies(): void
+    {
+        Filament::setCurrentPanel('admin');
+        $admin = $this->superAdmin();
+        $operator = User::factory()->create();
+        $event = $this->makeEvent([]);
+        $emptyOrder = $this->makeOrder('SSC-2', 'M-2');
+        $empty = $this->makeEvent([], ['event_no' => 'CASE-2', 'order_id' => $emptyOrder->id, 'order_no' => $emptyOrder->order_no]);
+
+        $old = $this->addReply($event, $operator, 'Old reply');
+        DB::table('system_configs')->where('config_key', DisputeReplyReadService::BASELINE_CONFIG_KEY)
+            ->update(['config_value' => (string) $old->id]);
+        $this->addReply($event, $admin, 'Own reply');
+        $this->addReply($event, $operator, 'New reply');
+        $this->addReply($event, $operator, 'Another new reply');
+
+        $list = Livewire::actingAs($admin)->test(ListOrderDisputeEvents::class)
+            ->assertCanSeeTableRecords([$event, $empty])
+            ->assertSee(__('admin.order_dispute_event.unread.badge', ['count' => 2]));
+
+        $item = OrderDisputeEventResource::getNavigationItems()[0];
+        $this->assertSame('1', $item->getBadge());
+        $this->assertStringContainsString('filters%5Bunread_replies%5D%5BisActive%5D=1', $item->getExtraAttributeBag()->get('data-dispute-unread-url'));
+        Livewire::test(Sidebar::class)->assertSeeHtml('data-dispute-unread-url=')->assertSeeHtml('fi-sidebar-item-badge-ctn');
+
+        $list->set('tableDeferredFilters.order_no.order_no', $event->order_no)
+            ->call('setUnreadRepliesFilter', true)
+            ->assertSet('tableDeferredFilters.order_no.order_no', $event->order_no)
+            ->assertSet('tableDeferredFilters.unread_replies.isActive', true)
+            ->assertCanSeeTableRecords([$event])->assertCanNotSeeTableRecords([$empty])
+            ->call('setUnreadRepliesFilter', false)
+            ->assertSet('tableDeferredFilters.order_no.order_no', $event->order_no)
+            ->assertSet('tableDeferredFilters.unread_replies.isActive', false)
+            ->assertCanSeeTableRecords([$event, $empty])
+            ->call('applyTableFilters')
+            ->assertCanSeeTableRecords([$event])->assertCanNotSeeTableRecords([$empty]);
+
+        Livewire::withQueryParams(['filters' => ['unread_replies' => ['isActive' => '1']]])
+            ->test(ListOrderDisputeEvents::class)
+            ->assertCanSeeTableRecords([$event])->assertCanNotSeeTableRecords([$empty]);
+    }
+
+    public function test_unread_baseline_is_stored_but_cannot_be_edited_from_system_configuration(): void
+    {
+        Filament::setCurrentPanel('admin');
+        $this->actingAs($this->superAdmin());
+        $baseline = SystemConfig::query()->where('config_key', DisputeReplyReadService::BASELINE_CONFIG_KEY)->firstOrFail();
+
+        $this->assertFalse(SystemConfigResource::getEloquentQuery()->whereKey($baseline->id)->exists());
+        $this->assertFalse(SystemConfigResource::canEdit($baseline));
+        Livewire::test(EditSystemConfig::class, ['record' => $baseline->getKey()])->assertNotFound();
+        $this->assertSame((int) $baseline->config_value, app(DisputeReplyReadService::class)->baseline());
+    }
+
+    public function test_marking_the_loaded_page_is_idempotent_and_keeps_unseen_and_concurrent_replies_unread(): void
+    {
+        Filament::setCurrentPanel('admin');
+        $admin = $this->superAdmin();
+        $operator = User::factory()->create();
+        $otherViewer = User::factory()->create(['is_super_admin' => true]);
+        $event = $this->makeEvent([]);
+        $replies = collect(range(1, 6))->map(fn (int $number) => $this->addReply($event, $operator, 'Evidence '.$number));
+
+        $thread = Livewire::actingAs($admin)
+            ->test(OrderDisputeEventRepliesRelationManager::class, ['ownerRecord' => $event, 'pageClass' => ViewOrderDisputeEvent::class])
+            ->set('tableRecordsPerPage', 5);
+        $html = html_entity_decode($thread->html());
+        preg_match("/markReplyPageRead\\('([^']+)'\\)/", $html, $matches);
+        $this->assertNotEmpty($matches[1] ?? null);
+
+        $newReply = $this->addReply($event, $operator, 'Arrived after render');
+        $thread->call('markReplyPageRead', $matches[1])->call('markReplyPageRead', $matches[1])->assertOk();
+
+        $this->assertDatabaseCount('dispute_reply_reads', 5);
+        $this->assertDatabaseMissing('dispute_reply_reads', ['user_id' => $admin->id, 'reply_id' => $newReply->id]);
+        $this->assertDatabaseMissing('dispute_reply_reads', ['user_id' => $admin->id, 'reply_id' => $replies->first()->id]);
+        $reads = app(DisputeReplyReadService::class);
+        $this->assertSame(2, $reads->unreadReplies($event->replies()->getQuery(), $admin, 0)->count());
+
+        $this->actingAs($otherViewer);
+        $this->assertSame(7, $reads->unreadReplies($event->replies()->getQuery(), $otherViewer, 0)->count());
+        Livewire::test(OrderDisputeEventRepliesRelationManager::class, ['ownerRecord' => $event, 'pageClass' => ViewOrderDisputeEvent::class])
+            ->call('markReplyPageRead', $matches[1])->assertForbidden();
+    }
+
+    public function test_a_merchant_cannot_count_or_mark_a_foreign_disputes_replies(): void
+    {
+        Filament::setCurrentPanel('merchant');
+        $event = $this->makeEvent([]);
+        $reply = $this->addReply($event, $this->superAdmin(), 'Another merchant’s reply');
+        $foreignMerchant = Merchant::create([
+            'name' => 'Foreign Merchant',
+            'contact_person' => 'Foreign Contact',
+            'contact_phone' => '123456',
+            'contact_email' => 'foreign@example.com',
+        ]);
+        $viewer = User::factory()->create(['merchant_id' => $foreignMerchant->id]);
+        $viewer->givePermissionTo(Permissions::ORDER_DISPUTES_VIEW);
+        $this->actingAs($viewer);
+
+        $reads = app(DisputeReplyReadService::class);
+        $this->assertSame(0, $reads->eventCount($viewer));
+        $receipt = $reads->receiptForPage($event, [$reply->id]);
+
+        Livewire::test(OrderDisputeEventRepliesRelationManager::class, ['ownerRecord' => $event, 'pageClass' => ViewOrderDisputeEvent::class])
+            ->call('markReplyPageRead', $receipt)->assertNotFound();
+        $this->assertDatabaseCount('dispute_reply_reads', 0);
     }
 
     public function test_download_streams_the_file_as_an_attachment(): void
@@ -163,7 +311,16 @@ class DisputeAttachmentTest extends TestCase
         );
     }
 
-    private function makeEvent(array $images): OrderDisputeEvent
+    private function addReply(OrderDisputeEvent $event, User $operator, string $content): OrderDisputeEventReply
+    {
+        return $event->replies()->create([
+            'merchant_id' => $event->merchant_id,
+            'operator_id' => $operator->id,
+            'content' => $content,
+        ]);
+    }
+
+    private function makeEvent(array $images, array $overrides = []): OrderDisputeEvent
     {
         return OrderDisputeEvent::create([
             'merchant_id' => $this->merchant->id,
@@ -181,6 +338,7 @@ class DisputeAttachmentTest extends TestCase
             'opened_by' => $this->superAdmin()->id,
             'opened_at' => now(),
             'due_at' => now()->addDays(3),
+            ...$overrides,
         ]);
     }
 }

@@ -1349,6 +1349,14 @@ return [
         'model_label' => '争议审核事件',
         'model_label_plural' => '争议审核事件',
         'nav_label' => '争议审核',
+        'unread' => [
+            'navigation' => ':count 个争议有未读回复，点击筛选',
+            'badge' => '新回复 :count',
+            'marked' => '已将 :count 条新回复标为已读',
+            'only' => '仅看有新回复',
+            'latest_reply' => '最近回复',
+            'back' => '返回列表',
+        ],
         'statuses' => [
             'processing' => '处理中',
             'closed' => '已结束',
@@ -1423,7 +1431,8 @@ return [
     'order_dispute_event_reply' => [
         'model_label' => '回复记录',
         'model_label_plural' => '回复记录',
-        'title' => '回复记录',
+        'title' => '回复时间线',
+        'empty' => '暂无回复记录',
         'fields' => [
             'operator' => '回复人',
             'content' => '内容',
