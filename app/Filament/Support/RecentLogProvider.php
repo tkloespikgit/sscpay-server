@@ -26,52 +26,46 @@ class RecentLogProvider extends LocalLogProvider
         parent::__construct($parser, $stackTraceParser);
     }
 
-    /**
-     * Avoid loading or serializing the plugin's unbounded persistent cache.
-     * The parent still memoizes these rows within the current request.
-     *
-     * @return list<LogRow>
-     */
+    /** @return list<string> */
+    public function getFiles(): array
+    {
+        // Preserve the plugin's size limit for clearing files, including when their tails are visible.
+        return array_values(array_intersect(parent::getFiles(), $this->getAllLogFiles()));
+    }
+
+    /** @return list<LogRow> */
     protected function getCachedRows(): array
     {
         return $this->parseAll();
     }
 
-    /**
-     * @return list<LogRow>
-     */
+    /** @return list<LogRow> */
     protected function parseAll(): array
     {
         $directory = $this->getLogFilePath();
         $files = [];
-
-        foreach ($this->getAllLogFiles() as $file) {
+        foreach ($this->getNestedFiles($directory) as $file) {
             $path = $directory.DIRECTORY_SEPARATOR.$file;
-            if (! is_file($path)) {
-                continue;
+            $modified = @filemtime($path);
+            if ($modified !== false) {
+                $files[] = ['path' => $path, 'name' => $file, 'modified' => $modified];
             }
-
-            $files[] = ['file' => $file, 'modified' => filemtime($path) ?: 0];
         }
 
-        usort($files, fn (array $a, array $b): int => ($b['modified'] <=> $a['modified']) ?: strcmp($a['file'], $b['file']));
+        usort($files, fn (array $a, array $b): int => ($b['modified'] <=> $a['modified']) ?: strcmp($a['name'], $b['name']));
 
         /** @var SplMinHeap<array{string, int, LogRow}> $recentRows */
         $recentRows = new SplMinHeap;
         $remainingBytes = self::MAX_SOURCE_BYTES;
+        $maxFileBytes = config()->integer('filament-log-viewer.max_log_file_size', 2048) * 1024;
         $sequence = 0;
 
         foreach ($files as $file) {
-            $path = $directory.DIRECTORY_SEPARATOR.$file['file'];
-            clearstatcache(true, $path);
-            $size = is_file($path) ? filesize($path) : false;
-            if ($size === false || $size > $remainingBytes) {
-                continue;
+            if ($remainingBytes <= 0) {
+                break;
             }
 
-            $remainingBytes -= $size;
-
-            foreach ($this->parseSnapshot($path, $file['file'], $size) as $row) {
+            foreach ($this->parseSnapshot($file['path'], $file['name'], $remainingBytes, $maxFileBytes) as $row) {
                 $recentRows->insert([$row['date'], $sequence++, $row]);
                 if ($recentRows->count() > self::MAX_ROWS) {
                     $recentRows->extract();
@@ -87,35 +81,63 @@ class RecentLogProvider extends LocalLogProvider
         return array_reverse($rows);
     }
 
-    /**
-     * Freeze the byte budget even when a live log grows during parsing.
-     *
-     * @return Generator<int, LogRow>
-     */
-    private function parseSnapshot(string $path, string $file, int $size): Generator
+    /** @return Generator<int, LogRow> */
+    private function parseSnapshot(string $path, string $file, int &$remainingBytes, int $maxFileBytes): Generator
     {
-        $source = fopen($path, 'rb');
+        $source = @fopen($path, 'rb');
         if ($source === false) {
+            return;
+        }
+
+        try {
+            $size = fstat($source)['size'] ?? 0;
+            $length = min($size, $remainingBytes, $maxFileBytes);
+            $offset = $size - $length;
+            if ($length <= 0 || fseek($source, $offset) !== 0) {
+                return;
+            }
+
+            $tail = stream_get_contents($source, $length);
+        } finally {
+            fclose($source);
+        }
+
+        if ($tail === false) {
+            throw new RuntimeException('Unable to read the log snapshot.');
+        }
+        $remainingBytes -= strlen($tail);
+
+        // When seeking into a file, require a line break before the first header.
+        $header = '(?m)^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] \w+\.\w+: ';
+        $start = preg_match('/'.$header.'/', $tail, $matches, PREG_OFFSET_CAPTURE, $offset > 0 ? 1 : 0);
+        if ($start !== 1) {
+            return;
+        }
+
+        $end = strlen($tail);
+        if (! str_ends_with($tail, "\n")) {
+            // Skip the in-progress entry, including any complete lines of its stack trace.
+            preg_match_all('/'.$header.'/', $tail, $headers, PREG_OFFSET_CAPTURE, $matches[0][1]);
+            $end = end($headers[0])[1];
+        }
+
+        if ($end <= $matches[0][1]) {
             return;
         }
 
         $snapshot = tmpfile();
         if ($snapshot === false) {
-            fclose($source);
-
             throw new RuntimeException('Unable to create a temporary log snapshot.');
         }
 
         try {
-            if (stream_copy_to_stream($source, $snapshot, $size) === false) {
-                throw new RuntimeException('Unable to read the log snapshot.');
+            $contents = substr($tail, $matches[0][1], $end - $matches[0][1]);
+            if (fwrite($snapshot, $contents) !== strlen($contents) || ! fflush($snapshot)) {
+                throw new RuntimeException('Unable to write the log snapshot.');
             }
-
-            fflush($snapshot);
 
             yield from $this->parser->parse(stream_get_meta_data($snapshot)['uri'], $file);
         } finally {
-            fclose($source);
             fclose($snapshot);
         }
     }

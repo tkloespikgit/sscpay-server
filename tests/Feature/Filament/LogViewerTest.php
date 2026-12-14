@@ -3,6 +3,7 @@
 namespace Tests\Feature\Filament;
 
 use AchyutN\FilamentLogViewer\Contracts\LogParser;
+use AchyutN\FilamentLogViewer\Contracts\LogProvider;
 use AchyutN\FilamentLogViewer\Contracts\StackTraceParser;
 use AchyutN\FilamentLogViewer\LogTable;
 use App\Filament\Pages\LogViewer;
@@ -13,6 +14,7 @@ use Filament\Facades\Filament;
 use Generator;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\Support\Facades\Cache;
+use Livewire\Livewire;
 use Tests\TestCase;
 
 class LogViewerTest extends TestCase
@@ -50,16 +52,15 @@ class LogViewerTest extends TestCase
         $this->assertNull($provider->getCount());
     }
 
-    public function test_source_budget_prefers_recent_files_and_still_includes_smaller_files_that_fit(): void
+    public function test_source_budget_prefers_recent_files_and_reads_the_tail_with_remaining_bytes(): void
     {
         $provider = $this->provider();
         $this->writeLog('old-small.log', $this->paddedLog('small', 512 * 1024), 1000);
-        $this->writeLog('middle-too-large.log', $this->paddedLog('middle', 1024 * 1024), 2000);
+        $this->writeLog('middle.log', $this->paddedLog('middle head', 1024 * 1024)
+            .$this->logLine('2026-10-22 10:01:00', 'middle tail'), 2000);
         $this->writeLog('newest.log', $this->paddedLog('newest', 1536 * 1024), 3000);
 
-        $files = array_column($provider->getRows(), 'file');
-
-        $this->assertEqualsCanonicalizing(['newest.log', 'old-small.log'], $files);
+        $this->assertSame(['middle tail', 'newest'], array_column($provider->getRows(), 'message'));
     }
 
     public function test_the_latest_thousand_entries_are_retained_across_files_with_unordered_dates(): void
@@ -139,14 +140,113 @@ class LogViewerTest extends TestCase
         $this->assertFileExists($parser->sourcePath);
     }
 
-    public function test_files_above_the_plugins_single_file_limit_are_still_skipped(): void
+    public function test_large_log_tails_keep_complete_entries_without_partial_stacks(): void
+    {
+        $provider = $this->provider();
+        $this->writeLog('active.log', $this->paddedLog('old head', RecentLogProvider::MAX_SOURCE_BYTES)
+            .str_repeat('old stack continuation', 12)."\n"
+            .$this->logLine('2026-10-22 10:01:00', 'recent entry')
+            ."recent stack continuation\n"
+            .$this->logLine('2026-10-22 10:02:00', 'partial entry')
+            .'partial stack');
+
+        $rows = $provider->getRows();
+
+        $this->assertSame(['recent entry'."\n".'recent stack continuation'], array_column($rows, 'message'));
+        $this->assertSame(['active.log' => 'active.log'], $provider->getFilesForFilter());
+        $this->assertSame([], $provider->getFiles());
+    }
+
+    public function test_single_file_limit_caps_tail_reads(): void
     {
         $provider = $this->provider();
         config()->set('filament-log-viewer.max_log_file_size', 1);
-        $this->writeLog('too-large.log', $this->paddedLog('too large', 1025), 2000);
-        $this->writeLog('allowed.log', $this->paddedLog('allowed', 1024), 1000);
+        $this->writeLog('active.log', $this->paddedLog('old head', 1024)
+            .$this->logLine('2026-10-22 10:01:00', 'recent entry'));
 
-        $this->assertSame(['allowed.log'], array_column($provider->getRows(), 'file'));
+        $this->assertSame(['recent entry'], array_column($provider->getRows(), 'message'));
+    }
+
+    public function test_date_filter_includes_the_whole_end_date(): void
+    {
+        $this->app->instance(LogProvider::class, $this->provider());
+        $this->writeLog('current.log', $this->logLine('2026-10-21 23:59:59', 'before range')
+            .$this->logLine('2026-10-22 00:00:00', 'first in range')
+            .$this->logLine('2026-10-22 23:59:59', 'last in range')
+            .$this->logLine('2026-10-23 00:00:00', 'after range'));
+        Filament::setCurrentPanel('admin');
+        $this->actingAs(User::factory()->make(['is_super_admin' => true, 'status' => true]));
+
+        Livewire::test(LogViewer::class)
+            ->filterTable('date', ['from' => '2026-10-22', 'until' => '2026-10-22'])
+            ->assertSee('first in range')
+            ->assertSee('last in range')
+            ->assertDontSee('before range')
+            ->assertDontSee('after range');
+    }
+
+    public function test_search_matches_log_messages_and_complete_order_numbers_in_context(): void
+    {
+        $this->app->instance(LogProvider::class, $this->provider());
+        $this->app->setLocale('zh_CN');
+        Filament::setCurrentPanel('admin');
+        $this->actingAs(User::factory()->make(['is_super_admin' => true, 'status' => true]));
+
+        $this->writeLog('current.log', $this->logLine('2026-10-22 10:00:00', 'Order ORD-123 processed')
+            .$this->logLine('2026-10-22 10:01:00', 'Order from context {"order_no":"ORD-123"}')
+            .$this->logLine('2026-10-22 10:02:00', 'Merchant order from context {"gateway":{"orders":[{"merchant_order_no":"Ord-123"}]}}')
+            .$this->logLine('2026-10-22 10:03:00', 'Different order {"gateway":{"order_no":"ORD-1234"}}')
+            .$this->logLine('2026-10-22 10:04:00', 'Different context field {"request_id":"ORD-123"}')
+            .$this->logLine('2026-10-22 10:05:00', 'Outside selected level {"order_no":"ORD-123"}')
+            .$this->logLine('2026-10-22 10:08:00', 'System order from nested context {"gateway":{"order_no":"ORD-123"}}')
+            ."[2026-10-23 10:00:00] testing.ERROR: Outside selected date {\"order_no\":\"ORD-123\"}\n"
+            ."[2026-10-22 10:06:00] testing.ERROR: Failure in selected file {\"order_no\":\"ORD-123\"}\n");
+        $this->writeLog('other.log', "[2026-10-22 10:07:00] testing.ERROR: Outside selected file {\"order_no\":\"ORD-123\"}\n");
+
+        Livewire::test(LogViewer::class)
+            ->assertSeeHtml('placeholder="搜索日志内容或订单号"')
+            ->searchTable('  ord-123  ')
+            ->assertSee('Order ORD-123 processed')
+            ->assertSee('Order from context')
+            ->assertSee('Merchant order from context')
+            ->assertSee('System order from nested context')
+            ->assertDontSee('Different order')
+            ->assertDontSee('Different context field')
+            ->searchTable('ord-12')
+            ->assertSee('Order ORD-123 processed')
+            ->assertDontSee('Order from context')
+            ->assertDontSee('Merchant order from context')
+            ->searchTable('ord-123')
+            ->filterTable('date', ['from' => '2026-10-22', 'until' => '2026-10-22'])
+            ->filterTable('file', 'current.log')
+            ->set('activeTab', 'error')
+            ->assertSee('Failure in selected file')
+            ->assertDontSee('Outside selected date')
+            ->assertDontSee('Outside selected file')
+            ->assertDontSee('Outside selected level');
+    }
+
+    public function test_existing_delete_setting_controls_clear_actions(): void
+    {
+        config()->set('filament-log-viewer.enable_delete', true);
+        config()->set('filament-log-viewer.truncate_on_clear', true);
+        Filament::setCurrentPanel('admin');
+        $this->actingAs(User::factory()->make(['is_super_admin' => true, 'status' => true]));
+        $this->app->instance(LogProvider::class, $this->provider());
+        $this->writeLog('first.log', $this->logLine('2026-10-22 10:00:00', 'first entry'));
+        $this->writeLog('second.log', $this->logLine('2026-10-22 10:01:00', 'second entry'));
+
+        Livewire::test(LogViewer::class)
+            ->assertActionVisible('clear')
+            ->assertActionVisible('clear-file-first-log')
+            ->callAction('clear-file-first-log');
+
+        $this->assertSame('', file_get_contents($this->logDirectory.'/first.log'));
+        $this->assertStringContainsString('second entry', file_get_contents($this->logDirectory.'/second.log'));
+
+        config()->set('filament-log-viewer.enable_delete', false);
+
+        Livewire::test(LogViewer::class)->assertActionHidden('clear');
     }
 
     public function test_only_the_admin_panel_registers_the_bounded_log_viewer(): void

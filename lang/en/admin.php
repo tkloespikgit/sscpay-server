@@ -35,7 +35,8 @@ return [
 
     'log_viewer' => [
         'nav_label' => 'Log Viewer',
-        'scope_description' => 'Reads recent log files up to :size MiB in total and shows their latest :count entries. Larger files are skipped. Filters and counts apply only to these entries; view server logs for the full history.',
+        'search_placeholder' => 'Search logs or order numbers',
+        'scope_description' => 'Reads the most recently modified log files, taking the tail of large files. Shows up to :count complete entries from a total read limit of :size MiB. Filters and counts cover these entries. View server logs for the full history.',
     ],
 
     'role_permissions' => [

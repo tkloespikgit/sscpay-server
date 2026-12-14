@@ -2,6 +2,12 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
+## 2026-12-14 优化后台日志搜索、筛选与大文件读取
+
+- 「日志查看」的关键词框支持搜索正文，以及上下文各层级的 `order_no` 和 `merchant_order_no`。上下文订单号按完整值匹配，搜索沿用当前日期、日志级别和文件筛选。[日志页面](../app/Filament/Pages/LogViewer.php)
+- 「日志查看」的日期范围包含结束日期当天。大文件从末尾按预算读取，合计最多读取 2 MiB，保留最新 1,000 条完整记录。截断处的日志片段不进入列表。[日志页面](../app/Filament/Pages/LogViewer.php) · [读取服务](../app/Filament/Support/RecentLogProvider.php)
+- 后台日志清空沿用插件的 `LOG_ENABLE_DELETE` 开关和单文件大小限制。日志查看回归 13 项、63 个断言通过，Pint 和 `git diff --check` 通过。
+
 ## 2026-12-14 商户可确认本商户的链上待审核订单（当前工作区）
 
 - 超级管理员可通过「角色权限分配」为已有商户角色勾选「确认收款」。具有「查看订单」的角色成员可在本商户待审核订单详情核对应收、已收和差额，用本人的动态验证码按实收确认履约。普通商户的内置角色默认不授予此权限。[角色模板](../app/Services/MerchantRoleProvisioningService.php) · [确认弹窗](../app/Filament/Resources/CryptoPaymentReviewResource.php)

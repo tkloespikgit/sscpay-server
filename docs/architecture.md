@@ -105,7 +105,7 @@ OpenCart 两代入口分别保留 MVC 类与命名空间结构，复用 `plugins
 | 争议附件 | `DisputeAttachmentController` | 控制器内检查访问权限，不因公开路由而公开文件 |
 | 争议回复未读 | `OrderDisputeEventResource`、`DisputeReplyReadService` | 侧栏统计可见的有未读争议数，列表显示每单未读数，时间线只确认当前页已加载的回复 |
 
-平台日志页仅由 `AdminPanelProvider` 注册并限制超级管理员访问。`RecentLogProvider` 复用日志插件解析器，在请求内缓存结果，绕过插件全量 Redis 缓存；按文件修改时间优先选择符合插件单文件上限且累计不超过 2 MiB 的日志，保留其中最新 1000 条。页面筛选和统计只覆盖这部分记录，完整历史仍在服务器日志中。`LogViewer` 关闭自动发现，避免被共享页面扫描加入商户后台。
+平台日志页仅由 `AdminPanelProvider` 注册并限制超级管理员访问。`RecentLogProvider` 复用日志插件解析器，在请求内复用解析结果。按文件修改时间优先读取，按单文件和累计 2 MiB 的预算从大文件末尾取样，保留其中最新 1000 条完整记录。页面筛选和统计只覆盖这部分记录，日期范围包含结束日期当天，完整历史仍在服务器日志中。清空操作沿用插件的 `LOG_ENABLE_DELETE` 开关和单文件大小限制。`LogViewer` 关闭自动发现，避免被共享页面扫描加入商户后台。
 
 商户配置分组的“服务配置”由 `ServiceSettings` 统一提供时区、物流跟踪与 Telegram 三个区块，共用商户选择器，分别校验和提交；保存一个区块不会提交另一区块的改动。时区区块对能打开页面的用户都可见，只更新所选商户的 `merchants.timezone`，留空回退系统时区。物流和 Telegram 仍只向具备对应权限的用户展示并加载凭证，所有保存、测试消息和回调令牌轮换再次检查对应权限及商户范围。切换商户重载三个区块；旧 `LogisticsTrackingSettings` / `TelegramSettings` 地址保留权限检查并跳转新页，不再显示独立菜单。
 
