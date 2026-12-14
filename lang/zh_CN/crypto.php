@@ -31,6 +31,7 @@ return [
         'usd_reference' => '原始汇率折算的 USD 参考成交额',
         'payment_type' => '支付类型',
         'review' => '待人工处理',
+        'credited_review' => '已入账待复核',
         'reversed' => '已全部冲正（保留曾支付记录）',
         'adjusted' => '已人工确认／调整',
         'summary' => '区块链收款与服务费汇总',

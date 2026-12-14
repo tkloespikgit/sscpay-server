@@ -56,6 +56,8 @@ class OrderResource extends Resource
 
     private const NAVIGATION_BADGE_STATUS = Order::STATUS_CRYPTO_REVIEW;
 
+    private const CREDITED_REVIEW_FILTER = 'crypto_credited_review';
+
     protected static ?string $model = Order::class;
 
     protected static string|\BackedEnum|null $navigationIcon = 'heroicon-o-shopping-bag';
@@ -80,7 +82,7 @@ class OrderResource extends Resource
             return null;
         }
 
-        $count = self::filterByStatuses(static::getEloquentQuery(), [self::NAVIGATION_BADGE_STATUS])->count();
+        $count = static::getEloquentQuery()->where('orders.status', self::NAVIGATION_BADGE_STATUS)->count();
 
         return $count > 0 ? (string) $count : null;
     }
@@ -959,6 +961,7 @@ class OrderResource extends Resource
             ...($includeCrypto ? [
                 Order::STATUS_CRYPTO_VERIFYING => __('admin.order.statuses.crypto_verifying'),
                 Order::STATUS_CRYPTO_REVIEW => __('admin.order.statuses.crypto_review'),
+                self::CREDITED_REVIEW_FILTER => __('crypto.order.credited_review'),
             ] : []),
             'paid' => __('admin.order.statuses.paid'),
             'pending_settlement' => __('admin.order.statuses.pending_settlement'),
@@ -988,13 +991,18 @@ class OrderResource extends Resource
             return $query;
         }
 
+        if (! in_array(self::CREDITED_REVIEW_FILTER, $statuses, true)) {
+            return $query->whereIn('orders.status', $statuses);
+        }
+
         return $query->where(function (Builder $matches) use ($statuses): void {
-            $matches->whereIn('orders.status', $statuses);
-            if (in_array(Order::STATUS_CRYPTO_REVIEW, $statuses, true)) {
-                $matches->orWhere(fn (Builder $paid): Builder => $paid->where('payment_type', 'crypto')->whereNotNull('paid_at')
-                    ->whereHas('cryptoIncome')->whereHas('cryptoRequests', fn (Builder $requests): Builder => $requests
-                    ->where(fn (Builder $reasons): Builder => $reasons->where('status', 'review')->orWhereNotNull('review_reason'))));
-            }
+            $matches->whereIn('orders.status', array_diff($statuses, [self::CREDITED_REVIEW_FILTER]))
+                ->orWhere(fn (Builder $paid): Builder => $paid
+                    ->where('payment_type', 'crypto')
+                    ->whereNotNull('paid_at')
+                    ->whereHas('cryptoIncome')
+                    ->whereHas('cryptoRequests', fn (Builder $requests): Builder => $requests
+                        ->where(fn (Builder $reasons): Builder => $reasons->where('status', 'review')->orWhereNotNull('review_reason'))));
         });
     }
 

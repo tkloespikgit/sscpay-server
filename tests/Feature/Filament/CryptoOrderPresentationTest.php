@@ -86,6 +86,7 @@ class CryptoOrderPresentationTest extends TestCase
         $this->creditedRequest->update(['status' => 'review', 'review_reason' => 'credited_chain_reorg']);
 
         $page = Livewire::test(ListOrders::class)->assertOk()
+            ->assertSee('已入账待复核')
             ->assertTableColumnVisible('customer_email')->assertSee('buyer@example.test')
             ->assertTableColumnFormattedStateSet('status', '核验中', $verifying->order)
             ->assertTableColumnHasDescription('status', null, $verifying->order)
@@ -93,18 +94,22 @@ class CryptoOrderPresentationTest extends TestCase
             ->filterTable('status', [Order::STATUS_CRYPTO_VERIFYING])
             ->assertCanSeeTableRecords([$verifying->order])->assertCanNotSeeTableRecords([$review->order, $this->creditedRequest->order])
             ->filterTable('status', [Order::STATUS_CRYPTO_REVIEW])
-            ->assertCanSeeTableRecords([$review->order, $this->creditedRequest->order])->assertCanNotSeeTableRecords([$verifying->order])
-            ->assertTableColumnFormattedStateSet('status', '待发货', $this->creditedRequest->order);
+            ->assertCanSeeTableRecords([$review->order])->assertCanNotSeeTableRecords([$verifying->order, $this->creditedRequest->order])
+            ->filterTable('status', ['crypto_credited_review'])
+            ->assertCanSeeTableRecords([$this->creditedRequest->order])->assertCanNotSeeTableRecords([$review->order, $verifying->order])
+            ->assertTableColumnFormattedStateSet('status', '待发货', $this->creditedRequest->order)
+            ->filterTable('status', [Order::STATUS_CRYPTO_REVIEW, 'crypto_credited_review'])
+            ->assertCanSeeTableRecords([$review->order, $this->creditedRequest->order])->assertCanNotSeeTableRecords([$verifying->order]);
         $item = OrderResource::getNavigationItems()[0];
-        $this->assertSame('2', $item->getBadge());
+        $this->assertSame('1', $item->getBadge());
         $this->assertSame(OrderResource::getUrl(), $item->getUrl());
         $url = $item->getExtraAttributeBag()->get('data-order-status-url');
         $this->assertSame(OrderResource::getUrl('index', ['filters' => ['status' => ['values' => [Order::STATUS_CRYPTO_REVIEW]]]]), $url);
         parse_str(parse_url($url, PHP_URL_QUERY), $params);
         Livewire::withQueryParams($params)->test(ListOrders::class)
             ->assertSet('tableFilters.status.values', [Order::STATUS_CRYPTO_REVIEW])
-            ->assertCanSeeTableRecords([$review->order, $this->creditedRequest->order])
-            ->assertCanNotSeeTableRecords([$verifying->order]);
+            ->assertCanSeeTableRecords([$review->order])
+            ->assertCanNotSeeTableRecords([$verifying->order, $this->creditedRequest->order]);
 
         Livewire::test(ViewOrder::class, ['record' => $this->creditedRequest->order_id])->assertOk()
             ->assertSchemaComponentStateSet('cryptoVoucher.crypto_voucher_status', '待发货', 'infolist')
@@ -120,6 +125,26 @@ class CryptoOrderPresentationTest extends TestCase
             'verified_at' => now(), 'block_time' => now()->subHour(),
         ]);
         $page->call('$refresh')->assertTableColumnHasDescription('status', null, $verifying->order);
+    }
+
+    public function test_confirmed_order_awaiting_shipment_stays_out_of_the_pending_review_count_after_a_new_chain_warning(): void
+    {
+        $this->merchant->update(['settlement_mode' => 'shipped']);
+        $request = $this->newReviewPayment('20000000000000000', late: true);
+        $request->order->update(['status' => Order::STATUS_CRYPTO_REVIEW]);
+        $this->assertSame('1', OrderResource::getNavigationBadge());
+
+        $this->reconcileCrypto($request);
+        $this->assertSame('paid', $request->order->fresh()->status);
+        $this->assertNull(OrderResource::getNavigationBadge());
+
+        $request->refresh()->update(['review_reason' => 'resolved_evidence_changed']);
+        $this->assertNull(OrderResource::getNavigationBadge());
+        Livewire::test(ListOrders::class)
+            ->filterTable('status', [Order::STATUS_CRYPTO_REVIEW])->assertCountTableRecords(0)
+            ->filterTable('status', ['crypto_credited_review'])->assertCanSeeTableRecords([$request->order])
+            ->assertCanNotSeeTableRecords([$this->creditedRequest->order])
+            ->assertTableColumnFormattedStateSet('status', '待发货', $request->order);
     }
 
     public function test_only_the_order_list_menu_shows_reviews_within_the_merchants_scope(): void
@@ -592,7 +617,7 @@ class CryptoOrderPresentationTest extends TestCase
         Livewire::test(ManageCryptoPaymentReviews::class)->callAction(TestAction::make('recheck')->table($order), [
             'reason' => 'Provider recovered', 'mfa_code' => $this->cryptoCode($this->reviewer),
         ])->assertHasNoActionErrors()->assertNotified()->assertDispatched('refresh-sidebar');
-        $this->assertSame('1', OrderResource::getNavigationItems()[0]->getBadge());
+        $this->assertNull(OrderResource::getNavigationItems()[0]->getBadge());
         $this->assertSame('manual_recheck', $this->creditedRequest->fresh()->review_reason);
         $this->assertSame('recheck', CryptoPaymentResolution::query()->sole()->action);
         $this->assertSame($this->income->amount_units, $this->assetBalance->fresh()->balance_units);

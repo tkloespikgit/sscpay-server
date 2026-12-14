@@ -29,4 +29,18 @@
         link.append(badge);
         item.append(link);
     };
+
+    window.addEventListener('pageshow', (event) => {
+        if (!event.persisted) return;
+
+        const links = document.querySelectorAll('a.order-status-badge-link');
+        if (!links.length) return;
+
+        if (Array.from(links).some(link => link.pathname === window.location.pathname)) {
+            window.location.reload();
+            return;
+        }
+
+        window.Livewire.dispatch('refresh-sidebar');
+    });
 </script>

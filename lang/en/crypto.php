@@ -31,6 +31,7 @@ return [
         'usd_reference' => 'USD turnover reference at original FX rate',
         'payment_type' => 'Payment type',
         'review' => 'Review required',
+        'credited_review' => 'Credited, review required',
         'reversed' => 'Fully reversed (payment history retained)',
         'adjusted' => 'Manually reconciled',
         'summary' => 'Crypto receipts and service fees',

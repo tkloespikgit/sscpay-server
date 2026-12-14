@@ -366,6 +366,8 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 
 [订单回填](../database/migrations/2026_12_11_113458_backfill_crypto_order_review_states.php) 将未支付且已有复核事项的待付款或过期链上订单标为 `crypto_review`，有部分来款或确认进度的待付款订单重新进入结算评估。余额和历史复核原因保留原值。存在在途新状态时，回滚会中止以保护这些订单。
 
+[订单列表](../app/Filament/Resources/OrderResource.php)的「待审核」计数和筛选只看 `orders.status = crypto_review`。「已入账待复核」是独立筛选项 `crypto_credited_review`，不写入订单状态。它匹配有付款时间和入账凭证、且至少一条报价处于 `review` 或 `review_reason` 非空的链上订单。
+
 新准备请求的报价 JSON 增加公用配置快照与冻结的以太坊核验策略，确认数来自独立环境配置，缺配置不在消费时回填。公钥配置快照不得整体暴露到公开付款页。ETH 直接转入位置为 `native:0`，ERC20 为 `log:{全区块日志索引}`；发现规范链变化时保留原经济事件、撤销确认并标孤块，重新入块时同身份同金额可更新规范区块字段。金额冲突不覆盖原金额，转审核；第六批增加持续规范链检查，资金逆向调整和人工审核界面仍未接通。详见[方案第 6.9 节](blockchain-payment-plan.md#69-当前以太坊核验与收件消费第四批未开放收款)。
 
 第五批未改表结构。`CryptoVerificationPolicy` 为 BTC／LTC 冻结 `utxo-canonical-v1`、TRON 冻结 `tron-solidified-v1`，除确认数外还保存 `genesis_hash`；EVM 继续原版本和字段。BTC／LTC 事件位置为 `vout:{输出索引}`，数量来自原始 uint64 字节；TRC20 为 `log:{交易内日志索引}`，不同网络不会与 ERC20 混同。三种策略继续使用同一商户／请求绑定及经济事件唯一约束，不新增法币流水，也不自动改变请求的 preparing 状态。完整范围、失败限制与归档要求见[方案第 6.10 节](blockchain-payment-plan.md#610-btcltc-与-trc20-核验第五批未开放收款)。
