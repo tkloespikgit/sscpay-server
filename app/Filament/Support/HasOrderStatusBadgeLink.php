@@ -1,0 +1,36 @@
+<?php
+
+namespace App\Filament\Support;
+
+use Filament\Navigation\NavigationItem;
+
+trait HasOrderStatusBadgeLink
+{
+    /** @return array<NavigationItem> */
+    public static function getNavigationItems(): array
+    {
+        $items = parent::getNavigationItems();
+        if (static::class !== self::class) {
+            return $items;
+        }
+
+        foreach ($items as $item) {
+            // 角标会移出原菜单链接，侧栏刷新时须连同菜单项一起重新挂载。
+            $item->extraAttributes(['wire:replace.self' => true], merge: true);
+            $count = $item->getBadge();
+            if ($count === null) {
+                continue;
+            }
+
+            $item->extraAttributes([
+                'data-order-status-url' => static::getUrl('index', [
+                    'filters' => ['status' => ['values' => [self::NAVIGATION_BADGE_STATUS]]],
+                ]),
+                'data-order-status-label' => e($item->getLabel().' '.$item->getBadgeTooltip($count).' '.$count),
+                'x-init' => 'window.configureOrderStatusNavigation($el)',
+            ], merge: true);
+        }
+
+        return $items;
+    }
+}
