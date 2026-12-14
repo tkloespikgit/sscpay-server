@@ -14,7 +14,9 @@ use App\Services\PlatformRoleProvisioningService;
 use App\Support\Permissions;
 use Database\Seeders\PermissionSeeder;
 use Filament\Facades\Filament;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Livewire\Livewire;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -147,6 +149,36 @@ class MerchantRolePermissionsTest extends TestCase
             count(app(MerchantRoleProvisioningService::class)->definitions()),
             Role::where('merchant_id', $second->id)->count()
         );
+    }
+
+    public function test_template_sync_removes_only_revoked_grants_and_skips_unchanged_grants_on_repeat_save(): void
+    {
+        $merchants = [$this->merchant('First'), $this->merchant('Second')];
+        $service = app(MerchantRoleProvisioningService::class);
+        $templates = $this->templateData();
+        $templates['order_admin'] = [Permissions::ORDERS_VIEW, Permissions::ORDERS_SHIP];
+        $service->saveAndSync($templates);
+        $grantCount = DB::table('role_has_permissions')->count();
+
+        $pivotWrites = [];
+        DB::listen(static function (QueryExecuted $query) use (&$pivotWrites): void {
+            if (preg_match('/^\s*(insert|update|delete|replace)\b.*\brole_has_permissions\b/is', $query->sql, $matches)) {
+                $pivotWrites[] = strtolower($matches[1]);
+            }
+        });
+
+        $templates['order_admin'] = [Permissions::ORDERS_VIEW];
+        $service->saveAndSync($templates);
+
+        $this->assertSame(['delete'], array_values(array_unique($pivotWrites)));
+        $this->assertSame($grantCount - count($merchants), DB::table('role_has_permissions')->count());
+        foreach ($merchants as $merchant) {
+            $this->assertSame([Permissions::ORDERS_VIEW], $this->role($merchant, '订单管理员')->permissions->pluck('name')->all());
+        }
+
+        $pivotWrites = [];
+        $service->saveAndSync($templates);
+        $this->assertSame([], $pivotWrites);
     }
 
     public function test_read_only_permissions_can_be_assigned_without_management_and_registered_on_save(): void

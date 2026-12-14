@@ -43,7 +43,7 @@ class MerchantRoleProvisioningService
         });
     }
 
-    /** 当前有效的六个默认角色模板；未配置的角色使用内置权限。 */
+    /** 当前有效的默认角色模板；未配置的角色使用内置权限。 */
     public function definitions(): array
     {
         return $this->definitionsFromConfig(
@@ -75,20 +75,22 @@ class MerchantRoleProvisioningService
                 $config = $this->lockedTemplateConfig();
 
                 // 新权限在存量环境可能尚未运行 Seeder，保存时一并幂等补齐。
-                foreach (Permissions::merchantScoped() as $name) {
-                    Permission::findOrCreate($name, 'web');
+                $permissionIds = Permission::query()->where('guard_name', 'web')
+                    ->whereIn('name', Permissions::merchantScoped())->pluck('id', 'name')->all();
+                foreach (array_diff(Permissions::merchantScoped(), array_keys($permissionIds)) as $name) {
+                    $permissionIds[$name] = Permission::query()->firstOrCreate(['guard_name' => 'web', 'name' => $name])->getKey();
                 }
 
-                app(PermissionRegistrar::class)->forgetCachedPermissions();
                 $config->update(['config_value' => json_encode($permissionsByRole, JSON_THROW_ON_ERROR)]);
-                $definitions = $this->definitionsFromConfig($config);
+                $desiredByLabel = [];
+                foreach ($this->definitionsFromConfig($config) as $definition) {
+                    $desiredByLabel[$definition['label']] = array_map(fn (string $name): int => $permissionIds[$name], $definition['permissions']);
+                }
                 $count = 0;
 
-                Merchant::query()->chunkById(100, function ($merchants) use ($definitions, &$count) {
-                    foreach ($merchants as $merchant) {
-                        $this->provisionRoles($merchant, $definitions);
-                        $count++;
-                    }
+                Merchant::query()->select('id')->chunkById(100, function ($merchants) use ($desiredByLabel, &$count) {
+                    $this->syncMerchantBatch($merchants->modelKeys(), $desiredByLabel);
+                    $count += $merchants->count();
                 });
 
                 return $count;
@@ -96,6 +98,50 @@ class MerchantRoleProvisioningService
         } finally {
             // 提交后再清一次，防止同步过程中其他请求缓存了旧权限；回滚也不能留下脏缓存。
             app(PermissionRegistrar::class)->forgetCachedPermissions();
+        }
+    }
+
+    /**
+     * 模板配置行已加锁。按商户批次核对实际授权，也能修复模板未变但角色缺失或权限偏离的情况。
+     *
+     * @param  list<int>  $merchantIds
+     * @param  array<string, list<int>>  $desiredByLabel
+     */
+    private function syncMerchantBatch(array $merchantIds, array $desiredByLabel): void
+    {
+        $roles = Role::query()->whereIntegerInRaw('merchant_id', $merchantIds)->where('guard_name', 'web')
+            ->whereIn('name', array_keys($desiredByLabel))->get(['id', 'merchant_id', 'name']);
+        $pivotTable = config('permission.table_names.role_has_permissions');
+        $currentByRole = DB::table($pivotTable)->whereIntegerInRaw('role_id', $roles->modelKeys())
+            ->get(['role_id', 'permission_id'])->groupBy('role_id');
+        $rolesByLabel = $roles->groupBy('name');
+        $additions = [];
+        $removals = [];
+
+        foreach ($desiredByLabel as $label => $desired) {
+            $roleIds = $rolesByLabel->get($label, collect())->pluck('id', 'merchant_id')->all();
+            foreach (array_diff($merchantIds, array_keys($roleIds)) as $merchantId) {
+                $roleIds[$merchantId] = Role::query()->firstOrCreate([
+                    'merchant_id' => $merchantId, 'name' => $label, 'guard_name' => 'web',
+                ])->getKey();
+            }
+
+            foreach ($roleIds as $roleId) {
+                $current = $currentByRole->get($roleId, collect())->pluck('permission_id')->all();
+                foreach (array_diff($desired, $current) as $permissionId) {
+                    $additions[] = ['role_id' => $roleId, 'permission_id' => $permissionId];
+                }
+                foreach (array_diff($current, $desired) as $permissionId) {
+                    $removals[$permissionId][] = $roleId;
+                }
+            }
+        }
+
+        foreach ($removals as $permissionId => $roleIds) {
+            DB::table($pivotTable)->where('permission_id', $permissionId)->whereIntegerInRaw('role_id', $roleIds)->delete();
+        }
+        foreach (array_chunk($additions, 400) as $rows) {
+            DB::table($pivotTable)->insert($rows);
         }
     }
 
