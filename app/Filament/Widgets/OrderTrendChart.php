@@ -2,50 +2,31 @@
 
 namespace App\Filament\Widgets;
 
-use App\Filament\Pages\AdminDashboard;
-use App\Services\DashboardService;
-use Filament\Widgets\ChartWidget;
-use Filament\Widgets\Concerns\InteractsWithPageFilters;
-
-class OrderTrendChart extends ChartWidget
+class OrderTrendChart extends DashboardTrendChart
 {
-    use InteractsWithPageFilters;
+    protected string $metric = 'order_count';
 
-    public function boot(): void
-    {
-        abort_unless(static::canView(), 403);
-    }
-
-    public static function canView(): bool
-    {
-        return AdminDashboard::canAccess();
-    }
+    protected string $totalTranslation = 'admin.dashboard.charts.order_trend_total';
 
     public function getHeading(): ?string
     {
         return __('admin.dashboard.charts.order_trend');
     }
 
-    protected function getData(): array
+    protected function getDatasetStyle(int $pointCount): array
     {
-        abort_unless(static::canView(), 403);
-
-        $trend = app(DashboardService::class)->trend(DashboardService::viewerMerchantIds(), $this->pageFilters ?? []);
-
         return [
-            'datasets' => [
-                [
-                    'label' => __('admin.dashboard.charts.order_count'),
-                    'data' => array_column($trend, 'order_count'),
-                    'borderColor' => '#6366f1',
-                ],
-            ],
-            'labels' => array_column($trend, 'date'),
+            'label' => __('admin.dashboard.charts.order_count'),
+            'backgroundColor' => '#a89ceb',
+            'hoverBackgroundColor' => '#6454cf',
+            'borderWidth' => 0,
+            'borderRadius' => 4,
+            'maxBarThickness' => 30,
         ];
     }
 
     protected function getType(): string
     {
-        return 'line';
+        return 'bar';
     }
 }

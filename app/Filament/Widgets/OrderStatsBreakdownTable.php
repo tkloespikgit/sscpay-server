@@ -2,6 +2,7 @@
 
 namespace App\Filament\Widgets;
 
+use App\Filament\Pages\AdminDashboard;
 use App\Filament\Pages\OrderStats;
 use App\Models\Application;
 use App\Models\Merchant;
@@ -38,7 +39,7 @@ class OrderStatsBreakdownTable extends Widget
     }
 
     /**
-     * @return array{heading: string, dimensionLabel: string, rows: Collection<int, object>, timezoneNotice: string}
+     * @return array{heading: string, dimensionLabel: string, rows: Collection<int, object>, timezoneNotice: string, drillDownReport: ?string, channelOwners: ?Collection<int, PaymentMethod>}
      */
     protected function getViewData(): array
     {
@@ -52,7 +53,7 @@ class OrderStatsBreakdownTable extends Widget
         if ($this->fixedDimension === null) {
             $rows = $stats->breakdown($merchantIds, $filters['period'] ?? null, $dimension, $filters);
         } else {
-            $query = app(DashboardService::class)->statsQuery($merchantIds, $filters);
+            $query = app(DashboardService::class)->statsQuery($merchantIds, $filters, completedOnly: (bool) auth()->user()?->is_super_admin);
             $rows = $dimension === 'owner_id'
                 ? $stats->breakdownByOwner($query)
                 : $stats->breakdownFromQuery($query, $dimension);
@@ -63,11 +64,16 @@ class OrderStatsBreakdownTable extends Widget
                 $row->dimension_label = $row->dimension_name ?? __('admin.dashboard.direct_management');
             });
         } else {
-            $names = $this->dimensionNames($dimension, $rows->pluck('dimension_id')->all());
+            $ids = $rows->pluck('dimension_id')->all();
+            $methods = $dimension === 'payment_method_id' && $this->fixedDimension !== null && auth()->user()?->is_super_admin
+                ? app(DashboardService::class)->paymentMethodLabels(array_map('intval', array_filter($ids)))
+                : collect();
+            $names = $methods->isNotEmpty() ? $methods->map(fn (array $method): string => $method['name'])->all() : $this->dimensionNames($dimension, $ids);
 
-            $rows->each(function ($row) use ($names): void {
+            $rows->each(function ($row) use ($names, $methods): void {
                 $row->dimension_label = $names[(int) $row->dimension_id]
                     ?? __('admin.order_stats.unknown_dimension');
+                $row->dimension_code = $methods->get((int) $row->dimension_id)['code'] ?? null;
             });
         }
 
@@ -80,6 +86,13 @@ class OrderStatsBreakdownTable extends Widget
         $dimensionLabel = $dimension === 'owner_id'
             ? __('admin.dashboard.filters.owner')
             : __('admin.order_stats.filters.'.$dimensionKey);
+        $channelOwners = $this->fixedDimension === 'payment_method_id' && auth()->user()?->isPlatformStaff()
+            ? PaymentMethod::query()->withTrashed()
+                ->whereKey($rows->pluck('dimension_id')->filter()->all())
+                ->with(['merchant:id,name', 'owner:id,name'])
+                ->get(['id', 'merchant_id', 'owner_id'])
+                ->keyBy('id')
+            : null;
 
         return [
             'heading' => $this->fixedDimension === null
@@ -88,6 +101,8 @@ class OrderStatsBreakdownTable extends Widget
             'dimensionLabel' => $dimensionLabel,
             'rows' => $rows,
             'timezoneNotice' => __('admin.order_stats.timezone_notice'),
+            'drillDownReport' => $this->fixedDimension !== null && AdminDashboard::canDrillDown() ? $dimensionKey : null,
+            'channelOwners' => $channelOwners,
         ];
     }
 

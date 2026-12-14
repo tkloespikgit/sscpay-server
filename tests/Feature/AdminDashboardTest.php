@@ -7,6 +7,7 @@ use App\Filament\Pages\OrderStats;
 use App\Filament\Resources\ChargebackOrders\ChargebackOrderResource;
 use App\Filament\Resources\OrderResource;
 use App\Filament\Resources\RefundOrders\RefundOrderResource;
+use App\Filament\Widgets\OrderStatsBreakdownTable;
 use App\Models\Application;
 use App\Models\Merchant;
 use App\Models\OrderStatsRun;
@@ -48,7 +49,7 @@ class AdminDashboardTest extends TestCase
 
         $page = Livewire::test(AdminDashboard::class)
             ->assertOk()
-            ->assertSet('filters.period', 'today')
+            ->assertSet('filters.period', 'last_30_days')
             ->assertSee(__('admin.dashboard.periods.today'))
             ->assertSee(__('admin.dashboard.periods.yesterday'))
             ->assertSee(__('admin.dashboard.periods.last_7_days'))
@@ -61,7 +62,253 @@ class AdminDashboardTest extends TestCase
             ->assertHasNoErrors()
             ->assertSet('filters.period', 'last_7_days')
             ->assertSet('filters.date_from', null)
-            ->assertSet('filters.date_to', null);
+            ->assertSet('filters.date_to', null)
+            ->call('resetDashboardFilters')
+            ->assertSet('filters.period', 'last_30_days');
+    }
+
+    public function test_dashboard_order_details_match_the_clicked_metric_date_and_active_filters(): void
+    {
+        $this->createMerchantAndApplication();
+        $method = $this->makePaymentMethod('dashboard_details');
+        $other = $this->makePaymentMethod('other_details');
+        $yesterday = now()->subDay();
+        $this->makeOrder('RANK-PAID-YESTERDAY', 'PAID', ['status' => 'shipped', 'paid_at' => $yesterday, 'payment_method_id' => $method->id]);
+        $this->makeOrder('RANK-OTHER-CHANNEL', 'OTHER', ['status' => 'paid', 'paid_at' => $yesterday, 'payment_method_id' => $other->id]);
+        $this->makeOrder('RANK-PENDING-DAY', 'PENDING', ['status' => 'paid', 'paid_at' => now(), 'payment_method_id' => $method->id]);
+        $this->makeOrder('RANK-FAILED-YESTERDAY', 'FAILED', ['status' => 'failed', 'failed_at' => $yesterday, 'payment_method_id' => $method->id]);
+        app(OrderStatsAggregator::class)->aggregateDate($yesterday);
+        $this->actingAs($this->administrator());
+        $dashboard = Livewire::test(AdminDashboard::class)
+            ->set('dimensionFilters.payment_method_id', $method->id)
+            ->call('mountAction', 'orderDetails', ['metric' => 'paid', 'date' => $yesterday->toDateString()])
+            ->assertOk()
+            ->assertActionMounted('orderDetails')
+            ->assertDispatched('sync-action-modals');
+        $rows = fn () => $dashboard->instance()->getMountedAction()->getModalContent()->getData()['orders']->getCollection()->pluck('order_no')->all();
+        $this->assertSame(['RANK-PAID-YESTERDAY'], $rows());
+        $this->assertStringContainsString('RANK-PAID-YESTERDAY', $dashboard->instance()->getMountedAction()->getModalContent()->render());
+
+        $dashboard->call('unmountAction')
+            ->call('mountAction', 'orderDetails', ['metric' => 'failed']);
+        $this->assertSame(['RANK-FAILED-YESTERDAY'], $rows());
+
+        $dashboard->call('unmountAction')
+            ->call('mountAction', 'orderDetails', ['metric' => 'paid', 'date' => '2026-11-03']);
+        $this->assertSame([], $rows());
+    }
+
+    public function test_manager_metric_orders_are_scoped_to_owned_merchants_and_active_filters(): void
+    {
+        $this->createMerchantAndApplication();
+        $manager = User::factory()->create(['merchant_id' => null, 'is_super_admin' => false, 'status' => true]);
+        $manager->givePermissionTo(Permissions::ORDERS_VIEW);
+        $this->merchant->update(['owner_id' => $manager->id]);
+        $outside = Merchant::create(['name' => 'Outside metric scope']);
+        $outsideApp = Application::createWithCredentials([
+            'merchant_id' => $outside->id, 'name' => 'Outside app', 'website' => 'https://outside.example.com',
+        ]);
+        $secondApp = Application::createWithCredentials([
+            'merchant_id' => $this->merchant->id, 'name' => 'Second app', 'website' => 'https://second.example.com',
+        ]);
+        $this->makeOrder('MANAGER-METRIC-PAID', 'OWN-PAID', ['status' => 'paid', 'paid_at' => now()]);
+        $this->makeOrder('MANAGER-METRIC-FAILED', 'OWN-FAILED', ['status' => 'failed', 'failed_at' => now()]);
+        $this->makeOrder('MANAGER-OUTSIDE-MERCHANT', 'OUTSIDE', [
+            'merchant_id' => $outside->id, 'application_id' => $outsideApp->id, 'status' => 'paid', 'paid_at' => now(),
+        ]);
+        $this->makeOrder('MANAGER-OUTSIDE-APPLICATION', 'SECOND', [
+            'application_id' => $secondApp->id, 'status' => 'paid', 'paid_at' => now(),
+        ]);
+        $this->actingAs($manager);
+
+        $dashboard = Livewire::withoutLazyLoading()->test(AdminDashboard::class)
+            ->assertSet('filters.period', 'today')
+            ->assertSee(__('admin.dashboard.details.view_created'))
+            ->assertDontSee(__('admin.dashboard.success_rate.description'))
+            ->call('mountAction', 'orderDetails', ['metric' => 'created'])
+            ->assertActionMounted('orderDetails');
+
+        $rows = fn () => $dashboard->instance()->getMountedAction()->getModalContent()->getData()['orders']->getCollection()->pluck('order_no')->all();
+        $this->assertEqualsCanonicalizing(['MANAGER-METRIC-PAID', 'MANAGER-METRIC-FAILED', 'MANAGER-OUTSIDE-APPLICATION'], $rows());
+
+        foreach (['paid' => 'MANAGER-METRIC-PAID', 'failed' => 'MANAGER-METRIC-FAILED'] as $metric => $orderNo) {
+            $dashboard->call('unmountAction')
+                ->set('dimensionFilters.application_id', $this->application->id)
+                ->call('mountAction', 'orderDetails', ['metric' => $metric])
+                ->assertActionMounted('orderDetails');
+            $this->assertSame([$orderNo], $rows());
+        }
+
+        $dashboard->call('unmountAction')
+            ->call('mountAction', 'orderDetails', ['metric' => 'created', 'report' => 'merchant', 'id' => $outside->id])
+            ->assertForbidden();
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_metric_order_details_require_a_platform_account_with_order_permission(bool $isMerchant): void
+    {
+        $this->createMerchantAndApplication();
+        $viewer = User::factory()->create([
+            'merchant_id' => $isMerchant ? $this->merchant->id : null, 'is_super_admin' => false, 'status' => true,
+        ]);
+        if ($isMerchant) {
+            Filament::setCurrentPanel('merchant');
+            $viewer->givePermissionTo(Permissions::ORDERS_VIEW);
+        }
+        $this->actingAs($viewer);
+
+        Livewire::test(AdminDashboard::class)
+            ->call('mountAction', 'orderDetails', ['metric' => 'created'])
+            ->assertActionNotMounted();
+    }
+
+    public function test_ranking_drill_down_opens_the_report_and_keeps_the_current_filters(): void
+    {
+        $this->createMerchantAndApplication();
+        $agent = User::factory()->create(['merchant_id' => null, 'is_super_admin' => false, 'status' => true]);
+        $this->merchant->update(['owner_id' => $agent->id]);
+        $method = $this->makePaymentMethod('dashboard_ranking');
+        $this->makeOrder('RANK-PRESERVE-SCOPE', 'SCOPED', ['status' => 'paid', 'paid_at' => now(), 'payment_method_id' => $method->id]);
+        app(OrderStatsAggregator::class)->aggregateDate(now());
+        $this->actingAs($this->administrator());
+
+        Livewire::test(AdminDashboard::class)
+            ->call('selectPeriod', 'today')
+            ->set('dimensionFilters.owner_id', $agent->id)
+            ->set('dimensionFilters.application_id', $this->application->id)
+            ->call('openDashboardRanking', 'merchant')
+            ->assertSet('activeReport', 'merchant')
+            ->assertSet('filters.merchant_id', null)
+            ->assertSet('filters.application_id', $this->application->id)
+            ->call('openDashboardRanking', 'merchant', $this->merchant->id)
+            ->assertSet('activeReport', 'merchant')
+            ->assertSet('filters.merchant_id', $this->merchant->id)
+            ->assertSet('filters.application_id', $this->application->id)
+            ->call('openDashboardRanking', 'payment_method', $method->id)
+            ->assertSet('activeReport', 'payment_method')
+            ->assertSet('filters.period', 'today')
+            ->assertSet('filters.owner_id', $agent->id)
+            ->assertSet('filters.merchant_id', $this->merchant->id)
+            ->assertSet('filters.application_id', $this->application->id)
+            ->assertSet('filters.payment_method_id', $method->id)
+            ->call('openDashboardRanking', 'payment_method', PHP_INT_MAX)
+            ->assertStatus(404);
+    }
+
+    public function test_manager_can_open_scoped_ranking_reports_but_cannot_select_another_merchants_row(): void
+    {
+        $this->createMerchantAndApplication();
+        $manager = User::factory()->create(['merchant_id' => null, 'is_super_admin' => false, 'status' => true]);
+        $manager->givePermissionTo(Permissions::ORDERS_VIEW);
+        $this->merchant->update(['owner_id' => $manager->id]);
+        $other = Merchant::create(['name' => 'Outside Ranking Scope']);
+        $otherApplication = Application::createWithCredentials([
+            'merchant_id' => $other->id, 'name' => 'Other ranking app', 'website' => 'https://other.example.com',
+        ]);
+        $method = $this->makePaymentMethod('shared_dashboard_ranking');
+        $method->forceFill(['merchant_id' => null, 'owner_id' => $manager->id])->save();
+        $privateMethod = $this->makePaymentMethod('private_dashboard_ranking');
+        $this->makeOrder('PRIVATE-RANKING-ORDER', 'PRIVATE', [
+            'status' => 'paid', 'paid_at' => now(), 'payment_method_id' => $privateMethod->id, 'converted_amount' => '120.00',
+        ]);
+        $outsideOwner = User::factory()->create(['name' => 'Outside Channel Owner', 'merchant_id' => null, 'is_super_admin' => false]);
+        $outsideMethod = $this->makePaymentMethod('outside_dashboard_ranking');
+        $outsideMethod->forceFill(['merchant_id' => null, 'owner_id' => $outsideOwner->id])->save();
+        $this->makeOrder('HISTORICAL-RANKING-ORDER', 'HISTORICAL', [
+            'status' => 'paid', 'paid_at' => now(), 'payment_method_id' => $outsideMethod->id, 'converted_amount' => '50.00',
+        ]);
+        $this->makeOrder('OWN-RANKING-ORDER', 'RANK-1', [
+            'status' => 'paid', 'paid_at' => now(), 'payment_method_id' => $method->id, 'converted_amount' => '210.00',
+        ]);
+        $this->makeOrder('OTHER-RANKING-ORDER', 'RANK-2', [
+            'merchant_id' => $other->id, 'application_id' => $otherApplication->id,
+            'status' => 'paid', 'paid_at' => now(), 'payment_method_id' => $method->id, 'converted_amount' => '840.00',
+        ]);
+        app(OrderStatsAggregator::class)->aggregateDate(now());
+        $this->actingAs($manager);
+
+        $dashboard = Livewire::withoutLazyLoading()->test(AdminDashboard::class)
+            ->call('selectPeriod', 'last_7_days')
+            ->call('openDashboardRanking', 'merchant')
+            ->assertSet('activeReport', 'merchant')
+            ->assertSet('filters.merchant_id', null);
+
+        Livewire::withoutLazyLoading()->test(OrderStatsBreakdownTable::class, [
+            'fixedDimension' => 'payment_method_id',
+            'pageFilters' => ['period' => 'last_7_days'],
+        ])
+            ->assertSee(__('admin.payment_method.fields.merchant_or_owner'))
+            ->assertSeeInOrder([$method->method_name, $manager->name, '$210.00', $privateMethod->method_name, $this->merchant->name, '$120.00'])
+            ->assertSeeInOrder([$outsideMethod->method_name, '$50.00'])
+            ->assertDontSee($outsideOwner->name);
+
+        Livewire::withoutLazyLoading();
+        $dashboard->call('openDashboardRanking', 'payment_method', $method->id)
+            ->assertSet('activeReport', 'payment_method')
+            ->assertSet('filters.period', 'last_7_days')
+            ->assertSet('filters.payment_method_id', $method->id)
+            ->assertSee('$210.00')
+            ->assertDontSee('$840.00')
+            ->assertDontSee(__('admin.dashboard.details.view_orders'))
+            ->call('openDashboardRanking', 'merchant', $this->merchant->id)
+            ->assertSet('activeReport', 'merchant')
+            ->assertSet('filters.merchant_id', $this->merchant->id)
+            ->assertSet('filters.payment_method_id', $method->id)
+            ->call('openDashboardRanking', 'merchant', $other->id)
+            ->assertNotFound();
+    }
+
+    public function test_dashboard_payment_report_shows_channel_ownership_to_the_super_administrator(): void
+    {
+        $this->createMerchantAndApplication();
+        $agent = User::factory()->create(['name' => 'Shared Channel Administrator', 'merchant_id' => null, 'is_super_admin' => false]);
+        $shared = $this->makePaymentMethod('platform_owned_channel');
+        $shared->forceFill(['merchant_id' => null, 'owner_id' => $agent->id])->save();
+        $private = $this->makePaymentMethod('merchant_owned_channel');
+        $this->makeOrder('PAYMENT-REPORT-SHARED', 'SHARED', [
+            'status' => 'paid', 'paid_at' => now(), 'payment_method_id' => $shared->id, 'converted_amount' => '210.00',
+        ]);
+        $this->makeOrder('PAYMENT-REPORT-PRIVATE', 'PRIVATE', [
+            'status' => 'paid', 'paid_at' => now(), 'payment_method_id' => $private->id, 'converted_amount' => '120.00',
+        ]);
+        app(OrderStatsAggregator::class)->aggregateDate(now());
+        $this->actingAs($this->administrator());
+
+        $dashboard = Livewire::test(AdminDashboard::class);
+        Livewire::withoutLazyLoading();
+        $dashboard->set('activeReport', 'payment_method')
+            ->assertSeeInOrder([
+                $shared->method_name, $agent->name, '$210.00',
+                $private->method_name, $this->merchant->name, '$120.00',
+            ]);
+        $this->assertStringContainsString(
+            __('admin.order_stats.filters.payment_method').' '.__('admin.payment_method.fields.merchant_or_owner').' '.__('admin.order_stats.metrics.paid'),
+            preg_replace('/\s+/', ' ', strip_tags($dashboard->html())),
+        );
+    }
+
+    public function test_report_row_opens_order_details_for_only_that_group(): void
+    {
+        $this->createMerchantAndApplication();
+        $other = Merchant::create(['name' => 'Other dashboard merchant']);
+        $otherApplication = Application::createWithCredentials([
+            'merchant_id' => $other->id, 'name' => 'Other dashboard application', 'website' => 'https://other.example.com',
+        ]);
+        $this->makeOrder('GROUP-ORDER-MATCH', 'MATCH');
+        $this->makeOrder('GROUP-ORDER-OTHER', 'OTHER', ['merchant_id' => $other->id, 'application_id' => $otherApplication->id]);
+        app(OrderStatsAggregator::class)->aggregateDate(now());
+        $this->actingAs($this->administrator());
+
+        $page = Livewire::withoutLazyLoading()->test(AdminDashboard::class)
+            ->call('selectPeriod', 'today')
+            ->set('activeReport', 'merchant')
+            ->call('mountAction', 'orderDetails', ['metric' => 'created', 'report' => 'merchant', 'id' => $this->merchant->id])
+            ->assertActionMounted('orderDetails')
+            ->assertSet('filters.period', 'today');
+
+        $orders = $page->instance()->getMountedAction()->getModalContent()->getData()['orders'];
+        $this->assertSame(['GROUP-ORDER-MATCH'], $orders->getCollection()->pluck('order_no')->all());
     }
 
     public function test_live_refresh_is_only_available_for_a_range_of_just_today(): void
@@ -70,6 +317,8 @@ class AdminDashboardTest extends TestCase
         $label = __('admin.dashboard.stats.refresh_today');
 
         Livewire::test(AdminDashboard::class)
+            ->assertDontSee($label)
+            ->call('selectPeriod', 'today')
             ->assertSee($label)
             ->call('selectPeriod', 'yesterday')
             ->assertDontSee($label)
@@ -149,7 +398,7 @@ class AdminDashboardTest extends TestCase
     public function test_live_refresh_can_be_retried_after_a_concurrent_run(): void
     {
         $this->actingAs($this->administrator());
-        $page = Livewire::test(AdminDashboard::class);
+        $page = Livewire::test(AdminDashboard::class)->call('selectPeriod', 'today');
         $lock = Cache::lock(OrderStatsAggregator::DATE_LOCK_PREFIX.'2026-11-03', 120);
         $this->assertTrue($lock->get());
 
@@ -171,6 +420,7 @@ class AdminDashboardTest extends TestCase
         $this->actingAs($this->administrator());
 
         Livewire::test(AdminDashboard::class)
+            ->call('selectPeriod', 'today')
             ->callAction('refreshTodayStats')
             ->assertNotified(__('admin.order_stats.actions.refresh_failed'))
             ->assertDontSee('Internal aggregation error');
@@ -253,6 +503,12 @@ class AdminDashboardTest extends TestCase
 
         $merchantOptions = $page->instance()->dimensionFiltersForm->getFlatFields()['merchant_id']->getOptions();
         $this->assertSame([$secondMerchant->id => $secondMerchant->name], $merchantOptions);
+
+        $page->call('clearDashboardDimension', 'owner_id')
+            ->assertSet('filters.owner_id', null)
+            ->assertSet('filters.period', 'yesterday')
+            ->call('resetDashboardFilters')
+            ->assertSet('filters.period', 'last_30_days');
     }
 
     public function test_a_merchant_cannot_apply_an_application_from_another_merchant(): void
@@ -331,7 +587,7 @@ class AdminDashboardTest extends TestCase
         Livewire::test(AdminDashboard::class)
             ->call('selectPeriod', 'custom')
             ->assertHasErrors(['period'])
-            ->assertSet('filters.period', 'today');
+            ->assertSet('filters.period', 'last_30_days');
     }
 
     public function test_raw_filter_state_cannot_be_changed_by_the_browser(): void

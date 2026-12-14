@@ -3,10 +3,11 @@
 namespace App\Filament\Pages;
 
 use App\Filament\Widgets\MerchantBalanceOverview;
-use App\Filament\Widgets\MerchantSalesRankingChart;
+use App\Filament\Widgets\MerchantSalesRanking;
 use App\Filament\Widgets\OrderStatsBreakdownTable;
 use App\Filament\Widgets\OrderTrendChart;
 use App\Filament\Widgets\PaymentMethodBreakdownChart;
+use App\Filament\Widgets\PaymentMethodRanking;
 use App\Filament\Widgets\PaymentSuccessRate;
 use App\Filament\Widgets\StatsOverview;
 use App\Filament\Widgets\TransactionAmountTrendChart;
@@ -24,8 +25,10 @@ use Filament\Schemas\Components\Tabs\Tab;
 use Filament\Schemas\Components\Utilities\Set;
 use Filament\Schemas\Components\View;
 use Filament\Schemas\Schema;
+use Filament\Support\Enums\Width;
 use Filament\Support\Icons\Heroicon;
 use Illuminate\Contracts\Cache\LockTimeoutException;
+use Illuminate\Contracts\View\View as ViewContract;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
@@ -56,12 +59,160 @@ class AdminDashboard extends BaseDashboard
     #[Locked]
     public int $statsRefreshVersion = 0;
 
+    #[Locked]
+    public int $dashboardOrderPage = 1;
+
     /** 面板根路径交由 Filament 按可访问导航跳转，客服直接进入订单查询。 */
     protected static string $routePath = '/dashboard';
 
     public function mount(): void
     {
         abort_unless(static::canAccess(), 403);
+
+        if (auth()->user()?->is_super_admin) {
+            $this->filters['period'] = 'last_30_days';
+        }
+    }
+
+    public function resetDashboardFilters(): void
+    {
+        abort_unless(static::canAccess() && auth()->user()?->is_super_admin, 403);
+
+        $this->dimensionFilters = [];
+        $this->filters = ['period' => 'last_30_days', 'date_from' => null, 'date_to' => null];
+    }
+
+    public function clearDashboardDimension(string $field): void
+    {
+        abort_unless(static::canAccess() && auth()->user()?->is_super_admin, 403);
+
+        $fields = ['owner_id', 'merchant_id', 'application_id', 'payment_method_id'];
+        abort_unless(in_array($field, $fields, true), 422);
+
+        $retained = array_slice($fields, 0, array_search($field, $fields, true));
+        $dimensions = app(DashboardService::class)->validateDimensionFilters(array_intersect_key($this->filters, array_flip($retained)));
+        $this->dimensionFilters = $dimensions;
+        $this->filters = [...$this->filters, ...$dimensions];
+    }
+
+    public function getSelectedDashboardDimensions(): array
+    {
+        abort_unless(static::canViewPlatformMetrics(), 403);
+
+        $service = app(DashboardService::class);
+        $selected = [];
+        foreach (['owner_id', 'merchant_id', 'application_id', 'payment_method_id'] as $field) {
+            if (filled($this->filters[$field] ?? null)) {
+                $selected[$field] = $service->filterOptions($field, $this->filters)[$this->filters[$field]] ?? null;
+            }
+        }
+
+        return array_filter($selected);
+    }
+
+    public function getDashboardCoverage(): array
+    {
+        abort_unless(static::canAccess() && auth()->user()?->is_super_admin, 403);
+
+        return app(DashboardService::class)->coverage($this->filters);
+    }
+
+    public static function canDrillDown(): bool
+    {
+        return static::canAccess() && (bool) auth()->user()?->is_super_admin && OrderStats::canAccess();
+    }
+
+    public static function canViewPlatformMetrics(): bool
+    {
+        return static::canAccess() && (bool) auth()->user()?->isPlatformStaff();
+    }
+
+    public static function canViewPlatformOrderReports(): bool
+    {
+        return static::canViewPlatformMetrics() && OrderStats::canAccess();
+    }
+
+    public function orderDetailsAction(): Action
+    {
+        return Action::make('orderDetails')
+            ->authorize(fn (): bool => static::canViewPlatformOrderReports())
+            ->modalHeading(__('admin.dashboard.details.heading'))
+            ->modalWidth(Width::SevenExtraLarge)
+            ->modalSubmitAction(false)
+            ->mountUsing(function (): void {
+                $this->dashboardOrderPage = 1;
+            })
+            ->modalContent(function (array $arguments): ViewContract {
+                abort_unless(static::canViewPlatformOrderReports(), 403);
+                $selection = Validator::make($arguments, [
+                    'metric' => ['required', Rule::in(['created', 'paid', 'failed'])],
+                    'date' => ['nullable', 'date_format:Y-m-d'],
+                    'report' => ['nullable', Rule::in(array_keys($this->reportDimensions()))],
+                    'id' => ['required_with:report', Rule::prohibitedIf(blank($arguments['report'] ?? null)), 'integer', 'min:0'],
+                ])->validate();
+                $metric = $selection['metric'];
+                $date = $selection['date'] ?? null;
+                $report = $selection['report'] ?? null;
+                $superAdmin = (bool) auth()->user()?->is_super_admin;
+                abort_unless($superAdmin || ($date === null && $report === null), 403);
+
+                $service = app(DashboardService::class);
+                $group = null;
+                $dimensions = $this->getSelectedDashboardDimensions();
+
+                if ($report !== null) {
+                    abort_unless($report === $this->activeReport, 422);
+                    $field = $this->reportDimensions()[$report];
+                    $id = (int) $selection['id'];
+                    $group = [$field, $id];
+                    $dimensions[$field] = $id === 0 && $field === 'owner_id'
+                        ? __('admin.dashboard.direct_management')
+                        : ($service->filterOptions($field, $this->filters)[$id] ?? __('admin.order_stats.unknown_dimension'));
+                }
+
+                return view('filament.pages.dashboard-order-details', [
+                    'orders' => $service->orderDetails($this->filters, $metric, $date, $this->dashboardOrderPage, $group, completedOnly: $superAdmin),
+                    'metric' => $metric,
+                    'range' => $date ?? $this->getDateRangeLabel(),
+                    'dimensions' => $dimensions,
+                    'completedOnly' => $superAdmin,
+                ]);
+            });
+    }
+
+    public function changeDashboardOrderPage(int $direction): void
+    {
+        abort_unless(static::canViewPlatformOrderReports() && $this->getMountedAction()?->getName() === 'orderDetails', 403);
+        abort_unless(in_array($direction, [-1, 1], true), 422);
+
+        $this->dashboardOrderPage = max(1, $this->dashboardOrderPage + $direction);
+    }
+
+    public function openDashboardRanking(string $report, ?int $id = null): void
+    {
+        abort_unless(static::canViewPlatformOrderReports(), 403);
+        abort_unless(in_array($report, ['merchant', 'payment_method'], true), 422);
+
+        if ($id === null) {
+            abort_unless($report === 'merchant', 422);
+            $this->activeReport = $report;
+            $this->dispatch('dashboard-report-opened');
+
+            return;
+        }
+
+        abort_unless($id > 0, 422);
+
+        $service = app(DashboardService::class);
+        $field = $this->reportDimensions()[$report];
+        abort_unless($service->statsQuery(DashboardService::viewerMerchantIds(), $this->filters, completedOnly: (bool) auth()->user()?->is_super_admin)
+            ->where('order_daily_stats.'.$field, $id)->exists(), 404);
+
+        $dimensions = $service->validateDimensionFilters([...$this->filters, $field => $id]);
+        $this->dimensionFilters = $dimensions;
+        $this->filters = [...$this->filters, ...$dimensions];
+        $this->activeReport = $report;
+        $this->dispatch('dashboard-report-opened');
     }
 
     public function hydrate(): void
@@ -271,13 +422,15 @@ class AdminDashboard extends BaseDashboard
 
     public function getWidgets(): array
     {
+        $showsPlatformMetrics = static::canViewPlatformMetrics();
+
         return [
             StatsOverview::class,
-            PaymentSuccessRate::class,
+            ...($showsPlatformMetrics ? [] : [PaymentSuccessRate::class]),
             OrderTrendChart::class,
             TransactionAmountTrendChart::class,
-            MerchantSalesRankingChart::class,
-            PaymentMethodBreakdownChart::class,
+            MerchantSalesRanking::class,
+            $showsPlatformMetrics ? PaymentMethodRanking::class : PaymentMethodBreakdownChart::class,
         ];
     }
 

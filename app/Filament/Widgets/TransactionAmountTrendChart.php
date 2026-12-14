@@ -2,43 +2,32 @@
 
 namespace App\Filament\Widgets;
 
-use App\Filament\Pages\AdminDashboard;
-use App\Services\DashboardService;
-use Filament\Widgets\ChartWidget;
-use Filament\Widgets\Concerns\InteractsWithPageFilters;
-
-class TransactionAmountTrendChart extends ChartWidget
+class TransactionAmountTrendChart extends DashboardTrendChart
 {
-    use InteractsWithPageFilters;
+    protected string $metric = 'amount_usd';
 
-    public function boot(): void
-    {
-        abort_unless(static::canView(), 403);
-    }
+    protected string $totalTranslation = 'admin.dashboard.charts.transaction_amount_trend_total';
 
-    public static function canView(): bool
-    {
-        return AdminDashboard::canAccess();
-    }
+    protected int $decimalPlaces = 2;
 
     public function getHeading(): ?string
     {
         return __('admin.dashboard.charts.transaction_amount_trend');
     }
 
-    protected function getData(): array
+    protected function getDatasetStyle(int $pointCount): array
     {
-        abort_unless(static::canView(), 403);
-
-        $trend = app(DashboardService::class)->trend(DashboardService::viewerMerchantIds(), $this->pageFilters ?? []);
-
         return [
-            'datasets' => [[
-                'label' => __('admin.dashboard.charts.amount_usd'),
-                'data' => array_column($trend, 'amount_usd'),
-                'borderColor' => '#22c55e',
-            ]],
-            'labels' => array_column($trend, 'date'),
+            'label' => __('admin.dashboard.charts.amount_usd'),
+            'borderColor' => '#198259',
+            'backgroundColor' => '#19825916',
+            'borderWidth' => 2,
+            'fill' => 'origin',
+            'spanGaps' => false,
+            'cubicInterpolationMode' => 'monotone',
+            'pointRadius' => $pointCount === 1 ? 4 : 0,
+            'pointHoverRadius' => 5,
+            'pointHoverBackgroundColor' => '#198259',
         ];
     }
 

@@ -13,6 +13,7 @@ use App\Services\OrderDisputeService;
 use App\Support\Permissions;
 use Filament\Actions\Action;
 use Filament\Actions\ViewAction;
+use Filament\Forms\Components\Hidden;
 use Filament\Forms\Components\Textarea;
 use Filament\Forms\Components\TextInput;
 use Filament\Notifications\Notification;
@@ -134,6 +135,9 @@ class OrderDisputeEventResource extends Resource
             ])
             ->filters([
                 Filter::make('unread_replies')->label(__('admin.order_dispute_event.unread.only'))
+                    ->formComponent(Hidden::class)
+                    ->default(false)
+                    ->columnSpan(['default' => 'hidden'])
                     ->query(function (Builder $query): Builder {
                         $viewer = DisputeReplyReadService::viewer();
                         $reads = app(DisputeReplyReadService::class);

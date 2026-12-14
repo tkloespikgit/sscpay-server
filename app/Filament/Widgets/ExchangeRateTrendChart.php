@@ -13,7 +13,7 @@ use Filament\Widgets\ChartWidget;
  * 不是 exchange_rates——后者 (base, target) 唯一且每次抓取原地覆盖，只有当前值。
  *
  * 汇率趋势是平台级财务视角的数据，对商户没有意义（商户看到的是下单时冻结的
- * 汇率快照），所以 canView() 直接限超级管理员，与 MerchantSalesRankingChart 一致。
+ * 汇率快照），所以 canView() 直接限超级管理员。
  */
 class ExchangeRateTrendChart extends ChartWidget
 {

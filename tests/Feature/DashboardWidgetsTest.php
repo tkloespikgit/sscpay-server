@@ -4,10 +4,11 @@ namespace Tests\Feature;
 
 use App\Filament\Pages\AdminDashboard;
 use App\Filament\Widgets\MerchantBalanceOverview;
-use App\Filament\Widgets\MerchantSalesRankingChart;
+use App\Filament\Widgets\MerchantSalesRanking;
 use App\Filament\Widgets\OrderStatsBreakdownTable;
 use App\Filament\Widgets\OrderTrendChart;
 use App\Filament\Widgets\PaymentMethodBreakdownChart;
+use App\Filament\Widgets\PaymentMethodRanking;
 use App\Filament\Widgets\PaymentSuccessRate;
 use App\Filament\Widgets\StatsOverview;
 use App\Filament\Widgets\TransactionAmountTrendChart;
@@ -15,7 +16,9 @@ use App\Models\Application;
 use App\Models\Merchant;
 use App\Models\MerchantWithdrawal;
 use App\Models\OrderDailyStat;
+use App\Models\OrderStatsRun;
 use App\Models\User;
+use App\Services\DashboardService;
 use App\Services\OrderStatsAggregator;
 use App\Support\Permissions;
 use Filament\Facades\Filament;
@@ -55,11 +58,39 @@ class DashboardWidgetsTest extends TestCase
 
         Livewire::withoutLazyLoading()->test(StatsOverview::class, ['pageFilters' => ['period' => 'yesterday']])
             ->assertOk()
-            ->assertSee(__('admin.dashboard.stats.failed_orders'))
+            ->assertSee(__('admin.dashboard.stats.created_orders'))
+            ->assertSee(__('admin.dashboard.success_rate.rate'))
+            ->assertSee(__('admin.dashboard.comparison.no_change_data'))
             ->assertSee(__('admin.dashboard.stats.incomplete'))
             ->assertSee('$1,234.56')
             ->assertDontSee('$5,000.00')->assertDontSee('$9,000.00')
+            ->assertDontSee(__('admin.dashboard.details.view_created'))
             ->assertDontSee(__('admin.dashboard.stats.total_merchants'));
+    }
+
+    public function test_manager_comparison_cards_use_only_owned_merchants_in_both_periods(): void
+    {
+        $this->createMerchantAndApplication();
+        $manager = $this->manager();
+        $manager->givePermissionTo(Permissions::ORDERS_VIEW);
+        foreach (['2026-11-01', '2026-11-02'] as $date) {
+            OrderStatsRun::create(['stat_date' => $date, 'completed_at' => now(), 'metrics_version' => OrderStatsRun::CURRENT_METRICS_VERSION]);
+        }
+        $this->dailyStat('2026-11-01', ['created_orders' => 10, 'paid_orders' => 4, 'paid_amount' => '100.00', 'unpaid_terminal_orders' => 4]);
+        $this->dailyStat('2026-11-02', ['created_orders' => 12, 'paid_orders' => 6, 'paid_amount' => '125.00', 'failed_orders' => 2, 'unpaid_terminal_orders' => 2]);
+        $this->otherMerchantStat('2026-11-01', ['created_orders' => 80, 'paid_orders' => 3, 'paid_amount' => '500.00', 'unpaid_terminal_orders' => 50]);
+        $this->otherMerchantStat('2026-11-02', ['created_orders' => 60, 'paid_orders' => 40, 'paid_amount' => '600.00', 'unpaid_terminal_orders' => 40]);
+        $this->actingAs($manager);
+
+        Livewire::withoutLazyLoading()->test(StatsOverview::class, ['pageFilters' => ['period' => 'yesterday']])
+            ->assertSee(__('admin.dashboard.comparison.percent', ['change' => '+20.0']))
+            ->assertSee(__('admin.dashboard.comparison.percent', ['change' => '+50.0']))
+            ->assertSee(__('admin.dashboard.comparison.percent', ['change' => '+25.0']))
+            ->assertSee(__('admin.dashboard.comparison.points', ['change' => '+25.0']))
+            ->assertSee(__('admin.dashboard.details.view_created'))
+            ->assertSee(__('admin.dashboard.details.view_paid'))
+            ->assertSee(__('admin.dashboard.details.view_amount'))
+            ->assertSee(__('admin.dashboard.details.view_failed', ['count' => '2']));
     }
 
     public function test_success_rate_uses_the_same_page_filter_and_merchant_scope(): void
@@ -148,6 +179,7 @@ class DashboardWidgetsTest extends TestCase
 
     public function test_super_administrator_ranking_receives_the_selected_period(): void
     {
+        OrderStatsRun::create(['stat_date' => '2026-11-02', 'completed_at' => now(), 'metrics_version' => OrderStatsRun::CURRENT_METRICS_VERSION]);
         $this->createMerchantAndApplication();
         $this->merchant->update(['name' => 'Ranked Merchant']);
         $this->dailyStat('2026-11-02', ['created_orders' => 8, 'paid_orders' => 8, 'paid_amount' => '800.00']);
@@ -155,15 +187,106 @@ class DashboardWidgetsTest extends TestCase
         $this->otherMerchantStat('2026-11-02', ['created_orders' => 4, 'paid_orders' => 4, 'paid_amount' => '400.00']);
         $this->actingAs(User::factory()->create(['merchant_id' => null, 'is_super_admin' => true, 'status' => true]));
 
-        $component = Livewire::withoutLazyLoading()->test(MerchantSalesRankingChart::class, ['pageFilters' => ['period' => 'this_month']])->assertOk();
-        $data = $this->chartData($component->instance());
+        Livewire::withoutLazyLoading()->test(MerchantSalesRanking::class, ['pageFilters' => ['period' => 'this_month']])
+            ->assertOk()
+            ->assertSee(__('admin.dashboard.ranking.view_merchant_report'))
+            ->assertSeeInOrder(['Ranked Merchant', '$800.00', '66.7%', 'Other Merchant', '$400.00', '33.3%'])
+            ->assertDontSee('$9,900.00');
+    }
 
-        $this->assertSame(['Ranked Merchant', 'Other Merchant'], $data['labels']);
-        $this->assertSame([800.0, 400.0], $data['datasets'][0]['data']);
+    public function test_payment_ranking_switches_to_failures_and_distinguishes_channels_with_the_same_name(): void
+    {
+        $this->createMerchantAndApplication();
+        $highVolume = $this->makePaymentMethod('stripe_primary');
+        $failedOnly = $this->makePaymentMethod('stripe_secondary');
+        $unique = $this->makePaymentMethod('distinct_channel_code');
+        $highVolume->update(['method_name' => 'Stripe', 'display_name' => 'Card Checkout']);
+        $failedOnly->update(['method_name' => 'Stripe']);
+        $unique->update(['method_name' => 'Distinct Channel', 'display_name' => ' ']);
+        $this->dailyStat('2026-11-02', ['payment_method_id' => $highVolume->id, 'paid_orders' => 20, 'paid_amount' => '200.00', 'failed_orders' => 2, 'unpaid_terminal_orders' => 5]);
+        $this->dailyStat('2026-11-02', ['payment_method_id' => $failedOnly->id, 'failed_orders' => 3, 'unpaid_terminal_orders' => 4]);
+        $this->dailyStat('2026-11-02', ['payment_method_id' => $unique->id, 'paid_orders' => 1, 'paid_amount' => '10.00']);
+        $this->dailyStat('2026-11-01', ['payment_method_id' => $highVolume->id, 'failed_orders' => 99, 'unpaid_terminal_orders' => 99]);
+        OrderStatsRun::create(['stat_date' => '2026-11-02', 'completed_at' => now(), 'metrics_version' => OrderStatsRun::CURRENT_METRICS_VERSION]);
+        $this->actingAs(User::factory()->create(['merchant_id' => null, 'is_super_admin' => true, 'status' => true]));
+
+        Livewire::withoutLazyLoading()->test(PaymentMethodRanking::class, ['pageFilters' => ['period' => 'this_month']])
+            ->assertSeeInOrder(['Card Checkout', 'stripe_primary'])
+            ->assertDontSee('stripe_secondary')
+            ->assertSee('Distinct Channel')
+            ->assertDontSee('distinct_channel_code')
+            ->call('selectMetric', 'amount')
+            ->assertSee('$200.00')
+            ->call('selectMetric', 'failed')
+            ->assertSeeInOrder(['stripe_secondary', '75.0%', 'stripe_primary', '8.0%'])
+            ->assertDontSeeHtml('>99<');
+    }
+
+    public function test_manager_dashboard_ranks_only_owned_merchants_and_their_share_of_shared_channels(): void
+    {
+        $this->createMerchantAndApplication();
+        $manager = $this->manager();
+        $manager->givePermissionTo(Permissions::ORDERS_VIEW);
+        $this->merchant->update(['name' => 'Managed Merchant']);
+        $shared = $this->makePaymentMethod('shared_ranking');
+        $shared->update(['merchant_id' => null, 'method_name' => 'Shared Backend Channel', 'display_name' => 'Shared Ranking Channel']);
+        $own = $this->makePaymentMethod('managed_ranking');
+        $own->update(['method_name' => 'Managed Ranking Channel']);
+        $this->dailyStat('2026-11-03', ['payment_method_id' => $shared->id, 'paid_orders' => 8, 'paid_amount' => '800.00', 'failed_orders' => 2, 'unpaid_terminal_orders' => 4]);
+        $this->dailyStat('2026-11-03', ['payment_method_id' => $own->id, 'paid_orders' => 2, 'paid_amount' => '200.00', 'failed_orders' => 1, 'unpaid_terminal_orders' => 1]);
+        $outsideStat = $this->otherMerchantStat('2026-11-03', ['payment_method_id' => $shared->id, 'paid_orders' => 60, 'paid_amount' => '6000.00', 'failed_orders' => 30, 'unpaid_terminal_orders' => 30]);
+        $this->actingAs($manager);
+
+        Livewire::withoutLazyLoading()->test(AdminDashboard::class)
+            ->assertOk()
+            ->assertSee(__('admin.dashboard.ranking.merchant_heading'))
+            ->assertSee(__('admin.dashboard.ranking.heading'))
+            ->assertDontSee(__('admin.dashboard.charts.payment_method_breakdown'));
+
+        Livewire::withoutLazyLoading()->test(MerchantSalesRanking::class)
+            ->assertSeeInOrder(['Managed Merchant', '$1,000.00', '100.0%'])
+            ->assertSee(__('admin.dashboard.ranking.view_merchant_report'))
+            ->assertDontSee('Other Merchant');
+
+        $ranking = Livewire::withoutLazyLoading()->test(PaymentMethodRanking::class)
+            ->assertSeeInOrder(['Shared Ranking Channel', 'shared_ranking', '80.0%', 'Managed Ranking Channel', 'managed_ranking', '20.0%'])
+            ->assertDontSee('Shared Backend Channel');
+
+        $foreignMethod = $this->makePaymentMethod('outside_ranking');
+        $foreignMethod->update(['merchant_id' => $outsideStat->merchant_id, 'method_name' => $own->method_name]);
+        $ranking->call('selectMetric', 'amount')
+            ->assertSeeInOrder(['Shared Ranking Channel', '$800.00', '80.0%'])
+            ->assertSee('managed_ranking')
+            ->assertDontSee('outside_ranking')
+            ->call('selectMetric', 'failed')
+            ->assertSeeInOrder(['Shared Ranking Channel', '66.7%', '16.7%', 'Managed Ranking Channel', '33.3%']);
+
+        Livewire::withoutLazyLoading()->test(MerchantSalesRanking::class, ['pageFilters' => ['period' => 'yesterday']])
+            ->assertSee(__('admin.order_stats.empty'));
+    }
+
+    public function test_payment_ranking_shows_the_first_ten_channels_in_each_mode(): void
+    {
+        $this->createMerchantAndApplication();
+        $date = '2026-11-02';
+        OrderStatsRun::create(['stat_date' => $date, 'completed_at' => now(), 'metrics_version' => OrderStatsRun::CURRENT_METRICS_VERSION]);
+        foreach (range(1, 11) as $count) {
+            $method = $this->makePaymentMethod('rank_channel_'.$count);
+            $this->dailyStat($date, ['payment_method_id' => $method->id, 'paid_orders' => $count, 'paid_amount' => (string) $count, 'failed_orders' => $count, 'unpaid_terminal_orders' => $count]);
+        }
+
+        foreach (['paid', 'amount', 'failed'] as $mode) {
+            $rows = app(DashboardService::class)->paymentMethodRanking([$this->merchant->id], ['period' => 'yesterday'], $mode);
+
+            $this->assertSame(array_map('floatval', range(11, 2)), array_column($rows, 'value'));
+            $this->assertEqualsWithDelta(100 * 11 / 66, $rows[0]['share'], 0.001);
+        }
     }
 
     public function test_dashboard_defaults_to_the_overview_and_reuses_filters_across_report_tabs(): void
     {
+        OrderStatsRun::create(['stat_date' => '2026-11-02', 'completed_at' => now(), 'metrics_version' => OrderStatsRun::CURRENT_METRICS_VERSION]);
+        OrderStatsRun::create(['stat_date' => '2026-11-03', 'completed_at' => now(), 'metrics_version' => OrderStatsRun::CURRENT_METRICS_VERSION]);
         app()->setLocale('zh_CN');
         $this->createMerchantAndApplication();
         $agent = $this->manager();
@@ -184,9 +307,12 @@ class DashboardWidgetsTest extends TestCase
                 '应用统计',
                 '支付统计',
             ])
-            ->assertSee(__('admin.dashboard.stats.total_orders'))
+            ->assertSee(__('admin.dashboard.stats.created_orders'))
+            ->assertSee(__('admin.dashboard.details.view_created'))
+            ->assertSee(__('admin.dashboard.details.view_paid'))
+            ->assertSee(__('admin.dashboard.details.view_amount'))
             ->assertSee(__('admin.dashboard.charts.order_trend'))
-            ->assertSee('$600.00')
+            ->assertSee('$1,234.56')
             ->assertDontSee(__('admin.order_stats.amount_order_hint'))
             ->callAction('customDateRange', data: ['date_from' => '2026-11-01', 'date_to' => '2026-11-02'])
             ->assertHasNoActionErrors()
@@ -221,12 +347,13 @@ class DashboardWidgetsTest extends TestCase
                 ->assertSet('filters', $filters)
                 ->assertSet('dimensionFilters', $dimensions)
                 ->assertSee(__('admin.order_stats.amount_order_hint'))
+                ->assertSee(__('admin.dashboard.details.view_orders'))
                 ->assertSee('$234.56')
                 ->assertDontSee('$400.00')
                 ->assertDontSee('$600.00')
                 ->assertDontSee(__('admin.dashboard.charts.order_trend'));
 
-            $this->assertMatchesRegularExpression('~<td\b[^>]*>\s*'.preg_quote(e($rowLabel), '~').'\s*</td>~', $page->html());
+            $this->assertMatchesRegularExpression('~<td\b[^>]*>\s*'.preg_quote(e($rowLabel), '~').'\s*</td>~', preg_replace('~<!--.*?-->~s', '', $page->html()));
         }
 
         Livewire::withoutLazyLoading();
@@ -240,6 +367,7 @@ class DashboardWidgetsTest extends TestCase
 
     public function test_agent_report_combines_merchants_by_current_owner_and_includes_platform_managed_orders(): void
     {
+        OrderStatsRun::create(['stat_date' => '2026-11-02', 'completed_at' => now(), 'metrics_version' => OrderStatsRun::CURRENT_METRICS_VERSION]);
         $this->createMerchantAndApplication();
         $agent = $this->manager();
         $otherAgent = User::factory()->create(['merchant_id' => null, 'is_super_admin' => false, 'status' => true]);
@@ -303,19 +431,22 @@ class DashboardWidgetsTest extends TestCase
     #[TestWith([OrderTrendChart::class])]
     #[TestWith([TransactionAmountTrendChart::class])]
     #[TestWith([PaymentMethodBreakdownChart::class])]
-    #[TestWith([MerchantSalesRankingChart::class])]
+    #[TestWith([MerchantSalesRanking::class])]
+    #[TestWith([PaymentMethodRanking::class])]
     #[TestWith([MerchantBalanceOverview::class])]
     public function test_guests_cannot_mount_dashboard_widgets_directly(string $widgetClass): void
     {
         Livewire::withoutLazyLoading()->test($widgetClass)->assertForbidden();
     }
 
-    public function test_manager_cannot_mount_the_cross_merchant_ranking_directly(): void
+    #[TestWith([MerchantSalesRanking::class])]
+    #[TestWith([PaymentMethodRanking::class])]
+    public function test_merchant_user_cannot_mount_platform_rankings_directly(string $widgetClass): void
     {
         $this->createMerchantAndApplication();
-        $this->actingAs($this->manager());
+        $this->actingAs($this->merchantUser());
 
-        Livewire::withoutLazyLoading()->test(MerchantSalesRankingChart::class)->assertForbidden();
+        Livewire::withoutLazyLoading()->test($widgetClass)->assertForbidden();
     }
 
     public function test_merchant_balances_use_current_account_values_and_classify_legacy_withdrawal_holds(): void

@@ -107,6 +107,11 @@ trait ConfiguresSharedPanelSettings
             )
             ->renderHook(
                 PanelsRenderHook::HEAD_END,
+                fn (): string => view('filament.components.dashboard-trend-charts')->render(),
+                scopes: AdminDashboard::class,
+            )
+            ->renderHook(
+                PanelsRenderHook::HEAD_END,
                 fn (): string => view('filament.resources.order-dispute-event.unread-navigation')->render(),
             )
             ->renderHook(

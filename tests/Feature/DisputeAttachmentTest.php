@@ -18,6 +18,7 @@ use App\Services\DisputeReplyReadService;
 use App\Support\DisputeAttachments;
 use App\Support\Permissions;
 use Filament\Facades\Filament;
+use Filament\Forms\Components\Hidden;
 use Filament\Livewire\Sidebar;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -119,6 +120,10 @@ class DisputeAttachmentTest extends TestCase
             ->assertCanSeeTableRecords([$event, $empty])
             ->assertSee(__('admin.order_dispute_event.unread.badge', ['count' => 2]));
 
+        $unreadFilter = $list->instance()->getTable()->getFilter('unread_replies');
+        $this->assertInstanceOf(Hidden::class, $unreadFilter->getSchemaComponents()[0]);
+        $this->assertSame(['default' => 'hidden'], $unreadFilter->getColumnSpan());
+
         $item = OrderDisputeEventResource::getNavigationItems()[0];
         $this->assertSame('1', $item->getBadge());
         $this->assertStringContainsString('filters%5Bunread_replies%5D%5BisActive%5D=1', $item->getExtraAttributeBag()->get('data-dispute-unread-url'));
@@ -134,7 +139,11 @@ class DisputeAttachmentTest extends TestCase
             ->assertSet('tableDeferredFilters.unread_replies.isActive', false)
             ->assertCanSeeTableRecords([$event, $empty])
             ->call('applyTableFilters')
-            ->assertCanSeeTableRecords([$event])->assertCanNotSeeTableRecords([$empty]);
+            ->assertCanSeeTableRecords([$event])->assertCanNotSeeTableRecords([$empty])
+            ->call('setUnreadRepliesFilter', true)
+            ->call('resetTableFiltersForm')
+            ->assertSet('tableFilters.unread_replies.isActive', false)
+            ->assertCanSeeTableRecords([$event, $empty]);
 
         Livewire::withQueryParams(['filters' => ['unread_replies' => ['isActive' => '1']]])
             ->test(ListOrderDisputeEvents::class)

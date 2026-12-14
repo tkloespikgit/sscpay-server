@@ -304,6 +304,35 @@ class DashboardOrderStatsAlignmentTest extends TestCase
         $this->assertSame(1, OrderStatsRun::query()->sole()->metrics_version);
     }
 
+    public function test_completed_dashboard_data_preserves_zero_and_compares_only_matched_completed_days(): void
+    {
+        $this->travelTo(Carbon::parse('2026-11-03 12:00:00', config('app.timezone')));
+        $filters = ['period' => 'custom', 'date_from' => '2026-11-01', 'date_to' => '2026-11-03'];
+        foreach (['2026-10-29', '2026-10-30', '2026-10-31', '2026-11-01', '2026-11-03'] as $date) {
+            OrderStatsRun::create(['stat_date' => $date, 'completed_at' => now(), 'metrics_version' => OrderStatsRun::CURRENT_METRICS_VERSION]);
+        }
+        OrderStatsRun::create(['stat_date' => '2026-11-02', 'completed_at' => now(), 'metrics_version' => 1]);
+        $this->dailyStat('2026-10-29', ['created_orders' => 4, 'paid_orders' => 1, 'paid_amount' => '42.50']);
+        $this->dailyStat('2026-10-30', ['created_orders' => 20]);
+        $this->dailyStat('2026-10-31', ['created_orders' => 50]);
+        $this->dailyStat('2026-11-02', ['created_orders' => 100]);
+        $this->dailyStat('2026-11-03', ['created_orders' => 12]);
+
+        $merchantIds = [$this->merchant->id];
+        $trend = $this->dashboard->trend($merchantIds, $filters, completedOnly: true);
+        $this->assertSame([0, null, 12], array_column($trend, 'order_count'));
+        $this->assertSame(12, $this->dashboard->summary($merchantIds, $filters, completedOnly: true)['total_orders']);
+        $this->assertSame(['2026-11-02'], $this->dashboard->coverage($filters)['missing']);
+
+        $comparison = $this->dashboard->comparison($merchantIds, $filters);
+        $this->assertSame(1, $comparison['days']);
+        $this->assertSame(['2026-11-01', '2026-11-01'], $comparison['current_range']);
+        $this->assertSame(['2026-10-29', '2026-10-29'], $comparison['previous_range']);
+        $this->assertSame(0, $comparison['current']['total_orders']);
+        $this->assertSame(4, $comparison['previous']['total_orders']);
+        $this->assertSame(42.5, $comparison['previous']['total_amount_usd']);
+    }
+
     public function test_transaction_merchant_count_excludes_pending_only_and_out_of_window_merchants(): void
     {
         $this->dailyStat(now()->toDateString(), ['created_orders' => 1]);
