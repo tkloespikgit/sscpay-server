@@ -17,9 +17,11 @@ use App\Services\PaymentGroupMethodService;
 use App\Support\Permissions;
 use Filament\Actions\Testing\TestAction;
 use Filament\Facades\Filament;
+use Filament\Livewire\Sidebar;
 use Filament\Schemas\Components\Section;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Validation\ValidationException;
 use Livewire\Livewire;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -111,6 +113,59 @@ class CombinedPaymentAdminTest extends TestCase
             ->assertCanNotSeeTableRecords([$pendingChild, $unrelated])
             ->call('resetTableFiltersForm')
             ->assertCanSeeTableRecords([$child, $pendingChild, $unrelated]);
+    }
+
+    public function test_combined_order_menu_counts_only_visible_partially_paid_parents(): void
+    {
+        $partial = $this->combinedParent(['status' => 'partially_paid']);
+        $this->combinedParent(['status' => 'partially_paid', 'merchant_id' => Merchant::create(['name' => 'Other'])->id]);
+        $this->combinedParent(['status' => 'partially_paid'])->delete();
+        $needsCheck = $this->combinedParent(['status' => 'review']);
+        $user = User::factory()->create(['merchant_id' => $this->merchant->id, 'status' => true]);
+        $this->actingAs($user);
+        $this->assertNull(CombinedOrderResource::getNavigationBadge());
+
+        $user->givePermissionTo(Permissions::COMBINED_ORDERS_VIEW);
+        $item = CombinedOrderResource::getNavigationItems()[0];
+        $this->assertSame('1', $item->getBadge());
+        $this->assertSame(__('combined.admin.states.partially_paid'), $item->getBadgeTooltip());
+        $this->assertSame(CombinedOrderResource::getUrl(), $item->getUrl());
+        $url = $item->getExtraAttributeBag()->get('data-order-status-url');
+        $this->assertSame(CombinedOrderResource::getUrl('index', ['filters' => ['status' => ['values' => ['partially_paid']]]]), $url);
+        Livewire::test(Sidebar::class)->assertSeeHtml('data-order-status-url="'.$url.'"');
+
+        parse_str(parse_url($url, PHP_URL_QUERY), $params);
+        Livewire::withQueryParams($params)->test(ManageCombinedOrders::class)
+            ->assertSet('tableFilters.status.values', ['partially_paid'])
+            ->assertCanSeeTableRecords([$partial])->assertCanNotSeeTableRecords([$needsCheck])
+            ->call('resetTableFiltersForm')->assertCanSeeTableRecords([$partial, $needsCheck]);
+
+        $partial->update(['status' => 'paid']);
+        $empty = CombinedOrderResource::getNavigationItems()[0];
+        $this->assertNull($empty->getBadge());
+        $this->assertNull($empty->getExtraAttributeBag()->get('data-order-status-url'));
+    }
+
+    public function test_querying_a_combined_payment_refreshes_the_parent_menu_count(): void
+    {
+        $method = $this->combinedMethod();
+        $parent = $this->combinedParent();
+        $child = $this->makeOrder('COMBINED-QUERY', 'COMBINED-QUERY-S001', [
+            'combined_order_id' => $parent->id, 'combined_sequence' => 1,
+            'payment_method_id' => $method->id, 'payment_method' => $method->method_code,
+        ]);
+        $parent->update(['current_order_id' => $child->id]);
+        Http::fake(['*/wp-json/payment-plugin/v1/order-query*' => Http::response([
+            'code' => 0, 'data' => ['status' => 'paid', 'transaction_id' => 'txn_combined_query', 'amount' => '100.00', 'currency' => 'USD'],
+        ])]);
+        $user = User::factory()->create(['merchant_id' => $this->merchant->id, 'status' => true]);
+        $user->givePermissionTo([Permissions::ORDERS_VIEW, Permissions::COMBINED_ORDERS_VIEW]);
+        $this->actingAs($user);
+
+        Livewire::test(ListOrders::class)->callAction(TestAction::make('queryOrderStatus')->table($child))
+            ->assertDispatched('refresh-sidebar');
+
+        $this->assertSame('1', CombinedOrderResource::getNavigationItems()[0]->getBadge());
     }
 
     public function test_parent_list_requires_its_own_view_permission(): void

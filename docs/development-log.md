@@ -2,6 +2,19 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
+## 2026-12-14 调整 Telegram 每日未发货提醒范围（当前工作区）
+
+- 支付后起算的订单无需上传物流单。[每日提醒](../app/Console/Commands/NotifyUnshippedOverdueCommand.php)在统计笔数和生成明细前排除这些订单。没有符合条件的订单时跳过该商户，物流录入与结算规则不变。见 [D-96](decisions.md#d-96-未发货提醒排除支付后起算的订单)。
+- 排除软删除订单。组合子单的父单须属于同一商户、未删除且已付清，超期仍按子单付款时间计算。见 [D-97](decisions.md#d-97-未发货提醒排除已删除订单并核对组合付款进度)。
+- [通知回归](../tests/Feature/TelegramNotificationScheduleTest.php)覆盖混合订单、全部排除、软删除订单和父单、组合付款从部分支付到付清。SQLite 内存库相关测试 22 项、144 个断言通过，Pint 和 `git diff --check` 通过。测试模拟 Telegram 请求。
+
+## 2026-12-14 订单菜单增加待处理数量提醒（当前工作区）
+
+- 平台和商户后台的[组合订单](../app/Filament/Resources/CombinedOrders/CombinedOrderResource.php)按「部分已付」父单计数。[订单列表](../app/Filament/Resources/OrderResource.php)沿用「待审核」筛选，包含已入账后仍需复核的链上订单，每单只计一次。两项均按当前账号可见范围统计，零笔时隐藏。客服订单查询、退款和拒付菜单不显示这两个数字。
+- 点击[菜单数字](../resources/views/filament/components/order-status-navigation.blade.php)进入对应列表并[自动筛选状态](../app/Filament/Support/HasOrderStatusBadgeLink.php)。菜单文字仍打开完整列表，数字链接支持键盘和触屏操作。
+- 查询组合子单状态、[确认收款、纠正账务或重新补查](../app/Filament/Resources/CryptoPaymentReviewResource.php)成功后刷新侧栏。其他来源的变更在下次加载侧栏时反映。
+- SQLite 内存库相关回归 236 项、2,262 个断言通过，Pint、前端构建和 `git diff --check` 通过。Chrome 使用商户测试页面验证数字和菜单文字的跳转，并用模拟侧栏响应验证刷新后链接仍可用。
+
 ## 2026-12-14 优化后台日志搜索、筛选与大文件读取
 
 - 「日志查看」的关键词框支持搜索正文，以及上下文各层级的 `order_no` 和 `merchant_order_no`。上下文订单号按完整值匹配，搜索沿用当前日期、日志级别和文件筛选。[日志页面](../app/Filament/Pages/LogViewer.php)

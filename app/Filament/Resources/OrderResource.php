@@ -4,6 +4,7 @@ namespace App\Filament\Resources;
 
 use App\Filament\Resources\OrderResource\Pages;
 use App\Filament\Support\CryptoOrderDisplay;
+use App\Filament\Support\HasOrderStatusBadgeLink;
 use App\Filament\Support\OrderTableToolbar;
 use App\Models\Application;
 use App\Models\CombinedOrder;
@@ -40,6 +41,7 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Collection;
 use Illuminate\Support\HtmlString;
+use Livewire\Component;
 
 /**
  * 订单管理（4.4 / 7.7 节）。列表支持商户、应用、支付方式、状态、
@@ -50,6 +52,10 @@ use Illuminate\Support\HtmlString;
  */
 class OrderResource extends Resource
 {
+    use HasOrderStatusBadgeLink;
+
+    private const NAVIGATION_BADGE_STATUS = Order::STATUS_CRYPTO_REVIEW;
+
     protected static ?string $model = Order::class;
 
     protected static string|\BackedEnum|null $navigationIcon = 'heroicon-o-shopping-bag';
@@ -66,6 +72,27 @@ class OrderResource extends Resource
     public static function getNavigationLabel(): string
     {
         return __('admin.order.nav_label');
+    }
+
+    public static function getNavigationBadge(): ?string
+    {
+        if (static::class !== self::class || ! static::canViewAny()) {
+            return null;
+        }
+
+        $count = self::filterByStatuses(static::getEloquentQuery(), [self::NAVIGATION_BADGE_STATUS])->count();
+
+        return $count > 0 ? (string) $count : null;
+    }
+
+    public static function getNavigationBadgeColor(): ?string
+    {
+        return static::class === self::class ? OrderStatusColor::get(self::NAVIGATION_BADGE_STATUS) : null;
+    }
+
+    public static function getNavigationBadgeTooltip(): ?string
+    {
+        return static::class === self::class ? __('admin.order.statuses.'.self::NAVIGATION_BADGE_STATUS) : null;
     }
 
     public static function getModelLabel(): string
@@ -438,7 +465,7 @@ class OrderResource extends Resource
             ->icon('heroicon-o-arrow-path')
             ->authorize(fn (Order $record): bool => $record->payment_type !== 'crypto' && static::canDisplayQueryAction($record, $useListedRecord))
             ->visible(fn (Order $record): bool => static::canViewAny() && $record->payment_type !== 'crypto')
-            ->action(function (Order $record): void {
+            ->action(function (Order $record, Component $livewire): void {
                 abort_unless($record->payment_type !== 'crypto' && static::canPerformOrderAction($record, Permissions::ORDERS_VIEW), 403);
 
                 try {
@@ -465,6 +492,10 @@ class OrderResource extends Resource
                         ->send();
 
                     return;
+                }
+
+                if ($record->combined_order_id !== null) {
+                    $livewire->dispatch('refresh-sidebar');
                 }
 
                 if ($result['changed']) {
@@ -947,20 +978,23 @@ class OrderResource extends Resource
             return $filter;
         }
 
-        return $filter->query(function (Builder $query, array $data): Builder {
-            $statuses = $data['values'] ?? [];
-            if ($statuses === []) {
-                return $query;
-            }
+        return $filter->query(fn (Builder $query, array $data): Builder => self::filterByStatuses($query, $data['values'] ?? []));
+    }
 
-            return $query->where(function (Builder $matches) use ($statuses): void {
-                $matches->whereIn('orders.status', $statuses);
-                if (in_array(Order::STATUS_CRYPTO_REVIEW, $statuses, true)) {
-                    $matches->orWhere(fn (Builder $paid): Builder => $paid->where('payment_type', 'crypto')->whereNotNull('paid_at')
-                        ->whereHas('cryptoIncome')->whereHas('cryptoRequests', fn (Builder $requests): Builder => $requests
-                        ->where(fn (Builder $reasons): Builder => $reasons->where('status', 'review')->orWhereNotNull('review_reason'))));
-                }
-            });
+    /** @param list<string> $statuses */
+    private static function filterByStatuses(Builder $query, array $statuses): Builder
+    {
+        if ($statuses === []) {
+            return $query;
+        }
+
+        return $query->where(function (Builder $matches) use ($statuses): void {
+            $matches->whereIn('orders.status', $statuses);
+            if (in_array(Order::STATUS_CRYPTO_REVIEW, $statuses, true)) {
+                $matches->orWhere(fn (Builder $paid): Builder => $paid->where('payment_type', 'crypto')->whereNotNull('paid_at')
+                    ->whereHas('cryptoIncome')->whereHas('cryptoRequests', fn (Builder $requests): Builder => $requests
+                    ->where(fn (Builder $reasons): Builder => $reasons->where('status', 'review')->orWhereNotNull('review_reason'))));
+            }
         });
     }
 

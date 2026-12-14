@@ -950,3 +950,13 @@ HMAC 按实际 API Key 同步。共享缓存记录同步成功的密钥版本摘
 ## D-95 商户角色可确认本商户的链上待审核订单
 
 2026-12-14 在当前工作区实现，扩展 D-41 和 D-94 的首次确认权限。商户可自行决定是否接受实际来款并按该金额履约。平台按角色显式授予 `crypto_payments.confirm`。具备 `orders.view` 的商户账号可在本商户待审核订单详情使用该权限，提交时核验本人动态验证码，并在事务中复核权限、归属、订单状态及链上证据。首次确认生成一份收入凭证，并沿用 D-94 的结算模式。平台继续负责已入账订单的账务纠正。[角色模板](../app/Services/MerchantRoleProvisioningService.php) · [授权](../app/Support/CryptoFinanceAccess.php) · [入账](../app/Services/CryptoBalanceService.php)
+
+## D-96 未发货提醒排除支付后起算的订单
+
+2026-12-14 按业务要求在当前工作区实现。支付后起算的订单无需上传物流单。[每日 Telegram 汇总](../app/Console/Commands/NotifyUnshippedOverdueCommand.php)在按商户计数前排除 `orders.settlement_mode = immediate` 的订单，包括待结算和已完成订单。链上人工确认按 [D-94](#d-94-链上异常款人工确认后的订单状态) 保存履约阶段，`payment_type = crypto` 且 `normal_status = pending_settlement` 的订单也排除。
+
+没有上述标记的订单不按商户当前配置推断结算模式，避免商户后来调整配置影响历史订单。物流导入、手工发货与结算流程不变。[回归测试](../tests/Feature/TelegramNotificationScheduleTest.php)
+
+## D-97 未发货提醒排除已删除订单并核对组合付款进度
+
+2026-12-14 在当前工作区实现，补充 D-96。已删除的订单无需催发货，组合付款未付清时商户还不能录入物流。[每日提醒](../app/Console/Commands/NotifyUnshippedOverdueCommand.php)保留订单软删除过滤，复用 [Order::withCompletedCombinedPayment()](../app/Models/Order.php) 核对同一商户的组合父单仍有效且状态为 `paid`。父单付清后，按各子单原付款时间判断是否超期，与[物流录入](../app/Services/OrderShippingService.php)的父单要求一致。

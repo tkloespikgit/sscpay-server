@@ -3,15 +3,17 @@
 namespace App\Console\Commands;
 
 use App\Models\Order;
+use App\Models\Scopes\MerchantScope;
 use App\Services\TelegramNotificationRouter;
 use App\Support\OrderTelegramSummary;
 use App\Support\TelegramNotificationKind;
 use Illuminate\Console\Command;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 
 /**
- * 定时任务：支付超过通知配置天数仍无 OrderShipping 的订单，按商户汇总 Telegram 提醒。
- * 不依赖物流跟踪平台白名单 / 订单快照；与 17TRACK 轨迹无关。
+ * 按商户汇总超期未发货订单，排除支付后起算的订单。物流跟踪开关不影响提醒。
+ * 链上订单没有法币结算模式，人工确认时用 normal_status 记录支付后起算。
  */
 class NotifyUnshippedOverdueCommand extends Command
 {
@@ -30,8 +32,14 @@ class NotifyUnshippedOverdueCommand extends Command
         $hours = $settings['unshipped_days'] * 24;
         $deadline = now()->subHours($hours);
 
-        $orders = Order::query()->withoutGlobalScopes()
+        $orders = Order::query()->withoutGlobalScope(MerchantScope::class)
             ->paidUnshipped()
+            ->withCompletedCombinedPayment()
+            ->where(fn (Builder $query): Builder => $query->whereNull('settlement_mode')
+                ->orWhere('settlement_mode', '!=', 'immediate'))
+            ->where(fn (Builder $query): Builder => $query->where('payment_type', '!=', 'crypto')
+                ->orWhereNull('normal_status')
+                ->orWhere('normal_status', '!=', Order::STATUS_PENDING_SETTLEMENT))
             ->whereNotNull('paid_at')
             ->where('paid_at', '<=', $deadline)
             ->orderBy('paid_at')

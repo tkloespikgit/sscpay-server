@@ -117,7 +117,7 @@ php artisan db:seed --class=PaymentFailureSettingsSeeder --force --no-interactio
 | `converted_currency`、`converted_amount`、各 `*_converted` | 下单时折算金额，结算基准 USD；成交额统计使用 `converted_amount`。列精度 `decimal(15,2)`，按两位小数保存 |
 | `original_exchange_rate`、`exchange_rate`、`surcharge_*` | 市场汇率、实际汇率与汇损快照；不能用当前汇率回算历史单 |
 | `fee_percent_amount`、`fee_fixed_amount`、`settlement_amount` | 首次建单保存手续费与净入账快照，百分比手续费与净额按两位小数截断。支付入账使用 `settlement_amount`，重试沿用快照。法币费率为 100% 且固定费为 0 时，净入账为 0.00，支付成功仍写入 `order_paid` 流水。[D-92](decisions.md#d-92-法币渠道支持全额交易手续费) |
-| `settlement_mode`、`settlement_days` | 首次建单优先保存该商户/渠道的独立起算方式与周期，空值回退商户默认；重试不重算，NULL 标记历史单，不补建结算记录 |
+| `settlement_mode`、`settlement_days` | 法币订单首次建单优先保存该商户/渠道的独立起算方式与周期，空值回退商户默认，重试不重算。起算方式为 NULL 的历史单不补建结算记录。[未发货提醒](decisions.md#d-96-未发货提醒排除支付后起算的订单)排除 `immediate`，链上人工确认另看 `normal_status` |
 | `reserve_percent`、`reserve_days`、`refund_fee_snapshot`、`chargeback_fee_snapshot` | 首次建单保存的保证金及反向手续费快照；重试不重算，历史反向手续费快照为 NULL 时沿用原渠道规则 |
 | `refunded_amount` | 累计退款原币种金额，不是 USD |
 | `checkout_customer_ip` | nullable VARCHAR(45)；保存已签名的商城结账 IPv4 / IPv6 快照。组合父单保存在 `order_snapshot`、子单继承。历史 `customer_ip` 仍记录入口请求地址、维持原广告转化用法，不用于补录或显示商城客户 IP |
@@ -454,6 +454,8 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 `combined_orders` 只汇总法币子单。链上订单的 `combined_order_id` 留空，币数量写入独立的加密资产附表和账本。链上订单首次入账后的渠道成交额取 `converted_amount` 的原始法币汇率 USD 参考值，法币结算金额为零。
 
 父单累计是已确认毛收款，不是净结算额；子单手续费与结算快照照常保存，父单不参与余额入账及成交统计。累计 USD 以累计原币折算差额分配舍入尾差。子单退款/争议保留曾收款事实，父单转 review；本功能不自动执行退款。
+
+[Telegram 未发货提醒](decisions.md#d-97-未发货提醒排除已删除订单并核对组合付款进度)只统计 `orders.deleted_at` 为空的订单。组合子单还要求同商户的父单未软删除且当前 `status = paid`。超期时间从子单的 `orders.paid_at` 起算。
 
 开关迁移到支付组使用 [字段调整迁移](../database/migrations/2026_11_14_143454_move_combined_payment_settings_to_payment_groups.php)：仅调整结构，不搬迁应用旧配置、不回填上限；测试阶段按新规则为支付组重新配置。回滚该迁移会移除组设置并恢复默认关闭的应用字段，不恢复历史值。组合父单始终保存 V2 通知快照，开关或上限的后续变更只控制新建。
 

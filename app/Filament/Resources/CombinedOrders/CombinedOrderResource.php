@@ -5,6 +5,7 @@ namespace App\Filament\Resources\CombinedOrders;
 use App\Filament\Resources\CombinedOrders\Pages\ManageCombinedOrders;
 use App\Filament\Resources\CombinedOrders\Pages\ViewCombinedOrder;
 use App\Filament\Resources\OrderResource;
+use App\Filament\Support\HasOrderStatusBadgeLink;
 use App\Filament\Support\OrderTableToolbar;
 use App\Models\CombinedOrder;
 use App\Models\Order;
@@ -30,6 +31,10 @@ use Illuminate\Database\Eloquent\Model;
 
 class CombinedOrderResource extends Resource
 {
+    use HasOrderStatusBadgeLink;
+
+    private const NAVIGATION_BADGE_STATUS = 'partially_paid';
+
     protected static ?string $model = CombinedOrder::class;
 
     protected static string|\BackedEnum|null $navigationIcon = Heroicon::OutlinedRectangleStack;
@@ -39,6 +44,27 @@ class CombinedOrderResource extends Resource
     public static function getNavigationGroup(): ?string
     {
         return __('admin.nav.order_management');
+    }
+
+    public static function getNavigationBadge(): ?string
+    {
+        if (! static::canViewAny()) {
+            return null;
+        }
+
+        $count = static::getEloquentQuery()->where('status', self::NAVIGATION_BADGE_STATUS)->count();
+
+        return $count > 0 ? (string) $count : null;
+    }
+
+    public static function getNavigationBadgeColor(): string
+    {
+        return self::statusColor(self::NAVIGATION_BADGE_STATUS);
+    }
+
+    public static function getNavigationBadgeTooltip(): string
+    {
+        return __('combined.admin.states.'.self::NAVIGATION_BADGE_STATUS);
     }
 
     public static function getModelLabel(): string

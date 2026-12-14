@@ -2,12 +2,16 @@
 
 namespace Tests\Feature\Filament;
 
+use App\Filament\Resources\ChargebackOrders\ChargebackOrderResource;
 use App\Filament\Resources\CryptoChainEventResource;
 use App\Filament\Resources\CryptoLedgerEntryResource;
 use App\Filament\Resources\CryptoPaymentReviewResource;
 use App\Filament\Resources\CryptoPaymentReviewResource\Pages\ManageCryptoPaymentReviews;
+use App\Filament\Resources\CustomerServiceOrderResource;
+use App\Filament\Resources\OrderResource;
 use App\Filament\Resources\OrderResource\Pages\ListOrders;
 use App\Filament\Resources\OrderResource\Pages\ViewOrder;
+use App\Filament\Resources\RefundOrders\RefundOrderResource;
 use App\Filament\Support\CryptoFinanceDisplay;
 use App\Filament\Support\CryptoOrderDisplay;
 use App\Jobs\QueryCryptoAddressCheck;
@@ -28,6 +32,8 @@ use App\Services\OrderStatsAggregator;
 use App\Support\Permissions;
 use Filament\Actions\Testing\TestAction;
 use Filament\Facades\Filament;
+use Filament\Navigation\NavigationGroup;
+use Filament\Navigation\NavigationItem;
 use Filament\Support\Facades\FilamentTimezone;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
@@ -89,6 +95,17 @@ class CryptoOrderPresentationTest extends TestCase
             ->filterTable('status', [Order::STATUS_CRYPTO_REVIEW])
             ->assertCanSeeTableRecords([$review->order, $this->creditedRequest->order])->assertCanNotSeeTableRecords([$verifying->order])
             ->assertTableColumnFormattedStateSet('status', '待发货', $this->creditedRequest->order);
+        $item = OrderResource::getNavigationItems()[0];
+        $this->assertSame('2', $item->getBadge());
+        $this->assertSame(OrderResource::getUrl(), $item->getUrl());
+        $url = $item->getExtraAttributeBag()->get('data-order-status-url');
+        $this->assertSame(OrderResource::getUrl('index', ['filters' => ['status' => ['values' => [Order::STATUS_CRYPTO_REVIEW]]]]), $url);
+        parse_str(parse_url($url, PHP_URL_QUERY), $params);
+        Livewire::withQueryParams($params)->test(ListOrders::class)
+            ->assertSet('tableFilters.status.values', [Order::STATUS_CRYPTO_REVIEW])
+            ->assertCanSeeTableRecords([$review->order, $this->creditedRequest->order])
+            ->assertCanNotSeeTableRecords([$verifying->order]);
+
         Livewire::test(ViewOrder::class, ['record' => $this->creditedRequest->order_id])->assertOk()
             ->assertSchemaComponentStateSet('cryptoVoucher.crypto_voucher_status', '待发货', 'infolist')
             ->assertSee('已入账交易发生链重组');
@@ -103,6 +120,34 @@ class CryptoOrderPresentationTest extends TestCase
             'verified_at' => now(), 'block_time' => now()->subHour(),
         ]);
         $page->call('$refresh')->assertTableColumnHasDescription('status', null, $verifying->order);
+    }
+
+    public function test_only_the_order_list_menu_shows_reviews_within_the_merchants_scope(): void
+    {
+        $other = Merchant::create(['name' => 'Other']);
+        $review = ['payment_type' => 'crypto', 'status' => Order::STATUS_CRYPTO_REVIEW];
+        $this->makeOrder('OTHER', 'OTHER', ['merchant_id' => $other->id, ...$review]);
+        $this->makeOrder('DELETED', 'DELETED', $review)->delete();
+        $this->requester->givePermissionTo(Permissions::CUSTOMER_SERVICE_ORDERS_VIEW);
+        Filament::setCurrentPanel('merchant');
+        $this->actingAs($this->requester);
+        $this->assertNull(OrderResource::getNavigationItems()[0]->getBadge());
+
+        $this->makeOrder('OWN', 'OWN', $review);
+
+        $items = collect(Filament::getNavigation())
+            ->flatMap(fn (NavigationGroup $group): array => collect($group->getItems())->all())
+            ->keyBy(fn (NavigationItem $item): string => $item->getKey());
+        $this->assertSame('1', $items[OrderResource::class]->getBadge());
+        $this->assertSame('待审核', $items[OrderResource::class]->getBadgeTooltip());
+        $this->assertSame(OrderResource::getUrl('index', ['filters' => ['status' => ['values' => [Order::STATUS_CRYPTO_REVIEW]]]]),
+            $items[OrderResource::class]->getExtraAttributeBag()->get('data-order-status-url'));
+        $this->assertNull($items[CustomerServiceOrderResource::class]->getBadge());
+        $this->assertNull($items[RefundOrderResource::class]->getBadge());
+        $this->assertNull($items[ChargebackOrderResource::class]->getBadge());
+
+        $this->requester->syncPermissions([Permissions::CUSTOMER_SERVICE_ORDERS_VIEW]);
+        $this->assertNull(OrderResource::getNavigationBadge());
     }
 
     public function test_customer_email_follows_the_order_reference_by_default_in_both_panels(): void
@@ -398,9 +443,11 @@ class CryptoOrderPresentationTest extends TestCase
             ])
             ->assertHasNoActionErrors()
             ->assertNotified()
+            ->assertDispatched('refresh-sidebar')
             ->assertSchemaComponentStateSet('cryptoVoucher.crypto_voucher_status', '待结算', 'infolist')
             ->assertActionHasLabel($action, '纠正账务');
 
+        $this->assertNull(OrderResource::getNavigationItems()[0]->getBadge());
         $order = $request->order->fresh();
         $this->assertSame(Order::STATUS_PENDING_SETTLEMENT, $order->status);
         $this->assertNotNull($order->paid_at);
@@ -544,7 +591,8 @@ class CryptoOrderPresentationTest extends TestCase
         $order = $this->creditedRequest->order;
         Livewire::test(ManageCryptoPaymentReviews::class)->callAction(TestAction::make('recheck')->table($order), [
             'reason' => 'Provider recovered', 'mfa_code' => $this->cryptoCode($this->reviewer),
-        ])->assertHasNoActionErrors()->assertNotified();
+        ])->assertHasNoActionErrors()->assertNotified()->assertDispatched('refresh-sidebar');
+        $this->assertSame('1', OrderResource::getNavigationItems()[0]->getBadge());
         $this->assertSame('manual_recheck', $this->creditedRequest->fresh()->review_reason);
         $this->assertSame('recheck', CryptoPaymentResolution::query()->sole()->action);
         $this->assertSame($this->income->amount_units, $this->assetBalance->fresh()->balance_units);

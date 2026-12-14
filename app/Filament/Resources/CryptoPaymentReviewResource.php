@@ -35,6 +35,7 @@ use Filament\Tables\Filters\Filter;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Str;
+use Livewire\Component;
 
 class CryptoPaymentReviewResource extends CryptoFinanceResource
 {
@@ -163,13 +164,14 @@ class CryptoPaymentReviewResource extends CryptoFinanceResource
                     })
                     ->required()->accepted(),
                 FinanceSecurity::codeField(),
-            ])->action(function (Order $record, array $data): void {
+            ])->action(function (Order $record, array $data, Component $livewire): void {
                 abort_unless(self::canReconcilePayment($record), 403);
                 try {
                     app(CryptoBalanceService::class)->reconcileOrder($record->merchant_id, $record->id, auth()->user(),
                         $data['request_key'], $data['evidence_hash'], $data['reason'], $data['mfa_code'] ?? null,
                         confirmOnly: (bool) $data['confirm_only']);
                     $record->refresh();
+                    $livewire->dispatch('refresh-sidebar');
                     Notification::make()->success()->title(__('crypto.finance.saved'))->send();
                 } catch (BalanceOperationException $e) {
                     Notification::make()->danger()->title($e->getMessage())->send();
@@ -211,10 +213,11 @@ class CryptoPaymentReviewResource extends CryptoFinanceResource
         return Action::make('recheck')->label(__('crypto.review.actions.recheck'))->visible(fn (Order $record): bool => self::allowed($record))
             ->modalDescription(__('crypto.review.recheck_help'))->schema([
                 Textarea::make('reason')->label(__('crypto.finance.fields.reason'))->required()->maxLength(500), FinanceSecurity::codeField(),
-            ])->action(function (Order $record, array $data): void {
+            ])->action(function (Order $record, array $data, Component $livewire): void {
                 abort_unless(self::canView($record), 403);
                 try {
                     app(CryptoBalanceService::class)->recheckOrder($record->merchant_id, $record->id, auth()->user(), $data['reason'], $data['mfa_code'] ?? null);
+                    $livewire->dispatch('refresh-sidebar');
                     Notification::make()->success()->title(__('crypto.finance.saved'))->send();
                 } catch (BalanceOperationException $e) {
                     Notification::make()->danger()->title($e->getMessage())->send();
