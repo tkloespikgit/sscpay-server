@@ -10,6 +10,7 @@ use App\Filament\Support\CryptoOrderDisplay;
 use App\Filament\Support\FinanceSecurity;
 use App\Models\CryptoPaymentResolution;
 use App\Models\Order;
+use App\Models\User;
 use App\Services\CryptoBalanceService;
 use App\Services\CryptoPaymentEvidenceService;
 use App\Services\CryptoQuoteService;
@@ -94,7 +95,7 @@ class CryptoPaymentReviewResource extends CryptoFinanceResource
 
     private static function allowed(Order $order): bool
     {
-        return $order->payment_type === 'crypto'
+        return $order->payment_type === 'crypto' && $order->merchant !== null
             && CryptoFinanceAccess::allowed(CryptoFinanceAccess::user(), Permissions::CRYPTO_PAYMENTS_RECONCILE, $order->merchant, platformOnly: true);
     }
 
@@ -103,10 +104,15 @@ class CryptoPaymentReviewResource extends CryptoFinanceResource
         return Action::make('reconcile')
             ->label(fn (Order $record): string => $record->cryptoIncome ? __('crypto.review.reconcile') : __('crypto.review.confirm_receipt'))
             ->color(fn (Order $record): string => $record->cryptoIncome ? 'warning' : 'success')
-            ->visible(fn (Order $record): bool => self::allowed($record) && self::canReconcilePayment($record))
+            ->visible(fn (Order $record): bool => self::canReconcilePayment($record))
             ->modalSubmitActionLabel(fn (Action $action): string => $action->getLabel())
-            ->modalDescription(fn (Order $record): string => $record->cryptoIncome ? __('crypto.review.confirm_help') : __('crypto.review.confirm_receipt_help'))
+            ->modalDescription(fn (Order $record): string => match (true) {
+                $record->cryptoIncome !== null => __('crypto.review.confirm_help'),
+                self::isPlatformStaff() => __('crypto.review.confirm_receipt_help'),
+                default => __('crypto.review.merchant_confirm_receipt_help'),
+            })
             ->fillForm(function (Order $record): array {
+                abort_unless(self::canReconcilePayment($record), 403);
                 $evidence = app(CryptoPaymentEvidenceService::class)->capture($record);
                 $request = $evidence['request'];
                 $income = $record->cryptoIncome;
@@ -124,16 +130,18 @@ class CryptoPaymentReviewResource extends CryptoFinanceResource
                         1 => __('crypto.review.over_by', ['amount' => $format($difference)]),
                         default => __('crypto.review.exact_amount'),
                     },
-                    'proposed_fee' => $format($fee),
+                    ...(self::isPlatformStaff() ? ['proposed_fee' => $format($fee)] : []),
                     'proposed_net' => $format(bcsub($received, $fee, 0)),
                     'current_net' => CryptoOrderDisplay::amount($record),
                     'request_key' => (string) Str::uuid(),
                     'evidence_hash' => $evidence['hash'],
+                    'confirm_only' => $income === null,
                 ];
             })
             ->schema(fn (Order $record): array => [
                 Hidden::make('request_key')->required()->rules(['uuid']),
                 Hidden::make('evidence_hash')->required()->rules(['size:64']),
+                Hidden::make('confirm_only')->required()->rules(['boolean']),
                 $record->cryptoIncome
                     ? TextInput::make('actual_received')->label(__('crypto.review.observed'))->disabled()->dehydrated(false)
                     : Grid::make(3)->columnSpanFull()->schema([
@@ -142,18 +150,25 @@ class CryptoPaymentReviewResource extends CryptoFinanceResource
                         self::comparisonEntry('receipt_difference', __('crypto.review.difference')),
                     ]),
                 TextInput::make('current_net')->label(__('crypto.review.fields.net_before_units'))->disabled()->dehydrated(false),
-                TextInput::make('proposed_fee')->label(__('crypto.review.fields.fee_after_units'))->disabled()->dehydrated(false),
+                ...(self::isPlatformStaff() ? [
+                    TextInput::make('proposed_fee')->label(__('crypto.review.fields.fee_after_units'))->disabled()->dehydrated(false),
+                ] : []),
                 TextInput::make('proposed_net')->label(__('crypto.review.fields.net_after_units'))->disabled()->dehydrated(false),
                 Textarea::make('reason')->label(__('crypto.finance.fields.reason'))->required()->maxLength(500),
                 Checkbox::make('acknowledge')
-                    ->label(fn (Order $record): string => $record->cryptoIncome ? __('crypto.review.acknowledge') : __('crypto.review.accept_difference'))
+                    ->label(fn (Order $record): string => match (true) {
+                        $record->cryptoIncome !== null => __('crypto.review.acknowledge'),
+                        self::isPlatformStaff() => __('crypto.review.accept_difference'),
+                        default => __('crypto.review.merchant_accept_difference'),
+                    })
                     ->required()->accepted(),
                 FinanceSecurity::codeField(),
             ])->action(function (Order $record, array $data): void {
-                abort_unless(self::canView($record), 403);
+                abort_unless(self::canReconcilePayment($record), 403);
                 try {
                     app(CryptoBalanceService::class)->reconcileOrder($record->merchant_id, $record->id, auth()->user(),
-                        $data['request_key'], $data['evidence_hash'], $data['reason'], $data['mfa_code'] ?? null);
+                        $data['request_key'], $data['evidence_hash'], $data['reason'], $data['mfa_code'] ?? null,
+                        confirmOnly: (bool) $data['confirm_only']);
                     $record->refresh();
                     Notification::make()->success()->title(__('crypto.finance.saved'))->send();
                 } catch (BalanceOperationException $e) {
@@ -172,11 +187,23 @@ class CryptoPaymentReviewResource extends CryptoFinanceResource
     private static function canReconcilePayment(Order $order): bool
     {
         if ($order->cryptoIncome !== null) {
-            return true;
+            return self::allowed($order);
         }
 
-        return CryptoCheckoutGuard::canCreditOrder($order, manual: true) && $order->cryptoRequests->isNotEmpty()
+        $user = CryptoFinanceAccess::user();
+
+        return CryptoFinanceAccess::canConfirmPayment($user, $order->merchant)
+            && ($order->status === Order::STATUS_CRYPTO_REVIEW || $user->isPlatformStaff())
+            && CryptoCheckoutGuard::canCreditOrder($order, manual: true)
+            && $order->cryptoRequests->isNotEmpty()
             && CryptoCheckoutGuard::needsReview($order, $order->cryptoRequests);
+    }
+
+    private static function isPlatformStaff(): bool
+    {
+        $user = auth()->user();
+
+        return $user instanceof User && $user->isPlatformStaff();
     }
 
     public static function recheckAction(): Action

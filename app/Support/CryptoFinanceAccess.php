@@ -20,7 +20,12 @@ final class CryptoFinanceAccess
 
     public static function allowed(?User $user, string $permission, ?Merchant $merchant = null, bool $platformOnly = false): bool
     {
-        if (! $user?->status || ! $user->can(Permissions::CRYPTO_FINANCE_VIEW) || ! $user->can($permission)
+        if ($permission === Permissions::CRYPTO_PAYMENTS_CONFIRM && $user?->isPlatformStaff()) {
+            $permission = Permissions::CRYPTO_PAYMENTS_RECONCILE;
+        }
+        $viewPermission = $permission === Permissions::CRYPTO_PAYMENTS_CONFIRM
+            ? Permissions::ORDERS_VIEW : Permissions::CRYPTO_FINANCE_VIEW;
+        if (! $user?->status || ! $user->can($viewPermission) || ! $user->can($permission)
             || ($platformOnly && ! $user->isPlatformStaff())) {
             return false;
         }
@@ -31,6 +36,11 @@ final class CryptoFinanceAccess
         return $user->is_super_admin
             || ($user->isMerchantManager() ? (int) $merchant->owner_id === (int) $user->id
                 : (int) $user->merchant_id === (int) $merchant->id && $merchant->status);
+    }
+
+    public static function canConfirmPayment(?User $user, ?Merchant $merchant): bool
+    {
+        return $merchant !== null && self::allowed($user, Permissions::CRYPTO_PAYMENTS_CONFIRM, $merchant);
     }
 
     public static function authorize(User $user, Merchant $merchant, string $permission, bool $platformOnly = false): void

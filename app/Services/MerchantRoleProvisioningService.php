@@ -183,7 +183,7 @@ class MerchantRoleProvisioningService
         return [
             'merchant_admin' => [
                 'label' => self::MERCHANT_ADMIN_LABEL,
-                'permissions' => Permissions::merchantScoped(),
+                'permissions' => array_values(array_diff(Permissions::merchantScoped(), [Permissions::CRYPTO_PAYMENTS_CONFIRM])),
             ],
             'order_admin' => [
                 'label' => '订单管理员',

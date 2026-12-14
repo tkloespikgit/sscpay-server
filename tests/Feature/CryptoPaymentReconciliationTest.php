@@ -9,6 +9,7 @@ use App\Models\CryptoLedgerEntry;
 use App\Models\CryptoPaymentRequest;
 use App\Models\CryptoPaymentResolution;
 use App\Models\CryptoWebhookReceipt;
+use App\Models\Merchant;
 use App\Models\Order;
 use App\Models\User;
 use App\Services\CryptoBalanceService;
@@ -201,10 +202,83 @@ class CryptoPaymentReconciliationTest extends TestCase
 
     public function test_merchant_cannot_reconcile_even_with_direct_permission(): void
     {
-        $this->requester->givePermissionTo(Permissions::CRYPTO_PAYMENTS_RECONCILE);
+        $this->requester->givePermissionTo([Permissions::ORDERS_VIEW, Permissions::CRYPTO_PAYMENTS_CONFIRM, Permissions::CRYPTO_PAYMENTS_RECONCILE]);
         $this->expectException(AuthorizationException::class);
         app(CryptoBalanceService::class)->reconcileOrder($this->merchant->id, $this->creditedRequest->order_id,
             $this->requester, (string) Str::uuid(), str_repeat('a', 64), 'Unauthorized', $this->cryptoCode($this->requester));
+    }
+
+    #[TestWith([true, [Permissions::ORDERS_VIEW, Permissions::CRYPTO_FINANCE_VIEW, Permissions::CRYPTO_PAYMENTS_RECONCILE]])]
+    #[TestWith([true, [Permissions::CRYPTO_PAYMENTS_CONFIRM]])]
+    #[TestWith([false, [Permissions::ORDERS_VIEW, Permissions::CRYPTO_PAYMENTS_CONFIRM]])]
+    public function test_merchant_first_confirmation_requires_order_access_and_the_new_permission_for_its_own_merchant(
+        bool $ownMerchant, array $permissions,
+    ): void {
+        $request = $this->newReviewPayment('20000000000000000');
+        $request->order->update(['status' => Order::STATUS_CRYPTO_REVIEW]);
+        $operator = $ownMerchant ? $this->requester : $this->cryptoUser(Merchant::create(['name' => 'Other', 'status' => true])->id);
+        $operator->syncPermissions($permissions);
+
+        $this->expectException(AuthorizationException::class);
+        $this->reconcileCrypto($request, operator: $operator, confirmOnly: true);
+    }
+
+    public function test_merchant_receipt_confirmation_requires_a_valid_totp(): void
+    {
+        $request = $this->newReviewPayment('20000000000000000');
+        $request->order->update(['status' => Order::STATUS_CRYPTO_REVIEW]);
+        $this->requester->syncPermissions([Permissions::ORDERS_VIEW, Permissions::CRYPTO_PAYMENTS_CONFIRM]);
+        $hash = app(CryptoPaymentEvidenceService::class)->capture($request->order)['hash'];
+        $this->expectException(BalanceOperationException::class);
+        $this->expectExceptionMessage(__('admin.finance.security.invalid_code'));
+
+        app(CryptoBalanceService::class)->reconcileOrder($request->merchant_id, $request->order_id, $this->requester,
+            (string) Str::uuid(), $hash, 'Confirm this payment', 'invalid', confirmOnly: true);
+    }
+
+    #[TestWith(['pending'])]
+    #[TestWith(['expired'])]
+    public function test_a_quote_in_review_does_not_allow_a_merchant_to_confirm_an_order_outside_review(string $status): void
+    {
+        $request = $this->newReviewPayment('20000000000000000');
+        $request->order->update(['status' => $status]);
+        $this->requester->syncPermissions([Permissions::ORDERS_VIEW, Permissions::CRYPTO_PAYMENTS_CONFIRM]);
+        $this->expectException(BalanceOperationException::class);
+        $this->expectExceptionMessage(__('crypto.review.errors.state'));
+
+        $this->reconcileCrypto($request, operator: $this->requester, confirmOnly: true);
+    }
+
+    public function test_matching_merchant_retry_returns_the_first_receipt_and_a_stale_confirmation_cannot_adjust_it(): void
+    {
+        $request = $this->newReviewPayment('20000000000000000');
+        $request->order->update(['status' => Order::STATUS_CRYPTO_REVIEW]);
+        $this->requester->syncPermissions([Permissions::ORDERS_VIEW, Permissions::CRYPTO_PAYMENTS_CONFIRM]);
+        $key = (string) Str::uuid();
+
+        $first = $this->reconcileCrypto($request, $key, $this->requester, confirmOnly: true);
+        $retry = $this->reconcileCrypto($request, $key, $this->requester, confirmOnly: true);
+        $this->assertSame($first->id, $retry->id);
+
+        $request->update(['status' => 'review', 'review_reason' => 'credited_evidence_changed']);
+        try {
+            $this->reconcileCrypto($request, operator: $this->requester, confirmOnly: true);
+            $this->fail('Expected first confirmation to reject an existing credit.');
+        } catch (BalanceOperationException $e) {
+            $this->assertSame(__('crypto.review.errors.state'), $e->getMessage());
+        }
+
+        $this->assertSame(1, CryptoPaymentResolution::query()->where('order_id', $request->order_id)->count());
+        $this->assertSame(1, CryptoLedgerEntry::query()->where('order_id', $request->order_id)->count());
+        $this->assertSame($first->balance_after_units, $this->assetBalance->fresh()->balance_units);
+    }
+
+    public function test_merchant_receipt_permission_does_not_allow_platform_rechecks(): void
+    {
+        $this->requester->givePermissionTo([Permissions::ORDERS_VIEW, Permissions::CRYPTO_PAYMENTS_CONFIRM, Permissions::CRYPTO_PAYMENTS_RECONCILE]);
+        $this->expectException(AuthorizationException::class);
+        app(CryptoBalanceService::class)->recheckOrder($this->merchant->id, $this->creditedRequest->order_id, $this->requester,
+            'Recheck the evidence', $this->cryptoCode($this->requester));
     }
 
     public function test_confirmed_transfer_without_a_review_cannot_be_manually_accepted(): void

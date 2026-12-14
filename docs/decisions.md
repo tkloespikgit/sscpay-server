@@ -471,7 +471,7 @@ ETH 通过 Geth callTracer 补齐内部价值转移；整块 trace 必须完整�
 
 重组冲正先用未占用余额，不够时形成独立欠额；保持取款占用的授权事实，禁止继续支出。新收入、取消／驳回释放的余额优先抵扣，全部保存欠额前后值。不用失败并留旧余额的方式跳过已取款后的损失，也不擅自把已批准取款标为未出款。
 
-`crypto_payments.reconcile` 与查看权限独立，还要求平台身份、当前商户归属、TOTP、原因及明示确认；商户仅查看。补查操作同样留审计，并保持待复核直至人工确认。不在服务器签名、归集、发退款或验证线下出款；已完成取款的凭证纠错仍与本次收入调整分开。
+`crypto_payments.reconcile` 与查看权限独立，还要求平台身份、当前商户归属、TOTP、原因及明示确认。商户初期仅可查看，后续 [D-95](#d-95-商户角色可确认本商户的链上待审核订单) 开放本商户待审核订单的首次确认。补查操作同样留审计，并保持待复核直至人工确认。不在服务器签名、归集、发退款或验证线下出款；已完成取款的凭证纠错仍与本次收入调整分开。
 
 **依据：** [账务服务](../app/Services/CryptoBalanceService.php)、[证据核对](../app/Services/CryptoPaymentEvidenceService.php)、[后台入口](../app/Filament/Resources/CryptoPaymentReviewResource.php)、[展示](../app/Filament/Support/CryptoOrderDisplay.php)、[汇总](../app/Services/CryptoOrderStatisticsService.php)、[迁移](../database/migrations/2026_11_12_001838_add_crypto_payment_reconciliation.php)、[资金回归测试](../tests/Feature/CryptoPaymentReconciliationTest.php)、[后台与统计测试](../tests/Feature/Filament/CryptoOrderPresentationTest.php)。
 
@@ -946,3 +946,7 @@ HMAC 按实际 API Key 同步。共享缓存记录同步成功的密钥版本摘
 ## D-94 链上异常款人工确认后的订单状态
 
 2026-12-14 在当前工作区实现。平台接受已核验的异常来款后，商户需要在订单列表看到下一步履约阶段。首次人工确认以确认时的商户结算模式为准：支付起算进入「待结算」，发货起算进入「待发货」，后续录入物流可进入「已发货」。加密资产净额在确认时入账，财务凭证、手续费和余额仍由加密账本记录。已入账订单后续出现证据变化时保留原履约状态，由平台复核并按差额纠正账务。[人工确认](../app/Services/CryptoBalanceService.php) · [履约状态](../app/Services/OrderLifecycleService.php)
+
+## D-95 商户角色可确认本商户的链上待审核订单
+
+2026-12-14 在当前工作区实现，扩展 D-41 和 D-94 的首次确认权限。商户可自行决定是否接受实际来款并按该金额履约。平台按角色显式授予 `crypto_payments.confirm`。具备 `orders.view` 的商户账号可在本商户待审核订单详情使用该权限，提交时核验本人动态验证码，并在事务中复核权限、归属、订单状态及链上证据。首次确认生成一份收入凭证，并沿用 D-94 的结算模式。平台继续负责已入账订单的账务纠正。[角色模板](../app/Services/MerchantRoleProvisioningService.php) · [授权](../app/Support/CryptoFinanceAccess.php) · [入账](../app/Services/CryptoBalanceService.php)

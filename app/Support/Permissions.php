@@ -65,6 +65,8 @@ final class Permissions
     // 资金管理（商户级，可分配给角色；超级管理员通过 Gate::before 自动拥有）
     public const FINANCE_VIEW = 'finance.view';               // 查看余额与流水台账
 
+    public const CRYPTO_PAYMENTS_CONFIRM = 'crypto_payments.confirm';
+
     public const CRYPTO_PAYMENTS_RECONCILE = 'crypto_payments.reconcile';
 
     public const CRYPTO_FINANCE_VIEW = 'crypto_finance.view';
@@ -143,6 +145,7 @@ final class Permissions
             self::FUND_FREEZES_RELEASE,
             self::FINANCE_VIEW,
             self::CRYPTO_FINANCE_VIEW,
+            self::CRYPTO_PAYMENTS_CONFIRM,
             self::CRYPTO_PAYMENTS_RECONCILE,
             self::CRYPTO_WITHDRAWALS_REQUEST,
             self::CRYPTO_WITHDRAWALS_REVIEW,

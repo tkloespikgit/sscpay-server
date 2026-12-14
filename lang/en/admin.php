@@ -79,6 +79,7 @@ return [
             'finance_view' => 'View balances and transactions',
             'withdrawals_request' => 'Request withdrawals',
             'withdrawals_review' => 'Review withdrawals',
+            'crypto_payments_confirm' => 'Confirm receipt',
             'crypto_payments_reconcile' => 'Reconcile crypto payments (platform staff only)',
             'crypto_finance_view' => 'View crypto balances and chain details',
             'crypto_withdrawals_request' => 'Request crypto withdrawals',

@@ -152,14 +152,16 @@ trait CreatesCryptoFinance
         return $request;
     }
 
-    protected function reconcileCrypto(?CryptoPaymentRequest $request = null, ?string $key = null): CryptoPaymentResolution
-    {
+    protected function reconcileCrypto(
+        ?CryptoPaymentRequest $request = null, ?string $key = null, ?User $operator = null, bool $confirmOnly = false,
+    ): CryptoPaymentResolution {
         $request ??= $this->creditedRequest;
-        $code = $this->cryptoCode($this->reviewer);
+        $operator ??= $this->reviewer;
+        $code = $this->cryptoCode($operator);
         $this->refreshCryptoHistory();
         $hash = app(CryptoPaymentEvidenceService::class)->capture($request->order)['hash'];
 
         return app(CryptoBalanceService::class)->reconcileOrder($request->merchant_id, $request->order_id,
-            $this->reviewer, $key ?? (string) Str::uuid(), $hash, 'Merchant confirmed the evidence', $code);
+            $operator, $key ?? (string) Str::uuid(), $hash, 'Merchant confirmed the evidence', $code, confirmOnly: $confirmOnly);
     }
 }

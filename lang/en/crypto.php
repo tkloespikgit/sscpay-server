@@ -80,7 +80,7 @@ return [
         'received_amount' => 'Received amount',
     ],
     'review' => [
-        'help' => 'Review all payment addresses of an order. After history and confirmations are complete, platform staff can accept late, short or excess payments, or reverse reorg losses while preserving original vouchers and payment history.',
+        'help' => 'Review all payment addresses for an order. Authorized merchants can accept the verified amount on their own orders awaiting review. Platform staff can review exceptions and adjust credited orders while preserving the original vouchers and payment history.',
         'accounting_state' => 'Accounting status',
         'requests' => 'Quotes and addresses',
         'expected' => 'Quoted payment due',
@@ -97,6 +97,8 @@ return [
         'confirm_receipt' => 'Confirm receipt',
         'confirm_receipt_help' => 'Confirming credits the amount received on chain after fees and sends a successful payment notification to the merchant. Confirm the amount, any difference and fulfillment with the merchant first.',
         'accept_difference' => 'I have confirmed with the merchant that they accept the difference from the quote and will fulfill the order for the amount received.',
+        'merchant_confirm_receipt_help' => 'Check the amount due, the amount received and any difference. Confirming credits the on-chain receipt after fees and sends a successful payment notification to the merchant.',
+        'merchant_accept_difference' => 'I have checked the amount received, accept any difference from the quote, and agree to fulfill the order for that amount.',
         'reconcile' => 'Adjust credited payment',
         'confirm_help' => 'Recalculate cumulative confirmed receipts using the initial credited quote (or earliest funded quote). Fixed fees apply once and total fees are capped at receipts. Accept all excess/short/late receipts explicitly. Reversal deficits become debt. Historical payment facts remain; no refunds are sent.',
         'acknowledge' => 'Accept all verified receipts and short/late differences, or reverse based on reorg evidence; fulfillment has been reviewed with the merchant.',

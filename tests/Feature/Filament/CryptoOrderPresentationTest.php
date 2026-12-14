@@ -449,6 +449,59 @@ class CryptoOrderPresentationTest extends TestCase
         $this->assertFalse(CryptoPaymentReviewResource::canCreate());
     }
 
+    public function test_merchant_with_only_order_view_and_receipt_permission_can_confirm_the_actual_payment(): void
+    {
+        $request = $this->newReviewPayment('20000000000000000');
+        $request->order->update(['status' => Order::STATUS_CRYPTO_REVIEW]);
+        $this->requester->syncPermissions([Permissions::ORDERS_VIEW, Permissions::CRYPTO_PAYMENTS_CONFIRM]);
+        Filament::setCurrentPanel('merchant');
+        $this->actingAs($this->requester);
+        $code = $this->cryptoCode($this->requester);
+        $this->refreshCryptoHistory();
+        $action = TestAction::make('reconcile')->schemaComponent('cryptoVoucher', 'infolist');
+
+        $page = Livewire::test(ViewOrder::class, ['record' => $request->order_id])->assertOk()
+            ->assertActionHasLabel($action, '确认收款')
+            ->assertActionDoesNotExist(TestAction::make('recheck')->schemaComponent('cryptoVoucher', 'infolist'))
+            ->mountAction($action)
+            ->assertMountedActionModalSee('少收 0.02080000 ETH')
+            ->assertMountedActionModalSee(__('crypto.review.merchant_accept_difference'))
+            ->assertMountedActionModalDontSee(__('crypto.review.fields.fee_after_units'));
+        $this->assertArrayNotHasKey('proposed_fee', $page->get('mountedActions.0.data'));
+
+        $page->fillForm(['reason' => '确认本商户收到的少付款', 'acknowledge' => true, 'mfa_code' => $code])
+            ->callMountedAction()->assertHasNoActionErrors()->assertNotified(__('crypto.finance.saved'))
+            ->assertActionDoesNotExist($action);
+
+        $order = $request->order->fresh();
+        $this->assertSame(Order::STATUS_PENDING_SETTLEMENT, $order->status);
+        $this->assertSame('19800000000000000', $order->cryptoIncome->amount_units);
+        $this->assertSame($this->requester->id, $order->latestCryptoResolution->operator_id);
+        $this->assertSame('accept', $order->latestCryptoResolution->action);
+    }
+
+    public function test_merchant_cannot_confirm_from_a_form_opened_before_the_permission_was_revoked(): void
+    {
+        $request = $this->newReviewPayment('20000000000000000');
+        $request->order->update(['status' => Order::STATUS_CRYPTO_REVIEW]);
+        $this->requester->syncPermissions([Permissions::ORDERS_VIEW, Permissions::CRYPTO_PAYMENTS_CONFIRM]);
+        Filament::setCurrentPanel('merchant');
+        $this->actingAs($this->requester);
+        $code = $this->cryptoCode($this->requester);
+        $this->refreshCryptoHistory();
+        $action = TestAction::make('reconcile')->schemaComponent('cryptoVoucher', 'infolist');
+
+        $page = Livewire::test(ViewOrder::class, ['record' => $request->order_id])
+            ->mountAction($action)->assertActionMounted($action)
+            ->fillForm(['reason' => '核对链上收款', 'acknowledge' => true, 'mfa_code' => $code]);
+        $this->requester->fresh()->revokePermissionTo(Permissions::CRYPTO_PAYMENTS_CONFIRM);
+        $page->call('callMountedAction');
+
+        $this->assertNull($request->order->fresh()->paid_at);
+        $this->assertDatabaseMissing('crypto_ledger_entries', ['order_id' => $request->order_id]);
+        $this->assertDatabaseMissing('crypto_payment_resolutions', ['order_id' => $request->order_id]);
+    }
+
     public function test_reconciliation_page_uses_current_ownership_for_direct_records(): void
     {
         $this->merchant->update(['owner_id' => null]);

@@ -218,6 +218,35 @@ class MerchantRolePermissionsTest extends TestCase
         }
     }
 
+    public function test_merchant_payment_confirmation_requires_an_explicit_role_template_grant(): void
+    {
+        $confirm = Permissions::CRYPTO_PAYMENTS_CONFIRM;
+        $merchant = $this->merchant('Existing merchant');
+        $this->assertDatabaseHas('permissions', ['name' => $confirm, 'guard_name' => 'web']);
+        foreach ($this->templateData() as $permissions) {
+            $this->assertNotContains($confirm, $permissions);
+        }
+
+        $legacyTemplates = $this->templateData();
+        $legacyTemplates['merchant_admin'] = array_values(array_diff(Permissions::merchantScoped(), [$confirm]));
+        app(MerchantRoleProvisioningService::class)->saveAndSync($legacyTemplates);
+        $this->seed(PermissionSeeder::class);
+        $this->assertFalse($this->role($merchant, MerchantRoleProvisioningService::MERCHANT_ADMIN_LABEL)->hasPermissionTo($confirm));
+
+        app()->setLocale('zh_CN');
+        $page = Livewire::test(MerchantRolePermissions::class)->assertSee('确认收款')->assertFormSet($legacyTemplates);
+        $selected = $legacyTemplates;
+        $selected['order_admin'][] = $confirm;
+        $page->fillForm($selected)->call('save')->assertHasNoFormErrors()->assertNotified();
+
+        foreach ([$merchant, $this->merchant('Future merchant')] as $record) {
+            $role = $this->role($record, '订单管理员');
+            $this->assertTrue($role->hasPermissionTo($confirm));
+            $this->assertFalse($role->hasPermissionTo(Permissions::CRYPTO_PAYMENTS_RECONCILE));
+            $this->assertFalse($this->role($record, MerchantRoleProvisioningService::MERCHANT_ADMIN_LABEL)->hasPermissionTo($confirm));
+        }
+    }
+
     public function test_only_enabled_super_admins_in_the_platform_panel_can_access_and_save(): void
     {
         $merchant = $this->merchant('Merchant');

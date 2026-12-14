@@ -163,10 +163,11 @@ final class CryptoBalanceService
         }, 3);
     }
 
-    private function verifyOperator(User $operator, ?string $code): void
+    private function verifyOperator(User $operator, ?string $code, bool $confirmOnly = false): void
     {
         $fresh = User::query()->where('status', true)->find($operator->id);
-        if (! $fresh || ! $fresh->can(Permissions::CRYPTO_FINANCE_VIEW)) {
+        $permission = $confirmOnly && ! $fresh?->isPlatformStaff() ? Permissions::CRYPTO_PAYMENTS_CONFIRM : Permissions::CRYPTO_FINANCE_VIEW;
+        if (! $fresh?->can($permission)) {
             throw new AuthorizationException;
         }
         FinanceSecurity::assertVerified($fresh, $code);
@@ -276,13 +277,14 @@ final class CryptoBalanceService
     /** Reconcile a whole order against confirmed chain facts, including its older quote addresses. */
     public function reconcileOrder(
         int $merchantId, int $orderId, User $operator, string $requestKey,
-        string $expectedHash, string $reason, ?string $mfaCode,
+        string $expectedHash, string $reason, ?string $mfaCode, bool $confirmOnly = false,
     ): CryptoPaymentResolution {
-        $this->verifyOperator($operator, $mfaCode);
+        $this->verifyOperator($operator, $mfaCode, $confirmOnly);
 
-        return DB::transaction(function () use ($merchantId, $orderId, $operator, $requestKey, $expectedHash, $reason): CryptoPaymentResolution {
+        return DB::transaction(function () use ($merchantId, $orderId, $operator, $requestKey, $expectedHash, $reason, $confirmOnly): CryptoPaymentResolution {
             $merchant = Merchant::query()->lockForUpdate()->findOrFail($merchantId);
-            $actor = $this->authorizeOperator($operator, $merchant, Permissions::CRYPTO_PAYMENTS_RECONCILE, platformOnly: true);
+            $permission = $confirmOnly ? Permissions::CRYPTO_PAYMENTS_CONFIRM : Permissions::CRYPTO_PAYMENTS_RECONCILE;
+            $actor = $this->authorizeOperator($operator, $merchant, $permission, platformOnly: ! $confirmOnly);
             $order = Order::query()->withoutGlobalScope(MerchantScope::class)
                 ->where('merchant_id', $merchantId)->lockForUpdate()->findOrFail($orderId);
             $note = CryptoWithdrawalInput::text($reason, 500, required: true);
@@ -291,19 +293,23 @@ final class CryptoBalanceService
             }
             $existing = CryptoPaymentResolution::query()->forMerchant($merchantId)->where('request_key', strtolower($requestKey))->first();
             if ($existing) {
-                if ((int) $existing->order_id !== $orderId || (int) $existing->operator_id !== (int) $actor->id
+                if (($confirmOnly && $existing->action !== 'accept') || (int) $existing->order_id !== $orderId || (int) $existing->operator_id !== (int) $actor->id
                     || $existing->evidence_hash !== $expectedHash || $existing->reason !== $note) {
                     throw new BalanceOperationException(__('crypto.finance.errors.key_conflict'));
                 }
 
                 return $existing;
             }
+            $income = CryptoLedgerEntry::query()->forMerchant($merchantId)->where('order_id', $orderId)->first();
+            if ($confirmOnly && ($income !== null || $order->paid_at !== null
+                || (! $actor->isPlatformStaff() && $order->status !== Order::STATUS_CRYPTO_REVIEW))) {
+                throw new BalanceOperationException(__('crypto.review.errors.state'));
+            }
             $evidence = $this->evidence->capture($order, requireHealthy: true);
             if (! hash_equals($expectedHash, $evidence['hash'])) {
                 throw new BalanceOperationException(__('crypto.review.errors.changed'));
             }
             $request = $evidence['request'];
-            $income = CryptoLedgerEntry::query()->forMerchant($merchantId)->where('order_id', $orderId)->first();
             $previous = CryptoPaymentResolution::query()->forMerchant($merchantId)->where('order_id', $orderId)->whereIn('action', ['accept', 'adjust'])->latest('id')->first();
             $requests = CryptoCheckoutGuard::requests($order);
             $needsReview = CryptoCheckoutGuard::needsReview($order, $requests);

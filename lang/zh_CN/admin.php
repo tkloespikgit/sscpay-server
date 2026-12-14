@@ -77,6 +77,7 @@ return [
             'finance_view' => '查看资金与流水',
             'withdrawals_request' => '申请提现',
             'withdrawals_review' => '审核提现',
+            'crypto_payments_confirm' => '确认收款',
             'crypto_payments_reconcile' => '处理链上异常款与账务纠正（仅平台侧）',
             'crypto_finance_view' => '查看加密余额与链上明细',
             'crypto_withdrawals_request' => '申请加密资产取款',
