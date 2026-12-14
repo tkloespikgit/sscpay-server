@@ -199,6 +199,7 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 | `order_refunds` | 退款单：原币种 `amount`、USD `amount_usd` 等；同一订单允许多次部分退款 |
 | `order_dispute_events` | 人工审核事件，`processing`/`closed`、冻结金额快照、到期与关闭原因。`final_action` 是拟定方向，不自行退款/拒付 |
 | `order_dispute_event_replies` | 回复、操作人及凭证附件；不延长原审核期限 |
+| `dispute_reply_reads` | 每条回复按查看账号记录 `read_at`，`user_id + reply_id` 为主键。启用迁移记录已有回复 ID 上限 `order_dispute.unread_reply_baseline_id`，此值不开放后台编辑。此前回复保留在时间线，不计未读。自己的回复不计未读 |
 | `order_shippings` | 每订单最多一条未删除物流记录；含 WP 插件 `sync_*`，以及中性轨迹字段（`tracking_*`）与 `logistics_anomaly*`（Webhook / 异常边沿主动查 + 每日本地重算；与 WP sync 无关） |
 | `order_shipment_syncs` | 商户网站物流回传批次；关联商户、子单或普通订单、应用、物流记录，保存本次业务 `payload` 快照、状态、尝试次数、下次尝试时间、最近错误、成功时间及 Telegram 提醒状态；组合单回传用父级原商户号定位，子商户号另存，见 [D-49](decisions.md#d-49-组合物流回传用父级原商户号定位订单) |
 | `order_shipment_sync_attempts` | 每批回传的逐次 HTTP 请求结果；保存地址、鉴权头、HTTP 状态、响应、错误及请求时间，不保存应用 API 密钥；签名在实际发送时现算 |

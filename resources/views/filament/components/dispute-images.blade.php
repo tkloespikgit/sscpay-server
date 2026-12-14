@@ -18,9 +18,6 @@
             prev() { this.current = (this.current + this.images.length - 1) % this.images.length },
             next() { this.current = (this.current + 1) % this.images.length },
         }"
-        x-on:keydown.escape.window="close()"
-        x-on:keydown.arrow-left.window="current !== null && prev()"
-        x-on:keydown.arrow-right.window="current !== null && next()"
     >
         <div style="display: flex; flex-wrap: wrap; gap: 0.5rem;">
             <template x-for="(image, index) in images" :key="index">
@@ -40,13 +37,16 @@
             </template>
         </div>
 
-        {{-- 传送到 body：不然灯箱会被表格/卡片的 overflow 和层叠上下文裁掉 --}}
-        <template x-teleport="body">
+        <dialog
+            x-effect="if (current === null) { if ($el.open) $el.close() } else if (!$el.open) { $el.showModal() }"
+            x-on:cancel.prevent="close()"
+            x-on:keydown.arrow-left.prevent="prev()"
+            x-on:keydown.arrow-right.prevent="next()"
+            aria-label="{{ __('admin.order_dispute_event.fields.images') }}"
+            style="position: fixed; inset: 0; box-sizing: border-box; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; overflow: hidden; background: rgba(0, 0, 0, 0.9);"
+        >
             <div
-                x-show="current !== null"
-                x-cloak
-                x-on:click.self="close()"
-                style="position: fixed; inset: 0; z-index: 50; background: rgba(0, 0, 0, 0.9); display: flex; flex-direction: column;"
+                style="width: 100%; height: 100%; display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);"
             >
                 <div
                     style="display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 0.75rem 1rem; color: #fff;"
@@ -69,7 +69,7 @@
 
                 <div
                     x-on:click.self="close()"
-                    style="flex: 1; display: flex; align-items: center; justify-content: center; gap: 1rem; padding: 0 1rem 1.5rem; min-height: 0;"
+                    style="display: flex; align-items: center; gap: 1rem; padding: 0 1rem 1.5rem; min-width: 0; min-height: 0;"
                 >
                     <button
                         type="button"
@@ -79,11 +79,13 @@
                         style="flex: none; width: 2.5rem; height: 2.5rem; border: 0; border-radius: 9999px; background: rgba(255, 255, 255, 0.15); color: #fff; font-size: 1.25rem; cursor: pointer;"
                     >&lsaquo;</button>
 
-                    <img
-                        :src="images[current]?.url"
-                        :alt="images[current]?.name"
-                        style="max-width: 100%; max-height: 100%; object-fit: contain;"
-                    />
+                    <div style="align-self: stretch; flex: 1; min-width: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr);">
+                        <img
+                            :src="images[current]?.url"
+                            :alt="images[current]?.name"
+                            style="display: block; width: 100%; height: 100%; min-width: 0; min-height: 0; object-fit: contain;"
+                        />
+                    </div>
 
                     <button
                         type="button"
@@ -94,7 +96,7 @@
                     >&rsaquo;</button>
                 </div>
             </div>
-        </template>
+        </dialog>
     </div>
 @else
     <span style="color: rgb(113 113 122);">{{ __('admin.order_dispute_event.placeholders.none') }}</span>

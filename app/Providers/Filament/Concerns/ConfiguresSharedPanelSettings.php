@@ -5,6 +5,7 @@ namespace App\Providers\Filament\Concerns;
 use App\Filament\Auth\EditProfile;
 use App\Filament\Auth\Login;
 use App\Filament\Pages\AdminDashboard;
+use App\Filament\Resources\OrderDisputeEventResource\Pages\ListOrderDisputeEvents;
 use App\Filament\Resources\OrderResource;
 use App\Filament\Resources\OrderResource\Pages\ListOrders;
 use App\Filament\Support\OrderTableToolbar;
@@ -106,6 +107,10 @@ trait ConfiguresSharedPanelSettings
             )
             ->renderHook(
                 PanelsRenderHook::HEAD_END,
+                fn (): string => view('filament.resources.order-dispute-event.unread-navigation')->render(),
+            )
+            ->renderHook(
+                PanelsRenderHook::HEAD_END,
                 fn (): string => '
                 <style>
                 /* 未选中时的菜单文字与图标颜色 */
@@ -199,6 +204,12 @@ body, .fi-main, .fi-layout {
                 TablesRenderHook::TOOLBAR_REORDER_TRIGGER_BEFORE,
                 function (): string {
                     $livewire = Livewire::current();
+
+                    if ($livewire instanceof ListOrderDisputeEvents) {
+                        return view('filament.resources.order-dispute-event.unread-filter', [
+                            'checked' => (bool) ($livewire->tableFilters['unread_replies']['isActive'] ?? false),
+                        ])->render();
+                    }
 
                     if (! $livewire instanceof ListOrders) {
                         return '';

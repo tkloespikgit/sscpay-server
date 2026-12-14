@@ -2,11 +2,14 @@
 
 namespace App\Filament\Resources\OrderDisputeEventResource\RelationManagers;
 
+use App\Services\DisputeReplyReadService;
 use Filament\Resources\RelationManagers\RelationManager;
-use Filament\Tables\Columns\TextColumn;
-use Filament\Tables\Columns\ViewColumn;
 use Filament\Tables\Table;
+use Illuminate\Contracts\Encryption\DecryptException;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Crypt;
+use Livewire\Attributes\Renderless;
 
 /**
  * 回复线程，只读——回复只能通过详情页头部的"回复"动作提交（需要
@@ -17,6 +20,8 @@ class OrderDisputeEventRepliesRelationManager extends RelationManager
 {
     protected static string $relationship = 'replies';
 
+    protected string $view = 'filament.resources.order-dispute-event.reply-timeline';
+
     public static function getTitle(Model $ownerRecord, string $pageClass): string
     {
         return __('admin.order_dispute_event_reply.title');
@@ -25,23 +30,37 @@ class OrderDisputeEventRepliesRelationManager extends RelationManager
     public function table(Table $table): Table
     {
         return $table
-            ->recordTitleAttribute('content')
-            ->columns([
-                TextColumn::make('operator.name')->label(__('admin.order_dispute_event_reply.fields.operator')),
-                TextColumn::make('created_at')->label(__('admin.order_dispute_event_reply.fields.created_at'))->dateTime(),
-                TextColumn::make('content')->label(__('admin.order_dispute_event_reply.fields.content'))->html()->wrap(),
-                // 与事件详情页共用同一个灯箱视图（点击放大、翻页、下载）
-                ViewColumn::make('images')->label(__('admin.order_dispute_event_reply.fields.images'))
-                    ->view('filament.components.dispute-images'),
-            ])
-            ->defaultSort('created_at', 'desc')
-            ->headerActions([])
-            ->recordActions([])
-            ->toolbarActions([]);
+            ->modifyQueryUsing(fn (Builder $query): Builder => $query
+                ->with('operator')
+                ->reorder('created_at', 'desc')
+                ->orderByDesc('id'));
     }
 
     public function canCreate(): bool
     {
         return false;
+    }
+
+    /** @return array{marked: int, unreadEvents: int} */
+    #[Renderless]
+    public function markReplyPageRead(string $receipt, DisputeReplyReadService $reads): array
+    {
+        $viewer = DisputeReplyReadService::viewer();
+        abort_unless($viewer !== null, 403);
+
+        try {
+            $page = json_decode(Crypt::decryptString($receipt), true);
+        } catch (DecryptException) {
+            abort(422);
+        }
+
+        $eventId = $this->getOwnerRecord()->getKey();
+        abort_unless(($page['purpose'] ?? null) === 'dispute_reply_page'
+            && ($page['viewer'] ?? null) === $viewer->getKey()
+            && ($page['event'] ?? null) === $eventId, 403);
+
+        $marked = $reads->markRead($viewer, $eventId, $page['replies']);
+
+        return ['marked' => $marked, 'unreadEvents' => $reads->eventCount($viewer)];
     }
 }
