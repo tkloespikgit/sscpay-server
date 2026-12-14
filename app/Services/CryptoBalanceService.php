@@ -305,11 +305,12 @@ final class CryptoBalanceService
             $request = $evidence['request'];
             $income = CryptoLedgerEntry::query()->forMerchant($merchantId)->where('order_id', $orderId)->first();
             $previous = CryptoPaymentResolution::query()->forMerchant($merchantId)->where('order_id', $orderId)->whereIn('action', ['accept', 'adjust'])->latest('id')->first();
-            if ($previous?->evidence_hash === $evidence['hash']
-                && ! CryptoCheckoutGuard::requests($order)->contains(fn ($r) => $r->status === 'review' || $r->review_reason !== null)) {
+            $requests = CryptoCheckoutGuard::requests($order);
+            $needsReview = CryptoCheckoutGuard::needsReview($order, $requests);
+            if ($previous?->evidence_hash === $evidence['hash'] && ! $needsReview) {
                 throw new BalanceOperationException(__('crypto.review.errors.unchanged'));
             }
-            if (! $income && (! CryptoCheckoutGuard::canCreditOrder($order, manual: true) || $evidence['gross'] === '0' || ! $evidence['last_event'])) {
+            if (! $income && (! $needsReview || ! CryptoCheckoutGuard::canCreditOrder($order, manual: true) || $evidence['gross'] === '0' || ! $evidence['last_event'])) {
                 throw new BalanceOperationException(__('crypto.review.errors.state'));
             }
             if ($income && ($order->paid_at === null || $income->network !== $request->network || $income->asset !== $request->asset)) {
@@ -359,9 +360,12 @@ final class CryptoBalanceService
                     'debt_before_units' => $debtBefore, 'debt_after_units' => $balance->debt_units, 'fee_snapshot' => $quote,
                 ]);
                 $request->update(['status' => 'credited', 'credited_at' => now(), 'review_reason' => null]);
+                if (($merchant->settlement_mode ?? 'immediate') === 'immediate') {
+                    $order->normal_status = Order::STATUS_PENDING_SETTLEMENT;
+                }
                 app(OrderPaymentStatusService::class)->confirmCryptoPayment($order, $request, $income, $evidence['last_event'], acceptExpired: true);
             }
-            foreach (CryptoCheckoutGuard::requests($order) as $item) {
+            foreach ($requests as $item) {
                 $item->update(['status' => $item->id === $request->id ? 'credited' : 'resolved', 'review_reason' => null,
                     'settlement_next_attempt_at' => now()->addMinute()]);
             }

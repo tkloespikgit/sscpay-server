@@ -125,7 +125,7 @@ php artisan db:seed --class=PaymentFailureSettingsSeeder --force --no-interactio
 | `shipping_state`、`shipping_city` | 收款链接按 PayPal `admin_area_1` / `admin_area_2` 语义保存：省州按国家转换为官方代码或名称，城市保存城镇名称；服务端与 Google 回填共用映射。其他入口协议保持原有语义，详见[收款链接地址规则](../doc/checkout-link.md#地址字段与-paypal-rest) |
 | `pay_url`、`wp_order_id`、`transaction_id` | 远端收银台链接、WordPress 订单 ID、网关交易号。缺少 `pay_url` 的本地单可能需要补建远端。加密单的 `pay_url` 为本站 `/payment/{token}` |
 | `payment_link_token`、`send_mail`、`payment_link_sent_at` | 订单级付款链接与邮件意图/发送时间，不等同于 `checkout_links.slug` |
-| `normal_status` | 可空正常阶段快照，主要兼容旧单人工已完成在争议往返后的恢复；新单仍以真实结算及有效物流事实推导，不替代结算审计 |
+| `normal_status` | 正常履约阶段快照。链上异常款首次人工确认时，支付起算商户写入 `pending_settlement`，发货起算商户按物流事实进入 `paid` 或 `shipped`。币账实收和净额由独立账本记录。法币订单继续按结算和物流推导，旧单保留人工完成记录 |
 | `gateway_status`、`gateway_status_updated_at`、`gateway_status_version` | 最近接受的标准化网关状态、网关事件时间及本地递增版本；用于区分网关事实和订单主状态，并防止旧回调或查询结果覆盖新事实；新增列不回填历史事件 |
 | `paid_at`、`failed_at` | 首次支付/失败时间；插件支付时间按 UTC 解析后转系统时区，首次写入后不覆盖 |
 | `pending_status_query_count`、`pending_status_last_queried_at` | 定时补查已领取次数（默认 0）和最近领取时间（默认 NULL）；创建满 30/90 分钟各一次，最多两次，调用网关前原子递增，失败也计次；手工查询不占用 |

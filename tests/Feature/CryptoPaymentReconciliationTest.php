@@ -16,6 +16,7 @@ use App\Services\CryptoPaymentEvidenceService;
 use App\Services\CryptoQuoteService;
 use App\Services\CryptoSettlementService;
 use App\Services\OrderPaymentStatusService;
+use App\Services\OrderShippingService;
 use App\Support\Permissions;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -23,6 +24,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Concerns\CreatesCryptoFinance;
 use Tests\TestCase;
 
@@ -73,6 +75,7 @@ class CryptoPaymentReconciliationTest extends TestCase
 
     public function test_reorg_reverses_original_income_without_erasing_payment_or_voucher_and_can_be_restored(): void
     {
+        $this->creditedRequest->order->update(['status' => 'completed', 'normal_status' => 'completed']);
         $paid = $this->creditedRequest->order->paid_at;
         $this->chainEvent->update(['orphaned_at' => now(), 'confirmed_at' => null]);
         $reversal = $this->reconcileCrypto();
@@ -80,11 +83,13 @@ class CryptoPaymentReconciliationTest extends TestCase
         $this->assertSame('0', $this->assetBalance->refresh()->balance_units);
         $this->assertSame($this->creditedRequest->net_units, $this->income->fresh()->amount_units);
         $this->assertTrue($paid->equalTo($this->creditedRequest->order->fresh()->paid_at));
+        $this->assertSame('completed', $this->creditedRequest->order->fresh()->status);
         $this->assertTrue(Order::query()->whereKey($this->creditedRequest->order_id)->paidEver()->exists());
         $this->chainEvent->update(['orphaned_at' => null, 'confirmed_at' => now(), 'block_hash' => str_repeat('d', 64)]);
         $this->assertSame('review', app(CryptoSettlementService::class)->settle($this->merchant->id, $this->creditedRequest->id));
         $this->reconcileCrypto();
         $this->assertSame($this->income->amount_units, $this->assetBalance->refresh()->balance_units);
+        $this->assertSame('completed', $this->creditedRequest->order->fresh()->status);
         $this->assertSame(1, CryptoLedgerEntry::query()->count());
         $this->assertSame(2, CryptoPaymentResolution::query()->count());
     }
@@ -136,6 +141,8 @@ class CryptoPaymentReconciliationTest extends TestCase
         $key = (string) Str::uuid();
         $first = $this->reconcileCrypto($request, $key);
         $this->assertSame($first->id, $this->reconcileCrypto($request, $key)->id);
+        $this->assertSame(1, CryptoLedgerEntry::query()->where('order_id', $request->order_id)->count());
+        $this->assertSame($first->balance_after_units, $this->assetBalance->fresh()->balance_units);
         $this->expectException(BalanceOperationException::class);
         $this->expectExceptionMessage(__('crypto.review.errors.unchanged'));
         $this->reconcileCrypto($request);
@@ -200,6 +207,23 @@ class CryptoPaymentReconciliationTest extends TestCase
             $this->requester, (string) Str::uuid(), str_repeat('a', 64), 'Unauthorized', $this->cryptoCode($this->requester));
     }
 
+    public function test_confirmed_transfer_without_a_review_cannot_be_manually_accepted(): void
+    {
+        $request = $this->newReviewPayment($this->creditedRequest->due_units);
+        $request->update(['status' => 'confirming', 'review_reason' => null]);
+
+        try {
+            $this->reconcileCrypto($request);
+            $this->fail('Expected manual acceptance to require a review.');
+        } catch (BalanceOperationException $e) {
+            $this->assertSame(__('crypto.review.errors.state'), $e->getMessage());
+        }
+
+        $this->assertNull($request->order->fresh()->paid_at);
+        $this->assertDatabaseMissing('crypto_ledger_entries', ['order_id' => $request->order_id]);
+        $this->assertDatabaseMissing('crypto_payment_resolutions', ['order_id' => $request->order_id]);
+    }
+
     public function test_current_ownership_and_permission_are_rechecked(): void
     {
         $this->merchant->update(['owner_id' => User::factory()->create()->id]);
@@ -222,13 +246,28 @@ class CryptoPaymentReconciliationTest extends TestCase
         $this->assertSame('credited', $this->creditedRequest->fresh()->status);
     }
 
-    public function test_expired_order_can_explicitly_accept_late_payment(): void
-    {
+    #[TestWith(['immediate', Order::STATUS_PENDING_SETTLEMENT, Order::STATUS_PENDING_SETTLEMENT])]
+    #[TestWith(['shipped', 'paid', 'shipped'])]
+    public function test_expired_order_accepts_late_payment_and_follows_the_merchants_settlement_mode(
+        string $mode, string $afterPayment, string $afterShipping
+    ): void {
+        $this->merchant->update(['settlement_mode' => $mode]);
         $request = $this->newReviewPayment('40800000000000000', true);
-        $request->order->update(['status' => 'expired']);
+        $order = $request->order;
+        $order->update(['status' => 'expired']);
+
         $this->reconcileCrypto($request);
-        $this->assertNotNull($request->order->fresh()->paid_at);
-        $this->assertSame('paid', $request->order->fresh()->status);
+        $this->assertNotNull($order->refresh()->paid_at);
+        $this->assertSame($afterPayment, $order->status);
+
+        app(OrderShippingService::class)->record($order, $this->reviewer->id, [
+            'tracking_number' => 'CRYPTO-TRACKING', 'logistics_company' => 'UPS', 'shipped_at' => now(),
+        ]);
+
+        $this->assertSame($afterShipping, $order->refresh()->status);
+        $this->assertDatabaseMissing('order_settlements', ['order_id' => $order->id]);
+        $this->assertDatabaseMissing('merchant_balance_transactions', ['order_id' => $order->id]);
+        $this->assertSame('0.00', $this->merchant->fresh()->balance);
     }
 
     public function test_all_quote_addresses_are_reconciled_together_with_one_income_voucher(): void

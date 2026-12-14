@@ -17,7 +17,7 @@ final class CryptoPaymentEvidenceService
      * Fingerprint economic facts, not scan timestamps or mutable workflow labels.
      * No HTTP here: a fresh, complete historical scan is required before human reconciliation.
      *
-     * @return array{hash: string, snapshot: array, gross: string, request: CryptoPaymentRequest, last_event: ?CryptoChainEvent, healthy: bool}
+     * @return array{hash: string, snapshot: array, gross: string, confirmed_gross: string, request: CryptoPaymentRequest, last_event: ?CryptoChainEvent, healthy: bool}
      */
     public function capture(Order $order, bool $requireHealthy = false): array
     {
@@ -35,11 +35,12 @@ final class CryptoPaymentEvidenceService
         $snapshot = [];
         $healthy = true;
         $gross = '0';
+        $confirmedGross = '0';
         $last = null;
         foreach ($requests as $request) {
             $address = $request->cryptoAddress;
-            $healthy = $healthy && CryptoCheckoutGuard::covered($request)
-                && $request->network === $root->network && $request->asset === $root->asset
+            $sameAsset = $request->network === $root->network && $request->asset === $root->asset;
+            $healthy = $healthy && CryptoCheckoutGuard::covered($request) && $sameAsset
                 && $address && (int) $address->merchant_id === (int) $order->merchant_id
                 && (int) $address->order_id === (int) $order->id && $address->network === $request->network;
             $events = [];
@@ -50,12 +51,17 @@ final class CryptoPaymentEvidenceService
                 if ($event->orphaned_at !== null) {
                     continue;
                 }
-                $healthy = $healthy && $event->verified_at !== null && $event->confirmed_at !== null
-                    && $event->network === $root->network && $event->asset === $root->asset
+                $amount = CryptoAmount::units($event->amount_units);
+                $gross = CryptoAmount::units(bcadd($gross, $amount, 0));
+                $confirmed = $sameAsset && $event->network === $root->network && $event->asset === $root->asset
+                    && $event->verified_at !== null && $event->confirmed_at !== null;
+                if ($confirmed) {
+                    $confirmedGross = bcadd($confirmedGross, $amount, 0);
+                }
+                $healthy = $healthy && $confirmed
                     && $event->block_time !== null && $event->block_time->gte($request->created_at)
                     && $event->block_height >= ($address?->scan_from_block ?? PHP_INT_MAX)
                     && $event->block_height <= ($request->history_to_block ?? -1);
-                $gross = CryptoAmount::units(bcadd($gross, CryptoAmount::units($event->amount_units), 0));
                 if ($request->id === $root->id && ($last === null || $event->block_time?->gt($last->block_time))) {
                     $last = $event;
                 }
@@ -87,6 +93,6 @@ final class CryptoPaymentEvidenceService
         }, $snapshot);
 
         return ['hash' => hash('sha256', json_encode($economic, JSON_THROW_ON_ERROR)), 'snapshot' => $snapshot,
-            'gross' => $gross, 'request' => $root, 'last_event' => $last, 'healthy' => $healthy];
+            'gross' => $gross, 'confirmed_gross' => $confirmedGross, 'request' => $root, 'last_event' => $last, 'healthy' => $healthy];
     }
 }

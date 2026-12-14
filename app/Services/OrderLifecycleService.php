@@ -18,6 +18,9 @@ final class OrderLifecycleService
             if ($order->status === 'completed' || $order->normal_status === 'completed') {
                 return 'completed';
             }
+            if ($order->payment_type === 'crypto' && $order->normal_status === Order::STATUS_PENDING_SETTLEMENT) {
+                return Order::STATUS_PENDING_SETTLEMENT;
+            }
 
             return $order->shipping()->withoutGlobalScopes()->where('merchant_id', $order->merchant_id)->whereNull('order_shippings.deleted_at')->exists()
                 ? 'shipped' : 'paid';

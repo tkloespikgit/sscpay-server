@@ -220,7 +220,7 @@ class ViewOrder extends ViewRecord
                 ->schema([
                     Grid::make(4)->schema([
                         TextEntry::make('crypto_voucher_received')->label(__('crypto.order.received_amount'))
-                            ->state(fn (Order $record): string => $this->voucherReceived($this->cryptoOrder($record)))
+                            ->state(fn (Order $record): HtmlString|string => $this->voucherReceived($this->cryptoOrder($record)))
                             ->weight(FontWeight::Bold)
                             ->color('success'),
                         TextEntry::make('crypto_voucher_fee')->label(__('crypto.order.fee'))
@@ -232,28 +232,10 @@ class ViewOrder extends ViewRecord
                             ->placeholder('—')->weight(FontWeight::Bold)->color('success'),
                         TextEntry::make('crypto_voucher_status')->label(__('admin.order.fields.status'))
                             ->weight(FontWeight::Bold)
-                            ->state(function (Order $record): string {
-                                $order = $this->cryptoOrder($record);
-
-                                return match (true) {
-                                    CryptoOrderDisplay::creditedInReview($order) => __('crypto.order.credited_review'),
-                                    in_array($order->status, Order::CRYPTO_UNPAID_STATUSES, true) => __('admin.order.statuses.'.$order->status),
-                                    $order->cryptoIncome === null => __('crypto.order.uncredited'),
-                                    default => CryptoOrderDisplay::state($order),
-                                };
-                            })
-                            ->color(function (Order $record): ?string {
-                                $order = $this->cryptoOrder($record);
-                                if ($order->cryptoIncome === null) {
-                                    return null;
-                                }
-
-                                return match (CryptoOrderDisplay::state($order)) {
-                                    __('crypto.finance.request_states.credited') => 'success',
-                                    __('crypto.order.review') => 'danger',
-                                    default => null,
-                                };
-                            }),
+                            ->state(fn (Order $record): string => $record->cryptoIncome === null && ! in_array($record->status, Order::CRYPTO_UNPAID_STATUSES, true)
+                                ? __('crypto.order.uncredited')
+                                : __('admin.order.statuses.'.$record->status))
+                            ->color(fn (Order $record): string => OrderStatusColor::get($record->status)),
                         TextEntry::make('crypto_voucher_denomination')->label(__('crypto.order.denomination'))
                             ->state(fn (Order $record): string => CryptoOrderDisplay::denomination($this->cryptoOrder($record))),
                         TextEntry::make('crypto_voucher_transfers')->label(__('crypto.order.order_transfer_summary'))
@@ -747,21 +729,37 @@ class ViewOrder extends ViewRecord
         };
     }
 
-    private function voucherReceived(Order $order): string
+    private function voucherReceived(Order $order): HtmlString|string
     {
-        if ($order->cryptoIncome !== null) {
-            return CryptoOrderDisplay::totals($order) ? CryptoOrderDisplay::amount($order, 'gross') : '—';
-        }
-        $latest = $order->cryptoRequests->sortByDesc('id')->first();
-        if ($latest === null) {
+        $request = $order->cryptoIncome?->cryptoPaymentRequest ?? $order->latestCryptoRequest;
+        if ($request === null) {
             return '—';
         }
-        $sum = $this->confirmedCryptoTransfers($order)->reduce(
-            fn (string $sum, CryptoChainEvent $event): string => bcadd($sum, CryptoAmount::units($event->amount_units), 0),
-            '0',
-        );
 
-        return CryptoFinanceDisplay::amount($latest, $sum);
+        if ($order->cryptoIncome !== null) {
+            $gross = CryptoOrderDisplay::totals($order)['gross'];
+        } else {
+            $transfers = $this->confirmedCryptoTransfers($order);
+            $request = $order->cryptoRequests->find($transfers->min('crypto_payment_request_id')) ?? $request;
+            $gross = $transfers->reduce(
+                fn (string $sum, CryptoChainEvent $event): string => bcadd($sum, CryptoAmount::units($event->amount_units), 0),
+                '0',
+            );
+        }
+
+        $amount = CryptoFinanceDisplay::amount($request, $gross);
+        if (bccomp($request->due_units, '0', 0) <= 0) {
+            return $amount;
+        }
+
+        $percentage = bcdiv(bcmul($gross, '100', 0), $request->due_units, 2);
+        if ($percentage === '0.00' && $gross !== '0') {
+            $percentage = '<0.01';
+        } elseif ($percentage === '100.00' && bccomp($gross, $request->due_units, 0) > 0) {
+            $percentage = '>100';
+        }
+
+        return new HtmlString(e($amount).' <span style="color:#dc2626">('.e($percentage).'%)</span>');
     }
 
     private function voucherLedgerAmount(Order $order, string $field): ?string

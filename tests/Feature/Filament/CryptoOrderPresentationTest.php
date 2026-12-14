@@ -33,7 +33,9 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
+use Illuminate\Testing\Constraints\SeeInOrder;
 use Livewire\Livewire;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Concerns\CreatesCryptoFinance;
 use Tests\TestCase;
 
@@ -86,19 +88,21 @@ class CryptoOrderPresentationTest extends TestCase
             ->assertCanSeeTableRecords([$verifying->order])->assertCanNotSeeTableRecords([$review->order, $this->creditedRequest->order])
             ->filterTable('status', [Order::STATUS_CRYPTO_REVIEW])
             ->assertCanSeeTableRecords([$review->order, $this->creditedRequest->order])->assertCanNotSeeTableRecords([$verifying->order])
-            ->assertSee('待审核 · 已入账');
+            ->assertTableColumnFormattedStateSet('status', '待发货', $this->creditedRequest->order);
+        Livewire::test(ViewOrder::class, ['record' => $this->creditedRequest->order_id])->assertOk()
+            ->assertSchemaComponentStateSet('cryptoVoucher.crypto_voucher_status', '待发货', 'infolist')
+            ->assertSee('已入账交易发生链重组');
 
         $verifying->chainEvents()->update(['block_time' => now()->subHours(25)]);
         $page->removeTableFilters()
-            ->assertTableColumnHasDescription('status', '链上核验已满 24 小时', $verifying->order)
-            ->filterTable('crypto_verification_overdue')
-            ->assertCanSeeTableRecords([$verifying->order])->assertCanNotSeeTableRecords([$review->order, $this->creditedRequest->order]);
+            ->assertTableColumnHasDescription('status', '链上核验已满 24 小时', $verifying->order);
+        $this->assertNull($page->instance()->getTable()->getFilter('crypto_verification_overdue', withHidden: true));
+
         CryptoChainEvent::factory()->create([
             'merchant_id' => $verifying->merchant_id, 'crypto_payment_request_id' => $verifying->id,
             'verified_at' => now(), 'block_time' => now()->subHour(),
         ]);
-        $page->call('$refresh')->assertCanNotSeeTableRecords([$verifying->order]);
-        $page->removeTableFilters()->assertTableColumnHasDescription('status', null, $verifying->order);
+        $page->call('$refresh')->assertTableColumnHasDescription('status', null, $verifying->order);
     }
 
     public function test_customer_email_follows_the_order_reference_by_default_in_both_panels(): void
@@ -134,7 +138,8 @@ class CryptoOrderPresentationTest extends TestCase
         Livewire::test(ViewOrder::class, ['record' => $request->order_id])->assertOk()
             ->assertSee('核验中')->assertSee('交易入块时间')->assertSee($event->block_time->timezone(FilamentTimezone::get())->format('Y/m/d H:i:s'))
             ->assertSee('链上确认数')->assertSee('2 / 6')
-            ->assertSee('最近核验时间')->assertSee('下次核验')->assertSee('目标区块高度 '.$target);
+            ->assertSee('最近核验时间')->assertSee('下次核验')->assertSee('目标区块高度 '.$target)
+            ->assertActionDoesNotExist(TestAction::make('reconcile')->schemaComponent('cryptoVoucher', 'infolist'));
     }
 
     public function test_crypto_order_detail_shows_its_voucher_quotes_and_transfers(): void
@@ -183,6 +188,7 @@ class CryptoOrderPresentationTest extends TestCase
             ->assertDontSee(__('crypto.finance.fields.debt_before_units'))
             ->assertDontSee(__('crypto.finance.fields.debt_after_units'))
             ->assertActionVisible(TestAction::make('reconcile')->schemaComponent('cryptoVoucher', 'infolist'))
+            ->assertActionHasLabel(TestAction::make('reconcile')->schemaComponent('cryptoVoucher', 'infolist'), '纠正账务')
             ->assertActionVisible(TestAction::make('recheck')->schemaComponent('cryptoVoucher', 'infolist'))
             ->mountAction(TestAction::make('reconcile')->schemaComponent('cryptoVoucher', 'infolist'))
             ->assertMountedActionModalSee(__('crypto.review.acknowledge'));
@@ -226,6 +232,18 @@ class CryptoOrderPresentationTest extends TestCase
             ->assertDontSee($withPending);
     }
 
+    #[TestWith(['1', '<0.01'])]
+    #[TestWith(['40799999999999999', '99.99'])]
+    #[TestWith(['40800000000000001', '>100'])]
+    #[TestWith(['61200000000000000', '150.00'])]
+    public function test_received_percentage_preserves_small_differences_in_chain_units(string $gross, string $percent): void
+    {
+        $request = $this->newReviewPayment($gross);
+
+        Livewire::test(ViewOrder::class, ['record' => $request->order_id])->assertOk()
+            ->assertSeeInOrder([__('crypto.order.received_amount'), CryptoFinanceDisplay::amount($request, $gross), '('.$percent.'%)', __('crypto.order.fee')]);
+    }
+
     public function test_crypto_order_without_a_transfer_shows_the_quote_in_blockchain_details(): void
     {
         $request = $this->newReviewPayment('20000000000000000', withEvent: false);
@@ -241,7 +259,7 @@ class CryptoOrderPresentationTest extends TestCase
             ->assertSee(__('crypto.finance.request_states.review'))
             ->assertSee(__('crypto.review.expires_at'))
             ->assertSee(__('crypto.order.uncredited'))
-            ->assertSee(CryptoFinanceDisplay::amount($request, '0'))
+            ->assertSeeInOrder([CryptoFinanceDisplay::amount($request, '0'), '(0.00%)'])
             ->assertDontSee(__('crypto.order.no_voucher'))
             ->assertDontSee(__('crypto.order.transfer_amount'));
     }
@@ -286,6 +304,7 @@ class CryptoOrderPresentationTest extends TestCase
         $this->assertAppearsAfter($blockchain, __('crypto.order.uncredited'), CryptoFinanceDisplay::amount($second, $second->due_units));
         $component
             ->assertSee('1 / 2 笔已确认')
+            ->assertSee('(49.01%)')
             ->assertSeeInOrder([__('crypto.order.order_transfer_summary'), '1 笔已确认'])
             ->assertSee(__('crypto.order.quote_status'))
             ->assertSee(__('crypto.order.trade_amount'))
@@ -323,7 +342,7 @@ class CryptoOrderPresentationTest extends TestCase
                 $address->address,
                 $lateTransfer->transaction_hash,
             ])
-            ->assertSee(CryptoFinanceDisplay::amount($this->income, $this->income->gross_units))
+            ->assertSeeInOrder([__('crypto.order.received_amount'), CryptoFinanceDisplay::amount($this->income, $this->income->gross_units), '(100.00%)'])
             ->assertSee(__('crypto.finance.request_states.credited'));
         $blockchain = $this->blockchainHtml($component->html());
         $this->assertMatchesRegularExpression('/wire:key="crypto-quote-'.$this->creditedRequest->id.'"[^>]*\sopen\s*>/s', $blockchain);
@@ -361,6 +380,54 @@ class CryptoOrderPresentationTest extends TestCase
         Livewire::test(ManageCryptoPaymentReviews::class)->mountAction(TestAction::make('view')->table($request->order))
             ->assertMountedActionModalSee('0.01980000 ETH')->assertMountedActionModalSee('&lt;script&gt;', escape: false);
         Http::assertNothingSent();
+    }
+
+    public function test_reviewer_can_confirm_receipt_from_order_details_and_see_the_new_status(): void
+    {
+        $this->merchant->update(['settlement_mode' => 'immediate']);
+        $request = $this->newReviewPayment('20000000000000000');
+        $request->order->update(['status' => Order::STATUS_CRYPTO_REVIEW]);
+        $code = $this->cryptoCode($this->reviewer);
+        $this->refreshCryptoHistory();
+        $action = TestAction::make('reconcile')->schemaComponent('cryptoVoucher', 'infolist');
+
+        Livewire::test(ViewOrder::class, ['record' => $request->order_id])->assertOk()
+            ->assertActionHasLabel($action, '确认收款')
+            ->callAction($action, [
+                'reason' => '已核对链上实收', 'acknowledge' => true, 'mfa_code' => $code,
+            ])
+            ->assertHasNoActionErrors()
+            ->assertNotified()
+            ->assertSchemaComponentStateSet('cryptoVoucher.crypto_voucher_status', '待结算', 'infolist')
+            ->assertActionHasLabel($action, '纠正账务');
+
+        $order = $request->order->fresh();
+        $this->assertSame(Order::STATUS_PENDING_SETTLEMENT, $order->status);
+        $this->assertNotNull($order->paid_at);
+        $this->assertSame('19800000000000000', $order->cryptoIncome->amount_units);
+        $this->assertSame('accept', $order->latestCryptoResolution->action);
+    }
+
+    #[TestWith(['20000000000000000', '0.02000000 ETH', '少收 0.02080000 ETH'])]
+    #[TestWith(['40800000000000001', '0.040800000000000001 ETH', '多收 0.000000000000000001 ETH'])]
+    #[TestWith(['40800000000000000', '0.04080000 ETH', '足额'])]
+    public function test_receipt_confirmation_compares_the_quote_with_confirmed_transfers(
+        string $confirmedUnits, string $received, string $difference
+    ): void {
+        $request = $this->newReviewPayment($confirmedUnits);
+        $request->order->update(['status' => Order::STATUS_CRYPTO_REVIEW]);
+        CryptoChainEvent::factory()->create([
+            'merchant_id' => $request->merchant_id, 'crypto_payment_request_id' => $request->id,
+            'amount_units' => '1000000000000000', 'verified_at' => now(), 'confirmed_at' => null,
+        ]);
+
+        $page = Livewire::test(ViewOrder::class, ['record' => $request->order_id])
+            ->mountAction(TestAction::make('reconcile')->schemaComponent('cryptoVoucher', 'infolist'));
+
+        $this->assertThat(
+            ['应收金额', '0.04080000 ETH', '已收金额', $received, '差额', $difference],
+            new SeeInOrder(strip_tags($page->getMountedActionModalHtml())),
+        );
     }
 
     public function test_merchant_can_read_but_cannot_submit_manual_resolution_or_recheck(): void

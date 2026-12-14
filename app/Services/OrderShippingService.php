@@ -16,7 +16,7 @@ use Illuminate\Validation\ValidationException;
  *
  * 业务规则：
  *   - 已收款且未全额退款/拒付的订单允许录入、补录或修改物流；完成结算不影响履约。
- *   - 物流记录独立保存；订单业务状态由 OrderShippingObserver 按结算与售后事实推导。
+ *   - 法币订单由 OrderShippingObserver 启动结算；人工确认的链上订单在当前事务内同步履约状态。
  *   - 如果该订单已经有一条物流记录，视为"补发/改单"，直接覆盖更新，
  *     而不是报错拒绝——这是 OrderShipping::recordShipment() 的 updateOrCreate
  *     语义，本服务只负责前置校验，不重复实现 upsert 逻辑。
@@ -28,7 +28,10 @@ use Illuminate\Validation\ValidationException;
  */
 class OrderShippingService
 {
-    public function __construct(private readonly MerchantShipmentSyncService $merchantShipmentSync) {}
+    public function __construct(
+        private readonly MerchantShipmentSyncService $merchantShipmentSync,
+        private readonly OrderLifecycleService $lifecycle,
+    ) {}
 
     /**
      * 允许录入物流信息的订单状态。后台录入入口与详情页"录入物流"按钮的
@@ -65,6 +68,9 @@ class OrderShippingService
                 'operator_id' => $operatorId,
             ]));
 
+            if ($order->payment_type === 'crypto' && $order->cryptoResolutions()->forMerchant($order->merchant_id)->where('action', 'accept')->exists()) {
+                $this->lifecycle->sync($order);
+            }
             $this->merchantShipmentSync->record($order, $shipping);
             SyncOrderTrackingJob::dispatch($shipping->id)->afterCommit();
             RegisterLogisticsTrackingJob::dispatch($shipping->id)->afterCommit();

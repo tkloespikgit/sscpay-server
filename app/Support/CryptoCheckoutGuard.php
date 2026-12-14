@@ -44,6 +44,13 @@ final class CryptoCheckoutGuard
                 || ($manual && in_array($order->status, ['expired', Order::STATUS_CRYPTO_REVIEW], true)));
     }
 
+    /** @param Collection<int, CryptoPaymentRequest> $requests */
+    public static function needsReview(Order $order, Collection $requests): bool
+    {
+        return $order->status === Order::STATUS_CRYPTO_REVIEW
+            || $requests->contains(fn (CryptoPaymentRequest $request): bool => $request->status === 'review' || $request->review_reason !== null);
+    }
+
     /** Called under the merchant and order locks so paid or cancelled orders keep their lifecycle state. */
     public static function markOrderForReview(Order $order): void
     {

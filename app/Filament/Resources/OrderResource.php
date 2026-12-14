@@ -144,11 +144,8 @@ class OrderResource extends Resource
                     ->badge()
                     ->description(fn (Order $record): ?string => $record->payment_type === 'crypto' && $record->status === Order::STATUS_CRYPTO_VERIFYING
                         && $record->cryptoRequests->contains('verification_overdue', true) ? __('crypto.order.verification_overdue') : null)
-                    ->formatStateUsing(fn (string $state, Order $record): string => CryptoOrderDisplay::creditedInReview($record)
-                        ? __('crypto.order.credited_review') : __('admin.order.statuses.'.$state))
-                    ->color(fn (string $state, Order $record): string => OrderStatusColor::get(
-                        CryptoOrderDisplay::creditedInReview($record) ? Order::STATUS_CRYPTO_REVIEW : $state
-                    )),
+                    ->formatStateUsing(fn (string $state): string => __('admin.order.statuses.'.$state))
+                    ->color(fn (string $state): string => OrderStatusColor::get($state)),
 
                 // 原币种实际应付居中；有折扣前差额时右下角小号删除线展示 original_amount。
                 // 用内联 style，避免依赖 Filament 主题未收录的 Tailwind utility。
@@ -343,10 +340,6 @@ class OrderResource extends Resource
 
                 // 多选：如"争议中 + 争议审核中 + 已拒付"这类需要一起盯的状态组合。
                 static::statusFilter(includeCrypto: true),
-                Filter::make('crypto_verification_overdue')
-                    ->label(__('crypto.order.verification_overdue'))
-                    ->query(fn (Builder $query): Builder => $query->where('payment_type', 'crypto')->where('status', Order::STATUS_CRYPTO_VERIFYING)
-                        ->whereHas('cryptoRequests.chainEvents', self::overdueCryptoTransfers(...))),
 
                 // 发货状态：以是否存在物流记录（order_shippings）为准，
                 // 不按订单 status 字段判断（订单可能已完成但补录物流等）。

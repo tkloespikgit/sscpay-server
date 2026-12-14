@@ -49,7 +49,7 @@ class OrderShippingObserver
     {
         $order = $shipping->order()->first();
 
-        if (! $order) {
+        if (! $order || $order->payment_type === 'crypto') {
             return;
         }
 

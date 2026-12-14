@@ -942,3 +942,7 @@ HMAC 按实际 API Key 同步。共享缓存记录同步成功的密钥版本摘
 2026-12-11 在当前工作区实现。报价期限限制链上入块时间。按时足额进入规范链的交易在「核验中」持续等待冻结的确认数，即使超过 24 小时也可自动入账。调度按网络共用链头，到达目标后重新核对交易和最终性。没有付款证据的回调和持续故障沿用有界重试。[收件核验](../app/Services/CryptoReceiptVerificationService.php) · [调度](../app/Console/Commands/VerifyCryptoReceipts.php)
 
 确认少付或超额、超期入块、同单不同报价地址收到款，以及规范链变化导致的证据冲突进入「待审核」。未决收件先核实再判断是否少付。人工处理复用整单证据快照、平台权限、TOTP 和账本审计。入账后的新冲突保留原付款时间与收入凭证，人工按实际差额处理。两种未入账状态对商户查询均映射为 `pending`。[结算](../app/Services/CryptoSettlementService.php) · [人工账务处理](../app/Services/CryptoBalanceService.php) · [商户查询](../app/Services/OrderApiPayload.php)
+
+## D-94 链上异常款人工确认后的订单状态
+
+2026-12-14 在当前工作区实现。平台接受已核验的异常来款后，商户需要在订单列表看到下一步履约阶段。首次人工确认以确认时的商户结算模式为准：支付起算进入「待结算」，发货起算进入「待发货」，后续录入物流可进入「已发货」。加密资产净额在确认时入账，财务凭证、手续费和余额仍由加密账本记录。已入账订单后续出现证据变化时保留原履约状态，由平台复核并按差额纠正账务。[人工确认](../app/Services/CryptoBalanceService.php) · [履约状态](../app/Services/OrderLifecycleService.php)
