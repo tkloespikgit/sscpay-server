@@ -160,11 +160,13 @@ class WordPressV2ContractTest extends TestCase
         return self::channels() + [
             'PayPal with manual receipt' => ['paypal', true],
             'Credit card with manual receipt' => ['creditcard', true],
+            'PayPal with cancelled tail' => ['paypal', true, true],
+            'Credit card with cancelled tail' => ['creditcard', true, true],
         ];
     }
 
     #[DataProvider('paymentScenarios')]
-    public function test_actual_server_create_notifications_query_and_shipping_match_the_shipped_plugin(string $channel, bool $manualTail = false): void
+    public function test_actual_server_create_notifications_query_and_shipping_match_the_shipped_plugin(string $channel, bool $manualTail = false, bool $pendingTail = false): void
     {
         $this->setupCombinedPayments();
         $this->combinedMethod(overrides: ['max_amount_per_day' => '4000.00']);
@@ -189,7 +191,7 @@ class WordPressV2ContractTest extends TestCase
         $this->assertSame(0, wc_get_order(42)->get_meta('_sscpay_payment_progress')['version']);
         $firstEvent = null;
         while ($parent->refresh()->status !== 'paid') {
-            $this->payNextCombinedPart($parent, $manualTail);
+            $this->payNextCombinedPart($parent, $manualTail, $pendingTail);
             $attempt = OrderNotificationAttempt::latest('id')->firstOrFail();
             app(OrderNotificationService::class)->attempt($attempt);
             $attempt->refresh();
@@ -212,7 +214,8 @@ class WordPressV2ContractTest extends TestCase
         $this->pluginCall(fn () => $state::apply($gateway, wc_get_order(42), $firstEvent->request_payload, 'query'));
         $this->assertSame($parent->version, wc_get_order(42)->get_meta('_sscpay_payment_progress')['version']);
         $payloads = $state::shipping_payloads(wc_get_order(42), ['logistics_company' => 'DHL', 'tracking_number' => 'REAL-TRACKING', 'shipped_at' => now()->toIso8601String()]);
-        $this->assertSame($parent->children()->orderBy('id')->pluck('merchant_order_no')->all(), array_column($payloads, 'merchant_order_no'));
+        $this->assertSame($pendingTail ? 1 : 0, $parent->children()->where('status', 'cancelled')->count());
+        $this->assertSame($parent->children()->whereNotNull('paid_at')->pluck('merchant_order_no')->all(), array_column($payloads, 'merchant_order_no'));
         $endpoint = 'https://shop.example.com/wc-api/sscpay_'.$channel.'_shipment/';
         $this->application->update(['is_shipment_sync_enabled' => true, 'shipment_sync_url' => $endpoint]);
         Carrier::create(['carrier_code' => 'DHL', 'carrier_name' => 'DHL', 'status' => Carrier::STATUS_ENABLED]);

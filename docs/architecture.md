@@ -397,4 +397,6 @@ API 创建、查询及上传物流统一保留兼容 `status`（待结算映射�
 
 [组合订单详情](../app/Filament/Resources/CombinedOrders/Pages/ViewCombinedOrder.php)为具备查看和确认权限的商户财务人员、超级管理员提供「确认收齐尾款」。[确认服务](../app/Services/CombinedReceiptService.php)与收银台共用付款锁，查询已发起的原付款，锁内按商户复核当前权限、实付明细、金额、版本和售后。由 `OrderCreationService` 创建一笔无远端渠道的收款子单，沿用父单汇率和剩余金额。由 `OrderPaymentStatusService` 提交付款进度、V2 通知与父单广告转化，正常开放原子单结算与物流。人工子单接收商城物流，跳过付款站同步，不计入渠道成交或再次触发网关资金动作。原尝试随后报告成功只登记异常并在列表提示。
 
-[平台代收对账](../app/Services/CombinedReceiptReconciliationService.php)将可信账单与商户申报按商户、流水号、币种及实收金额匹配，经 `BalanceService` 写入一次美元净额。到账前只确认履约。关联独立订单与商户自收不会新增平台余额。权限、对账入口及网关升级见[部署说明](../doc/deployment.md)与 [D-99](decisions.md#d-99-商户财务直接确认组合尾款)。
+三种来源共用[本地关单流程](decisions.md#d-100-确认组合尾款时只关闭本地待付款子单)。确认弹窗记录父单版本与当前子单 ID。已有原尾款单时，先用现有接口查单，已付按真实收款处理，查单失败或证据冲突时停止。核实未付后，在同一事务内复核当前子单与网关版本、取消本地待付款子单、清除旧付款链接并登记尾款。收银台停止返回旧链接，补建流程也不能回填。付款站会话可能继续有效。
+
+[平台代收对账](../app/Services/CombinedReceiptReconciliationService.php)将可信账单与商户申报按商户、流水号、币种及实收金额匹配，经 `BalanceService` 写入一次美元净额。到账前只确认履约。关联独立订单与商户自收不会新增平台余额。权限与对账入口见[部署说明](../doc/deployment.md)与 [D-99](decisions.md#d-99-商户财务直接确认组合尾款)。

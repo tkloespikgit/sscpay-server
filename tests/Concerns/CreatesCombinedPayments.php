@@ -63,11 +63,19 @@ trait CreatesCombinedPayments
         return $this->signedCombinedRequest('/api/order/create', $this->combinedCreationBody($overrides));
     }
 
-    protected function payNextCombinedPart(CombinedOrder $parent, bool $manualTail): Order
+    protected function payNextCombinedPart(CombinedOrder $parent, bool $manualTail, bool $pendingTail = false): Order
     {
         $payments = app(CombinedOrderService::class);
         $quote = $payments->quote($parent);
         if ($manualTail && bccomp($quote['amount'], $parent->remaining_amount, 2) === 0) {
+            if ($pendingTail) {
+                $attempt = $payments->pay($parent, $quote['id']);
+                $parent->refresh();
+                Http::fake(['*/order-query*' => Http::response(['code' => 0, 'data' => [
+                    's_order_id' => $attempt->gatewayOrderReference(), 'status' => 'pending',
+                    'amount' => $attempt->amount, 'currency' => $attempt->currency,
+                ]])]);
+            }
             $auth = app(AppAuthentication::class);
             $user = User::factory()->create(['merchant_id' => $parent->merchant_id, 'is_super_admin' => false]);
             $user->givePermissionTo([Permissions::COMBINED_ORDERS_VIEW, Permissions::COMBINED_ORDERS_CONFIRM]);

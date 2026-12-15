@@ -451,7 +451,9 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 
 渠道日/月金额及当日笔数按 `orders.payment_method_id` 跨商户汇总，统计曾支付成功的订单，包括后来已退款或拒付的订单。金额取 `converted_amount`，按系统时区的 `paid_at` 归窗，曾支付成功但缺少支付时间的历史记录才回退到 `created_at`。真实建单在渠道行锁内复查成交数据。
 
-人工收齐尾款保留原付款尝试，新增 `orders.source=combined_receipt` 的真实子单，无付款站或渠道 ID，原币和 USD 取父单各自剩余金额，初始结算净额为零。仅平台代收对账后按实际净额建立结算。渠道和订单的成交统计排除这类子单，关联的真实支付独立统计。
+人工收齐尾款保留原付款尝试。经查单仍为 `pending` 的子单在本地置为 `cancelled`，已失败、已取消、已过期的子单保留原状态。清空被替代子单的 `pay_url`，释放仍占用的风险预留，保留 `gateway_status` 和原交易引用。本地取消与网关仍待付可以并存。后续原渠道报告成功时，以 `combined_receipts.original_order_id` 关联原单，记录 `duplicate_paid_at` 和网关事件，不再累计实付。
+
+尾款另记一笔 `orders.source=combined_receipt` 的真实子单，无付款站或渠道 ID，原币和 USD 取父单各自剩余金额，初始结算净额为零。仅平台代收对账后按实际净额建立结算。渠道和订单的成交统计排除这类子单，关联的真实支付独立统计。
 
 - [combined_receipts](../database/migrations/2026_12_15_161436_create_combined_receipts_table.php) 每个父单、确认子单、被替代的原子单、关联的独立实付订单分别唯一。商户 ID 和流水摘要联合唯一。保存确认人、备注、两种金额、可选的私有凭证路径、平台入账与原子单迟到款时间。
 - [combined_receipt_statements](../database/migrations/2026_12_15_161448_create_combined_receipt_statements_table.php) 属于受信任账单，流水摘要全局唯一，每笔只可绑定一条确认记录。两张表都按去首尾空白的原始流水号计算 SHA-256，匹配时再次核对商户、原文、币种和金额。已写入记录时阻止回滚删表。

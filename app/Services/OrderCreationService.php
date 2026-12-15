@@ -16,6 +16,7 @@ use App\Exceptions\PaymentMethodNotAvailableException;
 use App\Models\Application;
 use App\Models\CheckoutLink;
 use App\Models\CombinedOrder;
+use App\Models\CombinedReceipt;
 use App\Models\ExchangeRate;
 use App\Models\Merchant;
 use App\Models\Order;
@@ -617,6 +618,7 @@ class OrderCreationService
     /** 后续提交重新校验原渠道，补建始终沿用原渠道及远端引用。 */
     private function retryPayment(Order $order, Merchant $merchant): void
     {
+        $this->assertPaymentNotReplaced($order);
         if (filled($order->pay_url) || $order->paid_at !== null || ! in_array($order->status, ['pending', 'failed'], true)) {
             return;
         }
@@ -976,12 +978,22 @@ class OrderCreationService
                 throw new PaymentGatewayException('订单已切换到其他支付尝试，忽略旧网关响应');
             }
 
+            $this->assertPaymentNotReplaced($locked);
             $order->update([
                 'pay_url' => $result['pay_url'],
                 'wp_order_id' => $result['wp_order_id'] ?? $locked->wp_order_id,
             ]);
         }, 3);
         $order->refresh();
+    }
+
+    /** 被人工尾款替代的子单不能补建或回填旧的付款链接。 */
+    private function assertPaymentNotReplaced(Order $order): void
+    {
+        if ($order->combined_order_id && CombinedReceipt::forMerchant($order->merchant_id)
+            ->where('combined_order_id', $order->combined_order_id)->where('original_order_id', $order->id)->exists()) {
+            throw new CombinedPaymentException('COMBINE_NOT_PAYABLE');
+        }
     }
 
     /**

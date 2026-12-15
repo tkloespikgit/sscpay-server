@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Events\OrderStatusChanged;
 use App\Exceptions\BalanceOperationException;
 use App\Filament\Support\FinanceSecurity;
 use App\Models\CombinedOrder;
@@ -25,7 +26,7 @@ use Throwable;
 
 final readonly class CombinedReceiptService
 {
-    private const UNPAID = ['failed', 'cancelled', 'expired'];
+    private const UNPAID = ['pending', 'failed', 'cancelled', 'expired'];
 
     public function __construct(
         private OrderCreationService $creation,
@@ -54,6 +55,7 @@ final readonly class CombinedReceiptService
     /** @param array{source:string,reference:string,reason:string,mfa_code:string,version:int,proof?:?UploadedFile} $data */
     public function confirm(User $user, CombinedOrder $parent, array $data): CombinedReceipt
     {
+        $expectedOrderId = $parent->current_order_id;
         $actor = User::query()->findOrFail($user->id);
         $parent = CombinedOrder::query()->forMerchant($parent->merchant_id)->findOrFail($parent->id);
         $this->authorize($actor, $parent);
@@ -65,23 +67,26 @@ final readonly class CombinedReceiptService
             'proof' => ['nullable', 'file', 'mimes:jpg,jpeg,png,pdf', 'max:5120'],
             'mfa_code' => ['required', 'string'],
         ])->validate();
-        if ((int) $data['version'] !== $parent->version) {
+        if ((int) $data['version'] !== $parent->version || $expectedOrderId !== $parent->current_order_id) {
             throw new BalanceOperationException(__('combined_receipt.changed'));
         }
         FinanceSecurity::assertVerified($actor, $data['mfa_code']);
 
         try {
-            return Cache::lock('combined-payment:'.$parent->id, 900)->block(10, function () use ($actor, $parent, $data): CombinedReceipt {
+            return Cache::lock('combined-payment:'.$parent->id, 900)->block(10, function () use ($actor, $parent, $data, $expectedOrderId): CombinedReceipt {
                 $parent->refresh();
+                if ($parent->version !== (int) $data['version'] || $parent->current_order_id !== $expectedOrderId) {
+                    throw new BalanceOperationException(__('combined_receipt.changed'));
+                }
                 $this->authorize($actor, $parent);
-                $this->checkOriginal($parent);
+                $original = $this->checkOriginal($parent);
                 $path = ($data['proof'] ?? null)?->store('combined-receipts/'.$parent->merchant_id, 'local');
                 if ($path === false) {
                     throw new BalanceOperationException(__('combined_receipt.upload'));
                 }
 
                 try {
-                    return DB::transaction(fn (): CombinedReceipt => $this->record($actor, $parent, $data, $path), 3);
+                    return DB::transaction(fn (): CombinedReceipt => $this->record($actor, $parent, $original, $data, $path), 3);
                 } catch (Throwable $error) {
                     if ($path && ! CombinedReceipt::forMerchant($parent->merchant_id)->where('proof_path', $path)->exists()) {
                         Storage::disk('local')->delete($path);
@@ -108,16 +113,18 @@ final readonly class CombinedReceiptService
     }
 
     /** 和收银台共用付款锁，远端查单放在资金事务之外，真实收款优先落地。 */
-    private function checkOriginal(CombinedOrder $parent): void
+    private function checkOriginal(CombinedOrder $parent): ?Order
     {
         if ($parent->current_order_id === null) {
-            return;
+            return null;
         }
         $current = $parent->children()->forMerchant($parent->merchant_id)->find($parent->current_order_id);
         if (! $current || $current->paid_at !== null || $current->payment_type !== 'fiat'
-            || ! in_array($current->status, Order::NEVER_PAID_STATUSES, true)) {
+            || ! in_array($current->status, self::UNPAID, true)) {
             throw new BalanceOperationException(__('combined_receipt.changed'));
         }
+        $reference = $current->gatewayOrderReference();
+        $methodId = $current->payment_method_id;
         try {
             $result = $this->payments->queryAndApply($current, checkingReceipt: true);
         } catch (\RuntimeException $error) {
@@ -128,14 +135,17 @@ final readonly class CombinedReceiptService
                 ? __('combined_receipt.original_paid')
                 : __('combined_receipt.changed'));
         }
-        if (! in_array($result['mapped_status'], self::UNPAID, true)
+        if ($current->gatewayOrderReference() !== $reference || $current->payment_method_id !== $methodId
+            || ! in_array($result['mapped_status'], self::UNPAID, true)
             || ! in_array($current->status, self::UNPAID, true)) {
             throw new BalanceOperationException(__('combined_receipt.unresolved'));
         }
+
+        return $current;
     }
 
     /** @param array{version:int,source:string,reference:string,reason:string} $data */
-    private function record(User $actor, CombinedOrder $snapshot, array $data, ?string $path): CombinedReceipt
+    private function record(User $actor, CombinedOrder $snapshot, ?Order $original, array $data, ?string $path): CombinedReceipt
     {
         $merchant = Merchant::query()->lockForUpdate()->findOrFail($snapshot->merchant_id);
         $parent = CombinedOrder::forMerchant($merchant->id)->lockForUpdate()->findOrFail($snapshot->id);
@@ -145,7 +155,7 @@ final readonly class CombinedReceiptService
             throw new BalanceOperationException(__('combined_receipt.changed'));
         }
 
-        $paid = $this->checkedChildren($parent);
+        $paid = $this->checkChildrenAndCloseOriginal($parent, $original);
         $reference = trim($data['reference']);
         $linked = $data['source'] === 'order' ? $this->linkedOrder($parent, $reference) : null;
         $child = $this->creation->createReceiptChild($parent, $paid, $data['source']);
@@ -171,7 +181,7 @@ final readonly class CombinedReceiptService
     }
 
     /** 校验两种币种的实付合计，防止误将历史退款、争议或缺失的子单当成尾款。 */
-    private function checkedChildren(CombinedOrder $parent): Order
+    private function checkChildrenAndCloseOriginal(CombinedOrder $parent, ?Order $original): Order
     {
         $children = $parent->children()->forMerchant($parent->merchant_id)->withTrashed()
             ->withExists($this->reviewChecks($parent->merchant_id))->lockForUpdate()->get();
@@ -187,9 +197,7 @@ final readonly class CombinedReceiptService
                 throw new BalanceOperationException(__('combined_receipt.review'));
             }
             if ($child->id === $parent->current_order_id) {
-                if ($child->paid_at !== null || ! in_array($child->status, self::UNPAID, true)) {
-                    throw new BalanceOperationException(__('combined_receipt.unresolved'));
-                }
+                $this->closeOriginal($child, $original);
 
                 continue;
             }
@@ -208,6 +216,31 @@ final readonly class CombinedReceiptService
         }
 
         return $lastPaid;
+    }
+
+    /** 仅关闭本地入口。保留原网关状态及交易引用，后续到账仍能关联到这笔付款。 */
+    private function closeOriginal(Order $child, ?Order $original): void
+    {
+        if (! $original || ! $child->is($original) || $child->paid_at !== null
+            || $child->status !== $original->status || $child->gateway_status_version !== $original->gateway_status_version
+            || $child->gatewayOrderReference() !== $original->gatewayOrderReference()
+            || $child->payment_method_id !== $original->payment_method_id || $child->amount !== $original->amount) {
+            throw new BalanceOperationException(__('combined_receipt.changed'));
+        }
+
+        $pending = $child->status === 'pending';
+        if ($pending) {
+            $child->status = 'cancelled';
+            $child->normal_status = null;
+        }
+        $child->pay_url = null;
+        if ($child->risk_reservation_status === 'held') {
+            $child->risk_reservation_status = 'released';
+        }
+        $child->save();
+        if ($pending) {
+            DB::afterCommit(fn () => event(new OrderStatusChanged($child, 'pending', 'cancelled')));
+        }
     }
 
     private function linkedOrder(CombinedOrder $parent, string $reference): Order

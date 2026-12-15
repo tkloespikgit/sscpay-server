@@ -9,11 +9,13 @@ use App\Models\Merchant;
 use App\Models\User;
 use App\Services\MerchantRoleProvisioningService;
 use App\Support\Permissions;
+use Filament\Actions\Action;
 use Filament\Auth\MultiFactor\App\AppAuthentication;
 use Filament\Facades\Filament;
 use Filament\Forms\Components\Radio;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
 use Livewire\Livewire;
 use Spatie\Permission\Models\Role;
@@ -118,6 +120,42 @@ class CombinedReceiptAdminTest extends TestCase
             ->assertCanSeeTableRecords([$parent])->assertCanNotSeeTableRecords([$other]);
         Livewire::test(ViewCombinedOrder::class, ['record' => $parent->id])
             ->assertSee(__('combined.receipt.duplicate_help'));
+    }
+
+    public function test_an_old_dialog_cannot_close_a_new_attempt_and_a_fresh_one_warns_about_external_links(): void
+    {
+        $parent = $this->partialOrder();
+        $finance = $this->financeOperator();
+        $page = Livewire::actingAs($finance)->test(ViewCombinedOrder::class, ['record' => $parent->id])
+            ->assertActionExists('confirmReceipt', fn (Action $action): bool => ! str_contains($action->getModalDescription(), __('combined.receipt.local_close')))
+            ->mountAction('confirmReceipt')->assertActionMounted('confirmReceipt');
+        $pending = $this->makeOrder('CURRENT', $parent->merchant_order_no.'-S002', [
+            'combined_order_id' => $parent->id, 'combined_sequence' => 2, 'status' => 'pending',
+            'payment_method_id' => $parent->children()->sole()->payment_method_id, 'amount' => '40.00',
+            'converted_amount' => '40.00', 'pay_url' => 'https://pay.example.com/old',
+        ]);
+        $parent->update(['current_order_id' => $pending->id, 'next_sequence' => 3]);
+        $data = [
+            'source' => 'merchant', 'reason' => 'Cash payment', 'reference' => 'TX-21', 'mfa_code' => $this->code($finance),
+        ];
+
+        $page->fillForm($data)->callMountedAction()->assertNotified(__('combined_receipt.changed'));
+        Http::assertNothingSent();
+        $this->assertSame('pending', $pending->refresh()->status);
+
+        Http::fake(['*/order-query*' => Http::response(['code' => 0, 'data' => [
+            's_order_id' => 'CURRENT', 'status' => 'pending', 'amount' => '40.00', 'currency' => 'USD',
+        ]])]);
+        Livewire::test(ViewCombinedOrder::class, ['record' => $parent->id])
+            ->assertActionExists('confirmReceipt', fn (Action $action): bool => str_contains($action->getModalDescription(), __('combined.receipt.local_close')))
+            ->mountAction('confirmReceipt')->assertActionMounted('confirmReceipt')
+            ->fillForm($data)->callMountedAction()->assertHasNoActionErrors()
+            ->assertNotified(__('combined.receipt.confirmed'))->assertActionHidden('confirmReceipt')
+            ->assertSee(__('admin.order.statuses.cancelled'));
+        Http::assertSentCount(1);
+        $this->assertSame('cancelled', $pending->refresh()->status);
+        $this->assertNull($pending->pay_url);
+        $this->assertSame('paid', $parent->refresh()->status);
     }
 
     private function partialOrder(): CombinedOrder

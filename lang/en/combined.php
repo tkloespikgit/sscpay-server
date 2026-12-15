@@ -46,6 +46,7 @@ return [
         'confirm' => 'Confirm final payment',
         'submit' => 'Confirm payment and notify store',
         'summary' => 'Merchant order :order has :amount outstanding (:usd USD). Verify that you received this amount through another payment method. Confirmation marks the combined order as paid in full and closes checkout.',
+        'local_close' => 'We will check the original payment and close the unpaid installment locally. Saved links to the payment site may still work. Ask the customer not to pay again.',
         'source' => 'Payment source',
         'sources' => [
             'order' => 'Linked paid order',

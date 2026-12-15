@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Exceptions\BalanceOperationException;
+use App\Exceptions\CombinedPaymentException;
 use App\Models\CombinedOrder;
 use App\Models\CombinedReceipt;
 use App\Models\Merchant;
@@ -14,11 +15,13 @@ use App\Services\AdConversionService;
 use App\Services\BalanceService;
 use App\Services\CombinedReceiptReconciliationService;
 use App\Services\CombinedReceiptService;
+use App\Services\OrderCreationService;
 use App\Services\OrderPaymentStatusService;
 use App\Support\Permissions;
 use Filament\Auth\MultiFactor\App\AppAuthentication;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Validation\ValidationException;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -72,11 +75,13 @@ class CombinedReceiptTest extends TestCase
         $this->confirm($parent);
     }
 
-    public function test_late_success_after_confirmation_is_preserved_as_an_exception_without_second_income(): void
+    #[TestWith(['pending'])]
+    #[TestWith(['cancelled'])]
+    public function test_late_success_after_confirmation_is_preserved_as_an_exception_without_second_income(string $status): void
     {
         $parent = $this->partial();
         $original = $this->current($parent);
-        $this->gateway($original, 'cancelled');
+        $this->gateway($original, $status, false);
         $receipt = $this->confirm($parent);
 
         foreach (['paid', 'paid', 'expired'] as $status) {
@@ -89,6 +94,8 @@ class CombinedReceiptTest extends TestCase
         $this->assertNotNull($receipt->refresh()->duplicate_paid_at);
         $this->assertDatabaseHas('order_gateway_status_events', ['order_id' => $original->id, 'outcome' => 'duplicate_receipt']);
         $this->assertNull($original->refresh()->paid_at);
+        $this->assertSame('cancelled', $original->status);
+        $this->assertNull($original->pay_url);
         $this->assertSame('paid', $parent->refresh()->status);
         $this->assertSame('900.00', $parent->paid_amount);
         $this->assertDatabaseCount('order_notification_attempts', 1);
@@ -116,17 +123,152 @@ class CombinedReceiptTest extends TestCase
         $this->assertDatabaseCount('order_notification_attempts', 1);
     }
 
-    #[TestWith(['pending'])]
-    #[TestWith(['failed'])]
-    #[TestWith(['expired'])]
-    public function test_an_unconfirmed_or_still_payable_session_blocks_manual_confirmation(string $status): void
+    #[TestWith(['merchant'])]
+    #[TestWith(['platform'])]
+    #[TestWith(['order'])]
+    public function test_all_sources_close_the_pending_child_locally_after_a_single_query(string $source): void
     {
         $parent = $this->partial();
-        $this->gateway($this->current($parent), $status, false);
+        $current = $this->current($parent);
+        $current->update(['gateway_order_no' => 'ATTEMPT-2', 'pay_url' => 'https://pay.example.com/old', 'risk_reservation_status' => 'held']);
+        if ($source === 'order') {
+            $this->makeOrder('LINKED', 'OTHER', ['status' => 'paid', 'paid_at' => now()]);
+        }
+        $this->gateway($current, 'pending', false);
+
+        $receipt = $this->confirm($parent, $source, $source === 'order' ? 'LINKED' : 'WIRE-123');
+
+        Http::assertSentCount(1);
+        Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+            && parse_url($request->url(), PHP_URL_PATH) === '/wp-json/payment-plugin/v1/order-query'
+            && $request['s_order_id'] === 'ATTEMPT-2');
+        $this->assertSame('cancelled', $current->refresh()->status);
+        $this->assertSame('pending', $current->gateway_status);
+        $this->assertSame('ATTEMPT-2', $current->gatewayOrderReference());
+        $this->assertNull($current->pay_url);
+        $this->assertNull($current->paid_at);
+        $this->assertSame('released', $current->risk_reservation_status);
+        $this->assertSame($current->id, $receipt->original_order_id);
+        $this->assertSame($source, $receipt->source);
+        $this->assertNull($receipt->proof_path);
+        $this->assertSame('paid', $parent->refresh()->status);
+        $this->assertSame('900.00', $parent->paid_amount);
+        $this->assertNull($parent->current_order_id);
+        $this->assertSame(['paid', 'cancelled', 'paid'], array_column(OrderNotificationAttempt::sole()->request_payload['children'], 'payment_status'));
+        $this->assertDatabaseCount('merchant_balance_transactions', 0);
+        $this->get(route('payment.show', $current->payment_link_token))->assertViewIs('payment.expired');
+        $this->postJson($parent->pay_url.'/pay')->assertStatus(409)->assertJsonPath('data.current_payment', null);
+    }
+
+    #[TestWith(['failed'])]
+    #[TestWith(['expired'])]
+    #[TestWith(['cancelled'])]
+    public function test_terminal_unpaid_children_keep_their_status_without_a_plugin_close_flag(string $status): void
+    {
+        $parent = $this->partial();
+        $current = $this->current($parent);
+        $this->gateway($current, $status, null);
+        $this->confirm($parent);
+
+        $this->assertSame($status, $current->refresh()->status);
+        $this->assertSame('paid', $parent->refresh()->status);
+        $this->expectException(CombinedPaymentException::class);
+        app(OrderCreationService::class)->resumePayment($current);
+    }
+
+    #[TestWith(['pending', ['paid_at' => '2026-12-01T00:00:00Z']])]
+    #[TestWith(['failed', ['amount' => '101.00']])]
+    #[TestWith(['expired', ['currency' => 'EUR']])]
+    #[TestWith(['pending', ['s_order_id' => 'OTHER']])]
+    #[TestWith(['pending', ['payment_method' => 'antom']])]
+    #[TestWith(['pending', ['wp_order_id' => 456]])]
+    #[TestWith(['pending', ['refunds_complete' => false]])]
+    #[TestWith(['pending', ['refunds' => [['status' => 'succeeded']]]])]
+    #[TestWith(['pending', ['updated_at' => '2025-12-01T00:00:00Z']])]
+    #[TestWith(['processing', []])]
+    public function test_unknown_or_conflicting_results_leave_the_pending_child_open(string $status, array $overrides): void
+    {
+        $parent = $this->partial();
+        $current = $this->current($parent);
+        $current->update(['wp_order_id' => 123, 'gateway_status_updated_at' => '2026-01-01 00:00:00']);
+        $this->gateway($current, $status, false, $overrides);
 
         $this->expectException(BalanceOperationException::class);
         $this->expectExceptionMessage(__('combined_receipt.unresolved'));
+        try {
+            $this->confirm($parent);
+        } finally {
+            $this->assertSame('pending', $current->refresh()->status);
+            $this->assertSame('partially_paid', $parent->refresh()->status);
+            $this->assertDatabaseCount('combined_receipts', 0);
+            $this->assertDatabaseCount('order_notification_attempts', 0);
+        }
+    }
+
+    public function test_a_failed_query_leaves_the_original_payment_available(): void
+    {
+        $parent = $this->partial();
+        $current = $this->current($parent);
+        $current->update(['pay_url' => 'https://pay.example.com/old']);
+        Http::fake(['*/order-query*' => Http::response([], 503)]);
+
+        $this->expectException(BalanceOperationException::class);
+        $this->expectExceptionMessage(__('combined_receipt.unresolved'));
+        try {
+            $this->confirm($parent);
+        } finally {
+            $this->assertSame('pending', $current->refresh()->status);
+            $this->assertSame('https://pay.example.com/old', $current->pay_url);
+            $this->assertSame($current->id, $parent->refresh()->current_order_id);
+            $this->assertDatabaseCount('combined_receipts', 0);
+            $this->assertDatabaseCount('order_notification_attempts', 0);
+        }
+    }
+
+    public function test_failed_receipt_rolls_back_the_local_close_and_preserves_the_link_for_retry(): void
+    {
+        $parent = $this->partial();
+        $current = $this->current($parent);
+        $current->update(['pay_url' => 'https://pay.example.com/old', 'risk_reservation_status' => 'held']);
+        $this->gateway($current, 'pending', null);
+        try {
+            $this->confirm($parent, 'order', 'NOT-FOUND');
+            $this->fail('An invalid payment reference was accepted.');
+        } catch (BalanceOperationException $error) {
+            $this->assertSame(__('combined_receipt.invalid_order'), $error->getMessage());
+        }
+        $this->assertSame('pending', $current->refresh()->status);
+        $this->assertSame('held', $current->risk_reservation_status);
+        $this->assertSame('https://pay.example.com/old', $current->pay_url);
+        $this->assertSame($current->id, $parent->refresh()->current_order_id);
+        $this->assertDatabaseCount('combined_receipts', 0);
+        $this->assertDatabaseCount('order_notification_attempts', 0);
+
         $this->confirm($parent);
+        $this->assertSame('cancelled', $current->refresh()->status);
+        $this->assertDatabaseCount('order_notification_attempts', 1);
+    }
+
+    public function test_payment_during_the_lookup_wins_over_a_stale_pending_response(): void
+    {
+        $parent = $this->partial();
+        $current = $this->current($parent);
+        Http::fake(['*/order-query*' => function () use ($current) {
+            $details = ['s_order_id' => $current->gatewayOrderReference(), 'currency' => 'USD', 'amount' => '100.00'];
+            app(OrderPaymentStatusService::class)->handle($details + ['status' => 'paid', 'transaction_id' => 'RACE']);
+
+            return Http::response(['code' => 0, 'data' => $details + ['status' => 'pending']]);
+        }]);
+        $this->expectException(BalanceOperationException::class);
+        try {
+            $this->confirm($parent);
+        } finally {
+            $this->assertSame('paid', $parent->refresh()->status);
+            $this->assertNotNull($current->refresh()->paid_at);
+            $this->assertSame('RACE', $current->transaction_id);
+            $this->assertDatabaseCount('combined_receipts', 0);
+            $this->assertDatabaseCount('order_notification_attempts', 1);
+        }
     }
 
     public function test_paid_separate_order_can_only_be_applied_to_one_parent_without_booking_it_again(): void
@@ -367,11 +509,11 @@ class CombinedReceiptTest extends TestCase
         return $child;
     }
 
-    private function gateway(Order $order, string $status, bool $safe = true): void
+    private function gateway(Order $order, string $status, ?bool $safe = true, array $overrides = []): void
     {
-        Http::fake(['*/order-query*' => Http::response(['code' => 0, 'data' => [
+        Http::fake(['*/order-query*' => Http::response(['code' => 0, 'data' => $overrides + [
             's_order_id' => $order->gatewayOrderReference(), 'status' => $status, 'amount' => '100.00',
-            'currency' => 'USD', 'receipt_check_safe' => $safe,
+            'currency' => 'USD', ...($safe === null ? [] : ['receipt_check_safe' => $safe]),
         ]])]);
     }
 }

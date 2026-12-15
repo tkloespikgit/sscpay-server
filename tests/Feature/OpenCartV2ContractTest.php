@@ -36,6 +36,10 @@ class OpenCartV2ContractTest extends TestCase
             '3 credit card with manual receipt' => [3, 'creditcard', false, true],
             '4 PayPal with manual receipt' => [4, 'paypal', false, true],
             '4 credit card with manual receipt' => [4, 'creditcard', false, true],
+            '3 PayPal with cancelled tail' => [3, 'paypal', false, true, true],
+            '3 credit card with cancelled tail' => [3, 'creditcard', false, true, true],
+            '4 PayPal with cancelled tail' => [4, 'paypal', false, true, true],
+            '4 credit card with cancelled tail' => [4, 'creditcard', false, true, true],
         ];
     }
 
@@ -60,7 +64,7 @@ class OpenCartV2ContractTest extends TestCase
     }
 
     #[DataProvider('gateways')]
-    public function test_the_shipped_client_creates_and_retries_an_actual_api_order_then_consumes_notifications_query_and_shipping(int $major, string $channel, bool $legacy = false, bool $manualTail = false): void
+    public function test_the_shipped_client_creates_and_retries_an_actual_api_order_then_consumes_notifications_query_and_shipping(int $major, string $channel, bool $legacy = false, bool $manualTail = false, bool $pendingTail = false): void
     {
         $this->setupCombinedPayments();
         URL::forceScheme('https');
@@ -101,7 +105,7 @@ class OpenCartV2ContractTest extends TestCase
         $gateway->confirm();
         $this->assertSame(1, CombinedOrder::count());
         while ($parent->refresh()->status !== 'paid') {
-            $child = $this->payNextCombinedPart($parent, $manualTail);
+            $child = $this->payNextCombinedPart($parent, $manualTail, $pendingTail);
             if (! $child->isCombinedReceipt()) {
                 $this->assertSame($customerIp, $child->checkout_customer_ip);
                 Http::assertSent(fn (Request $request): bool => str_contains($request->url(), '/payment-plugin/v1/pay')
@@ -122,7 +126,8 @@ class OpenCartV2ContractTest extends TestCase
         $paidHistories = array_filter($registry->get('model_checkout_order')->histories, fn ($history) => $history['status'] === 2);
         $this->assertCount(1, $paidHistories);
         $payloads = PaymentState::shippingPayloads($record, ['logistics_company' => 'DHL', 'tracking_number' => 'REAL-TRACK', 'shipped_at' => now()->toIso8601String()]);
-        $this->assertSame($parent->children()->orderBy('id')->pluck('merchant_order_no')->all(), array_column($payloads, 'merchant_order_no'));
+        $this->assertSame($pendingTail ? 1 : 0, $parent->children()->where('status', 'cancelled')->count());
+        $this->assertSame($parent->children()->whereNotNull('paid_at')->pluck('merchant_order_no')->all(), array_column($payloads, 'merchant_order_no'));
         $endpoint = $gateway->url('shipment');
         $this->application->update(['is_shipment_sync_enabled' => true, 'shipment_sync_url' => $endpoint]);
         Carrier::create(['carrier_code' => 'DHL', 'carrier_name' => 'DHL', 'status' => Carrier::STATUS_ENABLED]);

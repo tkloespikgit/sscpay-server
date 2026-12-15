@@ -188,11 +188,8 @@ class OrderPaymentStatusService
 
         $targetStatus = self::STATUS_MAP[$pluginStatus];
 
-        if ($checkingReceipt && (($data['s_order_id'] ?? null) !== $gatewayReference
-            || ! $this->combinedPayments->amountMatches($order, $data)
-            || (in_array($targetStatus, Order::NEVER_PAID_STATUSES, true)
-                && (($data['receipt_check_safe'] ?? null) !== true || filled($data['paid_at'] ?? null))))) {
-            throw new BalanceOperationException(__('combined_receipt.unresolved'));
+        if ($checkingReceipt) {
+            $this->validateReceiptQuery($order, $method, $data, $targetStatus);
         }
 
         $details = is_array($data['refunds'] ?? null) ? $data['refunds'] : [];
@@ -205,7 +202,8 @@ class OrderPaymentStatusService
             && filled($data['transaction_id'] ?? null) && $this->combinedPayments->amountMatches($order, $data)) {
             $this->applyStatus($order, 'paid', $data, $gatewayReference, allowPaidOverride: true, expectedVersion: $expectedVersion);
         }
-        $this->applyStatus($order, $targetStatus, $data, $gatewayReference, allowPaidOverride: true, expectedVersion: $expectedVersion);
+        $this->applyStatus($order, $targetStatus, $data, $gatewayReference, allowPaidOverride: true,
+            expectedVersion: $expectedVersion, checkingReceipt: $checkingReceipt);
 
         $allBooked = ! empty($details) && ($data['refunds_complete'] ?? false) === true;
         foreach ($details as $refund) {
@@ -230,6 +228,21 @@ class OrderPaymentStatusService
             'new_status' => $order->status,
             'changed' => $beforeStatus !== $order->status,
         ];
+    }
+
+    /** 核实当前付款尝试及收款事实，不要求付款站的链接已经失效。 */
+    private function validateReceiptQuery(Order $order, PaymentMethod $method, array $data, string $targetStatus): void
+    {
+        if (($data['s_order_id'] ?? null) !== $order->gatewayOrderReference()
+            || ! $this->combinedPayments->amountMatches($order, $data)
+            || (isset($data['wp_order_id'], $order->wp_order_id) && (string) $data['wp_order_id'] !== (string) $order->wp_order_id)
+            || (isset($data['payment_method']) && $data['payment_method'] !== $method->configMap?->payment_config_tag)) {
+            throw new BalanceOperationException(__('combined_receipt.unresolved'));
+        }
+        if (in_array($targetStatus, Order::NEVER_PAID_STATUSES, true)
+            && (filled($data['paid_at'] ?? null) || ($data['refunds'] ?? []) !== [] || ($data['refunds_complete'] ?? true) !== true)) {
+            throw new BalanceOperationException(__('combined_receipt.unresolved'));
+        }
     }
 
     /** 先尝试已有付款证据；处理顺序颠倒且收款引用仍缺时，通过认证查单恢复。 */
@@ -347,10 +360,11 @@ class OrderPaymentStatusService
         bool $checkForbiddenAccount = false,
         ?int $expectedVersion = null,
         bool $queryOnRejection = false,
+        bool $checkingReceipt = false,
     ): ?string {
         $disabledMethod = null;
         $source = $allowPaidOverride ? 'query' : 'webhook';
-        $result = DB::transaction(function () use ($order, $targetStatus, $payload, $gatewayReference, $source, $checkForbiddenAccount, $expectedVersion, &$disabledMethod): array {
+        $result = DB::transaction(function () use ($order, $targetStatus, $payload, $gatewayReference, $source, $checkForbiddenAccount, $expectedVersion, $checkingReceipt, &$disabledMethod): array {
             Merchant::query()->withoutGlobalScopes()->whereKey($order->merchant_id)->lockForUpdate()->firstOrFail();
             $locked = Order::query()->withoutGlobalScopes()->where('merchant_id', $order->merchant_id)->lockForUpdate()->findOrFail($order->id);
             $old = $locked->status;
@@ -365,6 +379,13 @@ class OrderPaymentStatusService
             }
 
             $outcome = $invalidTimestamp ? 'conflict' : $this->gatewayOutcome($locked, $targetStatus, $timestamp, $source, $expectedVersion);
+            if ($checkingReceipt && $timestamp && $locked->gateway_status_updated_at?->gt($timestamp)) {
+                $outcome = 'stale';
+            }
+            if ($checkingReceipt && ($locked->payment_method_id !== $order->payment_method_id
+                || $locked->amount !== $order->amount || $locked->currency !== $order->currency)) {
+                $outcome = 'query_race';
+            }
             if ($locked->gatewayOrderReference() !== $gatewayReference
                 || (filled($payload['s_order_id'] ?? null) && (string) $payload['s_order_id'] !== $gatewayReference)) {
                 $outcome = 'obsolete_reference';
@@ -467,6 +488,9 @@ class OrderPaymentStatusService
             $this->notifyForbiddenPaymentMethod($order, $disabledMethod);
         }
         if (! $result['accepted']) {
+            if ($checkingReceipt && $result['outcome'] !== 'protected') {
+                throw new BalanceOperationException(__('combined_receipt.unresolved'));
+            }
             if ($queryOnRejection && ! in_array($result['outcome'], ['obsolete_reference', 'amount_mismatch', 'duplicate_receipt', 'superseded'], true)) {
                 $queryResult = $this->queryAndApply($order);
 

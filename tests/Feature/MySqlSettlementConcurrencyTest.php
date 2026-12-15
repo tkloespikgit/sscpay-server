@@ -89,7 +89,9 @@ class MySqlSettlementConcurrencyTest extends TestCase
         $this->assertSame(1, OrderSettlement::where('order_id', $orderId)->count());
     }
 
-    public function test_concurrent_tail_confirmations_and_statement_redeliveries_credit_only_once(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_concurrent_tail_confirmations_and_statement_redeliveries_credit_only_once(bool $hasPendingChild): void
     {
         $this->setupCombinedPayments();
         $parent = $this->combinedParent([
@@ -101,6 +103,16 @@ class MySqlSettlementConcurrencyTest extends TestCase
         $this->makeOrder('FIRST', $parent->merchant_order_no.'-S001', [
             'combined_order_id' => $parent->id, 'combined_sequence' => 1, 'status' => 'paid', 'paid_at' => now(),
         ]);
+        if ($hasPendingChild) {
+            $pending = $this->makeOrder('LAST', $parent->merchant_order_no.'-S002', [
+                'combined_order_id' => $parent->id, 'combined_sequence' => 2, 'status' => 'pending',
+                'payment_method_id' => $this->combinedMethod()->id, 'pay_url' => 'https://pay.example.com/old',
+            ]);
+            $parent->update(['current_order_id' => $pending->id, 'next_sequence' => 3]);
+            Http::fake(['*/order-query*' => Http::response(['code' => 0, 'data' => [
+                's_order_id' => 'LAST', 'status' => 'pending', 'amount' => '100.00', 'currency' => 'USD',
+            ]])]);
+        }
         $fields = [(string) $parent->merchant_id, 'BANK-42', 'USD', '100.00', '97.00'];
         $import = static fn (): string => app(CombinedReceiptReconciliationService::class)->importRow($fields);
         $operations = [];
@@ -125,7 +137,12 @@ class MySqlSettlementConcurrencyTest extends TestCase
         $this->assertSame('97.00', $this->merchant->refresh()->balance);
         $this->assertDatabaseCount('combined_receipt_statements', 1);
         $this->assertDatabaseCount('order_notification_attempts', 1);
-        $this->assertDatabaseCount('orders', 2);
+        $this->assertDatabaseCount('orders', $hasPendingChild ? 3 : 2);
+        if ($hasPendingChild) {
+            $this->assertSame('cancelled', $pending->refresh()->status);
+            $this->assertNull($pending->pay_url);
+            $this->assertSame($pending->id, $parent->receipt->original_order_id);
+        }
         $this->assertSame(1, MerchantBalanceTransaction::where('type', 'order_paid')->count());
     }
 

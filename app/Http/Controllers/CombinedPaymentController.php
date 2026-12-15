@@ -57,8 +57,10 @@ class CombinedPaymentController extends Controller
         $data = $request->validate(['quote_id' => ['nullable', 'string', 'max:64']]);
         try {
             $order = $this->payments->pay($parent, (string) ($data['quote_id'] ?? ''));
+            $state = $this->state($parent->refresh());
+            $payUrl = $order->id === $parent->current_order_id ? ($state['current_payment']['pay_url'] ?? null) : null;
 
-            return response()->json(['code' => 0, 'pay_url' => $order->pay_url, 'data' => $this->state($parent->refresh())])->header('Cache-Control', 'private, no-store');
+            return response()->json(['code' => 0, 'pay_url' => $payUrl, 'data' => $state])->header('Cache-Control', 'private, no-store');
         } catch (CombinedPaymentException $error) {
             return $this->error($parent, $error->errorCode, $error->httpStatus);
         } catch (PaymentGatewayException) {
@@ -103,7 +105,8 @@ class CombinedPaymentController extends Controller
             'quote' => $quote ? array_intersect_key($quote, array_flip(['id', 'amount', 'converted_amount', 'payment_method', 'expires_at'])) : null,
             'current_payment' => $current ? [
                 'amount' => (string) $current->amount, 'payment_method' => $current->payment_method,
-                'status' => $current->status, 'pay_url' => $current->pay_url,
+                'status' => $current->status, 'pay_url' => $parent->isPayable() && $current->paid_at === null
+                    && in_array($current->status, ['pending', 'failed'], true) ? $current->pay_url : null,
             ] : null,
         ];
     }

@@ -2,7 +2,13 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
-## 2026-12-15 商户财务确认通过其他方式收齐的组合尾款（当前工作区）
+## 2026-12-15 确认组合尾款时自动关闭本地待付款子单（当前工作区）
+
+- [确认服务](../app/Services/CombinedReceiptService.php)对三种来源沿用[查单接口](../app/Services/OrderPaymentStatusService.php)。核实未付后，本地取消待付款子单、清除旧链接与登记收款一同提交。查到已付款时按原渠道处理，查询异常或订单信息冲突时阻止人工确认。[收银台](../app/Http/Controllers/CombinedPaymentController.php)和[补建流程](../app/Services/OrderCreationService.php)防止再次使用被替代子单的链接。
+- [后台弹窗](../app/Filament/Resources/CombinedOrders/Pages/ViewCombinedOrder.php)核对打开时的当前子单并提示外部链接风险。此次无需升级或操作付款站插件，未增加表结构或部署步骤。付款站可能返回缓存状态，保存的外部链接仍可能收款。迟到款需人工核对，见 [D-100](decisions.md#d-100-确认组合尾款时只关闭本地待付款子单) 与[部署说明](../doc/deployment.md)。
+- SQLite 相关回归 313 项、3,760 个断言通过。独立 MySQL 8 尾款及商城契约 86 项、1,383 个断言通过，另有[并发确认与对账](../tests/Feature/MySqlSettlementConcurrencyTest.php) 2 项、65 个断言通过。覆盖三种来源、失败回滚、原渠道抢先或迟到收款、过期弹窗及 WordPress 和 OpenCart 3 / 4 通知与物流。PHP 语法、Pint、`plugins:check --base=HEAD` 与 `git diff --check` 通过。外部支付请求均为模拟，未部署。
+
+## 2026-12-15 商户财务确认通过其他方式收齐的组合尾款（`eb2ed74`）
 
 - 客户补齐尾款后，商户财务管理员可在[组合订单详情](../app/Filament/Resources/CombinedOrders/Pages/ViewCombinedOrder.php)直接确认，凭证可选，须本人动态验证码。[权限初始化](../database/seeders/PermissionSeeder.php)首次为已有查看权限的财务管理员补充授权。支持关联本商户的独立已付订单、平台线下代收及商户自收，见 [D-99](decisions.md#d-99-商户财务直接确认组合尾款)。
 - [确认服务](../app/Services/CombinedReceiptService.php)查验原渠道后按父单余额补记收款，保留失败记录，使用现有 V2 通知并开放履约。已关联付款和商户自收不增加余额。平台代收由[账单导入命令](../app/Console/Commands/ImportCombinedReceipts.php)按可信净额入账，尚未接入银行自动拉取。原渠道迟到款标记为异常。付款站升级至 [1.19.0](../plugins/merchant/sscpay-gateway-aggregator/UPGRADE.md) 后可核实未付会话，Antom 查单同时修正了把查询成功当成付款成功的问题。迁移、凭证存储和账单格式见[部署说明](../doc/deployment.md)。

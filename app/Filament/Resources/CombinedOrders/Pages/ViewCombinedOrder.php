@@ -30,6 +30,9 @@ class ViewCombinedOrder extends ViewRecord
     #[Locked]
     public ?int $receiptVersion = null;
 
+    #[Locked]
+    public ?int $receiptOrderId = null;
+
     protected function getHeaderActions(): array
     {
         return [
@@ -50,11 +53,12 @@ class ViewCombinedOrder extends ViewRecord
                 'order' => $record->merchant_order_no,
                 'amount' => $record->remaining_amount.' '.$record->currency,
                 'usd' => $record->remaining_converted_amount,
-            ]))
+            ]).($record->current_order_id !== null ? ' '.__('combined.receipt.local_close') : ''))
             ->modalSubmitActionLabel(fn (CombinedOrder $record): string => filled($record->notify_url)
                 ? __('combined.receipt.submit') : __('combined.receipt.confirm'))
             ->fillForm(function (CombinedOrder $record): array {
                 $this->receiptVersion = $record->version;
+                $this->receiptOrderId = $record->current_order_id;
 
                 return [];
             })
@@ -78,6 +82,9 @@ class ViewCombinedOrder extends ViewRecord
                 $user = auth()->user();
                 abort_unless($user instanceof User && $this->receiptVersion !== null, 403);
                 try {
+                    if ($this->receiptOrderId !== $record->current_order_id) {
+                        throw new BalanceOperationException(__('combined_receipt.changed'));
+                    }
                     $service->confirm($user, $record, [...$data, 'version' => $this->receiptVersion]);
                 } catch (ValidationException|BalanceOperationException $exception) {
                     $message = $exception instanceof ValidationException
@@ -88,6 +95,7 @@ class ViewCombinedOrder extends ViewRecord
                 }
 
                 $this->receiptVersion = null;
+                $this->receiptOrderId = null;
                 $record->refresh();
                 $this->dispatch('refresh-sidebar');
                 Notification::make()->success()->title(__('combined.receipt.confirmed'))->send();
