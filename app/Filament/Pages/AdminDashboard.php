@@ -406,7 +406,7 @@ class AdminDashboard extends BaseDashboard
             View::make('filament.pages.dashboard-period-filter'),
             Tabs::make(__('admin.dashboard.overview'))
                 ->id(self::REPORTS_ANCHOR)
-                ->key(fn (): string => self::REPORTS_ANCHOR.'-'.$this->statsRefreshVersion)
+                ->key(fn (): string => self::REPORTS_ANCHOR.'-'.$this->statsRefreshVersion.'-'.hash('sha256', json_encode($this->filters, JSON_THROW_ON_ERROR)))
                 ->extraAttributes(['style' => 'scroll-margin-top: 5rem'])
                 ->livewireProperty('activeReport')
                 ->tabs(fn (): array => $this->getReportTabs()),

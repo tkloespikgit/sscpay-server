@@ -511,6 +511,52 @@ class AdminDashboardTest extends TestCase
             ->assertSet('filters.period', 'last_30_days');
     }
 
+    public function test_filter_changes_refresh_the_current_dashboard_report_immediately(): void
+    {
+        $this->createMerchantAndApplication();
+        $agent = User::factory()->create(['merchant_id' => null, 'is_super_admin' => false, 'status' => true]);
+        $this->merchant->update(['owner_id' => $agent->id, 'name' => 'Dashboard target merchant']);
+        $sameAgentMerchant = Merchant::create(['name' => 'Dashboard sibling merchant', 'owner_id' => $agent->id]);
+        $outside = Merchant::create(['name' => 'Dashboard outside merchant']);
+        $yesterday = now()->subDay();
+
+        foreach ([
+            [$this->merchant, $this->application, '123.45'],
+            [$sameAgentMerchant, null, '201.23'],
+            [$outside, null, '789.01'],
+        ] as $index => [$merchant, $application, $amount]) {
+            $application ??= Application::createWithCredentials([
+                'merchant_id' => $merchant->id, 'name' => 'Dashboard app '.$index, 'website' => 'https://example'.$index.'.com',
+            ]);
+            $this->makeOrder('DASH-FILTER-'.$index, 'FILTER-'.$index, [
+                'merchant_id' => $merchant->id, 'application_id' => $application->id,
+                'status' => 'paid', 'paid_at' => $yesterday, 'converted_amount' => $amount,
+            ])->forceFill(['created_at' => $yesterday])->saveQuietly();
+        }
+        app(OrderStatsAggregator::class)->aggregateDate($yesterday);
+        $this->actingAs($this->administrator());
+
+        $page = Livewire::withoutLazyLoading()->test(AdminDashboard::class)->assertSee('$1,113.69');
+        Livewire::withoutLazyLoading();
+        $page->set('dimensionFilters.owner_id', (string) $agent->id)
+            ->assertSet('filters.owner_id', $agent->id)
+            ->assertSee('$324.68')
+            ->assertDontSee('$789.01');
+
+        Livewire::withoutLazyLoading();
+        $page->set('dimensionFilters.merchant_id', (string) $this->merchant->id)
+            ->assertSet('activeReport', 'overview')
+            ->assertSee('$123.45')
+            ->assertDontSee('$201.23');
+
+        Livewire::withoutLazyLoading();
+        $page->set('activeReport', 'merchant')->assertSee('$123.45');
+        Livewire::withoutLazyLoading();
+        $page->call('clearDashboardDimension', 'owner_id')
+            ->assertSet('activeReport', 'merchant')
+            ->assertSee('$789.01');
+    }
+
     public function test_a_merchant_cannot_apply_an_application_from_another_merchant(): void
     {
         $merchant = Merchant::create(['name' => 'Viewer merchant']);
