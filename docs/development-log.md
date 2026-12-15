@@ -2,6 +2,12 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
+## 2026-12-15 确认收款时自动查询链上交易并修复旧单补查（当前工作区）
+
+- 平台重新核验旧订单时，超时或耗尽次数的旧收件可能把同笔交易的新补查也标为失败，导致查询显示完成却没有再次读取交易。[核验服务](../app/Services/CryptoReceiptVerificationService.php)现在只共享实际尝试核验的结果。迟到款重新核实且已确认时，可更新同笔交易先前耗尽次数的收件，订单仍待人工审核。
+- [确认弹窗](../app/Filament/Resources/CryptoPaymentReviewResource.php)按订单查看权限自动发起整单地址查询，每 3 秒[读取任务状态](../app/Filament/Support/InteractsWithCryptoReceipt.php)，等待超过 2 分钟时停止轮询，后台任务继续。查询完成后更新实收和差额，[整单证据](../app/Services/CryptoPaymentEvidenceService.php)未就绪时隐藏提交和验证码。商户仍可确认已核实的少付款。[入账服务](../app/Services/CryptoBalanceService.php)在事务内复查查询状态和证据指纹，见 [D-98](decisions.md#d-98-首次人工确认收款时查询链上交易)。
+- 回归覆盖[旧单补查及商户接受少付](../tests/Feature/CryptoReceiptPollingTest.php)、[人工入账](../tests/Feature/CryptoPaymentReconciliationTest.php)和[后台交互](../tests/Feature/Filament/CryptoOrderPresentationTest.php)。SQLite 内存库区块链相关 710 项测试、8,008 个断言通过。Pint、PHP 语法检查和 `git diff --check` 通过。未联调真实链节点，未核实线上具体订单。无需新增迁移。
+
 ## 2026-12-14 修正订单列表的待审核数字（当前工作区）
 
 - 原筛选把已入账后又出现复核标记的订单计入「待审核」，会把已确认的待发货订单再次列入提醒。[订单列表](../app/Filament/Resources/OrderResource.php)的菜单数字、数字链接和「待审核」筛选现在只匹配主状态 `crypto_review`。需要查找已入账异常款时，在状态中选择「已入账待复核」。保留原履约状态、复核证据及账务处理。

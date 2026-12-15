@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Exceptions\BalanceOperationException;
 use App\Models\CryptoAddress;
+use App\Models\CryptoAddressCheck;
 use App\Models\CryptoChainEvent;
 use App\Models\CryptoLedgerEntry;
 use App\Models\CryptoPaymentRequest;
@@ -171,11 +172,14 @@ class CryptoPaymentReconciliationTest extends TestCase
 
     public static function unsafeEvidence(): array
     {
-        return [['stale'], ['unconfirmed'], ['unverified'], ['beyond_cursor'], ['before_creation'], ['missing_head']];
+        return [
+            ['stale', 'history'], ['unconfirmed', 'confirming'], ['unverified', 'verifying'],
+            ['beyond_cursor', 'history'], ['before_creation', 'evidence'], ['missing_head', 'history'],
+        ];
     }
 
     #[DataProvider('unsafeEvidence')]
-    public function test_unsafe_evidence_never_changes_balance(string $kind): void
+    public function test_unsafe_evidence_never_changes_balance(string $kind, string $error): void
     {
         $request = $this->newReviewPayment('50000000000000000');
         $code = $this->cryptoCode($this->reviewer);
@@ -194,10 +198,90 @@ class CryptoPaymentReconciliationTest extends TestCase
                 (string) Str::uuid(), $hash, 'Unsafe proof', $code);
             $this->fail('Unsafe evidence accepted');
         } catch (BalanceOperationException $e) {
-            $this->assertSame(__('crypto.review.errors.evidence'), $e->getMessage());
+            $this->assertSame(__('crypto.review.errors.'.$error), $e->getMessage());
         }
         $this->assertSame(0, CryptoPaymentResolution::query()->count());
         $this->assertSame($this->income->amount_units, $this->assetBalance->fresh()->balance_units);
+    }
+
+    #[TestWith(['pending', false])]
+    #[TestWith(['running', false])]
+    #[TestWith(['running', true])]
+    #[TestWith(['error', true])]
+    #[TestWith(['superseded', true])]
+    #[TestWith(['other_order', true])]
+    public function test_first_credit_rejects_an_incomplete_or_mismatched_address_check_even_with_healthy_evidence(
+        string $scenario, bool $submitCheckId,
+    ): void {
+        $request = $this->newReviewPayment('20000000000000000');
+        $check = match ($scenario) {
+            'other_order' => $this->manualAddressCheck($this->creditedRequest, 'completed'),
+            'superseded' => $this->manualAddressCheck($request, 'completed'),
+            default => $this->manualAddressCheck($request, $scenario),
+        };
+        if ($scenario === 'superseded') {
+            $this->manualAddressCheck($request, 'completed');
+        }
+        $hash = app(CryptoPaymentEvidenceService::class)->capture($request->order, requireHealthy: true)['hash'];
+
+        try {
+            app(CryptoBalanceService::class)->reconcileOrder($request->merchant_id, $request->order_id, $this->reviewer,
+                (string) Str::uuid(), $hash, 'Accept short payment', $this->cryptoCode($this->reviewer),
+                addressCheckId: $submitCheckId ? $check->id : null);
+            $this->fail('An incomplete or mismatched address check must prevent first credit.');
+        } catch (BalanceOperationException $e) {
+            $this->assertSame(__('crypto.review.errors.check_changed'), $e->getMessage());
+        }
+
+        $this->assertNull($request->order->fresh()->paid_at);
+        $this->assertDatabaseMissing('crypto_payment_resolutions', ['order_id' => $request->order_id]);
+        $this->assertDatabaseMissing('crypto_ledger_entries', ['order_id' => $request->order_id]);
+        $this->assertSame($this->income->amount_units, $this->assetBalance->fresh()->balance_units);
+    }
+
+    public function test_merchant_can_accept_a_short_payment_after_the_latest_check_and_retry_during_a_new_query(): void
+    {
+        $request = $this->newReviewPayment('20000000000000000');
+        $request->order->update(['status' => Order::STATUS_CRYPTO_REVIEW]);
+        $this->requester->syncPermissions([Permissions::ORDERS_VIEW, Permissions::CRYPTO_PAYMENTS_CONFIRM]);
+        $check = $this->manualAddressCheck($request, 'completed');
+        $this->manualAddressCheck($this->creditedRequest, 'running');
+        CryptoAddressCheck::factory()->create(['merchant_id' => $request->merchant_id, 'order_id' => $request->order_id]);
+        $hash = app(CryptoPaymentEvidenceService::class)->capture($request->order)['hash'];
+        $key = (string) Str::uuid();
+        $confirm = fn (): CryptoPaymentResolution => app(CryptoBalanceService::class)->reconcileOrder(
+            $request->merchant_id, $request->order_id, $this->requester, $key, $hash, 'Accept short payment',
+            $this->cryptoCode($this->requester), confirmOnly: true, addressCheckId: $check->id,
+        );
+
+        $payment = $confirm();
+        $this->manualAddressCheck($request, 'pending');
+        $retry = $confirm();
+
+        $this->assertSame($payment->id, $retry->id);
+        $this->assertSame('19800000000000000', $payment->net_after_units);
+        $this->assertSame(1, CryptoLedgerEntry::query()->where('order_id', $request->order_id)->count());
+    }
+
+    public function test_an_active_manual_query_does_not_block_correction_of_a_prior_credit(): void
+    {
+        $this->manualAddressCheck($this->creditedRequest, 'running');
+        $this->chainEvent->update(['orphaned_at' => now(), 'confirmed_at' => null]);
+
+        $resolution = $this->reconcileCrypto();
+
+        $this->assertSame('adjust', $resolution->action);
+        $this->assertSame('0', $this->assetBalance->fresh()->balance_units);
+        $this->assertDatabaseCount('crypto_ledger_entries', 1);
+    }
+
+    private function manualAddressCheck(CryptoPaymentRequest $request, string $status): CryptoAddressCheck
+    {
+        return CryptoAddressCheck::factory()->create([
+            'merchant_id' => $request->merchant_id, 'order_id' => $request->order_id, 'requested_by' => $this->reviewer->id,
+            'kind' => 'manual', 'check_key' => (string) Str::uuid(), 'status' => $status, 'cancelled_at' => null,
+            'completed_at' => $status === 'completed' ? now() : null,
+        ]);
     }
 
     public function test_merchant_cannot_reconcile_even_with_direct_permission(): void

@@ -2,24 +2,36 @@
 
 namespace Tests\Feature;
 
+use App\Filament\Resources\OrderResource\Pages\ViewOrder;
+use App\Jobs\QueryCryptoAddressCheck;
+use App\Models\CryptoAddressCheck;
 use App\Models\CryptoAddressMonitor;
 use App\Models\CryptoChainEvent;
 use App\Models\CryptoWebhookReceipt;
 use App\Models\Order;
+use App\Services\CryptoAddressCheckService;
+use App\Services\CryptoBalanceService;
 use App\Services\CryptoHistoryScanService;
 use App\Services\CryptoPaymentEvidenceService;
 use App\Services\CryptoReceiptVerificationService;
 use App\Services\CryptoSettlementService;
 use App\Services\TatumWebhookService;
+use App\Support\Permissions;
+use Filament\Actions\Testing\TestAction;
+use Filament\Facades\Filament;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Str;
+use Livewire\Livewire;
+use Tests\Concerns\CreatesCryptoFinance;
 use Tests\Concerns\CreatesCryptoHistory;
 use Tests\TestCase;
 
 class CryptoReceiptPollingTest extends TestCase
 {
+    use CreatesCryptoFinance;
     use CreatesCryptoHistory;
     use RefreshDatabase;
 
@@ -318,6 +330,105 @@ class CryptoReceiptPollingTest extends TestCase
         $this->assertSame(hash('sha256', 'first signed body'), $receipt->fresh()->payload_hash);
         $this->assertTrue(app(CryptoPaymentEvidenceService::class)->capture($monitor->paymentRequest->order)['healthy']);
         $this->assertSame('review', app(CryptoSettlementService::class)->settle($monitor->merchant_id, $monitor->crypto_payment_request_id));
+        $this->assertDatabaseCount('crypto_ledger_entries', 0);
+    }
+
+    public function test_merchant_confirmation_queries_the_chain_and_credits_only_the_reviewed_short_payment(): void
+    {
+        [$monitor, $rpc] = $this->historyFixture();
+        $rpc['blocks'][100]['transactions'] = [];
+        $this->addHistoryTransfer($rpc, $monitor, 100, str_repeat('c', 64), '20000000000000000');
+        $this->fakeHistoryRpc($rpc);
+        Queue::fake();
+        $receipt = $this->receive($monitor);
+        app(CryptoReceiptVerificationService::class)->process($monitor->merchant_id, $receipt->id);
+        app(CryptoSettlementService::class)->settle($monitor->merchant_id, $monitor->crypto_payment_request_id);
+        $this->assertSame('underpayment', $monitor->paymentRequest->fresh()->review_reason);
+        $order = $monitor->paymentRequest->order;
+        $operator = $this->cryptoUser($monitor->merchant_id);
+        $operator->syncPermissions([Permissions::ORDERS_VIEW, Permissions::CRYPTO_PAYMENTS_CONFIRM]);
+        Filament::setCurrentPanel('merchant');
+        $this->actingAs($operator);
+        Filament::bootCurrentPanel();
+        app()->setLocale('zh_CN');
+
+        $page = Livewire::test(ViewOrder::class, ['record' => $order->id])
+            ->mountAction(TestAction::make('reconcile')->schemaComponent('cryptoVoucher', 'infolist'))
+            ->assertMountedActionModalSee(__('crypto.review.errors.checking'));
+        $this->addHistoryTransfer($rpc, $monitor, 100, str_repeat('e', 64), '10000000000000000');
+        Queue::pushed(QueryCryptoAddressCheck::class)->sole()->handle(app(CryptoAddressCheckService::class));
+        $page->call('refreshCryptoReceipt')->assertMountedActionModalSee('少收 0.01080000 ETH');
+        $this->assertDatabaseCount('crypto_ledger_entries', 0);
+
+        $page->fillForm(['reason' => '接受两笔实收', 'acknowledge' => true, 'mfa_code' => $this->cryptoCode($operator)])
+            ->callMountedAction()->assertNotified(__('crypto.finance.saved'));
+
+        $this->assertSame('30000000000000000', $order->fresh()->cryptoIncome->gross_units);
+        $this->assertSame('29700000000000000', $order->fresh()->cryptoIncome->amount_units);
+        $this->assertDatabaseCount('crypto_ledger_entries', 1);
+    }
+
+    public function test_platform_recheck_of_an_old_late_payment_requires_a_fresh_observation_before_manual_acceptance(): void
+    {
+        [$monitor, $rpc] = $this->historyFixture();
+        $this->travel(16)->minutes();
+        $rpc['blocks'][100]['timestamp'] = '0x'.dechex(now()->timestamp);
+        $this->fakeHistoryRpc($rpc);
+        $receipt = $this->receive($monitor);
+        $this->assertTrue(app(CryptoReceiptVerificationService::class)->process($monitor->merchant_id, $receipt->id));
+        $this->assertSame('manual_review_required', $receipt->fresh()->last_error_code);
+        $this->travel(25)->hours();
+        $rpc['blocks'][102]['timestamp'] = '0x'.dechex(now()->timestamp);
+        $order = $monitor->paymentRequest->order;
+        $reviewer = $this->cryptoUser(null);
+        $reviewer->givePermissionTo(Permissions::CRYPTO_PAYMENTS_RECONCILE);
+        $this->merchant->update(['owner_id' => $reviewer->id]);
+        $balances = app(CryptoBalanceService::class);
+        Queue::fake();
+
+        $balances->recheckOrder($monitor->merchant_id, $order->id, $reviewer, 'Recheck late payment', $this->cryptoCode($reviewer));
+        Queue::assertPushed(QueryCryptoAddressCheck::class, 1);
+        $check = CryptoAddressCheck::query()->where('kind', 'recheck')->sole();
+        $this->assertTrue(app(CryptoAddressCheckService::class)->process($monitor->merchant_id, $check->id));
+
+        $this->assertSame('completed', $check->fresh()->status);
+        $this->assertCount(2, Http::recorded(fn (Request $r): bool => ($r->data()['method'] ?? null) === 'eth_getTransactionReceipt'));
+        $this->assertSame('manual_review_required', $receipt->fresh()->last_error_code);
+        $this->assertSame(Order::STATUS_CRYPTO_REVIEW, $order->fresh()->status);
+        $this->assertDatabaseCount('crypto_ledger_entries', 0);
+
+        $operator = $this->cryptoUser($monitor->merchant_id);
+        $operator->givePermissionTo([Permissions::ORDERS_VIEW, Permissions::CRYPTO_PAYMENTS_CONFIRM]);
+        $evidence = app(CryptoPaymentEvidenceService::class)->capture($order);
+        $balances->reconcileOrder($monitor->merchant_id, $order->id, $operator, (string) Str::uuid(),
+            $evidence['hash'], 'Accept confirmed payment', $this->cryptoCode($operator), confirmOnly: true);
+        $this->assertNotNull($order->fresh()->paid_at);
+        $this->assertDatabaseCount('crypto_ledger_entries', 1);
+    }
+
+    public function test_unconfirmed_late_transfer_does_not_clear_an_exhausted_receipt(): void
+    {
+        [$monitor, $rpc] = $this->historyFixture();
+        $this->travel(16)->minutes();
+        $rpc['blocks'][100]['timestamp'] = $rpc['blocks'][102]['timestamp'] = '0x'.dechex(now()->timestamp);
+        $rpc['finalized'] = 99;
+        $this->fakeHistoryRpc($rpc);
+        $original = $this->receive($monitor);
+        $original->update(['verification_attempts' => 48]);
+        $history = app(CryptoHistoryScanService::class);
+        $history->scan($monitor->network, $monitor->merchant_id, $monitor->crypto_payment_request_id);
+        $history->scan($monitor->network, $monitor->merchant_id, $monitor->crypto_payment_request_id);
+        $fresh = CryptoWebhookReceipt::query()->where('signature_mode', 'address_history')->sole();
+        $service = app(CryptoReceiptVerificationService::class);
+
+        $service->process($monitor->merchant_id, $original->id);
+        $this->assertSame('pending', $fresh->fresh()->status);
+        $service->process($monitor->merchant_id, $fresh->id);
+
+        $this->assertSame('verification_exhausted', $original->fresh()->last_error_code);
+        $this->assertSame('manual_review_required', $fresh->fresh()->last_error_code);
+        $this->assertNull(CryptoChainEvent::query()->sole()->confirmed_at);
+        $this->assertFalse(app(CryptoPaymentEvidenceService::class)->capture($monitor->paymentRequest->order)['healthy']);
         $this->assertDatabaseCount('crypto_ledger_entries', 0);
     }
 

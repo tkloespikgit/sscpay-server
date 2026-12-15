@@ -59,6 +59,8 @@ flowchart TD
 
 ## 2. 请求入口与访问边界
 
+链上待审核订单的「确认收款」入口由订单详情和异常款页面共用。具备订单查看及确认权限时，打开弹窗会通过 `CryptoAddressCheckService::requestManual()` 查询整单历史地址。[弹窗](../app/Filament/Support/InteractsWithCryptoReceipt.php)等查询完成后重新加载收款金额和差额。商户可以接受已确认的少付款，实际入账仍须核对实收、明确接受差额并通过动态验证码。见 [D-98](decisions.md#d-98-首次人工确认收款时查询链上交易)。
+
 商城插件以 `plugins/{platform}/{slug}/` 为维护源，源码和服务端同仓管理，GitHub Release 使用独立 `plugins/{slug}/v{version}` tag。WordPress PayPal / 信用卡各自一个包；OpenCart 3 / 4 各一个包，每包注册 PayPal 与信用卡。`PluginCatalog` 发现两层目录，`PluginProtocol` 检查商户 API 协议指纹及四个包的版本，`PluginReleaseService` 按平台构建 ZIP 并发布到配置磁盘；稳定入口只在文件上传成功后更新。插件共享代码保留 PHP 7.4 语法，OpenCart 4 运行时要求 PHP 8.0+，与 Laravel 环境分别检查。
 
 法币收款站安装 `plugins/merchant/` 下的 `sscpay-gateway-aggregator`，同时处理远程建单、回调和商品／变体同步。旧商品插件已合并，原 REST 路径、响应形状及 WooCommerce 鉴权方式仍可用。从 `1.17.0` 起，部署通过 `plugins:sync` 发布一个不含密钥的公开网关 ZIP，WordPress 通过 HTTPS 获取更新。新站在插件设置页录入回调密钥，旧站沿用已有配置。低于 `1.15.2` 的未迁移网关可使用同一 ZIP 中的 WP-CLI 脚本在覆盖安装前封存本站历史凭证。见 [D-73](decisions.md#d-73-商品-api-并入收款站聚合插件)、[D-74](decisions.md#d-74-网关插件随部署发布并在后台下载) 和 [D-81](decisions.md#d-81-付款侧网关使用单一公开包)。

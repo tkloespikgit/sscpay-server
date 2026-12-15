@@ -17,6 +17,7 @@ use App\Filament\Resources\OrderResource\RelationManagers\OrderShipmentSyncsRela
 use App\Filament\Support\CryptoFinanceDisplay;
 use App\Filament\Support\CryptoOrderDisplay;
 use App\Filament\Support\FinanceSecurity;
+use App\Filament\Support\InteractsWithCryptoReceipt;
 use App\Filament\Support\OrderAfterSaleDisplay;
 use App\Jobs\SendPaymentLinkJob;
 use App\Jobs\SyncOrderTrackingJob;
@@ -74,6 +75,7 @@ use Livewire\WithPagination;
 
 class ViewOrder extends ViewRecord
 {
+    use InteractsWithCryptoReceipt;
     use WithPagination;
 
     protected static string $resource = OrderResource::class;

@@ -8,9 +8,11 @@ use App\Filament\Support\CryptoFinanceDisplay;
 use App\Filament\Support\CryptoFinanceResource;
 use App\Filament\Support\CryptoOrderDisplay;
 use App\Filament\Support\FinanceSecurity;
+use App\Models\CryptoAddressCheck;
 use App\Models\CryptoPaymentResolution;
 use App\Models\Order;
 use App\Models\User;
+use App\Services\CryptoAddressCheckService;
 use App\Services\CryptoBalanceService;
 use App\Services\CryptoPaymentEvidenceService;
 use App\Services\CryptoQuoteService;
@@ -19,16 +21,17 @@ use App\Support\CryptoAssetRegistry;
 use App\Support\CryptoCheckoutGuard;
 use App\Support\CryptoFinanceAccess;
 use App\Support\Permissions;
+use DomainException;
 use Filament\Actions\Action;
 use Filament\Actions\ViewAction;
 use Filament\Forms\Components\Checkbox;
-use Filament\Forms\Components\Hidden;
 use Filament\Forms\Components\Textarea;
 use Filament\Forms\Components\TextInput;
 use Filament\Infolists\Components\RepeatableEntry;
 use Filament\Infolists\Components\TextEntry;
 use Filament\Notifications\Notification;
 use Filament\Schemas\Components\Grid;
+use Filament\Schemas\Components\Group;
 use Filament\Schemas\Schema;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Filters\Filter;
@@ -107,42 +110,38 @@ class CryptoPaymentReviewResource extends CryptoFinanceResource
             ->color(fn (Order $record): string => $record->cryptoIncome ? 'warning' : 'success')
             ->visible(fn (Order $record): bool => self::canReconcilePayment($record))
             ->modalSubmitActionLabel(fn (Action $action): string => $action->getLabel())
-            ->modalDescription(fn (Order $record): string => match (true) {
-                $record->cryptoIncome !== null => __('crypto.review.confirm_help'),
-                self::isPlatformStaff() => __('crypto.review.confirm_receipt_help'),
-                default => __('crypto.review.merchant_confirm_receipt_help'),
-            })
-            ->fillForm(function (Order $record): array {
-                abort_unless(self::canReconcilePayment($record), 403);
-                $evidence = app(CryptoPaymentEvidenceService::class)->capture($record);
-                $request = $evidence['request'];
-                $income = $record->cryptoIncome;
-                $received = $income ? $evidence['gross'] : $evidence['confirmed_gross'];
-                $fee = app(CryptoQuoteService::class)->feeForGross($received, $income?->fee_snapshot ?? $request->quote_snapshot);
-                $places = app(CryptoAssetRegistry::class)->payableDecimals($request->network, $request->asset);
-                $format = fn (string $units): string => CryptoAmount::present($units, $request->decimals, $places).' '.$request->asset;
-                $difference = bcsub($received, $request->due_units, 0);
+            ->extraModalWindowAttributes(fn (Action $action): array => self::previewIssue($action) === 'checking'
+                ? ['wire:poll.3s' => 'refreshCryptoReceipt'] : [])
+            ->modalSubmitAction(fn (Action $action, Action $review): Action|false => self::previewIssue($review) === null ? $action : false)
+            ->extraModalFooterActions(fn (Action $action): array => in_array(self::previewIssue($action), ['history', 'exhausted', 'confirming', 'no_payment'], true)
+                ? [OrderResource::queryCryptoAddressAction()->label(__('crypto.address_check.query_chain'))->cancelParentActions()]
+                : [])
+            ->modalDescription(function (Order $record, Action $action): string {
+                $issue = self::previewIssue($action);
+                if ($issue !== null) {
+                    return __('crypto.review.errors')[$issue] ?? __('crypto.review.errors.evidence');
+                }
 
-                return [
-                    'expected_amount' => $format($request->due_units),
-                    'actual_received' => $format($received),
-                    'receipt_difference' => match (bccomp($difference, '0', 0)) {
-                        -1 => __('crypto.review.short_by', ['amount' => $format(substr($difference, 1))]),
-                        1 => __('crypto.review.over_by', ['amount' => $format($difference)]),
-                        default => __('crypto.review.exact_amount'),
-                    },
-                    ...(self::isPlatformStaff() ? ['proposed_fee' => $format($fee)] : []),
-                    'proposed_net' => $format(bcsub($received, $fee, 0)),
-                    'current_net' => CryptoOrderDisplay::amount($record),
-                    'request_key' => (string) Str::uuid(),
-                    'evidence_hash' => $evidence['hash'],
-                    'confirm_only' => $income === null,
-                ];
+                return match (true) {
+                    $record->cryptoIncome !== null => __('crypto.review.confirm_help'),
+                    self::isPlatformStaff() => __('crypto.review.confirm_receipt_help'),
+                    default => __('crypto.review.merchant_confirm_receipt_help'),
+                };
             })
-            ->schema(fn (Order $record): array => [
-                Hidden::make('request_key')->required()->rules(['uuid']),
-                Hidden::make('evidence_hash')->required()->rules(['size:64']),
-                Hidden::make('confirm_only')->required()->rules(['boolean']),
+            ->fillForm(function (Order $record, Component $livewire, CryptoAddressCheckService $checks): array {
+                abort_unless(self::canReconcilePayment($record), 403);
+                $check = null;
+                if ($record->cryptoIncome === null && auth()->user()->can(Permissions::ORDERS_VIEW)) {
+                    try {
+                        $check = $checks->requestManual(auth()->user(), $record);
+                    } catch (DomainException) {
+                        return self::receiptFormData($record, $livewire, null, 'check_failed');
+                    }
+                }
+
+                return self::receiptFormData($record, $livewire, $check);
+            })
+            ->schema(fn (Order $record, Action $action): array => [
                 $record->cryptoIncome
                     ? TextInput::make('actual_received')->label(__('crypto.review.observed'))->disabled()->dehydrated(false)
                     : Grid::make(3)->columnSpanFull()->schema([
@@ -155,21 +154,27 @@ class CryptoPaymentReviewResource extends CryptoFinanceResource
                     TextInput::make('proposed_fee')->label(__('crypto.review.fields.fee_after_units'))->disabled()->dehydrated(false),
                 ] : []),
                 TextInput::make('proposed_net')->label(__('crypto.review.fields.net_after_units'))->disabled()->dehydrated(false),
-                Textarea::make('reason')->label(__('crypto.finance.fields.reason'))->required()->maxLength(500),
-                Checkbox::make('acknowledge')
-                    ->label(fn (Order $record): string => match (true) {
-                        $record->cryptoIncome !== null => __('crypto.review.acknowledge'),
-                        self::isPlatformStaff() => __('crypto.review.accept_difference'),
-                        default => __('crypto.review.merchant_accept_difference'),
-                    })
-                    ->required()->accepted(),
-                FinanceSecurity::codeField(),
+                Group::make([
+                    Textarea::make('reason')->label(__('crypto.finance.fields.reason'))->required()->maxLength(500),
+                    Checkbox::make('acknowledge')
+                        ->label(fn (Order $record): string => match (true) {
+                            $record->cryptoIncome !== null => __('crypto.review.acknowledge'),
+                            self::isPlatformStaff() => __('crypto.review.accept_difference'),
+                            default => __('crypto.review.merchant_accept_difference'),
+                        })
+                        ->required()->accepted(),
+                    FinanceSecurity::codeField(),
+                ])->columnSpanFull()->hidden(fn (): bool => self::previewIssue($action) !== null),
             ])->action(function (Order $record, array $data, Component $livewire): void {
                 abort_unless(self::canReconcilePayment($record), 403);
+                $preview = $livewire->cryptoReceiptPreview;
+                if (! $preview || $preview['order_id'] !== $record->id || $preview['issue'] !== null) {
+                    return;
+                }
                 try {
                     app(CryptoBalanceService::class)->reconcileOrder($record->merchant_id, $record->id, auth()->user(),
-                        $data['request_key'], $data['evidence_hash'], $data['reason'], $data['mfa_code'] ?? null,
-                        confirmOnly: (bool) $data['confirm_only']);
+                        $preview['request_key'], $preview['hash'], $data['reason'], $data['mfa_code'] ?? null,
+                        confirmOnly: $preview['confirm_only'], addressCheckId: $preview['check_id']);
                     $record->refresh();
                     $livewire->dispatch('refresh-sidebar');
                     Notification::make()->success()->title(__('crypto.finance.saved'))->send();
@@ -179,6 +184,47 @@ class CryptoPaymentReviewResource extends CryptoFinanceResource
             });
     }
 
+    /** @return array<string, string> */
+    public static function receiptFormData(Order $record, Component $livewire, ?CryptoAddressCheck $check, ?string $issue = null): array
+    {
+        $evidence = app(CryptoPaymentEvidenceService::class)->capture($record);
+        $request = $evidence['request'];
+        $income = $record->cryptoIncome;
+        $received = $income ? $evidence['gross'] : $evidence['confirmed_gross'];
+        $fee = app(CryptoQuoteService::class)->feeForGross($received, $income?->fee_snapshot ?? $request->quote_snapshot);
+        $places = app(CryptoAssetRegistry::class)->payableDecimals($request->network, $request->asset);
+        $format = fn (string $units): string => CryptoAmount::present($units, $request->decimals, $places).' '.$request->asset;
+        $difference = bcsub($received, $request->due_units, 0);
+
+        $issue ??= match ($check?->status) {
+            'pending', 'running' => 'checking',
+            'completed', null => $evidence['issue'] ?? (! $income && $received === '0' ? 'no_payment' : null),
+            default => 'check_failed',
+        };
+        $livewire->cryptoReceiptPreview = [
+            'order_id' => $record->id, 'check_id' => $check?->id, 'started_at' => now()->timestamp,
+            'issue' => $issue, 'confirm_only' => $income === null, 'hash' => $evidence['hash'], 'request_key' => (string) Str::uuid(),
+        ];
+
+        return [
+            'expected_amount' => $format($request->due_units),
+            'actual_received' => $format($received),
+            'receipt_difference' => match (bccomp($difference, '0', 0)) {
+                -1 => __('crypto.review.short_by', ['amount' => $format(substr($difference, 1))]),
+                1 => __('crypto.review.over_by', ['amount' => $format($difference)]),
+                default => __('crypto.review.exact_amount'),
+            },
+            ...(self::isPlatformStaff() ? ['proposed_fee' => $format($fee)] : []),
+            'proposed_net' => $format(bcsub($received, $fee, 0)),
+            'current_net' => CryptoOrderDisplay::amount($record),
+        ];
+    }
+
+    private static function previewIssue(Action $action): ?string
+    {
+        return $action->getLivewire()->cryptoReceiptPreview['issue'] ?? null;
+    }
+
     private static function comparisonEntry(string $name, string $label): TextEntry
     {
         return TextEntry::make($name)->label($label)
@@ -186,7 +232,7 @@ class CryptoPaymentReviewResource extends CryptoFinanceResource
             ->extraAttributes(['style' => 'overflow-wrap: anywhere']);
     }
 
-    private static function canReconcilePayment(Order $order): bool
+    public static function canReconcilePayment(Order $order): bool
     {
         if ($order->cryptoIncome !== null) {
             return self::allowed($order);

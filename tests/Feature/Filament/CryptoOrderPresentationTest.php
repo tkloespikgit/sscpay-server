@@ -27,7 +27,6 @@ use App\Models\Merchant;
 use App\Models\Order;
 use App\Models\OrderDailyStat;
 use App\Services\CryptoOrderStatisticsService;
-use App\Services\CryptoPaymentEvidenceService;
 use App\Services\OrderStatsAggregator;
 use App\Support\Permissions;
 use Filament\Actions\Testing\TestAction;
@@ -439,12 +438,15 @@ class CryptoOrderPresentationTest extends TestCase
         $request = $this->newReviewPayment('20000000000000000', true);
         $code = $this->cryptoCode($this->reviewer);
         $this->refreshCryptoHistory();
-        $hash = app(CryptoPaymentEvidenceService::class)->capture($request->order)['hash'];
-        Livewire::test(ManageCryptoPaymentReviews::class)->assertOk()->assertCanSeeTableRecords([$request->order])
-            ->callAction(TestAction::make('reconcile')->table($request->order), [
-                'request_key' => (string) Str::uuid(), 'evidence_hash' => $hash, 'reason' => '<script>review</script>',
+        $page = Livewire::test(ManageCryptoPaymentReviews::class)->assertOk()->assertCanSeeTableRecords([$request->order])
+            ->mountAction(TestAction::make('reconcile')->table($request->order))
+            ->assertMountedActionModalSee(__('crypto.review.errors.checking'));
+        $this->completeAddressCheck($request);
+        $page->call('refreshCryptoReceipt')
+            ->fillForm([
+                'reason' => '<script>review</script>',
                 'acknowledge' => true, 'mfa_code' => $code,
-            ])->assertHasNoActionErrors()->assertNotified();
+            ])->callMountedAction()->assertHasNoActionErrors()->assertNotified();
         $this->assertNotNull($request->order->fresh()->paid_at);
         $this->assertSame('0.01980000 ETH', CryptoOrderDisplay::amount($request->order->fresh()));
         Livewire::test(ManageCryptoPaymentReviews::class)->mountAction(TestAction::make('view')->table($request->order))
@@ -460,6 +462,7 @@ class CryptoOrderPresentationTest extends TestCase
         $code = $this->cryptoCode($this->reviewer);
         $this->refreshCryptoHistory();
         $action = TestAction::make('reconcile')->schemaComponent('cryptoVoucher', 'infolist');
+        $this->completeAddressCheck($request);
 
         Livewire::test(ViewOrder::class, ['record' => $request->order_id])->assertOk()
             ->assertActionHasLabel($action, '确认收款')
@@ -473,6 +476,7 @@ class CryptoOrderPresentationTest extends TestCase
             ->assertActionHasLabel($action, '纠正账务');
 
         $this->assertNull(OrderResource::getNavigationItems()[0]->getBadge());
+        Queue::assertNotPushed(QueryCryptoAddressCheck::class);
         $order = $request->order->fresh();
         $this->assertSame(Order::STATUS_PENDING_SETTLEMENT, $order->status);
         $this->assertNotNull($order->paid_at);
@@ -536,6 +540,14 @@ class CryptoOrderPresentationTest extends TestCase
             ->assertActionHasLabel($action, '确认收款')
             ->assertActionDoesNotExist(TestAction::make('recheck')->schemaComponent('cryptoVoucher', 'infolist'))
             ->mountAction($action)
+            ->assertMountedActionModalSee(__('crypto.review.errors.checking'))
+            ->assertMountedActionModalSeeHtml('wire:poll.3s="refreshCryptoReceipt"')
+            ->assertMountedActionModalDontSee(__('admin.finance.security.code_label'))
+            ->call('refreshCryptoReceipt');
+        Queue::assertPushed(QueryCryptoAddressCheck::class, 1);
+        $this->completeAddressCheck($request);
+        $page->call('refreshCryptoReceipt')
+            ->assertMountedActionModalDontSeeHtml('wire:poll.3s')
             ->assertMountedActionModalSee('少收 0.02080000 ETH')
             ->assertMountedActionModalSee(__('crypto.review.merchant_accept_difference'))
             ->assertMountedActionModalDontSee(__('crypto.review.fields.fee_after_units'));
@@ -561,6 +573,7 @@ class CryptoOrderPresentationTest extends TestCase
         $this->actingAs($this->requester);
         $code = $this->cryptoCode($this->requester);
         $this->refreshCryptoHistory();
+        $this->completeAddressCheck($request);
         $action = TestAction::make('reconcile')->schemaComponent('cryptoVoucher', 'infolist');
 
         $page = Livewire::test(ViewOrder::class, ['record' => $request->order_id])
@@ -572,6 +585,142 @@ class CryptoOrderPresentationTest extends TestCase
         $this->assertNull($request->order->fresh()->paid_at);
         $this->assertDatabaseMissing('crypto_ledger_entries', ['order_id' => $request->order_id]);
         $this->assertDatabaseMissing('crypto_payment_resolutions', ['order_id' => $request->order_id]);
+    }
+
+    public function test_opening_confirmation_automatically_refreshes_stale_history_and_updates_the_amount_before_credit(): void
+    {
+        $request = $this->newReviewPayment('20000000000000000');
+        $request->order->update(['status' => Order::STATUS_CRYPTO_REVIEW]);
+        $request->update(['history_checked_at' => now()->subMinutes(10)]);
+        $this->requester->syncPermissions([Permissions::ORDERS_VIEW, Permissions::CRYPTO_PAYMENTS_CONFIRM]);
+        Filament::setCurrentPanel('merchant');
+        $this->actingAs($this->requester);
+        $action = TestAction::make('reconcile')->schemaComponent('cryptoVoucher', 'infolist');
+
+        $page = Livewire::test(ViewOrder::class, ['record' => $request->order_id])
+            ->mountAction($action)
+            ->assertMountedActionModalSee(__('crypto.review.errors.checking'))
+            ->assertMountedActionModalDontSee(__('admin.finance.security.code_label'));
+        $page->unmountAction()->mountAction($action)->call('refreshCryptoReceipt');
+
+        Queue::assertPushed(QueryCryptoAddressCheck::class, 1);
+        $this->assertDatabaseHas('crypto_address_checks', [
+            'merchant_id' => $request->merchant_id, 'order_id' => $request->order_id,
+            'kind' => 'manual', 'requested_by' => $this->requester->id,
+        ]);
+        CryptoChainEvent::factory()->create([
+            'merchant_id' => $request->merchant_id, 'crypto_payment_request_id' => $request->id,
+            'amount_units' => '10000000000000000', 'block_height' => 151, 'verified_at' => now(), 'confirmed_at' => now(),
+        ]);
+        $this->refreshCryptoHistory();
+        $this->completeAddressCheck($request);
+        $page->call('refreshCryptoReceipt')
+            ->assertMountedActionModalSee('0.03000000 ETH')
+            ->assertMountedActionModalSee('少收 0.01080000 ETH')
+            ->assertMountedActionModalSee(__('admin.finance.security.code_label'));
+        $this->assertDatabaseMissing('crypto_payment_resolutions', ['order_id' => $request->order_id]);
+        $this->assertDatabaseMissing('crypto_ledger_entries', ['order_id' => $request->order_id]);
+        Http::assertNothingSent();
+    }
+
+    public function test_unconfirmed_payment_explains_why_confirmation_must_wait(): void
+    {
+        $request = $this->newReviewPayment('20000000000000000');
+        $request->chainEvents()->sole()->update(['confirmed_at' => null]);
+        $this->completeAddressCheck($request);
+
+        Livewire::test(ViewOrder::class, ['record' => $request->order_id])
+            ->mountAction(TestAction::make('reconcile')->schemaComponent('cryptoVoucher', 'infolist'))
+            ->assertMountedActionModalSee(__('crypto.review.errors.confirming'))
+            ->assertMountedActionModalDontSee(__('admin.finance.security.code_label'))
+            ->callMountedAction();
+
+        $this->assertNull($request->order->fresh()->paid_at);
+        Queue::assertNotPushed(QueryCryptoAddressCheck::class);
+    }
+
+    public function test_review_with_no_transfer_offers_a_query_instead_of_a_zero_credit(): void
+    {
+        $request = $this->newReviewPayment('0', withEvent: false);
+        $this->completeAddressCheck($request);
+
+        Livewire::test(ManageCryptoPaymentReviews::class)
+            ->mountAction(TestAction::make('reconcile')->table($request->order))
+            ->assertMountedActionModalSee(__('crypto.review.errors.no_payment'))
+            ->assertMountedActionModalSee('查询链上交易')
+            ->assertMountedActionModalDontSee(__('admin.finance.security.code_label'));
+    }
+
+    public function test_confirmation_rechecks_history_when_the_open_form_expires(): void
+    {
+        $request = $this->newReviewPayment('20000000000000000');
+        $this->completeAddressCheck($request);
+        $page = Livewire::test(ViewOrder::class, ['record' => $request->order_id])
+            ->mountAction(TestAction::make('reconcile')->schemaComponent('cryptoVoucher', 'infolist'))
+            ->assertMountedActionModalSee(__('admin.finance.security.code_label'));
+        $this->travel(5)->minutes();
+
+        $page->fillForm(['reason' => '核对实收', 'acknowledge' => true, 'mfa_code' => $this->cryptoCode($this->reviewer)])
+            ->callMountedAction()->assertNotified(__('crypto.review.errors.history'));
+
+        $this->assertDatabaseMissing('crypto_ledger_entries', ['order_id' => $request->order_id]);
+    }
+
+    #[TestWith(['error', 'check_failed'])]
+    #[TestWith(['running', 'check_timeout'])]
+    public function test_an_unsuccessful_query_stops_polling_and_never_accepts_the_previous_amount(string $status, string $issue): void
+    {
+        $request = $this->newReviewPayment('20000000000000000');
+        $page = Livewire::test(ViewOrder::class, ['record' => $request->order_id])
+            ->mountAction(TestAction::make('reconcile')->schemaComponent('cryptoVoucher', 'infolist'));
+        CryptoAddressCheck::query()->sole()->update(['status' => $status]);
+        $this->travel(2)->minutes();
+
+        $page->call('refreshCryptoReceipt')
+            ->assertMountedActionModalSee(__('crypto.review.errors.'.$issue))
+            ->assertMountedActionModalDontSeeHtml('wire:poll.3s')
+            ->assertMountedActionModalDontSee(__('admin.finance.security.code_label'))
+            ->callMountedAction();
+
+        $this->assertDatabaseMissing('crypto_ledger_entries', ['order_id' => $request->order_id]);
+        Queue::assertPushed(QueryCryptoAddressCheck::class, 1);
+    }
+
+    public function test_merchant_losing_confirmation_access_while_checking_cannot_open_the_refreshed_preview(): void
+    {
+        $request = $this->newReviewPayment('20000000000000000');
+        $request->order->update(['status' => Order::STATUS_CRYPTO_REVIEW]);
+        $this->requester->syncPermissions([Permissions::ORDERS_VIEW, Permissions::CRYPTO_PAYMENTS_CONFIRM]);
+        Filament::setCurrentPanel('merchant');
+        $this->actingAs($this->requester);
+        $page = Livewire::test(ViewOrder::class, ['record' => $request->order_id])
+            ->mountAction(TestAction::make('reconcile')->schemaComponent('cryptoVoucher', 'infolist'));
+        $this->requester->fresh()->revokePermissionTo(Permissions::CRYPTO_PAYMENTS_CONFIRM);
+        $this->completeAddressCheck($request);
+
+        $page->call('refreshCryptoReceipt')->assertSet('mountedActions', []);
+
+        $this->assertNull($request->order->fresh()->paid_at);
+    }
+
+    public function test_finance_reviewer_without_order_view_does_not_start_a_manual_query(): void
+    {
+        $request = $this->newReviewPayment('20000000000000000');
+        $this->reviewer->revokePermissionTo(Permissions::ORDERS_VIEW);
+
+        Livewire::test(ManageCryptoPaymentReviews::class)
+            ->mountAction(TestAction::make('reconcile')->table($request->order))
+            ->assertMountedActionModalSee(__('admin.finance.security.code_label'));
+
+        Queue::assertNotPushed(QueryCryptoAddressCheck::class);
+    }
+
+    private function completeAddressCheck(CryptoPaymentRequest $request): void
+    {
+        $check = CryptoAddressCheck::query()->firstOrCreate([
+            'merchant_id' => $request->merchant_id, 'order_id' => $request->order_id, 'kind' => 'manual',
+        ], ['check_key' => (string) Str::uuid(), 'due_at' => now(), 'requested_by' => $this->reviewer->id]);
+        $check->update(['status' => 'completed', 'completed_at' => now()]);
     }
 
     public function test_reconciliation_page_uses_current_ownership_for_direct_records(): void

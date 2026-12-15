@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Exceptions\BalanceOperationException;
 use App\Filament\Support\FinanceSecurity;
 use App\Models\CryptoAddress;
+use App\Models\CryptoAddressCheck;
 use App\Models\CryptoAssetBalance;
 use App\Models\CryptoChainEvent;
 use App\Models\CryptoLedgerEntry;
@@ -278,10 +279,11 @@ final class CryptoBalanceService
     public function reconcileOrder(
         int $merchantId, int $orderId, User $operator, string $requestKey,
         string $expectedHash, string $reason, ?string $mfaCode, bool $confirmOnly = false,
+        ?int $addressCheckId = null,
     ): CryptoPaymentResolution {
         $this->verifyOperator($operator, $mfaCode, $confirmOnly);
 
-        return DB::transaction(function () use ($merchantId, $orderId, $operator, $requestKey, $expectedHash, $reason, $confirmOnly): CryptoPaymentResolution {
+        return DB::transaction(function () use ($merchantId, $orderId, $operator, $requestKey, $expectedHash, $reason, $confirmOnly, $addressCheckId): CryptoPaymentResolution {
             $merchant = Merchant::query()->lockForUpdate()->findOrFail($merchantId);
             $permission = $confirmOnly ? Permissions::CRYPTO_PAYMENTS_CONFIRM : Permissions::CRYPTO_PAYMENTS_RECONCILE;
             $actor = $this->authorizeOperator($operator, $merchant, $permission, platformOnly: ! $confirmOnly);
@@ -304,6 +306,9 @@ final class CryptoBalanceService
             if ($confirmOnly && ($income !== null || $order->paid_at !== null
                 || (! $actor->isPlatformStaff() && $order->status !== Order::STATUS_CRYPTO_REVIEW))) {
                 throw new BalanceOperationException(__('crypto.review.errors.state'));
+            }
+            if ($income === null) {
+                $this->assertManualAddressCheck($merchantId, $orderId, $addressCheckId);
             }
             $evidence = $this->evidence->capture($order, requireHealthy: true);
             if (! hash_equals($expectedHash, $evidence['hash'])) {
@@ -378,6 +383,22 @@ final class CryptoBalanceService
 
             return $resolution;
         }, 3);
+    }
+
+    /** The evidence hash excludes scan times, so verify the preview's check under the merchant and order locks. */
+    private function assertManualAddressCheck(int $merchantId, int $orderId, ?int $addressCheckId): void
+    {
+        $checks = CryptoAddressCheck::query()->forMerchant($merchantId)->where('order_id', $orderId)
+            ->where('kind', 'manual')->lockForUpdate();
+        if ($addressCheckId !== null) {
+            $latest = (clone $checks)->latest('id')->first(['id', 'status']);
+            if ($latest?->id !== $addressCheckId || $latest->status !== 'completed') {
+                throw new BalanceOperationException(__('crypto.review.errors.check_changed'));
+            }
+        }
+        if ($checks->whereIn('status', ['pending', 'running'])->first(['id']) !== null) {
+            throw new BalanceOperationException(__('crypto.review.errors.check_changed'));
+        }
     }
 
     /** Preserve active withdrawal holds; a reorg deficit is separate debt, offset by future credits/releases. */

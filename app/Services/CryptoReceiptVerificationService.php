@@ -108,7 +108,7 @@ final class CryptoReceiptVerificationService
                 }
                 DB::transaction(function () use ($receipt, $request, $observation, $peerIds): void {
                     $this->persist($receipt, $request, $observation);
-                    $this->shareResult($receipt->refresh(), $peerIds);
+                    $this->shareResult($receipt->refresh(), $peerIds, $observation['confirmed']);
                 }, 3);
 
                 return true;
@@ -323,29 +323,33 @@ final class CryptoReceiptVerificationService
                 ]);
             }
             $this->stopExhausted($receipt, $request, $order, $previous);
-            $this->shareResult($receipt, $peerIds, incrementAttempts: ! $exhausted);
+            // Share only attempted observations so a fresh address check keeps its first attempt.
+            if (! $exhausted) {
+                $this->shareResult($receipt, $peerIds);
+            }
         }, 3);
     }
 
     /** Share only with deliveries that existed before this observation; later callbacks still trigger fresh reads.
      * @param  list<int>  $peerIds
      */
-    private function shareResult(CryptoWebhookReceipt $receipt, array $peerIds, bool $incrementAttempts = true): void
+    private function shareResult(CryptoWebhookReceipt $receipt, array $peerIds, bool $confirmed = false): void
     {
+        $resolvesExhaustion = in_array($receipt->status, ['verified', 'ignored'], true)
+            || ($confirmed && $receipt->status === 'review' && $receipt->last_error_code === 'manual_review_required');
         $peers = CryptoWebhookReceipt::query()->forMerchant($receipt->merchant_id)
             ->where('crypto_payment_request_id', $receipt->crypto_payment_request_id)->where('transaction_hash', $receipt->transaction_hash)
             ->whereIn('id', $peerIds)->whereKeyNot($receipt->id)->orderBy('id')->lockForUpdate()->get();
         foreach ($peers as $peer) {
             if (! in_array($peer->status, ['pending', 'confirming'], true)
-                && ! ($peer->status === 'review' && $peer->last_error_code === 'verification_exhausted'
-                    && in_array($receipt->status, ['verified', 'ignored'], true))) {
+                && ! ($resolvesExhaustion && $peer->status === 'review' && $peer->last_error_code === 'verification_exhausted')) {
                 continue;
             }
             $peer->update([
                 ...$receipt->only(['confirmation_block_height', 'confirmation_target_height', 'observed_confirmations', 'confirmation_failures']),
                 'status' => $receipt->status, 'processed_at' => $receipt->processed_at, 'last_checked_at' => $receipt->last_checked_at,
                 'last_error_code' => $receipt->last_error_code, 'next_attempt_at' => $receipt->next_attempt_at,
-                'verification_attempts' => min(4294967295, $peer->verification_attempts + (int) $incrementAttempts),
+                'verification_attempts' => min(4294967295, $peer->verification_attempts + 1),
             ]);
         }
     }

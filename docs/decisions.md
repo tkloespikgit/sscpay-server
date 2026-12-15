@@ -960,3 +960,9 @@ HMAC 按实际 API Key 同步。共享缓存记录同步成功的密钥版本摘
 ## D-97 未发货提醒排除已删除订单并核对组合付款进度
 
 2026-12-14 在当前工作区实现，补充 D-96。已删除的订单无需催发货，组合付款未付清时商户还不能录入物流。[每日提醒](../app/Console/Commands/NotifyUnshippedOverdueCommand.php)保留订单软删除过滤，复用 [Order::withCompletedCombinedPayment()](../app/Models/Order.php) 核对同一商户的组合父单仍有效且状态为 `paid`。父单付清后，按各子单原付款时间判断是否超期，与[物流录入](../app/Services/OrderShippingService.php)的父单要求一致。
+
+## D-98 首次人工确认收款时查询链上交易
+
+2026-12-15 在当前工作区实现，补充 D-95。为避免商户在输入验证码后才发现补查过期，[确认收款](../app/Filament/Resources/CryptoPaymentReviewResource.php)在打开时按原订单查看权限发起[地址查询](../app/Services/CryptoAddressCheckService.php)，复用进行中及最近一分钟的手动查询。仅有异常款处理权限、没有订单查看权限的平台账号沿用原复核入口。已入账纠正不自动发起查询。
+
+查询完成后冻结本次预览的查询编号和证据指纹。商户可接受非零、已确认的少付款，按链上实际到账计算费用和净入账，订单继续按 D-94 履约。[入账服务](../app/Services/CryptoBalanceService.php)在商户和订单锁内核对本次查询已完成且未被新查询替代，并复查全部地址的证据。查询完成本身不会接受少付或触发异常款入账。
