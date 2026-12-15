@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\CombinedOrder;
+use App\Models\CombinedReceipt;
 use App\Models\Order;
 
 class CombinedPaymentStatusService
@@ -11,6 +12,10 @@ class CombinedPaymentStatusService
     public function apply(Order $order, bool $firstPayment): ?CombinedOrder
     {
         if (! $order->combined_order_id) {
+            if (in_array($order->status, ['refunded', 'partially_refunded', 'chargeback', 'disputing', Order::STATUS_DISPUTE_REVIEW], true)) {
+                $this->reviewLinkedReceipt($order);
+            }
+
             return null;
         }
         $parent = CombinedOrder::query()->forMerchant($order->merchant_id)->withTrashed()
@@ -42,6 +47,17 @@ class CombinedPaymentStatusService
         }
 
         return $parent;
+    }
+
+    /** 尾款关联的独立订单发生售后时，暂停父单履约，账务仍归原订单。 */
+    public function reviewLinkedReceipt(Order $order): void
+    {
+        $linkedParent = CombinedReceipt::forMerchant($order->merchant_id)
+            ->where('linked_order_id', $order->id)->value('combined_order_id');
+        if ($linkedParent) {
+            CombinedOrder::forMerchant($order->merchant_id)->whereKey($linkedParent)->where('status', 'paid')
+                ->update(['status' => 'review', 'last_error_code' => 'COMBINE_REVIEW_REQUIRED']);
+        }
     }
 
     public function rejectAmount(Order $order): void

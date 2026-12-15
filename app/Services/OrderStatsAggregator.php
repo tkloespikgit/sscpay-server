@@ -158,7 +158,7 @@ class OrderStatsAggregator
     // 每日指标的取数
     // ------------------------------------------------------------------
 
-    /** 全部未软删除订单按创建日计数，包含仍在等待支付的订单。 */
+    /** 未软删除的支付订单按创建日计数，包含仍在等待支付的订单。 */
     private function collectCreated(array &$buckets, Carbon $from, Carbon $to): void
     {
         $rows = $this->orders()->whereBetween('created_at', [$from, $to])
@@ -263,7 +263,8 @@ class OrderStatsAggregator
      */
     private function orders(): Builder
     {
-        return Order::query()->withoutGlobalScopes([MerchantScope::class]);
+        // 人工尾款是履约凭证；已关联的真实支付订单自行计入渠道成交。
+        return Order::query()->withoutGlobalScopes([MerchantScope::class])->withoutCombinedReceipts();
     }
 
     /**

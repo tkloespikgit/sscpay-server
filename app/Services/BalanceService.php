@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Exceptions\BalanceOperationException;
+use App\Models\CombinedReceipt;
 use App\Models\GatewayRefund;
 use App\Models\Merchant;
 use App\Models\MerchantBalanceTransaction;
@@ -49,6 +50,11 @@ class BalanceService
             $fresh = Order::query()->withoutGlobalScopes()->where('merchant_id', $merchant->id)
                 ->lockForUpdate()->findOrFail($order->id);
             $this->assertFiatOrder($fresh);
+
+            if ($fresh->isCombinedReceipt() && ! CombinedReceipt::forMerchant($merchant->id)
+                ->where('order_id', $fresh->id)->where('source', 'platform')->whereNotNull('reconciled_at')->exists()) {
+                throw new BalanceOperationException(__('combined_receipt.no_balance'));
+            }
 
             $exists = MerchantBalanceTransaction::query()
                 ->withoutGlobalScopes()
@@ -465,6 +471,7 @@ class BalanceService
     private function assertRefundable(Order $order, bool $confirmedGatewayRefund): void
     {
         $this->assertFiatOrder($order);
+        $this->assertOriginalPayment($order);
 
         if (! in_array($order->status, self::REFUNDABLE_STATUSES, true)
             && ! ($confirmedGatewayRefund && in_array($order->status, ['disputing', Order::STATUS_DISPUTE_REVIEW], true))) {
@@ -490,6 +497,7 @@ class BalanceService
     private function assertChargebackable(Order $order, ?User $operator): void
     {
         $this->assertFiatOrder($order);
+        $this->assertOriginalPayment($order);
 
         if (! in_array($order->status, self::CHARGEBACKABLE_STATUSES, true)) {
             throw new BalanceOperationException("当前订单状态「{$order->status}」不可拒付。");
@@ -513,6 +521,13 @@ class BalanceService
 
         if (self::hasChargebackLedger($order)) {
             throw new BalanceOperationException('该订单已完成拒付扣款，不能重复拒付。');
+        }
+    }
+
+    private function assertOriginalPayment(Order $order): void
+    {
+        if ($order->isCombinedReceipt()) {
+            throw new BalanceOperationException(__('combined_receipt.no_balance'));
         }
     }
 
@@ -750,6 +765,7 @@ class BalanceService
                 ->lockForUpdate()->findOrFail($order->id);
 
             $this->assertFiatOrder($fresh);
+            $this->assertOriginalPayment($fresh);
 
             if (! in_array($fresh->status, ['paid', 'pending_settlement', 'shipped', 'completed', 'partially_refunded', 'disputing'], true)) {
                 throw new BalanceOperationException("当前订单状态「{$fresh->status}」不可开立争议审核事件，只有已收款或争议中的订单才能开立。");

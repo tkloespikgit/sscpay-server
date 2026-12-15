@@ -7,10 +7,8 @@ use App\Models\CombinedOrder;
 use App\Models\Order;
 use App\Models\OrderNotificationAttempt;
 use App\Models\OrderShipmentSync;
-use App\Services\CombinedOrderService;
 use App\Services\MerchantShipmentSyncService;
 use App\Services\OrderNotificationService;
-use App\Services\OrderPaymentStatusService;
 use App\Support\ShipmentSyncEndpoint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
@@ -33,7 +31,12 @@ class OpenCartV2ContractTest extends TestCase
 
     public static function gateways(): array
     {
-        return OpenCartGatewayTest::gateways();
+        return OpenCartGatewayTest::gateways() + [
+            '3 PayPal with manual receipt' => [3, 'paypal', false, true],
+            '3 credit card with manual receipt' => [3, 'creditcard', false, true],
+            '4 PayPal with manual receipt' => [4, 'paypal', false, true],
+            '4 credit card with manual receipt' => [4, 'creditcard', false, true],
+        ];
     }
 
     public function test_chain_verification_and_review_keep_the_shared_store_payment_state_pending(): void
@@ -57,7 +60,7 @@ class OpenCartV2ContractTest extends TestCase
     }
 
     #[DataProvider('gateways')]
-    public function test_the_shipped_client_creates_and_retries_an_actual_api_order_then_consumes_notifications_query_and_shipping(int $major, string $channel, bool $legacy = false): void
+    public function test_the_shipped_client_creates_and_retries_an_actual_api_order_then_consumes_notifications_query_and_shipping(int $major, string $channel, bool $legacy = false, bool $manualTail = false): void
     {
         $this->setupCombinedPayments();
         URL::forceScheme('https');
@@ -97,22 +100,22 @@ class OpenCartV2ContractTest extends TestCase
         $this->assertSame('opencart', $parent->platform);
         $gateway->confirm();
         $this->assertSame(1, CombinedOrder::count());
-        $payments = app(CombinedOrderService::class);
         while ($parent->refresh()->status !== 'paid') {
-            $child = $payments->pay($parent, $payments->quote($parent)['id']);
-            $this->assertSame($customerIp, $child->checkout_customer_ip);
-            Http::assertSent(fn (Request $request): bool => str_contains($request->url(), '/payment-plugin/v1/pay')
-                && $request['s_order_id'] === $child->gatewayOrderReference() && $request['customer_ip'] === $customerIp);
-            app(OrderPaymentStatusService::class)->handle([
-                's_order_id' => $child->gatewayOrderReference(), 'status' => 'paid', 'amount' => $child->amount,
-                'currency' => $child->currency, 'paid_at' => now()->toIso8601String(), 'updated_at' => now()->toIso8601String(),
-            ]);
+            $child = $this->payNextCombinedPart($parent, $manualTail);
+            if (! $child->isCombinedReceipt()) {
+                $this->assertSame($customerIp, $child->checkout_customer_ip);
+                Http::assertSent(fn (Request $request): bool => str_contains($request->url(), '/payment-plugin/v1/pay')
+                    && $request['s_order_id'] === $child->gatewayOrderReference() && $request['customer_ip'] === $customerIp);
+            }
             $attempt = OrderNotificationAttempt::latest('id')->firstOrFail();
             app(OrderNotificationService::class)->attempt($attempt);
             $attempt->refresh();
             $gateway->notification('notify', $attempt->request_payload, $attempt->request_headers);
             $gateway->notification('notify', $attempt->request_payload, $attempt->request_headers);
             $this->assertSame($parent->fresh()->status === 'paid', $repository->find(0, 42)['state']['paid_once']);
+        }
+        if ($manualTail) {
+            $this->assertSame($parent->receipt->order->order_no, $attempt->request_payload['paid_order_no']);
         }
         $record = $gateway->query($repository->find(0, 42));
         $this->assertSame('paid', $record['state']['stage']);

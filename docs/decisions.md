@@ -966,3 +966,9 @@ HMAC 按实际 API Key 同步。共享缓存记录同步成功的密钥版本摘
 2026-12-15 在当前工作区实现，补充 D-95。为避免商户在输入验证码后才发现补查过期，[确认收款](../app/Filament/Resources/CryptoPaymentReviewResource.php)在打开时按原订单查看权限发起[地址查询](../app/Services/CryptoAddressCheckService.php)，复用进行中及最近一分钟的手动查询。仅有异常款处理权限、没有订单查看权限的平台账号沿用原复核入口。已入账纠正不自动发起查询。
 
 查询完成后冻结本次预览的查询编号和证据指纹。商户可接受非零、已确认的少付款，按链上实际到账计算费用和净入账，订单继续按 D-94 履约。[入账服务](../app/Services/CryptoBalanceService.php)在商户和订单锁内核对本次查询已完成且未被新查询替代，并复查全部地址的证据。查询完成本身不会接受少付或触发异常款入账。
+
+## D-99 商户财务直接确认组合尾款
+
+2026-12-15 在当前工作区实现。客户改用其他方式补齐尾款后，具备独立权限的本商户财务人员可凭本人动态验证码直接确认，无需平台逐笔审批。确认全额剩余金额，收款凭证可选。保留原失败记录与原始网关事件，已发起的尾款须先核实原会话不可再付款。收银台和后台共用付款锁，旧支付回调不再推进同一父单。
+
+为使商城的实付子单合计与父单进度一致，另记一笔明确标记来源的收款子单。商户自行收款和关联其他实付法币订单不新增余额。平台代收先确认履约，可信对账匹配后才按净额入账。原网关迟到款保留为异常，关联付款发生退款或争议时父单进入核对。见[确认服务](../app/Services/CombinedReceiptService.php)、[付款事实](../app/Services/OrderPaymentStatusService.php)、[对账](../app/Services/CombinedReceiptReconciliationService.php)和[回归](../tests/Feature/CombinedReceiptTest.php)。

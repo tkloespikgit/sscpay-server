@@ -71,6 +71,7 @@ class OrderEventSyncService
 
         Order::query()
             ->withoutGlobalScopes()
+            ->withoutCombinedReceipts()
             ->where(function ($query) use ($cutoff) {
                 $query->where('created_at', '>=', $cutoff)
                     ->orWhereIn('status', self::ACTIVE_STATUSES);

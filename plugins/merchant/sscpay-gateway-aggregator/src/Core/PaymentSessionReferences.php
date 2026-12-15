@@ -12,6 +12,16 @@ class PaymentSessionReferences
         return $wpdb->prefix . 'payment_session_references';
     }
 
+    /** 同一会话可以有多个交易引用，轮换过的其他会话须另行核实。 */
+    public static function hasNoOtherSession(string $orderId, string $sessionRef): bool
+    {
+        global $wpdb;
+        $refs = $wpdb->get_col($wpdb->prepare(
+            'SELECT session_ref FROM ' . self::tableName() . ' WHERE s_order_id = %s', $orderId
+        ));
+        return empty($wpdb->last_error) && is_array($refs) && !array_diff($refs, [$sessionRef]);
+    }
+
     /** Share this lock between session creation/replacement and PayPal capture. */
     public static function withOrderLock($sOrderId, callable $callback)
     {

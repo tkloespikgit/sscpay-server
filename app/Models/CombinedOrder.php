@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
 class CombinedOrder extends Model
@@ -52,6 +53,11 @@ class CombinedOrder extends Model
     public function children(): HasMany
     {
         return $this->hasMany(Order::class)->orderBy('combined_sequence');
+    }
+
+    public function receipt(): HasOne
+    {
+        return $this->hasOne(CombinedReceipt::class);
     }
 
     public function currentOrder(): BelongsTo

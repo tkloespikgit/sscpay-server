@@ -2,6 +2,12 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
+## 2026-12-15 商户财务确认通过其他方式收齐的组合尾款（当前工作区）
+
+- 客户补齐尾款后，商户财务管理员可在[组合订单详情](../app/Filament/Resources/CombinedOrders/Pages/ViewCombinedOrder.php)直接确认，凭证可选，须本人动态验证码。[权限初始化](../database/seeders/PermissionSeeder.php)首次为已有查看权限的财务管理员补充授权。支持关联本商户的独立已付订单、平台线下代收及商户自收，见 [D-99](decisions.md#d-99-商户财务直接确认组合尾款)。
+- [确认服务](../app/Services/CombinedReceiptService.php)查验原渠道后按父单余额补记收款，保留失败记录，使用现有 V2 通知并开放履约。已关联付款和商户自收不增加余额。平台代收由[账单导入命令](../app/Console/Commands/ImportCombinedReceipts.php)按可信净额入账，尚未接入银行自动拉取。原渠道迟到款标记为异常。付款站升级至 [1.19.0](../plugins/merchant/sscpay-gateway-aggregator/UPGRADE.md) 后可核实未付会话，Antom 查单同时修正了把查询成功当成付款成功的问题。迁移、凭证存储和账单格式见[部署说明](../doc/deployment.md)。
+- SQLite 全量回归当时发现 3,081 项，26,651 个断言，13 项依赖 MySQL 跳过，零失败。补充用例后，SQLite 专项 199 项、2,326 个断言通过。独立 MySQL 的尾款及商城契约 63 项、[资金并发](../tests/Feature/MySqlSettlementConcurrencyTest.php) 12 项及 OpenCart 存储 1 项均通过，覆盖上述跳过项和两人同时确认、重复导入账单。付款站 23 个测试脚本、PHP 语法、Pint、`plugins:check --base=HEAD` 和 `git diff --check` 通过。未部署或发起真实收付款。
+
 ## 2026-12-15 确认收款时自动查询链上交易并修复旧单补查（当前工作区）
 
 - 平台重新核验旧订单时，超时或耗尽次数的旧收件可能把同笔交易的新补查也标为失败，导致查询显示完成却没有再次读取交易。[核验服务](../app/Services/CryptoReceiptVerificationService.php)现在只共享实际尝试核验的结果。迟到款重新核实且已确认时，可更新同笔交易先前耗尽次数的收件，订单仍待人工审核。

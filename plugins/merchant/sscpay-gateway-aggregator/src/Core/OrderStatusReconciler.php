@@ -41,8 +41,9 @@ class OrderStatusReconciler
      * @param array $transaction findBySOrderId()等的返回值
      * @return array 核实后的最新交易记录，含状态同步或交易号补录结果
      */
-    public static function reconcile(array $transaction, bool $allowCaptureRecovery = false)
+    public static function reconcile(array $transaction, bool $allowCaptureRecovery = false, ?array &$gatewayResult = null)
     {
+        $gatewayResult = null;
         // 从未成功发起过三方支付会话（比如preparePayment在下单阶段就失败了），
         // 没有任何三方标识可查，没有查询的意义。
         if (empty($transaction['payment_intent']) || !GatewayFactory::isSupported($transaction['payment_method'])) {
@@ -69,7 +70,37 @@ class OrderStatusReconciler
             return TransactionManager::findBySOrderId($transaction['s_order_id']) ?: $transaction;
         }
 
+        $gatewayResult = $result;
         return self::applyGatewayResult($transaction, $result);
+    }
+
+    /** 原链接终止且本次查询已排除在途付款。历史缓存、超时草稿和其他支付尝试均不能作为依据。 */
+    public static function receiptCheckSafe(array $original, array $latest, ?array $result): bool
+    {
+        $terminal = [TransactionStateMachine::FAILED, TransactionStateMachine::CANCELLED, TransactionStateMachine::EXPIRED];
+        $ref = $latest['payment_intent'] ?? '';
+        if (!in_array($latest['status'], $terminal, true) || !empty($latest['paid_at'])
+            || $latest['payment_method'] !== $original['payment_method'] || !GatewayFactory::isSupported($latest['payment_method'])
+            || $ref !== ($original['payment_intent'] ?? '')) {
+            return false;
+        }
+
+        if ($ref === '') {
+            if (!empty($latest['gateway_session']) || !empty($latest['gateway_session_expires_at']) || !empty($latest['transaction_id'])) {
+                return false;
+            }
+        } else {
+            $session = TransactionManager::getGatewaySession($latest);
+            if (($result['unpaid_closed'] ?? false) !== true
+                || (!empty($latest['gateway_session']) && (!empty($session['_creating']) || ($session['external_ref'] ?? null) !== $ref))
+                || (!empty($latest['transaction_id']) && $latest['transaction_id'] !== ($result['transaction_id'] ?? null))
+                || !isset($result['amount_minor'], $result['currency'])
+                || !CurrencyManager::amountsMatch($latest['amount'], $latest['currency'], $result['amount_minor'], $result['currency'])) {
+                return false;
+            }
+        }
+
+        return PaymentSessionReferences::hasNoOtherSession($latest['s_order_id'], $ref);
     }
 
     /** 仅接受本站网关 API 的查询结果，统一金额校验、状态补正和交易号补录。 */

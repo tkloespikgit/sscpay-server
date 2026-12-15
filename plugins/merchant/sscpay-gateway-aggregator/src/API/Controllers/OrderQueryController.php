@@ -47,20 +47,23 @@ class OrderQueryController
             return ApiResponse::error(10001, '订单不存在');
         }
 
-        $transaction = OrderStatusReconciler::reconcile($transaction, true);
+        $original = $transaction;
+        $transaction = OrderStatusReconciler::reconcile($original, true, $gatewayResult);
 
-        $data = self::buildQueryResponseData($transaction);
+        $details = [];
         if (($body['include_refunds'] ?? false) === true) {
             try {
                 $refunds = RefundRecords::reconcile($transaction, $complete);
-                $data = self::buildQueryResponseData(TransactionManager::findBySOrderId($transaction['s_order_id']));
-                $data['refunds'] = $refunds;
-                $data['refunds_complete'] = $complete;
+                $details = ['refunds' => $refunds, 'refunds_complete' => $complete];
             } catch (\Throwable $exception) {
-                $data['refunds'] = [];
-                $data['refunds_complete'] = false;
+                $details = ['refunds' => [], 'refunds_complete' => false];
             }
         }
+
+        $latest = TransactionManager::findBySOrderId($transaction['s_order_id']);
+        $data = self::buildQueryResponseData($latest ?: $transaction) + $details;
+        $data['receipt_check_safe'] = $latest && empty($details['refunds']) && ($details['refunds_complete'] ?? true)
+            && OrderStatusReconciler::receiptCheckSafe($original, $latest, $gatewayResult);
 
         return ApiResponse::success($data, '查询成功');
     }

@@ -107,7 +107,8 @@ abstract class PaymentBase
      * @param array $transaction wp_payment_transactions 的一行，payment_intent 字段
      *                           是preparePayment()阶段落库的三方会话/订单标识
      *                           （见TransactionManager::setExternalRef()）。
-     * @return array{status:?string,transaction_id:?string,amount_minor:?int,currency:?string,session_state?:string}
+     * @return array{status:?string,transaction_id:?string,amount_minor:?int,currency:?string,session_state?:string,unpaid_closed?:bool}
+     *               unpaid_closed 仅在本次查询明确核实原会话未收款且不可再支付时为 true。
      *               status 取值为 TransactionStateMachine 的 PAID/FAILED/CANCELLED/REFUNDED
      *               之一，表示三方认定的终态；null 表示三方侧仍在处理中/状态未知，
      *               调用方不应据此变更本地状态。

@@ -66,6 +66,7 @@ return [
             'merchant_domains_view' => 'View custom domains',
             'merchant_domains_manage' => 'Manage and verify custom domains',
             'combined_orders_view' => 'View combined orders',
+            'combined_orders_confirm' => 'Confirm final payments on combined orders',
             'orders_view' => 'View orders',
             'orders_create_manual' => 'Create manual orders',
             'orders_ship' => 'Ship orders',
@@ -2233,6 +2234,7 @@ return [
             'received_at' => 'Received at',
             'receipt_status' => ['pending' => 'Pending', 'review' => 'Needs review'],
             'receipt_reason' => [
+                'superseded_by_receipt' => 'The balance was collected separately. Check the refund on the original channel.',
                 'conflicting_evidence' => 'Conflicting refund evidence',
                 'order_channel_or_currency_mismatch' => 'Order, channel or currency mismatch',
                 'awaiting_payment_reference' => 'Waiting for the payment reference',

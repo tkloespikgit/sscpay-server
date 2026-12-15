@@ -4,10 +4,17 @@ namespace Tests\Concerns;
 
 use App\Models\Application;
 use App\Models\CombinedOrder;
+use App\Models\Order;
 use App\Models\PaymentGroup;
 use App\Models\PaymentMethod;
+use App\Models\User;
+use App\Services\CombinedOrderService;
+use App\Services\CombinedReceiptService;
 use App\Services\OrderItemService;
+use App\Services\OrderPaymentStatusService;
+use App\Support\Permissions;
 use App\Support\SignatureCanonicalizer;
+use Filament\Auth\MultiFactor\App\AppAuthentication;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
@@ -54,6 +61,32 @@ trait CreatesCombinedPayments
     protected function createCombined(array $overrides = []): TestResponse
     {
         return $this->signedCombinedRequest('/api/order/create', $this->combinedCreationBody($overrides));
+    }
+
+    protected function payNextCombinedPart(CombinedOrder $parent, bool $manualTail): Order
+    {
+        $payments = app(CombinedOrderService::class);
+        $quote = $payments->quote($parent);
+        if ($manualTail && bccomp($quote['amount'], $parent->remaining_amount, 2) === 0) {
+            $auth = app(AppAuthentication::class);
+            $user = User::factory()->create(['merchant_id' => $parent->merchant_id, 'is_super_admin' => false]);
+            $user->givePermissionTo([Permissions::COMBINED_ORDERS_VIEW, Permissions::COMBINED_ORDERS_CONFIRM]);
+            $user->saveAppAuthenticationSecret($auth->generateSecret());
+
+            return app(CombinedReceiptService::class)->confirm($user, $parent, [
+                'source' => 'merchant', 'reference' => 'EXTERNAL-42', 'reason' => 'Paid separately',
+                'version' => $parent->version, 'mfa_code' => $auth->getCurrentCode($user, $user->getAppAuthenticationSecret()),
+            ])->order;
+        }
+
+        $child = $payments->pay($parent, $quote['id']);
+        app(OrderPaymentStatusService::class)->handle([
+            's_order_id' => $child->gatewayOrderReference(), 'status' => 'paid',
+            'amount' => $child->amount, 'currency' => $child->currency,
+            'paid_at' => now()->toIso8601String(), 'updated_at' => now()->toIso8601String(),
+        ]);
+
+        return $child;
     }
 
     protected function combinedCreationBody(array $overrides = []): array

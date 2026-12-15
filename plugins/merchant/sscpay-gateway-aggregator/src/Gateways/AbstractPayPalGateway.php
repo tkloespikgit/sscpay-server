@@ -572,8 +572,15 @@ abstract class AbstractPayPalGateway extends PaymentBase
 
         // 顶层COMPLETED仅说明订单intent已完成；必须由Capture COMPLETED确认实际收款。
 
-        $amount = $capture['amount']['value'] ?? null;
-        $currency = $capture['amount']['currency_code'] ?? null;
+        $unit = $order['purchase_units'][0] ?? [];
+        $payments = $unit['payments'] ?? [];
+        $closed = ($order['id'] ?? null) === $orderId && count($order['purchase_units'] ?? []) === 1
+            && empty($payments['authorizations']) && empty($payments['refunds'])
+            && ($sessionState === 'closed' || (($order['status'] ?? null) === 'COMPLETED'
+                && $status === TransactionStateMachine::FAILED && count($payments['captures']) === 1));
+        $paymentAmount = $sessionState === 'closed' ? ($unit['amount'] ?? []) : ($capture['amount'] ?? []);
+        $amount = $paymentAmount['value'] ?? null;
+        $currency = $paymentAmount['currency_code'] ?? null;
 
         $approvalUrl = null;
         foreach ($order['links'] ?? [] as $link) {
@@ -586,6 +593,7 @@ abstract class AbstractPayPalGateway extends PaymentBase
         return [
             'status' => $status,
             'session_state' => $sessionState,
+            'unpaid_closed' => $closed && $approvalUrl === null,
             'approval_url' => $approvalUrl,
             'transaction_id' => $capture['id'] ?? null,
             'amount_minor' => ($amount !== null && $currency !== null)

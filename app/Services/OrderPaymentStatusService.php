@@ -5,6 +5,8 @@ namespace App\Services;
 use App\Events\OrderStatusChanged;
 use App\Exceptions\BalanceOperationException;
 use App\Jobs\SendOrderNotificationJob;
+use App\Models\CombinedOrder;
+use App\Models\CombinedReceipt;
 use App\Models\CryptoChainEvent;
 use App\Models\CryptoLedgerEntry;
 use App\Models\CryptoPaymentRequest;
@@ -81,7 +83,7 @@ class OrderPaymentStatusService
                 ->orWhere(fn ($legacy) => $legacy->whereNull('gateway_order_no')->where('order_no', $sOrderId)))
             ->first();
 
-        if (! $order) {
+        if (! $order || $order->isCombinedReceipt()) {
             Log::warning('payment_status webhook: 找不到当前网关尝试对应的订单，忽略过期或未知回调', ['s_order_id' => $sOrderId]);
 
             return;
@@ -141,9 +143,12 @@ class OrderPaymentStatusService
      * @throws PaymentGatewayException 插件侧请求失败（含订单不存在 $e->isOrderNotFound()）
      * @throws \RuntimeException 该订单锁定的支付方式未配置查询所需凭证
      */
-    public function queryAndApply(Order $order): array
+    public function queryAndApply(Order $order, bool $checkingReceipt = false): array
     {
         $order->refresh();
+        if ($order->isCombinedReceipt()) {
+            throw new \DomainException(__('combined_receipt.no_balance'));
+        }
         if ($order->payment_type !== 'fiat') {
             throw new \DomainException('Blockchain payments must use verified chain evidence.');
         }
@@ -182,6 +187,13 @@ class OrderPaymentStatusService
         }
 
         $targetStatus = self::STATUS_MAP[$pluginStatus];
+
+        if ($checkingReceipt && (($data['s_order_id'] ?? null) !== $gatewayReference
+            || ! $this->combinedPayments->amountMatches($order, $data)
+            || (in_array($targetStatus, Order::NEVER_PAID_STATUSES, true)
+                && (($data['receipt_check_safe'] ?? null) !== true || filled($data['paid_at'] ?? null))))) {
+            throw new BalanceOperationException(__('combined_receipt.unresolved'));
+        }
 
         $details = is_array($data['refunds'] ?? null) ? $data['refunds'] : [];
         // 旧支付通知可能丢失。只有认证查单同时提供原收款时间、交易号和匹配金额时才恢复付款事实。
@@ -358,6 +370,11 @@ class OrderPaymentStatusService
                 $outcome = 'obsolete_reference';
             }
 
+            if ($outcome !== 'obsolete_reference' && $locked->combined_order_id && $locked->paid_at === null
+                && $this->recordSupersededPayment($locked, $targetStatus)) {
+                $outcome = $targetStatus === 'paid' ? 'duplicate_receipt' : 'superseded';
+            }
+
             if ($outcome !== 'obsolete_reference' && $targetStatus === 'paid' && $locked->combined_order_id
                 && in_array($outcome, ['accepted', 'duplicate'], true)
                 && ! $this->combinedPayments->amountMatches($locked, $payload)) {
@@ -378,13 +395,14 @@ class OrderPaymentStatusService
                 ])),
             ]);
 
-            if ($outcome === 'obsolete_reference') {
+            if (in_array($outcome, ['obsolete_reference', 'duplicate_receipt', 'superseded'], true)) {
                 return ['old' => $old, 'accepted' => false, 'first' => false, 'changed' => false, 'outcome' => $outcome];
             }
 
             if ($targetStatus === 'refunded') {
                 // 历史插件和补查可能只提供一个订单级状态，无法据此确定本次退款金额。
                 $this->accountingService->recordForStatus($locked, 'refunded');
+                $this->combinedPayments->reviewLinkedReceipt($locked);
 
                 return ['old' => $old, 'accepted' => true, 'first' => false, 'changed' => false];
             }
@@ -438,14 +456,7 @@ class OrderPaymentStatusService
             $parent = $this->combinedPayments->apply($locked, $firstPayment);
             $this->accountingService->recordForStatus($locked, $targetStatus, $firstPayment);
             if ($firstPayment) {
-                $this->notificationService->dispatchInitial($locked);
-                if ($parent === null) {
-                    $this->adConversionService->dispatchInitial($locked);
-                } elseif ($parent->status === 'paid') {
-                    $adOrder = clone $locked;
-                    $adOrder->forceFill($parent->only(['order_no', 'merchant_order_no', 'amount', 'converted_amount']));
-                    $this->adConversionService->dispatchInitial($adOrder);
-                }
+                $this->dispatchPaymentResults($locked, $parent);
             }
 
             return ['old' => $old, 'accepted' => true, 'first' => $firstPayment, 'changed' => $old !== $locked->status];
@@ -456,7 +467,7 @@ class OrderPaymentStatusService
             $this->notifyForbiddenPaymentMethod($order, $disabledMethod);
         }
         if (! $result['accepted']) {
-            if ($queryOnRejection && ! in_array($result['outcome'], ['obsolete_reference', 'amount_mismatch'], true)) {
+            if ($queryOnRejection && ! in_array($result['outcome'], ['obsolete_reference', 'amount_mismatch', 'duplicate_receipt', 'superseded'], true)) {
                 $queryResult = $this->queryAndApply($order);
 
                 return $queryResult['changed'] ? $queryResult['old_status'] : null;
@@ -487,6 +498,51 @@ class OrderPaymentStatusService
         $order->refresh();
 
         return $result['old'] !== $order->status ? $result['old'] : null;
+    }
+
+    /** 由人工尾款替代的原尝试只保留网关证据，不能再次累计、记账或通知。 */
+    private function recordSupersededPayment(Order $order, string $targetStatus): bool
+    {
+        $receipt = CombinedReceipt::forMerchant($order->merchant_id)
+            ->where('combined_order_id', $order->combined_order_id)->where('original_order_id', $order->id)
+            ->lockForUpdate()->first();
+        if (! $receipt) {
+            return false;
+        }
+        if ($targetStatus === 'paid' && $receipt->duplicate_paid_at === null) {
+            $receipt->update(['duplicate_paid_at' => now()]);
+            Log::warning('组合订单人工确认尾款后原渠道报告收款，请核对重复付款', [
+                'merchant_id' => $order->merchant_id, 'combined_order_id' => $order->combined_order_id,
+                'order_id' => $order->id, 'receipt_id' => $receipt->id,
+            ]);
+        }
+
+        return true;
+    }
+
+    /** 人工子单只提交父单付款事实，平台代收资金由独立的对账流程处理。 */
+    public function confirmReceipt(Order $order): void
+    {
+        if (DB::transactionLevel() < 1 || ! $order->isCombinedReceipt() || ! $order->paid_at) {
+            throw new \LogicException('Expected an atomic combined receipt.');
+        }
+        $parent = $this->combinedPayments->apply($order, true);
+        if ($parent?->status !== 'paid') {
+            throw new BalanceOperationException(__('combined_receipt.changed'));
+        }
+        $this->dispatchPaymentResults($order, $parent);
+    }
+
+    private function dispatchPaymentResults(Order $order, ?CombinedOrder $parent): void
+    {
+        $this->notificationService->dispatchInitial($order);
+        if ($parent === null) {
+            $this->adConversionService->dispatchInitial($order);
+        } elseif ($parent->status === 'paid') {
+            $adOrder = clone $order;
+            $adOrder->forceFill($parent->only(['order_no', 'merchant_order_no', 'amount', 'converted_amount']));
+            $this->adConversionService->dispatchInitial($adOrder);
+        }
     }
 
     /** 时间相同的冲突由一次无并发变更的主动查询裁决；无版本的旧插件保留收款及反向事件兼容。 */

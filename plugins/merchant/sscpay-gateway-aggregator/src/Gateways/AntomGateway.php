@@ -370,18 +370,21 @@ class AntomGateway extends PaymentBase
         try {
             $response = $this->signedRequest('POST', '/v1/payments/inquiryPayment', [
                 'paymentRequestId' => $paymentRequestId,
-            ]);
+            ], true);
         } catch (\Throwable $e) {
             throw new \RuntimeException('Antom查询支付状态失败：' . $e->getMessage());
         }
 
-        $resultStatus = $response['result']['resultStatus'] ?? '';
-        $paymentStatus = $response['paymentStatus'] ?? '';
+        // resultStatus 只反映查单调用是否成功。付款结论必须来自匹配原请求的 paymentStatus。
+        $verified = ($response['result']['resultStatus'] ?? null) === 'S'
+            && ($response['paymentRequestId'] ?? null) === $paymentRequestId
+            && in_array($transaction['payment_intent'] ?? '', [$paymentRequestId, $response['paymentId'] ?? null], true);
+        $paymentStatus = $verified ? ($response['paymentStatus'] ?? '') : '';
 
         $status = null;
-        if ($paymentStatus === 'SUCCESS' || $resultStatus === 'S') {
+        if ($paymentStatus === 'SUCCESS') {
             $status = TransactionStateMachine::PAID;
-        } elseif ($paymentStatus === 'FAIL' || $resultStatus === 'F') {
+        } elseif ($paymentStatus === 'FAIL') {
             $status = TransactionStateMachine::FAILED;
         } elseif ($paymentStatus === 'CANCELLED') {
             $status = TransactionStateMachine::CANCELLED;
@@ -391,6 +394,7 @@ class AntomGateway extends PaymentBase
 
         return [
             'status' => $status,
+            'unpaid_closed' => in_array($paymentStatus, ['FAIL', 'CANCELLED'], true),
             'transaction_id' => $response['paymentId'] ?? null,
             'amount_minor' => isset($response['paymentAmount']['value']) ? (int) $response['paymentAmount']['value'] : null,
             'currency' => isset($response['paymentAmount']['currency']) ? strtoupper($response['paymentAmount']['currency']) : null,
@@ -470,7 +474,7 @@ class AntomGateway extends PaymentBase
             $timestamp = $signed['response-time'] ?? '';
             if (($signed['client-id'] ?? null) !== $clientId || !$signature || !$timestamp
                 || !$this->verifyRsaSignature("{$method} {$path}\n{$clientId}.{$timestamp}.{$result['raw']}", $signature, $this->config['antom_public_key'])) {
-                throw new \RuntimeException('Antom退款查询响应未通过验签');
+                throw new \RuntimeException('Antom查询响应未通过验签');
             }
         }
         return is_array($result['body']) ? $result['body'] : [];

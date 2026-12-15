@@ -235,6 +235,21 @@ namespace PaymentGatewayAggregator\Tests\Expiry {
             throw new \RuntimeException('Unexpected lookup in isolated test');
         }
 
+        public function get_col($prepared)
+        {
+            [$sql, $args] = $prepared;
+            if (strpos($sql, 'SELECT session_ref FROM isolated_payment_session_references') === 0) {
+                $this->last_error = $this->failReferenceReads ? 'Synthetic reference read failure' : '';
+                return array_column(array_filter($this->references, function ($entry) use ($args) {
+                    return $entry['s_order_id'] === $args[0];
+                }), 'session_ref');
+            }
+            if (strpos($sql, 'SELECT r.payload FROM isolated_payment_refunds') === 0) {
+                return [];
+            }
+            throw new \RuntimeException('Unexpected reference query');
+        }
+
         public function get_results($prepared, $format = ARRAY_A)
         {
             $sql = is_array($prepared) ? $prepared[0] : $prepared;
@@ -515,10 +530,10 @@ namespace {
         same('paid', Fixture::$callbacks[0]['status'], 'Stripe callback reports paid');
     }
 
-    function queryOrder()
+    function queryOrder(bool $includeRefunds = false)
     {
         $response = \PaymentGatewayAggregator\API\Controllers\OrderQueryController::handle(
-            new \WP_REST_Request(['s_order_id' => 'S-001'])
+            new \WP_REST_Request(['s_order_id' => 'S-001', 'include_refunds' => $includeRefunds])
         );
         same(200, $response->get_status(), 'Order query remains successful');
         same(0, $response->get_data()['code'], 'Order query success code');
@@ -581,6 +596,74 @@ namespace {
     }
 
     $tests = [];
+    $tests['receipt check requires a closed unpaid Stripe session, even after a failed attempt'] = function () {
+        global $wpdb;
+        failedStripe();
+        Fixture::$remoteStripe['payment_status'] = 'unpaid';
+        foreach (['open', 'complete', 'unknown'] as $state) {
+            Fixture::$remoteStripe['status'] = $state;
+            same(false, queryOrder()['receipt_check_safe'], 'Retryable, processing or uncertain Stripe payment stays protected');
+        }
+        Fixture::$remoteStripe['status'] = 'expired';
+        Fixture::$options[\PaymentGatewayAggregator\Core\Migrator::OPTION_DB_VERSION] = '1.8.0';
+        same(true, queryOrder(true)['receipt_check_safe'], 'Closed session with existing PaymentIntent is safe');
+        foreach (['id' => 'another', 'payment_intent' => 'other', 'amount_total' => 999, 'currency' => 'eur',
+            'after_expiration' => (object) ['recovery' => (object) ['enabled' => true]]] as $field => $value) {
+            $previous = Fixture::$remoteStripe[$field] ?? null;
+            Fixture::$remoteStripe[$field] = $value;
+            same(false, queryOrder()['receipt_check_safe'], 'Reject conflicting Stripe evidence: ' . $field);
+            Fixture::$remoteStripe[$field] = $previous;
+        }
+        $wpdb->failReferenceReads = true;
+        same(false, queryOrder()['receipt_check_safe'], 'Missing attempt history fails closed');
+        $wpdb->failReferenceReads = false;
+        Fixture::$remoteError = true;
+        $cached = queryOrder();
+        same('failed', $cached['status'], 'Legacy status still available on a query failure');
+        same(false, $cached['receipt_check_safe'], 'Never reuse an earlier successful check');
+        noPaymentEffects('failed');
+    };
+    $tests['receipt check distinguishes a void or final decline from PayPal approval and pending money'] = function () {
+        global $wpdb;
+        $amount = ['value' => '12.34', 'currency_code' => 'USD'];
+        foreach (['paypal_js', 'paypal_rest'] as $method) {
+            Fixture::reset('expired');
+            $wpdb->rows['S-001']['payment_method'] = $method;
+            Fixture::$remoteOrder = ['id' => 'ORDER-001', 'status' => 'VOIDED', 'purchase_units' => [['amount' => $amount]]];
+            same(true, queryOrder()['receipt_check_safe'], 'Explicitly voided unpaid Order');
+            foreach (['CREATED', 'APPROVED', 'PAYER_ACTION_REQUIRED', 'COMPLETED'] as $state) {
+                Fixture::$remoteOrder['status'] = $state;
+                same(false, queryOrder()['receipt_check_safe'], 'No final closure: ' . $state);
+            }
+            $capture = ['status' => 'DECLINED', 'id' => 'CAPTURE-001', 'amount' => $amount];
+            $wpdb->rows['S-001']['status'] = 'failed';
+            Fixture::$remoteOrder['purchase_units'][0]['payments'] = ['captures' => [$capture]];
+            same(true, queryOrder()['receipt_check_safe'], 'Only capture was declined on completed Order');
+            Fixture::$remoteOrder['purchase_units'][0]['payments']['captures'][] = ['status' => 'PENDING'];
+            same(false, queryOrder()['receipt_check_safe'], 'Another capture requires review');
+            Fixture::$remoteError = true;
+            same(false, queryOrder()['receipt_check_safe'], 'Cached failure cannot release order');
+            same([], Fixture::$captures, 'Status checks never capture a payment');
+            noPaymentEffects('failed');
+        }
+    };
+    $tests['receipt check rejects other attempts, uncertain drafts and pending checkouts'] = function () {
+        global $wpdb;
+        Fixture::reset('failed');
+        $wpdb->rows['S-001']['payment_intent'] = null;
+        same(true, queryOrder()['receipt_check_safe'], 'No payment attempt was ever created');
+        $wpdb->rows['S-001']['gateway_session'] = json_encode(['_creating' => true]);
+        same(false, queryOrder()['receipt_check_safe'], 'Creation outcome unknown');
+        Fixture::reset('pending');
+        Fixture::$remoteOrder = ['id' => 'ORDER-001', 'status' => 'VOIDED',
+            'purchase_units' => [['amount' => ['value' => '12.34', 'currency_code' => 'USD']]]];
+        same(false, queryOrder()['receipt_check_safe'], 'A pending checkout can issue a new session');
+        rotateSession();
+        Fixture::$remoteOrder['id'] = 'ORDER-002';
+        $wpdb->rows['S-001']['status'] = 'expired';
+        same(false, queryOrder()['receipt_check_safe'], 'A previously used Order is not covered by the current lookup');
+        noPaymentEffects('expired');
+    };
     $tests['historical aliases preserve their original provider query metadata'] = function () {
         global $wpdb;
         Fixture::reset('pending');
@@ -895,7 +978,9 @@ namespace {
 
     $tests['Stripe failed order query API reports recovered payment'] = function () {
         failedStripe();
-        same('paid', queryOrder()['status'], 'API exposes recovered Stripe payment');
+        $data = queryOrder();
+        same('paid', $data['status'], 'API exposes recovered Stripe payment');
+        same(false, $data['receipt_check_safe'], 'No substitute receipt for a recovered payment');
         stripePaidOnce();
     };
 

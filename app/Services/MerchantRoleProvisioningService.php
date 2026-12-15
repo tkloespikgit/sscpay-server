@@ -5,6 +5,8 @@ namespace App\Services;
 use App\Models\Merchant;
 use App\Models\SystemConfig;
 use App\Support\Permissions;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
@@ -24,6 +26,8 @@ use Spatie\Permission\PermissionRegistrar;
 class MerchantRoleProvisioningService
 {
     public const MERCHANT_ADMIN_LABEL = '商户管理员';
+
+    public const FINANCE_ADMIN_LABEL = '财务管理员';
 
     public const PAYMENT_CHANNEL_ADMIN_LABEL = '支付通道管理员';
 
@@ -49,6 +53,29 @@ class MerchantRoleProvisioningService
         return $this->definitionsFromConfig(
             SystemConfig::query()->where('config_key', self::TEMPLATE_CONFIG_KEY)->first(),
         );
+    }
+
+    /** 仅在首次登记权限的事务内调用，保留存量角色和模板的其他授权及之后的手动撤销。 */
+    public function grantInitialCombinedConfirmation(Permission $permission): void
+    {
+        $this->ensureTemplateConfig();
+        $config = $this->lockedTemplateConfig();
+        $templates = json_decode($config->config_value ?? '{}', true, flags: JSON_THROW_ON_ERROR);
+        if (isset($templates['finance_admin'])
+            && in_array(Permissions::COMBINED_ORDERS_VIEW, $templates['finance_admin'], true)
+            && ! in_array($permission->name, $templates['finance_admin'], true)) {
+            $templates['finance_admin'][] = $permission->name;
+            $config->update(['config_value' => json_encode($templates, JSON_THROW_ON_ERROR)]);
+        }
+
+        Role::query()->whereNotNull('merchant_id')->where('guard_name', 'web')
+            ->where('name', self::FINANCE_ADMIN_LABEL)
+            ->whereHas('permissions', fn (Builder $query): Builder => $query->where('name', Permissions::COMBINED_ORDERS_VIEW))
+            ->select('id')->chunkById(200, function (Collection $roles) use ($permission): void {
+                DB::table(config('permission.table_names.role_has_permissions'))->insert(
+                    $roles->map(fn (Role $role): array => ['role_id' => $role->id, 'permission_id' => $permission->id])->all(),
+                );
+            });
     }
 
     /**
@@ -183,7 +210,10 @@ class MerchantRoleProvisioningService
         return [
             'merchant_admin' => [
                 'label' => self::MERCHANT_ADMIN_LABEL,
-                'permissions' => array_values(array_diff(Permissions::merchantScoped(), [Permissions::CRYPTO_PAYMENTS_CONFIRM])),
+                'permissions' => array_values(array_diff(Permissions::merchantScoped(), [
+                    Permissions::CRYPTO_PAYMENTS_CONFIRM,
+                    Permissions::COMBINED_ORDERS_CONFIRM,
+                ])),
             ],
             'order_admin' => [
                 'label' => '订单管理员',
@@ -214,7 +244,7 @@ class MerchantRoleProvisioningService
                 'permissions' => [Permissions::APPLICATIONS_MANAGE],
             ],
             'finance_admin' => [
-                'label' => '财务管理员',
+                'label' => self::FINANCE_ADMIN_LABEL,
                 'permissions' => [
                     Permissions::FINANCE_VIEW,
                     Permissions::CRYPTO_FINANCE_VIEW,
@@ -224,6 +254,7 @@ class MerchantRoleProvisioningService
                     Permissions::BALANCE_ADJUST,
                     Permissions::ORDERS_VIEW,
                     Permissions::COMBINED_ORDERS_VIEW,
+                    Permissions::COMBINED_ORDERS_CONFIRM,
                     Permissions::ORDERS_REFUND,
                     Permissions::ORDERS_CHARGEBACK,
                     Permissions::ORDER_DISPUTES_VIEW,

@@ -194,9 +194,7 @@ class OrderResource extends Resource
                         ->orderByRaw("CASE WHEN orders.payment_type = 'fiat' THEN orders.settlement_amount END ".($direction === 'desc' ? 'desc' : 'asc'))),
                 // 商户优先展示对外名称，平台账号保留原名称；无关联时回退订单中的渠道代码。
                 TextColumn::make('paymentMethod.method_name')->label(__('admin.order.columns.payment_method'))
-                    ->state(fn (Order $record): ?string => auth()->user()?->isPlatformStaff()
-                        ? ($record->paymentMethod?->method_name ?? $record->payment_method)
-                        : ($record->paymentMethod?->merchantDisplayName() ?? $record->payment_method)),
+                    ->state(fn (Order $record): ?string => static::paymentMethodLabel($record)),
                 TextColumn::make('receipt_currency')->label(__('crypto.order.denomination'))
                     ->state(fn (Order $record): string => $record->payment_type === 'crypto' ? CryptoOrderDisplay::denomination($record) : 'USD')
                     ->toggleable(isToggledHiddenByDefault: true),
@@ -462,13 +460,15 @@ class OrderResource extends Resource
      */
     public static function queryStatusAction(bool $useListedRecord = false): Action
     {
+        $hasGateway = static fn (Order $record): bool => $record->payment_type !== 'crypto' && ! $record->isCombinedReceipt();
+
         return Action::make('queryOrderStatus')
             ->label(__('admin.order.actions.sync_payment_status'))
             ->icon('heroicon-o-arrow-path')
-            ->authorize(fn (Order $record): bool => $record->payment_type !== 'crypto' && static::canDisplayQueryAction($record, $useListedRecord))
-            ->visible(fn (Order $record): bool => static::canViewAny() && $record->payment_type !== 'crypto')
-            ->action(function (Order $record, Component $livewire): void {
-                abort_unless($record->payment_type !== 'crypto' && static::canPerformOrderAction($record, Permissions::ORDERS_VIEW), 403);
+            ->authorize(fn (Order $record): bool => $hasGateway($record) && static::canDisplayQueryAction($record, $useListedRecord))
+            ->visible(fn (Order $record): bool => static::canViewAny() && $hasGateway($record))
+            ->action(function (Order $record, Component $livewire) use ($hasGateway): void {
+                abort_unless($hasGateway($record) && static::canPerformOrderAction($record, Permissions::ORDERS_VIEW), 403);
 
                 try {
                     $result = app(OrderPaymentStatusService::class)->queryAndApply($record);
@@ -560,6 +560,12 @@ class OrderResource extends Resource
 
     public static function canPerformOrderAction(Order $record, string $permission): bool
     {
+        if ($record->isCombinedReceipt() && in_array($permission, [
+            Permissions::ORDERS_REFUND, Permissions::ORDERS_CHARGEBACK, Permissions::ORDER_DISPUTES_OPEN,
+        ], true)) {
+            return false;
+        }
+
         $user = auth()->user();
         if (! $user instanceof User) {
             return false;
@@ -574,6 +580,17 @@ class OrderResource extends Resource
         $merchantIds = $user->manageableMerchantIds();
 
         return $merchantId !== null && ($merchantIds === null || in_array((int) $merchantId, $merchantIds, true));
+    }
+
+    public static function paymentMethodLabel(Order $record): ?string
+    {
+        if ($record->isCombinedReceipt()) {
+            return __('combined.receipt.sources.'.str_replace('manual_', '', $record->payment_method));
+        }
+
+        return (auth()->user()?->isPlatformStaff()
+            ? $record->paymentMethod?->method_name
+            : $record->paymentMethod?->merchantDisplayName()) ?? $record->payment_method;
     }
 
     public static function checkoutCustomerIpEntry(): TextEntry
@@ -668,6 +685,7 @@ class OrderResource extends Resource
                     ->dateTime()
                     ->placeholder(__('admin.order.placeholders.none')),
                 TextEntry::make('shipping.sync_status')->label(__('admin.order.fields.sync_status'))
+                    ->visible(fn (Order $record): bool => ! $record->isCombinedReceipt())
                     ->badge()
                     ->formatStateUsing(fn (?string $state) => $state ? __('admin.order.sync_statuses.'.$state) : null)
                     ->color(fn (?string $state) => match ($state) {
@@ -676,6 +694,7 @@ class OrderResource extends Resource
                         default => 'gray',
                     }),
                 TextEntry::make('shipping.sync_message')->label(__('admin.order.fields.sync_message'))
+                    ->visible(fn (Order $record): bool => ! $record->isCombinedReceipt())
                     ->placeholder(__('admin.order.placeholders.none'))
                     ->columnSpanFull(),
                 TextEntry::make('shipping.operator.name')->label(__('admin.order.fields.operator'))
@@ -903,7 +922,7 @@ class OrderResource extends Resource
             return collect();
         }
 
-        return $query->toBase()
+        return $query->withoutCombinedReceipts()->toBase()
             // 清掉表格默认的 created_at 排序：GROUP BY 聚合查询里保留非聚合列的
             // ORDER BY，在 MySQL ONLY_FULL_GROUP_BY 模式下会直接报错。
             ->reorder()

@@ -222,7 +222,7 @@ class CustomerServiceOrderResource extends Resource
         return Action::make('queryOrderStatus')
             ->label(__('admin.order.actions.query_status'))
             ->icon('heroicon-o-arrow-path')
-            ->visible(fn () => (bool) auth()->user()?->can(Permissions::CUSTOMER_SERVICE_ORDERS_VIEW))
+            ->visible(fn (Order $record): bool => ! $record->isCombinedReceipt() && auth()->user()?->can(Permissions::CUSTOMER_SERVICE_ORDERS_VIEW))
             ->action(function ($record) {
                 try {
                     $result = app(OrderPaymentStatusService::class)->queryAndApply($record);

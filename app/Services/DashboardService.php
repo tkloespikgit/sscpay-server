@@ -361,7 +361,7 @@ class DashboardService
         }
 
         $merchantIds = self::viewerMerchantIds();
-        $query = $this->applyDimensionFilters(Order::query()
+        $query = $this->applyDimensionFilters(Order::query()->withoutCombinedReceipts()
             ->when($merchantIds !== null, fn (Builder $orders) => $orders->whereIn('orders.merchant_id', $merchantIds)), $filters);
         if ($group !== null) {
             $this->constrainOrderDetailsGroup($query, ...$group);

@@ -44,7 +44,7 @@ class SyncOrderTrackingJob implements ShouldQueue
 
         $order = $shipping->order()->withoutGlobalScopes()->first();
 
-        if (! $order) {
+        if (! $order || $order->isCombinedReceipt()) {
             return;
         }
 

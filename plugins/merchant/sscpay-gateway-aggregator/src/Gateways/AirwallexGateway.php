@@ -391,6 +391,8 @@ class AirwallexGateway extends PaymentBase
 
         return [
             'status' => $status,
+            'unpaid_closed' => $status === \PaymentGatewayAggregator\Core\TransactionStateMachine::CANCELLED
+                && ($body['id'] ?? null) === $intentId,
             'transaction_id' => $body['id'] ?? null,
             'amount_minor' => isset($body['amount'], $body['currency'])
                 ? \PaymentGatewayAggregator\Core\CurrencyManager::toMinorUnit($body['amount'], $body['currency']) : null,

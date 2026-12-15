@@ -7,10 +7,8 @@ use App\Models\CombinedOrder;
 use App\Models\Order;
 use App\Models\OrderNotificationAttempt;
 use App\Models\OrderShipmentSync;
-use App\Services\CombinedOrderService;
 use App\Services\MerchantShipmentSyncService;
 use App\Services\OrderNotificationService;
-use App\Services\OrderPaymentStatusService;
 use App\Support\ShipmentSyncEndpoint;
 use Illuminate\Container\Container;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -157,8 +155,16 @@ class WordPressV2ContractTest extends TestCase
         $this->assertSame('', wc_get_order($remoteOrderId)->get_customer_ip_address());
     }
 
-    #[DataProvider('channels')]
-    public function test_actual_server_create_notifications_query_and_shipping_match_the_shipped_plugin(string $channel): void
+    public static function paymentScenarios(): array
+    {
+        return self::channels() + [
+            'PayPal with manual receipt' => ['paypal', true],
+            'Credit card with manual receipt' => ['creditcard', true],
+        ];
+    }
+
+    #[DataProvider('paymentScenarios')]
+    public function test_actual_server_create_notifications_query_and_shipping_match_the_shipped_plugin(string $channel, bool $manualTail = false): void
     {
         $this->setupCombinedPayments();
         $this->combinedMethod(overrides: ['max_amount_per_day' => '4000.00']);
@@ -181,15 +187,9 @@ class WordPressV2ContractTest extends TestCase
         $state = $prefix.'_Order_State';
         $this->pluginCall(fn () => $state::apply($gateway, $storeOrder, $created, 'create'));
         $this->assertSame(0, wc_get_order(42)->get_meta('_sscpay_payment_progress')['version']);
-        $payments = app(CombinedOrderService::class);
         $firstEvent = null;
         while ($parent->refresh()->status !== 'paid') {
-            $child = $payments->pay($parent, $payments->quote($parent)['id']);
-            app(OrderPaymentStatusService::class)->handle([
-                's_order_id' => $child->gatewayOrderReference(), 'status' => 'paid',
-                'amount' => $child->amount, 'currency' => $child->currency,
-                'paid_at' => now()->toIso8601String(), 'updated_at' => now()->toIso8601String(),
-            ]);
+            $this->payNextCombinedPart($parent, $manualTail);
             $attempt = OrderNotificationAttempt::latest('id')->firstOrFail();
             app(OrderNotificationService::class)->attempt($attempt);
             $attempt->refresh();
@@ -201,6 +201,9 @@ class WordPressV2ContractTest extends TestCase
             ));
             $this->assertNotInstanceOf(\WP_Error::class, $result);
             $this->assertSame($parent->fresh()->status === 'paid', wc_get_order(42)->is_paid());
+        }
+        if ($manualTail) {
+            $this->assertSame($parent->receipt->order->order_no, $attempt->request_payload['paid_order_no']);
         }
         $this->assertSame(1, wc_get_order(42)->paidCalls);
         $query = $this->signedCombinedRequest('/api/order/query', ['order_no' => $parent->order_no, 'merchant_order_no' => $parent->merchant_order_no])->assertOk()->json('data');

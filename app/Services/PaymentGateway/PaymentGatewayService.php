@@ -249,7 +249,7 @@ class PaymentGatewayService
      * expired 不会触发 payment_status 回调（见文档第六节），这是目前唯一能查到的途径。
      * 不建议做成高频轮询，会给插件站点数据库增加不必要的压力。
      *
-     * @return array{s_order_id:string,wp_order_id:?int,payment_method:?string,status:string,transaction_id:?string,currency:string,amount:string,pay_url:?string,tracking:array,expires_at:?string,paid_at:?string,created_at:string,updated_at:string}
+     * @return array{s_order_id:string,wp_order_id:?int,payment_method:?string,status:string,receipt_check_safe?:bool,transaction_id:?string,currency:string,amount:string,pay_url:?string,tracking:array,expires_at:?string,paid_at:?string,created_at:string,updated_at:string}
      *
      * @throws PaymentGatewayException 订单不存在时 pgaCode=10001（$e->isOrderNotFound()）
      */

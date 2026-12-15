@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Exceptions\BalanceOperationException;
+use App\Models\CombinedReceipt;
 use App\Models\GatewayRefund;
 use App\Models\Merchant;
 use App\Models\MerchantBalanceTransaction;
@@ -48,7 +49,7 @@ class GatewayRefundService
             throw ValidationException::withMessages(['amount' => '退款金额必须为正数。']);
         }
 
-        $order = Order::query()->withoutGlobalScopes()->where('payment_type', 'fiat')
+        $order = Order::query()->withoutGlobalScopes()->withoutCombinedReceipts()->where('payment_type', 'fiat')
             ->where(fn ($query) => $query->where('gateway_order_no', $data['s_order_id'])
                 ->orWhere(fn ($legacy) => $legacy->whereNull('gateway_order_no')->where('order_no', $data['s_order_id'])))
             ->first();
@@ -132,6 +133,10 @@ class GatewayRefundService
                     return $this->review($fresh, 'order_channel_or_currency_mismatch');
                 }
                 if ($order->paid_at === null || empty($order->transaction_id)) {
+                    if ($order->combined_order_id && CombinedReceipt::forMerchant($order->merchant_id)
+                        ->where('combined_order_id', $order->combined_order_id)->where('original_order_id', $order->id)->exists()) {
+                        return $this->review($fresh, 'superseded_by_receipt');
+                    }
                     $fresh->update(['last_error' => 'awaiting_payment_reference', 'next_attempt_at' => now()->addMinutes(5)]);
 
                     return false;

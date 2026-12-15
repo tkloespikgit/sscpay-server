@@ -125,7 +125,7 @@ Telegram 业务通知统一由 `TelegramNotificationRouter` 发送，分为商�
 - API、CLI、队列：没有后台用户，业务调用必须显式限定商户，或说明为何执行全平台任务。
 - 观察者：`MerchantScope` 不处理 `Observer`，Resource 根据 `observer_payment_methods` 过滤订单。不能依赖默认 guard 的用户一定是 `User`。
 
-组合订单、收款链接、自有域名和关键词替换分别使用 `combined_orders.view`、`checkout_links.view`、`merchant_domains.view`、`replace_keywords.view` 查看权限，统一加入平台「角色权限分配」的可选项。后三项的既有 `manage` 权限同时允许查看；单独授予 `view` 仅开放列表和只读详情，不允许创建、修改、删除、关键词导入或域名验证。组合订单不再复用 `orders.view`，子单详情链接仍要求普通订单查看权限。Resource 的记录校验和操作按钮均沿用商户范围，写操作在提交时重新鉴权。存量角色通过角色权限页面按需保存同步，已保存模板不自动增加权限；详见 [D-46](decisions.md#d-46-组合订单及商户配置的独立查看权限)。
+组合订单、收款链接、自有域名和关键词替换分别使用 `combined_orders.view`、`checkout_links.view`、`merchant_domains.view`、`replace_keywords.view` 查看权限，统一加入平台「角色权限分配」的可选项。后三项的既有 `manage` 权限同时允许查看；单独授予 `view` 仅开放列表和只读详情，不允许创建、修改、删除、关键词导入或域名验证。组合订单不再复用 `orders.view`，子单详情链接仍要求普通订单查看权限。Resource 的记录校验和操作按钮均沿用商户范围，写操作在提交时重新鉴权。查看权限按 [D-46](decisions.md#d-46-组合订单及商户配置的独立查看权限) 通过角色权限页面同步。尾款确认另需 `combined_orders.confirm`，首次部署对已有查看权限的财务管理员增量授权，见 [D-99](decisions.md#d-99-商户财务直接确认组合尾款)。
 
 `MerchantResource::canEdit()` 在每次编辑页请求和保存时重新查询数据库中的商户归属，并检查用户启用状态与商户管理权限；不能只依赖初次打开页面时的 `getEloquentQuery()`。商户转交其他管理员或平台后，原管理员已打开的编辑页也会失去保存权限。
 
@@ -393,4 +393,8 @@ API 创建、查询及上传物流统一保留兼容 `status`（待结算映射�
 
 账务仍只有子单经过 `BalanceService`；父单未付清阻止子单结算释放，广告转化只在付清时按父单总额触发。物流仍按实际子单保存并同步其原渠道，父单原号上传拒绝，未付清拒绝；商户网站物流回传的 `merchant_order_no` 使用父级原商户号，另带 `child_merchant_order_no` 和原有父子系统号引用，详见 [D-49](decisions.md#d-49-组合物流回传用父级原商户号定位订单)。插件同运单跨订单能力不在本仓库实现。
 
-后台组合订单列表的「查看」进入独立只读详情页。付款记录按笔次展示商户订单号、支付方式、本笔金额、状态和支付成功时间。列表和详情使用独立的 `combined_orders.view` 权限与 MerchantScope，不注册到观察者面板。有普通订单查看权限时，点击父单或付款记录的商户订单号，会进入已限定对应组合或子单的订单列表。到期/核对记录保留已付与未决数据，不自动退款。核心回归见 `CombinedPaymentTest`、`CombinedPaymentRoutingTest`、`CombinedPaymentAdminTest`。
+后台组合订单列表的「查看」进入独立详情页。付款记录按笔次展示商户订单号、支付方式、本笔金额、状态和支付成功时间。列表和详情使用独立的 `combined_orders.view` 权限与 MerchantScope，不注册到观察者面板。有普通订单查看权限时，点击父单或付款记录的商户订单号，会进入已限定对应组合或子单的订单列表。到期/核对记录保留已付与未决数据，不自动退款。核心回归见 `CombinedPaymentTest`、`CombinedPaymentRoutingTest`、`CombinedPaymentAdminTest`。
+
+[组合订单详情](../app/Filament/Resources/CombinedOrders/Pages/ViewCombinedOrder.php)为具备查看和确认权限的商户财务人员、超级管理员提供「确认收齐尾款」。[确认服务](../app/Services/CombinedReceiptService.php)与收银台共用付款锁，查询已发起的原付款，锁内按商户复核当前权限、实付明细、金额、版本和售后。由 `OrderCreationService` 创建一笔无远端渠道的收款子单，沿用父单汇率和剩余金额。由 `OrderPaymentStatusService` 提交付款进度、V2 通知与父单广告转化，正常开放原子单结算与物流。人工子单接收商城物流，跳过付款站同步，不计入渠道成交或再次触发网关资金动作。原尝试随后报告成功只登记异常并在列表提示。
+
+[平台代收对账](../app/Services/CombinedReceiptReconciliationService.php)将可信账单与商户申报按商户、流水号、币种及实收金额匹配，经 `BalanceService` 写入一次美元净额。到账前只确认履约。关联独立订单与商户自收不会新增平台余额。权限、对账入口及网关升级见[部署说明](../doc/deployment.md)与 [D-99](decisions.md#d-99-商户财务直接确认组合尾款)。

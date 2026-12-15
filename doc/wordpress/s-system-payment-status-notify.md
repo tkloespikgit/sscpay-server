@@ -143,6 +143,8 @@ payload本身不会额外标注"这是胜诉"）。
 除了被动等待 `payment_status` 回调，现在也可以**主动查询**某笔订单当前的最新状态——用来对账、
 补偿"回调5次重试都失败了"的极端情况，或者查询本身不会触发通知的 `expired` 状态（见第六节）。
 
+网关 `1.19.0` 在查询结果中增加 `data.receipt_check_safe`。仅当本次核实原付款已终止且未收款时，平台才可用其他方式收到的尾款替代这笔付款。字段缺失或为 false 均不能作为替代依据。具体判定见[付款站查单说明](../../plugins/merchant/sscpay-gateway-aggregator/docs/s-system-payment-status-notify.md)。普通查单和商户端签名协议保持原有流程。
+
 - **Endpoint**：`POST {插件站点}/wp-json/payment-plugin/v1/order-query`
 - **鉴权**：和 `/v1/pay`、`/v1/sync-tracking` 一样，二选一：
   1. WooCommerce REST API Key（`consumer_key`/`consumer_secret`，S系统大概率已经在用这套）；

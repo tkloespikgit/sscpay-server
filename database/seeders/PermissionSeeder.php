@@ -2,10 +2,12 @@
 
 namespace Database\Seeders;
 
+use App\Services\MerchantRoleProvisioningService;
 use App\Services\PlatformRoleProvisioningService;
 use App\Support\Permissions;
 use Illuminate\Database\Console\Seeds\WithoutModelEvents;
 use Illuminate\Database\Seeder;
+use Illuminate\Support\Facades\DB;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\PermissionRegistrar;
 
@@ -15,12 +17,17 @@ class PermissionSeeder extends Seeder
 
     public function run(): void
     {
-        foreach (Permissions::all() as $permissionName) {
-            Permission::query()->firstOrCreate([
-                'name' => $permissionName,
-                'guard_name' => 'web',
-            ]);
-        }
+        DB::transaction(function (): void {
+            foreach (Permissions::all() as $permissionName) {
+                $permission = Permission::query()->firstOrCreate([
+                    'name' => $permissionName,
+                    'guard_name' => 'web',
+                ]);
+                if ($permissionName === Permissions::COMBINED_ORDERS_CONFIRM && $permission->wasRecentlyCreated) {
+                    app(MerchantRoleProvisioningService::class)->grantInitialCombinedConfirmation($permission);
+                }
+            }
+        });
 
         // Seeder 禁用了模型事件，需要显式清除旧的权限目录缓存。
         app(PermissionRegistrar::class)->forgetCachedPermissions();

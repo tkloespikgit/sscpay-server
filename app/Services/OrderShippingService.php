@@ -20,7 +20,7 @@ use Illuminate\Validation\ValidationException;
  *   - 如果该订单已经有一条物流记录，视为"补发/改单"，直接覆盖更新，
  *     而不是报错拒绝——这是 OrderShipping::recordShipment() 的 updateOrCreate
  *     语义，本服务只负责前置校验，不重复实现 upsert 逻辑。
- *   - 每次落库后都会自动把"同步给 WordPress 商城系统插件"这个动作丢进队列
+ *   - 除无付款站的人工尾款外，落库后将"同步给 WordPress 商城系统插件"丢进队列
  *     （SyncOrderTrackingJob）尝试一次；同步状态（待同步/已同步/同步失败）
  *     记在 OrderShipping.sync_status 上，失败/待同步的记录可以在后台手动
  *     重新入队重试，见 OrderResource\Pages\ViewOrder 的"手动同步"按钮。
@@ -72,7 +72,9 @@ class OrderShippingService
                 $this->lifecycle->sync($order);
             }
             $this->merchantShipmentSync->record($order, $shipping);
-            SyncOrderTrackingJob::dispatch($shipping->id)->afterCommit();
+            if (! $order->isCombinedReceipt()) {
+                SyncOrderTrackingJob::dispatch($shipping->id)->afterCommit();
+            }
             RegisterLogisticsTrackingJob::dispatch($shipping->id)->afterCommit();
 
             return $shipping;

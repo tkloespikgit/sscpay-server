@@ -17,10 +17,14 @@ use App\Models\PaymentMethod;
 use App\Models\PaymentPayerSnapshot;
 use App\Models\User;
 use App\Services\BalanceService;
+use App\Services\CombinedReceiptReconciliationService;
+use App\Services\CombinedReceiptService;
 use App\Services\GatewayPayerReceiptService;
 use App\Services\GatewayRefundService;
 use App\Services\OrderDisputeService;
+use App\Support\Permissions;
 use Closure;
+use Filament\Auth\MultiFactor\App\AppAuthentication;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
@@ -29,13 +33,13 @@ use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\TestWith;
 use RuntimeException;
-use Tests\Concerns\CreatesTestOrders;
+use Tests\Concerns\CreatesCombinedPayments;
 use Tests\TestCase;
 use Throwable;
 
 class MySqlSettlementConcurrencyTest extends TestCase
 {
-    use CreatesTestOrders;
+    use CreatesCombinedPayments;
 
     protected function setUp(): void
     {
@@ -83,6 +87,46 @@ class MySqlSettlementConcurrencyTest extends TestCase
         $this->assertSame('0.00', $this->merchant->availableBalance());
         $this->assertSame(1, MerchantBalanceTransaction::where('type', MerchantBalanceTransaction::TYPE_ORDER_PAID)->count());
         $this->assertSame(1, OrderSettlement::where('order_id', $orderId)->count());
+    }
+
+    public function test_concurrent_tail_confirmations_and_statement_redeliveries_credit_only_once(): void
+    {
+        $this->setupCombinedPayments();
+        $parent = $this->combinedParent([
+            'amount' => '200.00', 'original_amount' => '200.00', 'converted_amount' => '200.00',
+            'paid_amount' => '100.00', 'paid_converted_amount' => '100.00', 'remaining_amount' => '100.00',
+            'remaining_converted_amount' => '100.00', 'status' => 'partially_paid', 'version' => 1,
+            'next_sequence' => 2, 'notify_url' => 'https://shop.example.com/notify', 'webhook_version' => 2,
+        ]);
+        $this->makeOrder('FIRST', $parent->merchant_order_no.'-S001', [
+            'combined_order_id' => $parent->id, 'combined_sequence' => 1, 'status' => 'paid', 'paid_at' => now(),
+        ]);
+        $fields = [(string) $parent->merchant_id, 'BANK-42', 'USD', '100.00', '97.00'];
+        $import = static fn (): string => app(CombinedReceiptReconciliationService::class)->importRow($fields);
+        $operations = [];
+        $auth = app(AppAuthentication::class);
+        for ($i = 0; $i < 2; $i++) {
+            $actor = User::factory()->create(['merchant_id' => $parent->merchant_id, 'is_super_admin' => false]);
+            $actor->givePermissionTo([Permissions::COMBINED_ORDERS_VIEW, Permissions::COMBINED_ORDERS_CONFIRM]);
+            $actor->saveAppAuthenticationSecret($auth->generateSecret());
+            $operations[] = static fn (): int => app(CombinedReceiptService::class)->confirm($actor, $parent, [
+                'source' => 'platform', 'reference' => 'BANK-42', 'reason' => 'Wire transfer', 'version' => 1,
+                'mfa_code' => $auth->getCurrentCode($actor, $actor->getAppAuthenticationSecret()),
+            ])->id;
+            $operations[] = $import;
+        }
+
+        $results = $this->concurrently($operations);
+
+        $this->assertEqualsCanonicalizing(['completed', 'rejected'], [$results[0]['status'], $results[2]['status']]);
+        $this->assertSame('paid', $parent->refresh()->status);
+        $this->assertSame(2, $parent->version);
+        $this->assertNotNull($parent->receipt()->sole()->reconciled_at);
+        $this->assertSame('97.00', $this->merchant->refresh()->balance);
+        $this->assertDatabaseCount('combined_receipt_statements', 1);
+        $this->assertDatabaseCount('order_notification_attempts', 1);
+        $this->assertDatabaseCount('orders', 2);
+        $this->assertSame(1, MerchantBalanceTransaction::where('type', 'order_paid')->count());
     }
 
     public function test_concurrent_refund_redeliveries_post_one_fee_each_and_cap_principal(): void

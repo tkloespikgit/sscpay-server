@@ -39,6 +39,8 @@ final class Permissions
 
     public const COMBINED_ORDERS_VIEW = 'combined_orders.view';
 
+    public const COMBINED_ORDERS_CONFIRM = 'combined_orders.confirm';
+
     public const ORDERS_VIEW = 'orders.view';
 
     public const ORDERS_CREATE_MANUAL = 'orders.create_manual';
@@ -132,6 +134,7 @@ final class Permissions
             self::MERCHANT_DOMAINS_VIEW,
             self::MERCHANT_DOMAINS_MANAGE,
             self::COMBINED_ORDERS_VIEW,
+            self::COMBINED_ORDERS_CONFIRM,
             self::ORDERS_VIEW,
             self::ORDERS_CREATE_MANUAL,
             self::ORDERS_SHIP,
@@ -171,12 +174,11 @@ final class Permissions
     }
 
     /**
-     * 平台级"商户级管理员"角色的权限集：拥有全部商户级权限（可在名下任意商户上
-     * 操作业务数据）+ MERCHANTS_MANAGE（可管理/创建名下商户）。
+     * 平台级"商户级管理员"可管理名下商户。组合订单尾款确认仅授权商户角色和超级管理员。
      * 不含 SYSTEM_CONFIGS_MANAGE —— 系统配置是纯平台基础设施，只有真正的超级管理员能碰。
      */
     public static function platformMerchantManager(): array
     {
-        return array_merge(self::merchantScoped(), [self::MERCHANTS_MANAGE]);
+        return array_merge(array_diff(self::merchantScoped(), [self::COMBINED_ORDERS_CONFIRM]), [self::MERCHANTS_MANAGE]);
     }
 }

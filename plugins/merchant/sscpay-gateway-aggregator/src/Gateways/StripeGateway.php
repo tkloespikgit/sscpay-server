@@ -876,6 +876,8 @@ class StripeGateway extends PaymentBase
         return [
             'status' => $status,
             'session_state' => $sessionState,
+            'unpaid_closed' => $sessionState === 'closed' && ($session->id ?? null) === $sessionId
+                && empty($session->after_expiration->recovery->enabled),
             // payment_intent字段在未expand时本身就是ID字符串。
             'transaction_id' => is_string($session->payment_intent) ? $session->payment_intent : null,
             'amount_minor' => isset($session->amount_total) ? (int) $session->amount_total : null,

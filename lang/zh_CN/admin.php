@@ -64,6 +64,7 @@ return [
             'merchant_domains_view' => '查看自有域名',
             'merchant_domains_manage' => '管理与验证自有域名',
             'combined_orders_view' => '查看组合订单',
+            'combined_orders_confirm' => '确认组合订单尾款',
             'orders_view' => '查看订单',
             'orders_create_manual' => '手工创建订单',
             'orders_ship' => '订单发货',
@@ -2234,6 +2235,7 @@ return [
             'received_at' => '收件时间',
             'receipt_status' => ['pending' => '待处理', 'review' => '待核对'],
             'receipt_reason' => [
+                'superseded_by_receipt' => '本笔尾款已通过其他方式收齐，请核对原渠道退款。',
                 'conflicting_evidence' => '收到互相矛盾的退款凭证',
                 'order_channel_or_currency_mismatch' => '订单、渠道或币种不匹配',
                 'awaiting_payment_reference' => '等待支付流水号',

@@ -1,6 +1,7 @@
 <?php
 /** Run: php tests/refund-drivers.php. HTTP and Stripe listing calls are isolated. */
 
+use PaymentGatewayAggregator\Gateways\AirwallexGateway;
 use PaymentGatewayAggregator\Gateways\AntomGateway;
 use PaymentGatewayAggregator\Gateways\RefundDriver;
 use PaymentGatewayAggregator\Gateways\RefundEvidence;
@@ -209,4 +210,39 @@ $headers = ['client-id' => 'synthetic-client', 'request-time' => $time, 'signatu
 $gateway = new AntomGateway($config);
 checkSame(true, $gateway->verifyCallbackSignature($raw, $headers, $config), 'Antom receipt signature');
 checkSame(false, $gateway->verifyCallbackSignature($raw . ' ', $headers, $config), 'Antom rejects tampering');
+
+// The same signed inquiry transport also verifies whether a replacement receipt is safe.
+$original['payment_intent'] = 'PAY1';
+$inquiry = ['paymentId' => 'PAY1', 'paymentRequestId' => 'ORD1', 'paymentAmount' => ['currency' => 'USD', 'value' => '152']];
+$corrupt = false;
+$GLOBALS['http'] = static function ($url, $options) use (&$inquiry, $key, $time, $config, &$corrupt) {
+    $path = parse_url($url, PHP_URL_PATH);
+    checkSame('/ams/sandbox/api/v1/payments/inquiryPayment', $path, 'Only query payment status');
+    checkSame(['paymentRequestId' => 'ORD1'], json_decode($options['body'], true), 'Use the original payment request');
+    $raw = json_encode($inquiry);
+    openssl_sign("POST {$path}\n{$config['client_id']}.{$time}.{$raw}", $sig, $key, OPENSSL_ALGO_SHA256);
+    return ['raw' => $raw, 'headers' => ['client-id' => $config['client_id'], 'response-time' => $time,
+        'signature' => 'algorithm=RSA256, keyVersion=1, signature=' . rawurlencode(base64_encode($corrupt ? 'mismatch' : $sig))]];
+};
+foreach ([['S', 'SUCCESS', 'paid', false], ['S', 'PROCESSING', null, false], ['S', 'PENDING', null, false],
+    ['S', 'FAIL', 'failed', true], ['S', 'CANCELLED', 'cancelled', true], ['F', 'FAIL', null, false],
+    ['U', 'SUCCESS', null, false]] as [$result, $payment, $status, $closed]) {
+    $inquiry['result']['resultStatus'] = $result;
+    $inquiry['paymentStatus'] = $payment;
+    $actual = $gateway->queryOrderStatus($original);
+    checkSame([$status, $closed], [$actual['status'], $actual['unpaid_closed']], 'Antom ' . $result . '/' . $payment);
+}
+$inquiry['result']['resultStatus'] = 'S';
+$inquiry['paymentRequestId'] = 'another';
+checkSame(null, $gateway->queryOrderStatus($original)['status'], 'Ignore another payment');
+$corrupt = true;
+rejected(static function () use ($gateway, $original) { $gateway->queryOrderStatus($original); }, '响应未通过验签');
+
+foreach ([['int_A', 'CANCELLED', true], ['int_A', 'REQUIRES_PAYMENT_METHOD', false], ['int_B', 'CANCELLED', false]] as [$id, $status, $closed]) {
+    $GLOBALS['http'] = static function () use ($id, $status) {
+        return ['raw' => json_encode(['id' => $id, 'status' => $status, 'amount' => '1.52', 'currency' => 'USD'])];
+    };
+    $actual = (new AirwallexGateway($config))->queryOrderStatus(['payment_intent' => 'int_A']);
+    checkSame($closed, $actual['unpaid_closed'], 'Only a closed matching Airwallex PaymentIntent permits a replacement');
+}
 echo "Refund driver fixtures passed.\n";

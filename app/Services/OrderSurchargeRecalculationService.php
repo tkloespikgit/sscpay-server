@@ -149,6 +149,9 @@ class OrderSurchargeRecalculationService
 
     private function skipReason(Order $order, bool $includeExisting): ?string
     {
+        if ($order->isCombinedReceipt()) {
+            return '人工尾款沿用组合订单汇率及对账结果。';
+        }
         if ($order->currency === 'USD' || $order->converted_currency !== 'USD') {
             return '无需换汇或结算币种不是 USD。';
         }

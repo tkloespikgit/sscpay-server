@@ -104,7 +104,7 @@ class ViewOrder extends ViewRecord
 
                         TextEntry::make('platform')->label(__('admin.order.fields.platform'))->placeholder(__('admin.order.placeholders.none')),
                         TextEntry::make('paymentMethod.method_name')->label(__('admin.order.fields.payment_method'))
-                            ->formatStateUsing(fn (?string $state, $record) => $state ?? $record->payment_method),
+                            ->state(fn (Order $record): ?string => $record->paymentMethod?->method_name ?? OrderResource::paymentMethodLabel($record)),
 
                         TextEntry::make('created_at')->label(__('admin.order.fields.created_at'))->dateTime(),
                         // 支付成功时间：网关首次把订单推进到已收款状态族时落的快照
@@ -402,6 +402,7 @@ class ViewOrder extends ViewRecord
                             ->dateTime()
                             ->placeholder(__('admin.order.placeholders.none')),
                         TextEntry::make('shipping.sync_status')->label(__('admin.order.fields.sync_status'))
+                            ->visible(fn (Order $record): bool => ! $record->isCombinedReceipt())
                             ->badge()
                             ->formatStateUsing(fn (?string $state): ?string => $state ? __('admin.order.sync_statuses.'.$state) : null)
                             ->color(fn (?string $state): string => match ($state) {
@@ -478,6 +479,7 @@ class ViewOrder extends ViewRecord
                         ->size(Size::ExtraSmall)
                         // 只有待同步/同步失败的记录才需要手动重试；已同步的没有必要重复触发。
                         ->visible(fn ($record) => auth()->user()->can(Permissions::ORDERS_SHIP)
+                            && ! $record->isCombinedReceipt()
                             && $record->shipping
                             && in_array($record->shipping->sync_status, [
                                 OrderShipping::SYNC_STATUS_PENDING,
@@ -1246,7 +1248,7 @@ class ViewOrder extends ViewRecord
             ->label(__('admin.order.actions.sync_events'))
             ->icon('heroicon-o-arrow-path-rounded-square')
             ->color('gray')
-            ->visible(fn () => (bool) auth()->user()?->can(Permissions::ORDER_EVENTS_VIEW))
+            ->visible(fn (Order $record): bool => ! $record->isCombinedReceipt() && auth()->user()?->can(Permissions::ORDER_EVENTS_VIEW))
             ->action(function (OrderEventSyncService $service) {
                 $stats = $service->syncOrderNow($this->record);
 

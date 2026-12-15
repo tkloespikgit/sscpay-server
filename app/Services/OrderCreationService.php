@@ -132,7 +132,7 @@ class OrderCreationService
     public function createCombinedChild(CombinedOrder $parent, PaymentMethod $method, array $quote): Order
     {
         $amount = (string) $quote['amount'];
-        $number = $parent->merchant_order_no.'-S'.str_pad((string) $parent->next_sequence, 3, '0', STR_PAD_LEFT);
+        $number = $this->childNumber($parent);
         $data = array_merge($parent->order_snapshot, [
             'merchant_order_no' => $number, 'amount' => $amount, 'subtotal' => $amount,
             'shipping_fee' => '0.00', 'discount' => '0.00', 'tax' => '0.00', 'send_mail' => false,
@@ -148,6 +148,40 @@ class OrderCreationService
         $result = $this->createOrderLocked($data, $parent->merchant, $parent->application, $parent->source, $parent, $method);
 
         return $result;
+    }
+
+    private function childNumber(CombinedOrder $parent): string
+    {
+        return $parent->merchant_order_no.'-S'.str_pad((string) $parent->next_sequence, 3, '0', STR_PAD_LEFT);
+    }
+
+    /** 调用方已锁定父单及同一父单的实付子单。人工收款保留身份和汇率，不继承网关或记账资料。 */
+    public function createReceiptChild(CombinedOrder $parent, Order $paidChild, string $source): Order
+    {
+        $number = $this->childNumber($parent);
+        $this->assertOrderNumberAvailable($parent->merchant_id, $number, $parent);
+
+        return Order::createWithGeneratedIdentifiers([
+            ...$paidChild->only([
+                'customer_first_name', 'customer_last_name', 'customer_email', 'customer_phone',
+                'shipping_address_line1', 'shipping_address_line2', 'shipping_city', 'shipping_state',
+                'shipping_country', 'shipping_zip', 'original_exchange_rate', 'surcharge_percent',
+                'surcharge_type', 'surcharge_amount', 'logistics_tracking_enabled', 'ad_params',
+            ]),
+            ...$parent->only([
+                'merchant_id', 'application_id', 'payment_group_id', 'checkout_link_id', 'platform',
+                'currency', 'converted_currency', 'exchange_rate', 'notify_url', 'webhook_version',
+            ]),
+            'combined_order_id' => $parent->id, 'combined_sequence' => $parent->next_sequence,
+            'merchant_order_no' => $number, 'source' => Order::SOURCE_COMBINED_RECEIPT,
+            'payment_method' => 'manual_'.$source, 'send_mail' => false,
+            'original_amount' => $parent->remaining_amount, 'amount' => $parent->remaining_amount,
+            'subtotal' => $parent->remaining_amount, 'shipping_fee' => '0.00', 'discount' => '0.00', 'tax' => '0.00',
+            'converted_amount' => $parent->remaining_converted_amount, 'subtotal_converted' => $parent->remaining_converted_amount,
+            'shipping_fee_converted' => '0.00', 'discount_converted' => '0.00', 'tax_converted' => '0.00',
+            'surcharge_fee' => '0.00', 'settlement_amount' => '0.00', 'settlement_mode' => null,
+            'status' => 'paid', 'normal_status' => 'paid', 'paid_at' => now(),
+        ]);
     }
 
     public function resumePayment(Order $order): Order

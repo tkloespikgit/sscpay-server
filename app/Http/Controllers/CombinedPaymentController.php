@@ -111,6 +111,7 @@ class CombinedPaymentController extends Controller
     private function error(CombinedOrder $parent, string $code, int $status = 409): JsonResponse
     {
         CombinedOrder::query()->forMerchant($parent->merchant_id)->whereKey($parent->id)
+            ->whereIn('status', ['pending', 'partially_paid'])
             ->update(['last_error_code' => $code]);
 
         return response()->json(['code' => $status, 'error_code' => $code,

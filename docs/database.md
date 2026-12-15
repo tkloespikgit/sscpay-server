@@ -451,6 +451,11 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 
 渠道日/月金额及当日笔数按 `orders.payment_method_id` 跨商户汇总，统计曾支付成功的订单，包括后来已退款或拒付的订单。金额取 `converted_amount`，按系统时区的 `paid_at` 归窗，曾支付成功但缺少支付时间的历史记录才回退到 `created_at`。真实建单在渠道行锁内复查成交数据。
 
+人工收齐尾款保留原付款尝试，新增 `orders.source=combined_receipt` 的真实子单，无付款站或渠道 ID，原币和 USD 取父单各自剩余金额，初始结算净额为零。仅平台代收对账后按实际净额建立结算。渠道和订单的成交统计排除这类子单，关联的真实支付独立统计。
+
+- [combined_receipts](../database/migrations/2026_12_15_161436_create_combined_receipts_table.php) 每个父单、确认子单、被替代的原子单、关联的独立实付订单分别唯一。商户 ID 和流水摘要联合唯一。保存确认人、备注、两种金额、可选的私有凭证路径、平台入账与原子单迟到款时间。
+- [combined_receipt_statements](../database/migrations/2026_12_15_161448_create_combined_receipt_statements_table.php) 属于受信任账单，流水摘要全局唯一，每笔只可绑定一条确认记录。两张表都按去首尾空白的原始流水号计算 SHA-256，匹配时再次核对商户、原文、币种和金额。已写入记录时阻止回滚删表。
+
 新订单的 `risk_reservation_status`、`risk_reserved_at` 留空。已有预占标记的旧单沿用原有状态更新流程，例如收款后写入 `consumed`，未收款且明确取消或过期写入 `released`。新旧订单的额度和笔数都按成交数据计算，无需回填。见 [D-85](decisions.md#d-85-渠道累计额度和笔数仅统计已成交订单)。
 
 `combined_orders` 只汇总法币子单。链上订单的 `combined_order_id` 留空，币数量写入独立的加密资产附表和账本。链上订单首次入账后的渠道成交额取 `converted_amount` 的原始法币汇率 USD 参考值，法币结算金额为零。

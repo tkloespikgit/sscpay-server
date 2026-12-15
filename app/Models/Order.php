@@ -38,6 +38,8 @@ class Order extends Model
      */
     public const PLATFORM_INVOICE = 'invoice';
 
+    public const SOURCE_COMBINED_RECEIPT = 'combined_receipt';
+
     /**
      * 人工发起的争议审核事件占用的订单状态（见 OrderDisputeService）。
      * 与网关 webhook 驱动的 'disputing' 是两套独立的机制——状态本身互不复用，
@@ -450,6 +452,10 @@ class Order extends Model
      */
     public function paymentMethodConfig(): ?PaymentMethod
     {
+        if ($this->isCombinedReceipt()) {
+            return null;
+        }
+
         if ($this->payment_method_id && $this->paymentMethod) {
             return $this->paymentMethod;
         }
@@ -540,6 +546,17 @@ class Order extends Model
     public function scopePaidEver(Builder $query): Builder
     {
         return $query->whereNotIn('status', self::NEVER_PAID_STATUSES);
+    }
+
+    public function isCombinedReceipt(): bool
+    {
+        return $this->source === self::SOURCE_COMBINED_RECEIPT;
+    }
+
+    public function scopeWithoutCombinedReceipts(Builder $query): Builder
+    {
+        return $query->where(fn (Builder $orders) => $orders->whereNull('orders.source')
+            ->orWhere('orders.source', '!=', self::SOURCE_COMBINED_RECEIPT));
     }
 
     /** 普通单或所属组合父单已付清，才进入结算候选。 */
