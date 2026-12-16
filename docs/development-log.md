@@ -2,6 +2,11 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
+## 2026-12-15 订单详情的两类商品明细仅限系统超级管理员查看（当前工作区）
+
+- [订单详情](../app/Filament/Resources/OrderResource/Pages/ViewOrder.php)原先直接返回全部关联表，跳过了 Filament 的权限筛选。现恢复筛选，原始商品和匹配商品[共用授权检查](../app/Filament/Resources/OrderResource/RelationManagers/OrderItemDetailsRelationManager.php)。商户管理员和代理仍可按原权限查看订单，直接加载商品表会收到 403。未改动下单、商品匹配或商户 API。
+- [权限回归](../tests/Feature/Filament/OrderItemVisibilityTest.php)覆盖两类商品、空匹配记录、直接访问及撤权或停用后的刷新。SQLite 内存库相关回归 256 项、3,109 个断言通过，PHP 语法、Pint 和 `git diff --check` 通过。未部署。
+
 ## 2026-12-15 确认组合尾款时自动关闭本地待付款子单（当前工作区）
 
 - [确认服务](../app/Services/CombinedReceiptService.php)对三种来源沿用[查单接口](../app/Services/OrderPaymentStatusService.php)。核实未付后，本地取消待付款子单、清除旧链接与登记收款一同提交。查到已付款时按原渠道处理，查询异常或订单信息冲突时阻止人工确认。[收银台](../app/Http/Controllers/CombinedPaymentController.php)和[补建流程](../app/Services/OrderCreationService.php)防止再次使用被替代子单的链接。

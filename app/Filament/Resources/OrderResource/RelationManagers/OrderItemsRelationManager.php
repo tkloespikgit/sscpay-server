@@ -4,16 +4,16 @@ namespace App\Filament\Resources\OrderResource\RelationManagers;
 
 use App\Models\Order;
 use App\Models\OrderItem;
-use Filament\Resources\RelationManagers\RelationManager;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Table;
+use Illuminate\Database\Eloquent\Model;
 
 /**
  * 只读展示：订单商品明细在下单时就已经写死（3.8 节校验约束：
  * subtotal 必须等于所有明细 total_price 之和），后台不提供编辑，
  * 避免改了明细却不重新校验金额公式，导致订单数据不自洽。
  */
-class OrderItemsRelationManager extends RelationManager
+class OrderItemsRelationManager extends OrderItemDetailsRelationManager
 {
     protected static string $relationship = 'items';
 
@@ -22,7 +22,7 @@ class OrderItemsRelationManager extends RelationManager
      * 必须是编译期常量，不能在里面调用 __()；不覆盖的话 Filament 会
      * 回退到关联模型的英文复数名。
      */
-    public static function getTitle(\Illuminate\Database\Eloquent\Model $ownerRecord, string $pageClass): string
+    public static function getTitle(Model $ownerRecord, string $pageClass): string
     {
         return __('admin.order_item.model_label_plural');
     }
@@ -70,10 +70,5 @@ class OrderItemsRelationManager extends RelationManager
             ->headerActions([])
             ->recordActions([])
             ->toolbarActions([]);
-    }
-
-    public function canCreate(): bool
-    {
-        return false;
     }
 }

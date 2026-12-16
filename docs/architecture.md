@@ -217,6 +217,8 @@ API 文档页覆盖创建订单、查询订单、上传物流、商户网站物�
 
 两类明细不可混用：`order_items` 保存商户原始商品，`order_matched_items` 保存发给支付站点的商品。`OrderItemService` 支持 `MATCH`、`VIRTUAL`、`CREATE`、`COPY`；同站点直连优先于模式选择。`CREATE`/`COPY` 需要远端真实商品 ID，因此下单过程同步建品。
 
+[订单详情](../app/Filament/Resources/OrderResource/Pages/ViewOrder.php)中的「商品明细」和「匹配商品明细」仅对启用的系统超级管理员开放。商户管理员和代理即使有 `orders.view` 权限，也不能查看这两张表。[两张表共用的权限检查](../app/Filament/Resources/OrderResource/RelationManagers/OrderItemDetailsRelationManager.php)覆盖标签展示、首次加载及后续请求。没有匹配记录时隐藏「匹配商品明细」。
+
 同一商户订单号的建单锁租期至少为 `payment_gateway.creation_lock_seconds`（默认 600 秒），并按单渠道 HTTP 重试及原始商品条数的同步建品超时预算向上调整，不再读取 `failover_max_attempts`。写入链接时仍以订单行锁核对当前远端引用和渠道。负载按支付方式 ID 汇总系统时区当天曾支付成功的订单成交额，跨商户、跨组计算。日/月累计金额及当日笔数也只计曾支付成功的订单。候选资格和排序相同时，连续普通新单会选择同一渠道。
 
 链上渠道使用同一选路与幂等入口，只有全部链上运行开关开启时才加入候选。指定链上渠道仍限定商户授权，三个回跳地址改与订单应用 `website` 比对；指定法币渠道继续比对渠道 `domain`。组内不同资产不会在付款页再切换，建议按网络／资产配置独立支付组。链上订单 `exchange_rate = original_exchange_rate`，汇损字段为零，`converted_amount` 为原汇率 USD 参考值；法币手续费／净额字段为零且 `settlement_mode=NULL`，真正费用和净额在链上请求与账本。

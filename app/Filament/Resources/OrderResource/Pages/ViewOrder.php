@@ -1625,9 +1625,9 @@ class ViewOrder extends ViewRecord
             : __('admin.finance.chargeback.refund_conversion_action');
     }
 
-    public function getRelationManagers(): array
+    protected function getAllRelationManagers(): array
     {
-        $managers = [
+        return [
             OrderItemsRelationManager::class,
             OrderMatchedItemsRelationManager::class,
             OrderEventsRelationManager::class,
@@ -1636,8 +1636,6 @@ class ViewOrder extends ViewRecord
             AdConversionAttemptsRelationManager::class,
             OrderShipmentSyncsRelationManager::class,
         ];
-
-        return $managers;
     }
 
     public function getRelationManagersContentComponent(): Section

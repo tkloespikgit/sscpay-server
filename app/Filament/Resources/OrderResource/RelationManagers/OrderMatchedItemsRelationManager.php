@@ -4,17 +4,14 @@ namespace App\Filament\Resources\OrderResource\RelationManagers;
 
 use App\Models\Order;
 use App\Models\OrderMatchedItem;
-use Filament\Resources\RelationManagers\RelationManager;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Table;
+use Illuminate\Database\Eloquent\Model;
 
 /**
- * 只读展示：下单时未传商品明细的订单，系统会按订单商品金额从支付方式
- * 绑定的站点商品变体中自动匹配一份明细（存 order_matched_items，结构同
- * order_items）。这里与商户真实下单明细（商品明细）并列展示以便核对，
- * 后台不提供编辑。
+ * 只读展示发给支付站点的商品，供超级管理员与商户原始商品明细核对。
  */
-class OrderMatchedItemsRelationManager extends RelationManager
+class OrderMatchedItemsRelationManager extends OrderItemDetailsRelationManager
 {
     protected static string $relationship = 'matchedItems';
 
@@ -23,18 +20,14 @@ class OrderMatchedItemsRelationManager extends RelationManager
      * 必须是编译期常量，不能在里面调用 __()；不覆盖的话 Filament 会
      * 回退到关联模型的英文复数名。
      */
-    public static function getTitle(\Illuminate\Database\Eloquent\Model $ownerRecord, string $pageClass): string
+    public static function getTitle(Model $ownerRecord, string $pageClass): string
     {
         return __('admin.order_matched_item.model_label_plural');
     }
 
-    /**
-     * 没有匹配明细的订单（下单时传了商品明细的）不展示该表格，
-     * 避免详情页出现一堆空的关联面板。
-     */
-    public static function canViewForRecord(\Illuminate\Database\Eloquent\Model $ownerRecord, string $pageClass): bool
+    public static function canViewForRecord(Model $ownerRecord, string $pageClass): bool
     {
-        return $ownerRecord->matchedItems()->exists();
+        return parent::canViewForRecord($ownerRecord, $pageClass) && $ownerRecord->matchedItems()->exists();
     }
 
     public function table(Table $table): Table
@@ -47,7 +40,7 @@ class OrderMatchedItemsRelationManager extends RelationManager
         $currency = strtoupper((string) $order->currency);
 
         // 底部汇总：匹配明细小计（各行 total_price 之和）与匹配溢出折扣
-        //（匹配凑不满的部分，订单原币种，随 /pay 以 discount_fee 发给 WordPress）。
+        // （匹配凑不满的部分，订单原币种，随 /pay 以 discount_fee 发给 WordPress）。
         $summary = [
             __('admin.order_matched_item.summary.subtotal') => number_format((float) $order->matchedItems()->sum('total_price'), 2).' '.$currency,
             __('admin.order_matched_item.summary.matched_discount') => '-'.number_format((float) $order->matched_discount, 2).' '.$currency,
@@ -77,10 +70,5 @@ class OrderMatchedItemsRelationManager extends RelationManager
             ->headerActions([])
             ->recordActions([])
             ->toolbarActions([]);
-    }
-
-    public function canCreate(): bool
-    {
-        return false;
     }
 }
