@@ -7,6 +7,12 @@
 - 网关插件 `1.20.0` 在[共用建单请求](../plugins/merchant/sscpay-gateway-aggregator/src/Gateways/PayPalRestClient.php)中强制即时付款，保留原订单金额、回跳地址、收货地址限制和幂等键。建单与查单共用[授权链接校验](../plugins/merchant/sscpay-gateway-aggregator/src/Core/PayPalPaymentRecovery.php)，兼容 `payer-action` 和 `approve`。旧订单及在途扣款继续按原流程处理，商户 API 不变。见 [D-101](decisions.md#d-101-paypal-js-和-rest-强制即时付款) 和[升级说明](../plugins/merchant/sscpay-gateway-aggregator/UPGRADE.md)。
 - PHP 8.3 下付款站 23 个测试脚本通过，[建单回归](../plugins/merchant/sscpay-gateway-aggregator/tests/gateway-session-state.php)和会话生命周期测试已加入[插件 CI](../.github/workflows/plugins.yml)。安装包分发、同步和后台下载回归通过 15 项、157 个断言。`plugins:check --base=HEAD`、PHP 语法与 ZIP 校验通过。仅本地构建，尚未发布或在 PayPal 沙箱核验买家可选的付款方式。
 
+## 2026-12-17 调整资金列表编号列与支付方式说明布局（当前工作区）
+
+- 虚拟币资金下的六个列表和「支付方式」列表在工具栏左侧显示说明，搜索和筛选位于右侧，窄屏可换行。支付方式说明随商户筛选切换渠道默认配置和该商户生效配置的文案。[工具栏](../app/Filament/Support/TableToolbar.php) · [说明模板](../resources/views/filament/tables/toolbar-description.blade.php)
+- 「保证金流水」「提现管理」「加密资产取款」默认隐藏最左侧的编号列，可在「显示列」中勾选并按编号排序。三个列表沿用各自的默认排序。[保证金流水](../app/Filament/Resources/MerchantFundFreezeResource.php) · [提现管理](../app/Filament/Resources/MerchantWithdrawalResource.php) · [加密资产取款](../app/Filament/Resources/CryptoWithdrawalResource.php)
+- Chrome 核对七个列表的桌面布局、窄屏说明换行和支付方式的商户筛选联动，并验证三个编号列默认隐藏、勾选后显示在首列且可升序和降序。合并回归通过 70 项、784 个断言，Pint、前端构建和 `git diff --check` 通过。
+
 ## 2026-12-17 普通商户仪表板增加上期对比与订单明细（当前工作区）
 
 - 商户仪表板移除「支付方式使用占比」图，继续显示独立的支付成功率区块和原有支付统计页签。[仪表板](../app/Filament/Pages/AdminDashboard.php) · [明细弹窗](../resources/views/filament/pages/dashboard-order-details.blade.php)

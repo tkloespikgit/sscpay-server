@@ -38,6 +38,17 @@ final class TableToolbar
             return $livewire->renderOrderHeaderFilter($data['column']);
         });
 
+        FilamentView::registerRenderHook(TablesRenderHook::TOOLBAR_START, function (): string {
+            $livewire = Livewire::current();
+            $description = $livewire instanceof HasTable
+                ? ($livewire->getTable()->getArguments()['toolbarDescription'] ?? null)
+                : null;
+
+            return filled($description)
+                ? view('filament.tables.toolbar-description', ['description' => $description])->render()
+                : '';
+        });
+
         FilamentView::registerRenderHook(TablesRenderHook::TOOLBAR_SEARCH_AFTER, function (): string {
             $table = self::currentFilterableTable();
 

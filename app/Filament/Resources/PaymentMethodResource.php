@@ -544,9 +544,11 @@ class PaymentMethodResource extends Resource
         }
 
         return $table
-            ->description(fn (Pages\ListPaymentMethods $livewire): string => $livewire->financialMerchant
-                ? __('payment_finance.selected_merchant_description', ['merchant' => $livewire->financialMerchant->name])
-                : __('payment_finance.platform_default_description'))
+            ->arguments(fn (Pages\ListPaymentMethods $livewire): array => [
+                'toolbarDescription' => $livewire->financialMerchant
+                    ? __('payment_finance.selected_merchant_description', ['merchant' => $livewire->financialMerchant->name])
+                    : __('payment_finance.platform_default_description'),
+            ])
             ->modifyQueryUsing(function (Builder $query, Pages\ListPaymentMethods $livewire): Builder {
                 $query->with('owner');
                 $actor = auth()->user();

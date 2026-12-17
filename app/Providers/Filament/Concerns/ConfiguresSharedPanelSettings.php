@@ -196,6 +196,23 @@ body, .fi-main, .fi-layout {
     border-end-start-radius: 0;
     white-space: nowrap;
 }
+.fi-ta-header-toolbar > .sscpay-table-toolbar-description {
+    flex: 1 1 20rem;
+    min-inline-size: 0;
+    font-size: .875rem;
+    line-height: 1.5;
+    color: var(--gray-600);
+    overflow-wrap: anywhere;
+}
+.dark .fi-ta-header-toolbar > .sscpay-table-toolbar-description {
+    color: var(--gray-400);
+}
+.fi-ta-header-toolbar:has(> .sscpay-table-toolbar-description) > .fi-ta-actions:not(:has(*)) {
+    display: none;
+}
+.fi-ta-header-toolbar:has(> .sscpay-table-toolbar-description) > :last-child {
+    margin-inline-start: auto;
+}
                 </style>
                 '
             )

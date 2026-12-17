@@ -29,7 +29,7 @@ class CryptoChainEventResource extends CryptoFinanceResource
 
     public static function table(Table $table): Table
     {
-        return $table->description(__('crypto.finance.chain_help'))->columns([
+        return $table->arguments(['toolbarDescription' => __('crypto.finance.chain_help')])->columns([
             TextColumn::make('merchant.name')->label(__('admin.finance.fields.merchant'))->searchable(),
             TextColumn::make('cryptoPaymentRequest.order.order_no')->label(__('admin.finance.txn.order_no'))->searchable(),
             Display::network(),
