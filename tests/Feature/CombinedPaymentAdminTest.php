@@ -128,7 +128,7 @@ class CombinedPaymentAdminTest extends TestCase
         $user->givePermissionTo(Permissions::COMBINED_ORDERS_VIEW);
         $item = CombinedOrderResource::getNavigationItems()[0];
         $this->assertSame('1', $item->getBadge());
-        $this->assertSame(__('combined.admin.states.partially_paid'), $item->getBadgeTooltip());
+        $this->assertSame(trans_choice('combined.admin.partially_paid_badge', 1), $item->getBadgeTooltip());
         $this->assertSame(CombinedOrderResource::getUrl(), $item->getUrl());
         $url = $item->getExtraAttributeBag()->get('data-order-status-url');
         $this->assertSame(CombinedOrderResource::getUrl('index', ['filters' => ['status' => ['values' => ['partially_paid']]]]), $url);

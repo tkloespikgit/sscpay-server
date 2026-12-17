@@ -35,6 +35,8 @@ class CombinedOrderResource extends Resource
 
     private const NAVIGATION_BADGE_STATUS = 'partially_paid';
 
+    private const NAVIGATION_BADGE_TOOLTIP = 'combined.admin.partially_paid_badge';
+
     protected static ?string $model = CombinedOrder::class;
 
     protected static string|\BackedEnum|null $navigationIcon = Heroicon::OutlinedRectangleStack;
@@ -60,11 +62,6 @@ class CombinedOrderResource extends Resource
     public static function getNavigationBadgeColor(): string
     {
         return self::statusColor(self::NAVIGATION_BADGE_STATUS);
-    }
-
-    public static function getNavigationBadgeTooltip(): string
-    {
-        return __('combined.admin.states.'.self::NAVIGATION_BADGE_STATUS);
     }
 
     public static function getModelLabel(): string

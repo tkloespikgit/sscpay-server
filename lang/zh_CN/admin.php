@@ -959,6 +959,7 @@ return [
         'model_label' => '订单',
         'model_label_plural' => '订单',
         'nav_label' => '订单列表',
+        'crypto_review_badge' => ':count 笔待审核的链上订单',
         'payer_details' => [
             'section' => '付款人资料',
             'fields' => [
@@ -1359,7 +1360,7 @@ return [
         'model_label_plural' => '争议审核事件',
         'nav_label' => '争议审核',
         'unread' => [
-            'navigation' => ':count 个争议有未读回复，点击筛选',
+            'navigation' => ':count 个争议有未读回复',
             'badge' => '新回复 :count',
             'marked' => '已将 :count 条新回复标为已读',
             'only' => '仅看有新回复',

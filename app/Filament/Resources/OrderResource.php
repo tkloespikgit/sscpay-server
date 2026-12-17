@@ -55,6 +55,8 @@ class OrderResource extends Resource
 
     private const NAVIGATION_BADGE_STATUS = Order::STATUS_CRYPTO_REVIEW;
 
+    private const NAVIGATION_BADGE_TOOLTIP = 'admin.order.crypto_review_badge';
+
     private const CREDITED_REVIEW_FILTER = 'crypto_credited_review';
 
     protected static ?string $model = Order::class;
@@ -89,11 +91,6 @@ class OrderResource extends Resource
     public static function getNavigationBadgeColor(): ?string
     {
         return static::class === self::class ? OrderStatusColor::get(self::NAVIGATION_BADGE_STATUS) : null;
-    }
-
-    public static function getNavigationBadgeTooltip(): ?string
-    {
-        return static::class === self::class ? __('admin.order.statuses.'.self::NAVIGATION_BADGE_STATUS) : null;
     }
 
     public static function getModelLabel(): string

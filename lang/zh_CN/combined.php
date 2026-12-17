@@ -33,6 +33,7 @@ return [
     'part' => '第 :number 笔',
     'states' => ['pending' => '待付款', 'paid' => '已付款', 'failed' => '付款未成功', 'cancelled' => '已取消', 'expired' => '已过期', 'review' => '待核对'],
     'admin' => [
+        'partially_paid_badge' => ':count 笔部分已付的组合订单',
         'title' => '组合订单', 'paid_usd' => '累计实付（USD）', 'expires_at' => '付款截止时间',
         'order_no' => '组合订单号',
         'child_order_no' => '子订单号',

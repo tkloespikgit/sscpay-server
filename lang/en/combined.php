@@ -33,6 +33,7 @@ return [
     'part' => 'Payment :number',
     'states' => ['pending' => 'Pending', 'paid' => 'Paid', 'failed' => 'Unsuccessful', 'cancelled' => 'Cancelled', 'expired' => 'Expired', 'review' => 'Under review'],
     'admin' => [
+        'partially_paid_badge' => ':count partially paid combined order|:count partially paid combined orders',
         'title' => 'Combined orders', 'paid_usd' => 'Total paid (USD)', 'expires_at' => 'Payment deadline',
         'order_no' => 'Combined Order No.',
         'child_order_no' => 'Child Order No.',

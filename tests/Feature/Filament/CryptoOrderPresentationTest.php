@@ -163,7 +163,7 @@ class CryptoOrderPresentationTest extends TestCase
             ->flatMap(fn (NavigationGroup $group): array => collect($group->getItems())->all())
             ->keyBy(fn (NavigationItem $item): string => $item->getKey());
         $this->assertSame('1', $items[OrderResource::class]->getBadge());
-        $this->assertSame('待审核', $items[OrderResource::class]->getBadgeTooltip());
+        $this->assertSame('1 笔待审核的链上订单', $items[OrderResource::class]->getBadgeTooltip());
         $this->assertSame(OrderResource::getUrl('index', ['filters' => ['status' => ['values' => [Order::STATUS_CRYPTO_REVIEW]]]]),
             $items[OrderResource::class]->getExtraAttributeBag()->get('data-order-status-url'));
         $this->assertNull($items[CustomerServiceOrderResource::class]->getBadge());

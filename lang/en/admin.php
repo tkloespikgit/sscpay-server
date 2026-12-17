@@ -961,6 +961,7 @@ return [
         'model_label' => 'Order',
         'model_label_plural' => 'Orders',
         'nav_label' => 'Order List',
+        'crypto_review_badge' => ':count crypto order pending review|:count crypto orders pending review',
         'payer_details' => [
             'section' => 'Payer details',
             'fields' => [
@@ -1359,7 +1360,7 @@ return [
         'model_label_plural' => 'Dispute Review Events',
         'nav_label' => 'Dispute Review',
         'unread' => [
-            'navigation' => 'Disputes with unread replies: :count. Show these disputes',
+            'navigation' => 'Disputes with unread replies: :count',
             'badge' => 'New replies: :count',
             'marked' => 'New replies marked as read: :count',
             'only' => 'Only disputes with new replies',

@@ -2,6 +2,12 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
+## 2026-12-17 统一订单相关侧栏徽标与悬停提示（当前工作区）
+
+- 「组合订单」「订单列表」「争议审核」统一使用气泡图标和数字，分别用黄、红、蓝标识。数字依次统计部分已付的组合订单、待审核的链上订单和有未读回复的争议，沿用当前账号的可见范围。点击徽标直接打开对应筛选，点击菜单名称进入原列表。[徽标模板](../resources/views/filament/components/order-status-navigation.blade.php) · [订单筛选链接](../app/Filament/Support/HasOrderStatusBadgeLink.php) · [争议筛选链接](../app/Filament/Resources/OrderDisputeEventResource.php)
+- 三个徽标悬停约 40 毫秒后在侧栏右侧显示提示，避开侧栏容器裁切。提示分别显示「N 笔部分已付的组合订单」「N 笔待审核的链上订单」和「N 个争议有未读回复」。争议提示移除「点击筛选」字样，未读数及提示随回复阅读状态更新，归零后隐藏徽标。[争议徽标模板](../resources/views/filament/resources/order-dispute-event/unread-navigation.blade.php) · [后台文案](../lang/zh_CN/admin.php) · [组合订单文案](../lang/zh_CN/combined.php)
+- Chrome 使用隔离测试数据验证平台和商户后台的三类徽标、悬停提示、筛选链接和未读更新。SQLite 相关回归通过 88 项、719 个断言，Pint 和 `git diff --check` 通过。[组合订单回归](../tests/Feature/CombinedPaymentAdminTest.php) · [链上订单回归](../tests/Feature/Filament/CryptoOrderPresentationTest.php) · [争议回归](../tests/Feature/DisputeAttachmentTest.php)
+
 ## 2026-12-17 统一后台列表工具栏、表头筛选与排序（当前工作区）
 
 - 平台、商户和观察者后台的 Filament 列表共用订单列表样式。关键词搜索、带数量的筛选按钮和显示列入口按页面能力排列，筛选面板在工具栏下方展开。订单与售后、应用和用户、支付配置、法币和虚拟币资金、平台管理及日志相关列表复用这一入口。[共享工具栏](../app/Filament/Support/TableToolbar.php) · [内联筛选面板](../resources/views/filament/tables/inline-filters.blade.php)

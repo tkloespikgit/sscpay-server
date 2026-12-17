@@ -22,11 +22,13 @@ trait HasOrderStatusBadgeLink
                 continue;
             }
 
-            $item->extraAttributes([
+            $tooltip = trans_choice(self::NAVIGATION_BADGE_TOOLTIP, (int) $count);
+
+            $item->badgeTooltip($tooltip)->extraAttributes([
                 'data-order-status-url' => static::getUrl('index', [
                     'filters' => ['status' => ['values' => [self::NAVIGATION_BADGE_STATUS]]],
                 ]),
-                'data-order-status-label' => e($item->getLabel().' '.$item->getBadgeTooltip($count).' '.$count),
+                'data-order-status-label' => e($tooltip),
                 'x-init' => 'window.configureOrderStatusNavigation($el)',
             ], merge: true);
         }
