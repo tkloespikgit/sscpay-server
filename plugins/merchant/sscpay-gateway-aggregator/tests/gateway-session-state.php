@@ -385,14 +385,66 @@ namespace {
         $gateway->preparePayment($next);
         same('pga-session-attempt-synthetic-002', Fixture::$sessionCreates[2]['options']['idempotency_key'], 'New attempt uses new key');
     };
+    foreach ([PayPalJsGateway::class, PayPalRestGateway::class] as $class) {
+        $tests[$class . ' requires immediate payment and keeps the buyer approval flow'] = function () use ($class): void {
+            Fixture::reset();
+            $transaction = Fixture::transaction();
+            $transaction['shipping_address'] = json_encode(['country' => 'US', 'city' => 'San Jose', 'state' => 'CA']);
+            $url = 'https://www.sandbox.paypal.com/checkoutnow?token=ORDER-SYNTHETIC';
+            Fixture::$http[] = Fixture::response([
+                'id' => 'ORDER-SYNTHETIC', 'status' => 'PAYER_ACTION_REQUIRED',
+                'links' => [['rel' => 'payer-action', 'href' => $url]],
+            ], 201);
+
+            $session = (new $class(Fixture::config()))->preparePayment($transaction);
+
+            $request = Fixture::$requests[0];
+            same('POST', $request['method'], 'Create a PayPal Order');
+            same('https://api-m.sandbox.paypal.com/v2/checkout/orders', $request['url'], 'Orders v2 endpoint');
+            $context = $request['body']['payment_source']['paypal']['experience_context'] ?? [];
+            same('IMMEDIATE_PAYMENT_REQUIRED', $context['payment_method_preference'] ?? null, 'No delayed funding');
+            same('PAY_NOW', $context['user_action'], 'Immediate checkout button');
+            same('https://example.invalid/wp-json/synthetic/return?synthetic_token=synthetic-token', $context['return_url'], 'Return bridge');
+            same('https://example.invalid/wp-json/synthetic/cancel?synthetic_token=synthetic-token', $context['cancel_url'], 'Cancel bridge');
+            same('SET_PROVIDED_ADDRESS', $context['shipping_preference'], 'Keep the supplied address locked');
+            same('San Jose', $request['body']['purchase_units'][0]['shipping']['address']['admin_area_2'], 'Keep the city');
+            same('ORDER-SYNTHETIC', $session['order_id'], 'Order ID for approval');
+            same('ORDER-SYNTHETIC', $session['external_ref'], 'Order reference for reconciliation');
+            same($url, $session['redirect_url'], 'PayPal payer-action link');
+        };
+        $tests[$class . ' never retries without the immediate payment requirement after rejection'] = function () use ($class): void {
+            Fixture::reset();
+            Fixture::$http[] = Fixture::response(['name' => 'UNPROCESSABLE_ENTITY'], 422);
+            $gateway = new $class(Fixture::config());
+
+            mustThrow(static function () use ($gateway): void {
+                $gateway->preparePayment(Fixture::transaction());
+            });
+
+            same(1, count(Fixture::$requests), 'No fallback request with unrestricted funding');
+        };
+    }
+    $tests['PayPal REST rejects an untrusted approval link while JS can still use the order ID'] = function (): void {
+        Fixture::reset();
+        $order = ['id' => 'ORDER-SYNTHETIC', 'links' => [['rel' => 'payer-action', 'href' => 'https://evil.invalid/checkout']]];
+        Fixture::$http = [Fixture::response($order), Fixture::response($order)];
+        mustThrow(static function (): void {
+            (new PayPalRestGateway(Fixture::config()))->preparePayment(Fixture::transaction());
+        });
+        $session = (new PayPalJsGateway(Fixture::config()))->preparePayment(Fixture::transaction());
+        same('ORDER-SYNTHETIC', $session['order_id'], 'Smart Buttons only require an order ID');
+        same(null, $session['redirect_url'], 'Unsafe link not retained');
+    };
     $tests['PayPal JS and REST creation use the same persisted request key on retries'] = function () {
         foreach ([PayPalJsGateway::class, PayPalRestGateway::class] as $class) {
             Fixture::reset();
-            $body = ['id' => 'ORDER-SYNTHETIC', 'links' => [['rel' => 'approve', 'href' => 'https://example.invalid/approve']]];
+            $url = 'https://www.paypal.com/checkoutnow?token=ORDER-SYNTHETIC';
+            $body = ['id' => 'ORDER-SYNTHETIC', 'links' => [['rel' => 'approve', 'href' => $url]]];
             Fixture::$http = [Fixture::response($body), Fixture::response($body), Fixture::response($body)];
             $gateway = new $class(Fixture::config());
+            $session = $gateway->preparePayment(Fixture::transaction());
             $gateway->preparePayment(Fixture::transaction());
-            $gateway->preparePayment(Fixture::transaction());
+            same($url, $session['redirect_url'], 'Legacy approve link retained');
             same('attempt-synthetic-001', Fixture::$requests[0]['headers']['PayPal-Request-Id'], 'Persisted request key');
             same(Fixture::$requests[0]['headers'], Fixture::$requests[1]['headers'], 'Retry keeps request key');
             same('CAPTURE', Fixture::$requests[0]['body']['intent'], 'Capture flow retained');
@@ -400,6 +452,11 @@ namespace {
             $next['payment_attempt_key'] = 'attempt-synthetic-002';
             $gateway->preparePayment($next);
             same('attempt-synthetic-002', Fixture::$requests[2]['headers']['PayPal-Request-Id'], 'New attempt gets new request key');
+            foreach (Fixture::$requests as $request) {
+                $context = $request['body']['payment_source']['paypal']['experience_context'] ?? [];
+                same('IMMEDIATE_PAYMENT_REQUIRED', $context['payment_method_preference'] ?? null, 'Immediate payment on every attempt');
+                same(false, isset($context['shipping_preference']), 'No shipping override without an address');
+            }
         }
     };
 

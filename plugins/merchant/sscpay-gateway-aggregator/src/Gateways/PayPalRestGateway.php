@@ -61,6 +61,9 @@ class PayPalRestGateway extends AbstractPayPalGateway
             $this->buildOrderDetails($transaction),
             $transaction['payment_attempt_key'] ?? null
         );
+        if ($order['approve_url'] === null) {
+            throw new \RuntimeException('PayPal 未返回有效的买家授权链接');
+        }
 
         return [
             'order_id' => $order['id'],

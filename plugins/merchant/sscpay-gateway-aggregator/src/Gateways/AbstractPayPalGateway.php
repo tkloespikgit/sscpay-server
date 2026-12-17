@@ -12,7 +12,7 @@ use PaymentGatewayAggregator\Core\PaymentBase;
 use PaymentGatewayAggregator\Core\CurrencyManager;
 use PaymentGatewayAggregator\Core\LineItemBuilder;
 use PaymentGatewayAggregator\Core\TransactionStateMachine;
-use PaymentGatewayAggregator\Core\Exceptions\PayPalCaptureException;
+use PaymentGatewayAggregator\Core\PayPalPaymentRecovery;
 use PaymentGatewayAggregator\Helpers\Validator;
 
 if (!defined('ABSPATH')) {
@@ -582,13 +582,7 @@ abstract class AbstractPayPalGateway extends PaymentBase
         $amount = $paymentAmount['value'] ?? null;
         $currency = $paymentAmount['currency_code'] ?? null;
 
-        $approvalUrl = null;
-        foreach ($order['links'] ?? [] as $link) {
-            if (in_array($link['rel'] ?? '', ['payer-action', 'approve'], true)) {
-                $approvalUrl = PayPalCaptureException::validatedRedirectUrl($link['href'] ?? null);
-                if ($approvalUrl !== null) { break; }
-            }
-        }
+        $approvalUrl = PayPalPaymentRecovery::approvalUrlFromOrder($order);
 
         return [
             'status' => $status,

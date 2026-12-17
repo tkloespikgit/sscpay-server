@@ -16,6 +16,7 @@ use PaymentGatewayAggregator\Core\Exceptions\GatewayAccountForbiddenException;
 use PaymentGatewayAggregator\Core\Exceptions\PayPalCaptureException;
 use PaymentGatewayAggregator\Core\Exceptions\PayPalOrderNotFoundException;
 use PaymentGatewayAggregator\Core\LogManager;
+use PaymentGatewayAggregator\Core\PayPalPaymentRecovery;
 use PaymentGatewayAggregator\Core\PaymentBase;
 use PaymentGatewayAggregator\Helpers\HttpClient;
 
@@ -194,7 +195,7 @@ class PayPalRestClient
             }
         }
 
-        // 收货地址：配合下面application_context的SET_PROVIDED_ADDRESS，
+        // 收货地址：配合下面experience_context的SET_PROVIDED_ADDRESS，
         // 买家在PayPal页面上看到/锁定的就是S系统下单时填的地址。
         if (!empty($details['shipping_address']['country'])) {
             $addr     = $details['shipping_address'];
@@ -212,24 +213,24 @@ class PayPalRestClient
             $unit['shipping']    = $shipping;
         }
 
-        $body = [
-            'intent'         => 'CAPTURE',
-            'purchase_units' => [$unit],
+        // PAY_NOW 只控制结账按钮。两种 PayPal 渠道都必须在建单时排除 eCheck 等延迟付款。
+        $experienceContext = [
+            'payment_method_preference' => 'IMMEDIATE_PAYMENT_REQUIRED',
         ];
-
-        $appContext = [];
         if (!empty($urls['return_url']) && !empty($urls['cancel_url'])) {
-            $appContext['return_url']  = $urls['return_url'];
-            $appContext['cancel_url']  = $urls['cancel_url'];
-            $appContext['user_action'] = 'PAY_NOW';
+            $experienceContext['return_url']  = $urls['return_url'];
+            $experienceContext['cancel_url']  = $urls['cancel_url'];
+            $experienceContext['user_action'] = 'PAY_NOW';
         }
         if (!empty($unit['shipping'])) {
             // 使用商户提供的收货地址，买家不能在PayPal页面改成别的地址。
-            $appContext['shipping_preference'] = 'SET_PROVIDED_ADDRESS';
+            $experienceContext['shipping_preference'] = 'SET_PROVIDED_ADDRESS';
         }
-        if ($appContext) {
-            $body['application_context'] = $appContext;
-        }
+        $body = [
+            'intent'         => 'CAPTURE',
+            'purchase_units' => [$unit],
+            'payment_source' => ['paypal' => ['experience_context' => $experienceContext]],
+        ];
 
         $result = HttpClient::postJson(
             self::baseUrl($config).'/v2/checkout/orders',
@@ -251,15 +252,10 @@ class PayPalRestClient
             throw new \RuntimeException('PayPal创建订单失败：'.wp_json_encode($result['body']));
         }
 
-        $approveUrl = null;
-        foreach ($result['body']['links'] ?? [] as $link) {
-            if (($link['rel'] ?? '') === 'approve') {
-                $approveUrl = $link['href'];
-                break;
-            }
-        }
-
-        return ['id' => $result['body']['id'], 'approve_url' => $approveUrl];
+        return [
+            'id' => $result['body']['id'],
+            'approve_url' => PayPalPaymentRecovery::approvalUrlFromOrder($result['body']),
+        ];
     }
 
     /**

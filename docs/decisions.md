@@ -978,3 +978,9 @@ HMAC 按实际 API Key 同步。共享缓存记录同步成功的密钥版本摘
 2026-12-15 在当前工作区实现。客户通过其他方式付清后，商户财务无需等原付款链接过期。三种收款来源都通过[现有查单接口](../app/Services/OrderPaymentStatusService.php)核实原付款，已付按原渠道处理，结果不明则停止。确认未付后，[确认服务](../app/Services/CombinedReceiptService.php)在同一事务内取消本地待付款子单、清除旧链接并登记收款。确认失败时本地关单一并回滚。
 
 不要求付款站提供 `receipt_check_safe`，也不请求远程关单。付款站可能返回缓存状态，客户保存的外部链接也可能仍可付款。[确认弹窗](../app/Filament/Resources/CombinedOrders/Pages/ViewCombinedOrder.php)提醒旧链接风险。原渠道迟到款按 D-99 记录异常，财务须核对实际收款。见[尾款回归](../tests/Feature/CombinedReceiptTest.php)。
+
+## D-101 PayPal JS 和 REST 强制即时付款
+
+2026-12-17 在当前工作区实现。为避免电子支票清算期间订单长期待付，付款站网关 `1.20.0` 在[共用建单入口](../plugins/merchant/sscpay-gateway-aggregator/src/Gateways/PayPalRestClient.php)按 [PayPal Orders v2](https://developer.paypal.com/api/orders/v2/definitions/order_request) 设置 `payment_source.paypal.experience_context.payment_method_preference` 为 `IMMEDIATE_PAYMENT_REQUIRED`。两种渠道新建 PayPal 订单时均生效，包括会话轮换。渠道拒绝时不放宽限制重试。
+
+已创建的 PayPal 订单保留原付款条件，不为切换策略重建在途订单。仍以成功扣款通知或主动查单确认实收，`PENDING` 不触发入账。见[升级说明](../plugins/merchant/sscpay-gateway-aggregator/UPGRADE.md)和[建单回归](../plugins/merchant/sscpay-gateway-aggregator/tests/gateway-session-state.php)。

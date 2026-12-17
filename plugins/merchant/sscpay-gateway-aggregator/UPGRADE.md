@@ -3,6 +3,12 @@
 这份文档配合 `src/Core/Migrator.php`、`src/Core/UpdateChecker.php` 和
 `sscpay-gateway-aggregator.php` 一起看。
 
+## 1.20.0 PayPal JS 和 REST 仅接受即时付款
+
+通过现有部署流程发布插件包后，在实际收款的 WordPress 付款站升级到 `1.20.0` 或更高版本。此后两种渠道新建的 PayPal 订单都要求即时付款，排除电子支票（eCheck）等延迟付款方式。无需修改渠道配置或数据库。买家必须使用 PayPal 提供的、符合即时付款要求的付款方式。
+
+升级前已创建的 PayPal 订单仍沿用原付款条件。正在清算的电子支票继续等待 PayPal 确认，可在平台订单详情点「同步支付状态」核实。确认到账前请勿发货或要求买家重复付款。
+
 ## 1.19.0 组合订单尾款确认前核实原支付
 
 通过现有部署流程发布网关包后，将实际收款的 WordPress 付款站升级至 `1.19.0` 或更高版本。此版本沿用现有数据库结构。平台确认其他方式收到的尾款时，若已有原支付子单，需要付款站在[查单响应](docs/s-system-payment-status-notify.md)中明确返回 `receipt_check_safe: true`。旧插件仍可正常查单，但缺少该字段时无法通过这项核对。

@@ -2,6 +2,11 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
+## 2026-12-17 付款站 PayPal JS 和 REST 禁用电子支票（当前工作区）
+
+- 网关插件 `1.20.0` 在[共用建单请求](../plugins/merchant/sscpay-gateway-aggregator/src/Gateways/PayPalRestClient.php)中强制即时付款，保留原订单金额、回跳地址、收货地址限制和幂等键。建单与查单共用[授权链接校验](../plugins/merchant/sscpay-gateway-aggregator/src/Core/PayPalPaymentRecovery.php)，兼容 `payer-action` 和 `approve`。旧订单及在途扣款继续按原流程处理，商户 API 不变。见 [D-101](decisions.md#d-101-paypal-js-和-rest-强制即时付款) 和[升级说明](../plugins/merchant/sscpay-gateway-aggregator/UPGRADE.md)。
+- PHP 8.3 下付款站 23 个测试脚本通过，[建单回归](../plugins/merchant/sscpay-gateway-aggregator/tests/gateway-session-state.php)和会话生命周期测试已加入[插件 CI](../.github/workflows/plugins.yml)。安装包分发、同步和后台下载回归通过 15 项、157 个断言。`plugins:check --base=HEAD`、PHP 语法与 ZIP 校验通过。仅本地构建，尚未发布或在 PayPal 沙箱核验买家可选的付款方式。
+
 ## 2026-12-17 普通商户仪表板增加上期对比与订单明细（当前工作区）
 
 - 商户仪表板移除「支付方式使用占比」图，继续显示独立的支付成功率区块和原有支付统计页签。[仪表板](../app/Filament/Pages/AdminDashboard.php) · [明细弹窗](../resources/views/filament/pages/dashboard-order-details.blade.php)

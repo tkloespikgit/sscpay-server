@@ -7,6 +7,21 @@ if (!defined('ABSPATH')) { exit; }
 
 class PayPalPaymentRecovery
 {
+    /** 新建和重新打开 PayPal Order 时只接受可信的买家授权链接。 */
+    public static function approvalUrlFromOrder(array $order): ?string
+    {
+        foreach ($order['links'] ?? [] as $link) {
+            if (!in_array($link['rel'] ?? '', ['payer-action', 'approve'], true)) {
+                continue;
+            }
+            $url = PayPalCaptureException::validatedRedirectUrl($link['href'] ?? null);
+            if ($url !== null) {
+                return $url;
+            }
+        }
+        return null;
+    }
+
     /** Called under the same order lock as capture; never changes payment status or creates another Order. */
     public static function remember(array $transaction, PayPalCaptureException $error): array
     {
