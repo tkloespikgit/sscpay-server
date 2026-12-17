@@ -6,7 +6,7 @@ return [
     'defaults_title' => '商户默认财务配置',
     'defaults_description' => '新分配系统级支付方式时复制这些默认值；保存商户时，也会为既有分配中尚无独立配置的支付方式补齐配置。已有独立配置不会被覆盖，包括空值和 0。',
     'effective_description' => '手续费和保证金显示当前商户的生效配置；空值继承渠道默认值，由平台管理员维护。',
-    'merchant_filter' => '查看商户生效配置',
+    'merchant_filter' => '商户',
     'platform_default_description' => '当前显示支付方式的渠道默认费率和保证金。选择商户后，可查看该商户可用支付方式的生效财务配置。',
     'selected_merchant_description' => '当前显示「:merchant」的生效费率、保证金与结算配置。手续费和保证金空值继承渠道默认值，结算空值继承商户默认值。',
     'fee_percent' => '交易手续费比例',

@@ -112,6 +112,10 @@ class AdminResource extends Resource
                 TextColumn::make('created_at')->label(__('admin.admin.fields.created_at'))->dateTime()->sortable(),
             ])
             ->filters([
+                TernaryFilter::make('is_super_admin')
+                    ->label(__('admin.admin.fields.type'))
+                    ->trueLabel(__('admin.admin.types.super_admin'))
+                    ->falseLabel(__('admin.admin.types.merchant_manager')),
                 TernaryFilter::make('status')->label(__('admin.admin.fields.status')),
             ])
             ->recordActions([

@@ -83,6 +83,31 @@ class OrderSettlementResourceTest extends TestCase
             ->assertTableColumnStateSet('settled_at', $settled->settled_at, record: $settled);
     }
 
+    public function test_settlements_sort_by_remaining_net_amount_cycle_days_and_cycle_start(): void
+    {
+        $this->createMerchantAndApplication();
+        $first = $this->settlement($this->makeOrder('first-settlement', 'first-merchant-order'), [
+            'remaining_amount' => '9.00', 'cycle_days' => 14, 'started_at' => '2026-10-15 12:00:00',
+        ]);
+        $second = $this->settlement($this->makeOrder('second-settlement', 'second-merchant-order'), [
+            'remaining_amount' => '20.00', 'cycle_days' => 7, 'started_at' => '2026-10-16 12:00:00',
+        ]);
+
+        Livewire::actingAs($this->financeUser())->test(ListOrderSettlements::class)
+            ->sortTable('remaining_amount', 'asc')
+            ->assertCanSeeTableRecords([$first, $second], inOrder: true)
+            ->sortTable('remaining_amount', 'desc')
+            ->assertCanSeeTableRecords([$second, $first], inOrder: true)
+            ->sortTable('cycle_days', 'asc')
+            ->assertCanSeeTableRecords([$second, $first], inOrder: true)
+            ->sortTable('cycle_days', 'desc')
+            ->assertCanSeeTableRecords([$first, $second], inOrder: true)
+            ->sortTable('started_at', 'asc')
+            ->assertCanSeeTableRecords([$first, $second], inOrder: true)
+            ->sortTable('started_at', 'desc')
+            ->assertCanSeeTableRecords([$second, $first], inOrder: true);
+    }
+
     private function financeUser(): User
     {
         $user = User::factory()->create(['merchant_id' => $this->merchant->id]);

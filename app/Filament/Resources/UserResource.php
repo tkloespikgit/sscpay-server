@@ -18,7 +18,6 @@ use Filament\Schemas\Components\Utilities\Get;
 use Filament\Schemas\Schema;
 use Filament\Tables\Columns\IconColumn;
 use Filament\Tables\Columns\TextColumn;
-use Filament\Tables\Enums\FiltersLayout;
 use Filament\Tables\Filters\Filter;
 use Filament\Tables\Filters\SelectFilter;
 use Filament\Tables\Filters\TernaryFilter;
@@ -190,8 +189,7 @@ class UserResource extends Resource
                     )),
 
                 TernaryFilter::make('status')->label(__('admin.user.fields.status')),
-            ], layout: FiltersLayout::AboveContent)
-            ->filtersFormColumns(3)
+            ])
             ->recordActions([
                 EditAction::make(),
                 DeleteAction::make(),

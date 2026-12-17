@@ -3,6 +3,7 @@
 namespace App\Filament\Resources\LogisticsImportTaskResource\Pages;
 
 use App\Filament\Resources\LogisticsImportTaskResource;
+use App\Filament\Support\HasOrderHeaderFilters;
 use Filament\Resources\Pages\ListRecords;
 
 /**
@@ -13,7 +14,16 @@ use Filament\Resources\Pages\ListRecords;
  */
 class ListLogisticsImportTasks extends ListRecords
 {
+    use HasOrderHeaderFilters;
+
     protected static string $resource = LogisticsImportTaskResource::class;
+
+    protected function headerFilterColumns(): array
+    {
+        return [
+            'status' => 'status',
+        ];
+    }
 
     protected function getHeaderActions(): array
     {

@@ -6,7 +6,6 @@ use App\Filament\Resources\CombinedOrders\Pages\ManageCombinedOrders;
 use App\Filament\Resources\CombinedOrders\Pages\ViewCombinedOrder;
 use App\Filament\Resources\OrderResource;
 use App\Filament\Support\HasOrderStatusBadgeLink;
-use App\Filament\Support\OrderTableToolbar;
 use App\Models\CombinedOrder;
 use App\Models\Order;
 use App\Models\User;
@@ -182,7 +181,7 @@ class CombinedOrderResource extends Resource
 
     public static function table(Table $table): Table
     {
-        return OrderTableToolbar::configure($table)
+        return $table
             ->modifyQueryUsing(fn (Builder $query) => $query->with([
                 'merchant', 'application', 'receipt:id,combined_order_id,source,reconciled_at,duplicate_paid_at',
             ]))

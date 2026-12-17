@@ -2,6 +2,15 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
+## 2026-12-17 统一后台列表工具栏、表头筛选与排序（当前工作区）
+
+- 平台、商户和观察者后台的 Filament 列表共用订单列表样式。关键词搜索、带数量的筛选按钮和显示列入口按页面能力排列，筛选面板在工具栏下方展开。订单与售后、应用和用户、支付配置、法币和虚拟币资金、平台管理及日志相关列表复用这一入口。[共享工具栏](../app/Filament/Support/TableToolbar.php) · [内联筛选面板](../resources/views/filament/tables/inline-filters.blade.php)
+- 表头下拉可按选项名称搜索。选中后立即生效并同步到工具栏，同列的多选条件按任一匹配，跨列条件同时生效。「全部」清除当前列条件，保留其他未应用的筛选草稿。代理选项、代理名下商户以及观察者授权渠道沿用各页面的可见范围。支付方式的「商户」筛选同时查看该商户可用渠道和生效财务配置。[表头筛选](../app/Filament/Support/HasOrderHeaderFilters.php) · [下拉模板](../resources/views/filament/tables/order-header-filter.blade.php) · [支付方式财务筛选](../app/Filament/Resources/PaymentMethodResource/Pages/ListPaymentMethods.php)
+- 系统配置的分组标签、表头和工具栏使用同一个分组条件。切换其中一个入口会同步其他入口，避免不同组条件叠加后显示空列表。已有分组链接可继续打开对应组。[系统配置分组](../app/Filament/Resources/SystemConfigResource/Pages/ListSystemConfigs.php)
+- 普通表头和带筛选下拉的表头统一使用双箭头。升序突出上箭头，降序突出下箭头，默认状态两支箭头同色。「所属商户」列保留下拉筛选，取消按商户排序。订单列表可按原始币种金额、净入账金额和创建时间排序。[排序图标](../resources/views/filament/tables/sort-icon.blade.php) · [订单列表](../app/Filament/Resources/OrderResource.php)
+- 保证金流水的「剩余保证金」「计划解冻时间」、订单结算流水的「待结算净额」「结算周期」「周期开始时间」及加密资产余额的「更新时间」支持排序。历史保证金未保存剩余额时，排序按页面显示的原冻结金额计算。加密资产流水的「时间」移到「状态」后，默认按时间倒序。[保证金流水](../app/Filament/Resources/MerchantFundFreezeResource.php) · [订单结算流水](../app/Filament/Resources/OrderSettlementResource.php) · [加密资产余额](../app/Filament/Resources/CryptoAssetBalanceResource.php) · [加密资产流水](../app/Filament/Resources/CryptoAssetStatementResource.php)
+- SQLite 内存库的 Filament 回归通过 684 项、5,977 个断言，4 项网关插件下载测试因本地缺少网关插件依赖未运行。后续财务排序专项通过 32 项、507 个断言，时间列移位后的加密资金回归通过 17 项、207 个断言。Chrome 在三个后台抽查 13 个排序表头并验证筛选与排序可同时生效，另核对了新增的财务排序和时间列位置。[订单筛选回归](../tests/Feature/Filament/OrderListFiltersTest.php) · [商户范围回归](../tests/Feature/Filament/FinanceOwnershipFiltersTest.php) · [加密资金回归](../tests/Feature/Filament/CryptoFinanceTest.php)
+
 ## 2026-12-15 订单详情的两类商品明细仅限系统超级管理员查看（当前工作区）
 
 - [订单详情](../app/Filament/Resources/OrderResource/Pages/ViewOrder.php)原先直接返回全部关联表，跳过了 Filament 的权限筛选。现恢复筛选，原始商品和匹配商品[共用授权检查](../app/Filament/Resources/OrderResource/RelationManagers/OrderItemDetailsRelationManager.php)。商户管理员和代理仍可按原权限查看订单，直接加载商品表会收到 403。未改动下单、商品匹配或商户 API。

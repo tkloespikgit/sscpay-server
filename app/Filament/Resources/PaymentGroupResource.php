@@ -23,6 +23,7 @@ use Filament\Schemas\Components\Utilities\Set;
 use Filament\Schemas\Schema;
 use Filament\Tables\Columns\IconColumn;
 use Filament\Tables\Columns\TextColumn;
+use Filament\Tables\Filters\TernaryFilter;
 use Filament\Tables\Table;
 
 /**
@@ -163,24 +164,32 @@ class PaymentGroupResource extends Resource
 
     public static function table(Table $table): Table
     {
-        $columns = [];
-
-        // 商户用户在全局 Scope 下只能看到自己的支付组，商户列没有意义；
-        // 平台侧账号（超管、商户级管理员）看到多个商户的数据时才需要展示归属商户。
-        if ((bool) auth()->user()?->isPlatformStaff()) {
-            $columns[] = TextColumn::make('merchant.name')->label(__('admin.payment_group.fields.merchant'))->searchable()->sortable();
-        }
+        [$agentColumn, $merchantColumn] = OrderResource::merchantColumns();
 
         return $table
-            ->columns(array_merge($columns, [
+            ->columns([
+                $agentColumn,
+                $merchantColumn->label(__('admin.payment_group.fields.merchant')),
                 TextColumn::make('group_name')->label(__('admin.payment_group.fields.group_name'))->searchable(),
-                TextColumn::make('group_key')->label(__('admin.payment_group.fields.group_key'))->badge()->copyable(),
+                TextColumn::make('group_key')->label(__('admin.payment_group.fields.group_key'))->searchable()->badge()->copyable(),
                 TextColumn::make('timezone')->label(__('admin.payment_group.fields.timezone'))->default(config('app.timezone', 'UTC')),
                 TextColumn::make('payment_methods_count')->counts('paymentMethods')->label(__('admin.payment_group.columns.payment_methods_count')),
                 IconColumn::make('is_active')->label(__('admin.payment_group.fields.is_active'))->boolean(),
                 IconColumn::make('is_combine_payment_enabled')->label(__('combined.enable'))->boolean(),
                 TextColumn::make('max_combined_amount')->label(__('combined.max_amount'))->money('USD'),
-            ]))
+            ])
+            ->filters([
+                OrderResource::agentFilter()->visible(fn (): bool => (bool) auth()->user()?->is_super_admin),
+                OrderResource::merchantFilter()->label(__('admin.payment_group.fields.merchant')),
+                TernaryFilter::make('is_active')
+                    ->label(__('admin.payment_group.fields.status'))
+                    ->trueLabel(__('admin.payment_group.filters.enabled'))
+                    ->falseLabel(__('admin.payment_group.filters.disabled')),
+                TernaryFilter::make('is_combine_payment_enabled')
+                    ->label(__('combined.enable'))
+                    ->trueLabel(__('admin.payment_group.filters.enabled'))
+                    ->falseLabel(__('admin.payment_group.filters.disabled')),
+            ])
             ->recordActions([
                 EditAction::make(),
                 DeleteAction::make(),

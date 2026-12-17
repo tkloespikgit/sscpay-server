@@ -4,6 +4,7 @@ namespace App\Filament\Pages;
 
 use AchyutN\FilamentLogViewer\Contracts\LogProvider;
 use AchyutN\FilamentLogViewer\LogTable;
+use App\Filament\Support\HasOrderHeaderFilters;
 use App\Filament\Support\RecentLogProvider;
 use Filament\Tables\Table;
 use Illuminate\Support\Collection;
@@ -11,7 +12,19 @@ use Illuminate\Support\Collection;
 /** @phpstan-import-type LogRow from LogProvider */
 class LogViewer extends LogTable
 {
+    use HasOrderHeaderFilters;
+
     protected static bool $isDiscovered = false;
+
+    protected function headerFilterColumns(): array
+    {
+        return ['file' => 'file'];
+    }
+
+    protected function canApplyHeaderFilters(): bool
+    {
+        return static::canAccess();
+    }
 
     public function getSubheading(): string
     {
@@ -23,7 +36,11 @@ class LogViewer extends LogTable
 
     public function table(Table $table): Table
     {
-        return parent::table($table)
+        $table = parent::table($table);
+        $table->getColumn('file')?->toggleable();
+
+        return $table
+            ->filtersFormColumns(['default' => 1, 'sm' => 2, 'lg' => 4])
             ->searchPlaceholder(__('admin.log_viewer.search_placeholder'));
     }
 

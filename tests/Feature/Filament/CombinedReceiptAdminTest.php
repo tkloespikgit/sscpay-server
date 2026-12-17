@@ -111,7 +111,10 @@ class CombinedReceiptAdminTest extends TestCase
             ])->assertHasNoActionErrors()->assertNotified(__('combined.receipt.confirmed'))
             ->assertSee(__('combined.receipt.awaiting'))->assertActionHidden('downloadReceiptProof');
 
-        Livewire::test(ManageCombinedOrders::class)->filterTable('receipt_state', 'awaiting')
+        Filament::bootCurrentPanel();
+        Livewire::test(ManageCombinedOrders::class)
+            ->assertSeeHtml('data-order-header-filter="receipt_state"')
+            ->call('applyOrderHeaderFilter', 'receipt_state', 'awaiting')
             ->assertCanSeeTableRecords([$parent])->assertCanNotSeeTableRecords([$other])
             ->filterTable('receipt_state', 'duplicate')->assertCanNotSeeTableRecords([$parent]);
 

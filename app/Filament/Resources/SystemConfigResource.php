@@ -27,6 +27,7 @@ use Filament\Schemas\Components\Utilities\Get;
 use Filament\Schemas\Schema;
 use Filament\Support\Enums\Width;
 use Filament\Tables\Columns\TextColumn;
+use Filament\Tables\Filters\SelectFilter;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
@@ -218,12 +219,27 @@ class SystemConfigResource extends Resource
                     ->label(__('admin.system_config.fields.value_type'))
                     ->badge()
                     ->formatStateUsing(fn (string $state) => __('admin.system_config.value_types.'.$state))
-                    ->toggleable(isToggledHiddenByDefault: true),
+                    ->toggleable(),
                 TextColumn::make('updated_at')
                     ->label(__('admin.system_config.fields.updated_at'))
                     ->dateTime('Y-m-d H:i:s')
                     ->sortable()
                     ->toggleable(isToggledHiddenByDefault: true),
+            ])
+            ->filters([
+                SelectFilter::make('group')->label(__('admin.system_config.fields.group'))
+                    ->options(fn (): array => static::getEloquentQuery()
+                        ->select('group')->distinct()->orderBy('group')->pluck('group')
+                        ->mapWithKeys(fn (?string $group): array => [($group === null ? 'ungrouped' : 'group:'.$group) => static::groupLabel($group)])
+                        ->all())
+                    ->searchable()
+                    ->query(fn (Builder $query, array $data): Builder => match ($data['value'] ?? null) {
+                        null, '' => $query,
+                        'ungrouped' => $query->whereNull('group'),
+                        default => $query->where('group', str($data['value'])->after('group:')->toString()),
+                    }),
+                SelectFilter::make('value_type')->label(__('admin.system_config.fields.value_type'))
+                    ->options(__('admin.system_config.value_types')),
             ])
             ->recordActions([
                 EditAction::make()

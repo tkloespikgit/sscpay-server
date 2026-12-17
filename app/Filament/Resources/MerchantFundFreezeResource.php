@@ -5,7 +5,6 @@ namespace App\Filament\Resources;
 use App\Exceptions\BalanceOperationException;
 use App\Filament\Resources\MerchantFundFreezeResource\Pages;
 use App\Filament\Support\FinanceSecurity;
-use App\Models\Merchant;
 use App\Models\MerchantFundFreeze;
 use App\Services\BalanceService;
 use App\Support\Permissions;
@@ -56,8 +55,7 @@ class MerchantFundFreezeResource extends Resource
         return $table
             ->columns([
                 TextColumn::make('id')->label('#')->sortable(),
-                TextColumn::make('merchant.name')->label(__('admin.finance.fields.merchant'))->searchable()
-                    ->visible(fn () => (bool) auth()->user()?->isPlatformStaff()),
+                ...OrderResource::merchantColumns(),
                 TextColumn::make('source')->label(__('settlement.reserve.source'))
                     ->state(fn (MerchantFundFreeze $record): string => $record->order_id ? 'rolling' : 'fixed')
                     ->formatStateUsing(fn (string $state): string => __('settlement.reserve.sources.'.$state))
@@ -66,7 +64,9 @@ class MerchantFundFreezeResource extends Resource
                 TextColumn::make('order.settlement.settled_at')->label(__('settlement.fields.settled_at'))->dateTime()->placeholder('—')->toggleable(),
                 TextColumn::make('amount')->label(__('admin.finance.fund_freeze.amount'))->money('usd')->sortable(),
                 TextColumn::make('remaining_amount')->label(__('settlement.reserve.remaining_amount'))
-                    ->state(fn (MerchantFundFreeze $record): string => $record->remainingAmount())->money('usd'),
+                    ->state(fn (MerchantFundFreeze $record): string => $record->remainingAmount())->money('usd')
+                    ->sortable(query: fn (Builder $query, string $direction): Builder => $query
+                        ->orderByRaw('COALESCE(merchant_fund_freezes.remaining_amount, merchant_fund_freezes.amount) '.($direction === 'desc' ? 'desc' : 'asc'))),
                 TextColumn::make('status')->label(__('admin.finance.fields.status'))->badge()
                     ->formatStateUsing(fn (string $state) => __('settlement.reserve.statuses.'.$state))
                     ->color(fn (string $state) => match ($state) {
@@ -76,26 +76,15 @@ class MerchantFundFreezeResource extends Resource
                     }),
                 TextColumn::make('reason')->label(__('admin.finance.fund_freeze.reason'))->limit(50),
                 TextColumn::make('release_at')->label(__('admin.finance.fund_freeze.release_at'))->dateTime()
-                    ->placeholder(__('admin.finance.fund_freeze.manual_only')),
+                    ->placeholder(__('admin.finance.fund_freeze.manual_only'))->sortable(),
                 TextColumn::make('frozenBy.name')->label(__('admin.finance.fund_freeze.frozen_by'))->placeholder('—'),
                 TextColumn::make('frozen_at')->label(__('admin.finance.fund_freeze.frozen_at'))->dateTime()->sortable(),
                 TextColumn::make('releasedBy.name')->label(__('admin.finance.fund_freeze.released_by'))->placeholder('—'),
                 TextColumn::make('released_at')->label(__('admin.finance.fund_freeze.released_at'))->dateTime()->placeholder('—'),
             ])
             ->filters([
-                SelectFilter::make('merchant_id')
-                    ->label(__('admin.finance.fields.merchant'))
-                    ->visible(fn () => (bool) auth()->user()?->isPlatformStaff())
-                    ->options(function () {
-                        $user = auth()->user();
-
-                        if ($user->isMerchantManager()) {
-                            return $user->ownedMerchants()->orderBy('name')->pluck('name', 'id');
-                        }
-
-                        return Merchant::query()->orderBy('name')->pluck('name', 'id');
-                    })
-                    ->searchable(),
+                OrderResource::agentFilter()->visible(fn (): bool => (bool) auth()->user()?->is_super_admin),
+                OrderResource::merchantFilter()->multiple(false),
 
                 SelectFilter::make('status')->label(__('admin.finance.fields.status'))->options([
                     MerchantFundFreeze::STATUS_FROZEN => __('settlement.reserve.statuses.frozen'),

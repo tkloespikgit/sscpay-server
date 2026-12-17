@@ -34,7 +34,9 @@ class CryptoWithdrawalResource extends CryptoFinanceResource
         return $table->description(__('crypto.finance.withdrawal_help'))->columns([
             TextColumn::make('id')->label('ID')->sortable()->searchable(),
             TextColumn::make('merchant.name')->label(__('admin.finance.fields.merchant'))->searchable(),
-            Display::network(), Display::column('amount_units'), Display::column('fee_limit_units'), Display::column('actual_fee_units'),
+            Display::network(),
+            TextColumn::make('asset')->label(__('crypto.config.asset')),
+            Display::column('amount_units'), Display::column('fee_limit_units'), Display::column('actual_fee_units'),
             TextColumn::make('status')->label(__('crypto.finance.fields.status'))->badge()
                 ->formatStateUsing(fn (string $state): string => __('crypto.finance.states.'.$state))
                 ->color(fn (string $state): string => match ($state) {

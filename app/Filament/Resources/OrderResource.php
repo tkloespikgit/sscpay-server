@@ -5,7 +5,6 @@ namespace App\Filament\Resources;
 use App\Filament\Resources\OrderResource\Pages;
 use App\Filament\Support\CryptoOrderDisplay;
 use App\Filament\Support\HasOrderStatusBadgeLink;
-use App\Filament\Support\OrderTableToolbar;
 use App\Models\Application;
 use App\Models\CombinedOrder;
 use App\Models\Merchant;
@@ -126,7 +125,7 @@ class OrderResource extends Resource
 
     public static function table(Table $table): Table
     {
-        return OrderTableToolbar::configure($table)
+        return $table
             // shipping.tracking_number 列会自动触发 shipping 的预加载，这里额外带上
             // shipping.operator，避免点击"物流信息"弹窗时才现查触发懒加载；
             // paymentMethod 用于把 payment_method 列从 method_code 换成 method_name 展示。

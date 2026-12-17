@@ -332,8 +332,15 @@ class CustomerServiceOrderResourceTest extends TestCase
         $user = $this->customerServiceUserWithMerchant();
         $this->makeOrder('CS-INITIAL-1', 'MO-CS-INITIAL');
 
-        Livewire::actingAs($user)
-            ->test(ListCustomerServiceOrders::class)
+        $page = Livewire::actingAs($user)->test(ListCustomerServiceOrders::class);
+        $filtersId = 'table-filters-'.$page->instance()->getId();
+
+        $page->assertSeeHtmlInOrder([
+            'aria-controls="'.$filtersId.'"',
+            'id="'.$filtersId.'"',
+            e(__('admin.customer_service_order.search.action')),
+        ])
+            ->assertDontSeeHtml('class="fi-ta-search-field')
             ->assertCountTableRecords(0);
     }
 

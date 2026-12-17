@@ -26,7 +26,7 @@ final class OrderAfterSaleTable
         $timeColumn = $chargebacks ? 'after_sale_chargeback_at' : 'after_sale_refunded_at';
         $timeLabel = __('admin.order.after_sale.'.($chargebacks ? 'chargeback_at' : 'refunded_at'));
 
-        return OrderTableToolbar::configure($table)
+        return $table
             ->modifyQueryUsing(fn (Builder $query, OrderAfterSaleService $afterSales): Builder => $afterSales->withSummary($query)
                 ->with(['merchant', 'application', 'paymentMethod']))
             ->columns([

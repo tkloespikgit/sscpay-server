@@ -91,6 +91,48 @@ class ResourceViewPermissionsTest extends TestCase
     }
 
     #[DataProvider('resources')]
+    public function test_list_header_filters_cannot_access_another_agents_merchant_options(array $config): void
+    {
+        $agent = User::factory()->create(['merchant_id' => null, 'is_super_admin' => false, 'status' => true]);
+        $agent->givePermissionTo($config['view']);
+        $this->merchant->update(['owner_id' => $agent->id]);
+        $foreignMerchant = Merchant::create(['name' => 'Outside merchant']);
+        $own = $this->record($config['model'], $this->merchant);
+        $foreign = $this->record($config['model'], $foreignMerchant);
+
+        if ($foreign instanceof CheckoutLink) {
+            $foreign->update(['currency' => 'EUR']);
+        } elseif ($foreign instanceof MerchantDomain) {
+            $foreign->update(['cf_ssl_status' => 'pending_validation']);
+        }
+
+        Filament::setCurrentPanel('admin');
+        Filament::bootCurrentPanel();
+        $this->actingAs($agent);
+
+        $page = Livewire::test($config['list'])
+            ->assertSeeHtml('fi-ta-filters-above-content-ctn')
+            ->assertSeeHtml('data-order-header-filter="merchant_id"')
+            ->assertCanSeeTableRecords([$own])
+            ->assertCanNotSeeTableRecords([$foreign])
+            ->call('applyOrderHeaderFilter', 'merchant_id', (string) $this->merchant->id)
+            ->assertCanSeeTableRecords([$own])
+            ->assertDontSeeHtml('sortTable(&#039;merchant.name&#039;)');
+
+        if ($foreign instanceof CheckoutLink || $foreign instanceof MerchantDomain) {
+            $page->call(
+                'applyOrderHeaderFilter',
+                $foreign instanceof CheckoutLink ? 'currency' : 'cf_ssl_status',
+                $foreign instanceof CheckoutLink ? 'EUR' : 'pending_validation',
+            )->assertStatus(422);
+        }
+
+        Livewire::test($config['list'])
+            ->call('applyOrderHeaderFilter', 'merchant_id', (string) $foreignMerchant->id)
+            ->assertStatus(422);
+    }
+
+    #[DataProvider('resources')]
     public function test_manage_permission_retains_read_and_write_access_with_tenant_isolation(array $config): void
     {
         $own = $this->record($config['model'], $this->merchant);

@@ -174,7 +174,9 @@ class LogViewerTest extends TestCase
             .$this->logLine('2026-10-22 00:00:00', 'first in range')
             .$this->logLine('2026-10-22 23:59:59', 'last in range')
             .$this->logLine('2026-10-23 00:00:00', 'after range'));
+        $this->writeLog('another.log', $this->logLine('2026-10-22 12:00:00', 'other log in range'));
         Filament::setCurrentPanel('admin');
+        Filament::bootCurrentPanel();
         $this->actingAs(User::factory()->make(['is_super_admin' => true, 'status' => true]));
 
         Livewire::test(LogViewer::class)
@@ -182,7 +184,12 @@ class LogViewerTest extends TestCase
             ->assertSee('first in range')
             ->assertSee('last in range')
             ->assertDontSee('before range')
-            ->assertDontSee('after range');
+            ->assertDontSee('after range')
+            ->assertSee('other log in range')
+            ->assertSeeHtml('data-order-header-filter="file"')
+            ->call('applyOrderHeaderFilter', 'file', 'current.log')
+            ->assertSee('last in range')
+            ->assertDontSee('other log in range');
     }
 
     public function test_search_matches_log_messages_and_complete_order_numbers_in_context(): void

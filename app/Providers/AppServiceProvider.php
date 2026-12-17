@@ -2,6 +2,7 @@
 
 namespace App\Providers;
 
+use App\Filament\Support\TableToolbar;
 use App\Models\Merchant;
 use App\Models\OrderShipping;
 use App\Models\User;
@@ -24,6 +25,8 @@ class AppServiceProvider extends ServiceProvider
 
     public function boot(): void
     {
+        TableToolbar::register();
+
         foreach (['show' => 60, 'status' => 60, 'quote' => 20, 'pay' => 10] as $action => $limit) {
             RateLimiter::for('combined-payment-'.$action, fn (Request $request) => Limit::perMinute($limit)->by($request->ip()));
         }

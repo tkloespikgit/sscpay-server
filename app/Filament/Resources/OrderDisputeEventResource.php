@@ -5,7 +5,6 @@ namespace App\Filament\Resources;
 use App\Exceptions\BalanceOperationException;
 use App\Filament\Resources\OrderDisputeEventResource\Pages;
 use App\Filament\Support\FinanceSecurity;
-use App\Filament\Support\OrderTableToolbar;
 use App\Models\OrderDisputeEvent;
 use App\Models\PaymentMethod;
 use App\Services\DisputeReplyReadService;
@@ -87,7 +86,7 @@ class OrderDisputeEventResource extends Resource
 
     public static function table(Table $table): Table
     {
-        return OrderTableToolbar::configure($table)
+        return $table
             ->modifyQueryUsing(function (Builder $query): Builder {
                 $query->withMax(['replies as latest_reply_at' => fn (Builder $replies): Builder => $replies
                     ->whereColumn('order_dispute_event_replies.merchant_id', 'order_dispute_events.merchant_id')], 'created_at');

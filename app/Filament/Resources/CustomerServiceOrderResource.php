@@ -13,7 +13,6 @@ use Filament\Forms\Components\TextInput;
 use Filament\Notifications\Notification;
 use Filament\Resources\Resource;
 use Filament\Tables\Columns\TextColumn;
-use Filament\Tables\Enums\FiltersLayout;
 use Filament\Tables\Filters\Filter;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
@@ -192,7 +191,6 @@ class CustomerServiceOrderResource extends Resource
                         fn ($q) => $q->where('customer_email', 'like', '%'.trim((string) $data['customer_email']).'%')
                     )),
             ])
-            ->filtersLayout(FiltersLayout::AboveContent)
             ->deferFilters()
             ->filtersApplyAction(fn (Action $action): Action => $action
                 ->label(__('admin.customer_service_order.search.action'))

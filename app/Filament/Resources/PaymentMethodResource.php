@@ -47,6 +47,7 @@ use Filament\Support\Icons\Heroicon;
 use Filament\Tables\Columns\IconColumn;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Filters\SelectFilter;
+use Filament\Tables\Filters\TernaryFilter;
 use Filament\Tables\Filters\TrashedFilter;
 use Filament\Tables\Table;
 use Illuminate\Contracts\View\View;
@@ -533,8 +534,7 @@ class PaymentMethodResource extends Resource
                 ->badge(fn (PaymentMethod $record): bool => $record->isSystemLevel())
                 ->icon(fn (PaymentMethod $record): ?Heroicon => $record->isSystemLevel() ? Heroicon::OutlinedServerStack : null)
                 ->tooltip(fn (PaymentMethod $record): ?string => $record->isSystemLevel() ? __('admin.payment_method.columns.system_level') : null)
-                ->searchable()
-                ->sortable();
+                ->searchable();
             $columns[] = TextColumn::make('assigned_merchants_count')
                 ->label(__('admin.payment_method.columns.assigned_merchants_count'))
                 ->counts('assignedMerchants')
@@ -570,10 +570,15 @@ class PaymentMethodResource extends Resource
             ->columns(array_merge($columns, [
                 TextColumn::make('payment_type')->label(__('crypto.payment_type'))->badge()
                     ->formatStateUsing(fn (string $state): string => $state === 'crypto' ? __('crypto.crypto') : __('crypto.fiat')),
+                TextColumn::make('ownership')
+                    ->label(__('admin.payment_method.filters.ownership'))
+                    ->state(fn (PaymentMethod $record): string => $record->isSystemLevel()
+                        ? __('admin.payment_method.columns.system_level')
+                        : __('admin.payment_method.filters.merchant_owned')),
                 TextColumn::make('method_name')->label(__('admin.payment_method.fields.method_name'))->searchable(),
                 TextColumn::make('display_name')->label(__('admin.payment_method.fields.display_name'))->searchable()
                     ->placeholder('—'),
-                TextColumn::make('method_code')->label(__('admin.payment_method.columns.code'))->badge(),
+                TextColumn::make('method_code')->label(__('admin.payment_method.columns.code'))->searchable()->badge(),
                 TextColumn::make('configMap.name')->label(__('admin.payment_method.fields.config_map'))->placeholder('—'),
                 TextColumn::make('product_match_mode')
                     ->label(__('admin.payment_method.columns.product_match_mode'))
@@ -668,6 +673,35 @@ class PaymentMethodResource extends Resource
                         return ($merchant = $livewire->financialMerchant)
                             ? $query->forMerchant($merchant->id)
                             : $query;
+                    }),
+                SelectFilter::make('payment_type')
+                    ->label(__('crypto.payment_type'))
+                    ->options(['fiat' => __('crypto.fiat'), 'crypto' => __('crypto.crypto')]),
+                TernaryFilter::make('is_active')
+                    ->label(__('admin.payment_method.filters.status'))
+                    ->trueLabel(__('admin.payment_method.filters.enabled'))
+                    ->falseLabel(__('admin.payment_method.filters.disabled')),
+                SelectFilter::make('ownership')
+                    ->label(__('admin.payment_method.filters.ownership'))
+                    ->options([
+                        'system' => __('admin.payment_method.columns.system_level'),
+                        'merchant' => __('admin.payment_method.filters.merchant_owned'),
+                    ])
+                    ->query(fn (Builder $query, array $data): Builder => match ($data['value'] ?? null) {
+                        'system' => $query->whereNull('payment_methods.merchant_id'),
+                        'merchant' => $query->whereNotNull('payment_methods.merchant_id'),
+                        default => $query,
+                    }),
+                SelectFilter::make('product_sync')
+                    ->label(__('admin.payment_method.columns.sync_status'))
+                    ->options([
+                        'synced' => __('admin.payment_method.sync_statuses.synced'),
+                        'not_synced' => __('admin.payment_method.sync_statuses.not_synced'),
+                    ])
+                    ->query(fn (Builder $query, array $data): Builder => match ($data['value'] ?? null) {
+                        'synced' => $query->where('payment_methods.payment_type', 'fiat')->whereHas('siteProducts'),
+                        'not_synced' => $query->where('payment_methods.payment_type', 'fiat')->whereDoesntHave('siteProducts'),
+                        default => $query,
                     }),
                 TrashedFilter::make()
                     ->visible(fn (): bool => static::viewerIsSuperAdmin()),

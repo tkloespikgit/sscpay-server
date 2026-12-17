@@ -3,13 +3,47 @@
 namespace App\Filament\Resources\SystemConfigResource\Pages;
 
 use App\Filament\Resources\SystemConfigResource;
+use App\Filament\Support\HasOrderHeaderFilters;
 use Filament\Resources\Pages\ListRecords;
 use Filament\Schemas\Components\Tabs\Tab;
-use Illuminate\Database\Eloquent\Builder;
 
 class ListSystemConfigs extends ListRecords
 {
+    use HasOrderHeaderFilters;
+
     protected static string $resource = SystemConfigResource::class;
+
+    public function mount(): void
+    {
+        parent::mount();
+
+        $tabs = $this->getCachedTabs();
+        $tab = $this->activeTab;
+        $group = $this->tableFilters['group']['value'] ?? null;
+
+        if ($tab !== 'all' && isset($tabs[$tab])) {
+            $this->tableFilters['group']['value'] = $tab;
+
+            return;
+        }
+
+        if ($group === '__ungrouped') {
+            $group = 'ungrouped';
+        } elseif (is_string($group) && $group !== '' && $group !== 'ungrouped' && ! str_starts_with($group, 'group:')) {
+            $group = 'group:'.$group;
+        }
+
+        $this->activeTab = is_string($group) && isset($tabs[$group]) ? $group : 'all';
+        $this->tableFilters['group']['value'] = $this->activeTab === 'all' ? null : $this->activeTab;
+    }
+
+    protected function headerFilterColumns(): array
+    {
+        return [
+            'group' => 'group',
+            'value_type' => 'value_type',
+        ];
+    }
 
     public function getTitle(): string
     {
@@ -19,6 +53,25 @@ class ListSystemConfigs extends ListRecords
     public function getSubheading(): ?string
     {
         return __('admin.system_config.list_description');
+    }
+
+    public function updatedActiveTab(): void
+    {
+        $group = $this->activeTab !== 'all' && isset($this->getCachedTabs()[$this->activeTab]) ? $this->activeTab : null;
+
+        $this->tableFilters['group']['value'] = $group;
+        $this->tableDeferredFilters['group']['value'] = $group;
+        $this->handleTableFilterUpdates();
+
+        parent::updatedActiveTab();
+    }
+
+    protected function handleTableFilterUpdates(): void
+    {
+        $group = $this->tableFilters['group']['value'] ?? null;
+        $this->activeTab = is_string($group) && isset($this->getCachedTabs()[$group]) ? $group : 'all';
+
+        parent::handleTableFilterUpdates();
     }
 
     /**
@@ -41,8 +94,7 @@ class ListSystemConfigs extends ListRecords
         foreach ($groups as $configGroup) {
             $group = $configGroup->group;
             $tabs[$group === null ? 'ungrouped' : 'group:'.$group] = Tab::make(SystemConfigResource::groupLabel($group))
-                ->badge($configGroup->config_count)
-                ->modifyQueryUsing(fn (Builder $query): Builder => $query->where('group', $group));
+                ->badge($configGroup->config_count);
         }
 
         return $tabs;

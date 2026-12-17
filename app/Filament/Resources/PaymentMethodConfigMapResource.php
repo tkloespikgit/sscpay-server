@@ -22,6 +22,8 @@ use Filament\Schemas\Schema;
 use Filament\Support\Enums\Size;
 use Filament\Tables\Columns\IconColumn;
 use Filament\Tables\Columns\TextColumn;
+use Filament\Tables\Filters\SelectFilter;
+use Filament\Tables\Filters\TernaryFilter;
 use Filament\Tables\Table;
 
 /**
@@ -158,8 +160,15 @@ class PaymentMethodConfigMapResource extends Resource
             ->columns([
                 TextColumn::make('name')->label(__('admin.payment_method_config_map.fields.name'))->searchable(),
                 TextColumn::make('payment_config_tag')->label(__('admin.payment_method_config_map.fields.payment_config_tag'))->searchable(),
+                TextColumn::make('payment_type')->label(__('crypto.payment_type'))->badge()
+                    ->formatStateUsing(fn (string $state): string => $state === 'crypto' ? __('crypto.crypto') : __('crypto.fiat')),
                 IconColumn::make('is_active')->label(__('admin.payment_method_config_map.fields.is_active'))->boolean(),
                 TextColumn::make('created_at')->label(__('admin.payment_method_config_map.fields.created_at'))->dateTime()->sortable(),
+            ])
+            ->filters([
+                SelectFilter::make('payment_type')->label(__('crypto.payment_type'))
+                    ->options(['fiat' => __('crypto.fiat'), 'crypto' => __('crypto.crypto')]),
+                TernaryFilter::make('is_active')->label(__('admin.payment_method_config_map.fields.is_active')),
             ])
             ->recordActions([
                 EditAction::make(),

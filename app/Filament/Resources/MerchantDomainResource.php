@@ -23,6 +23,8 @@ use Filament\Schemas\Components\Text;
 use Filament\Schemas\Schema;
 use Filament\Tables\Columns\IconColumn;
 use Filament\Tables\Columns\TextColumn;
+use Filament\Tables\Filters\SelectFilter;
+use Filament\Tables\Filters\TernaryFilter;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Model;
 
@@ -149,8 +151,7 @@ class MerchantDomainResource extends Resource
         if ((bool) auth()->user()?->isPlatformStaff()) {
             $columns[] = TextColumn::make('merchant.name')
                 ->label(__('admin.merchant_domain.fields.merchant'))
-                ->searchable()
-                ->sortable();
+                ->searchable();
         }
 
         return $table
@@ -172,6 +173,14 @@ class MerchantDomainResource extends Resource
                     ->placeholder('—')
                     ->toggleable(isToggledHiddenByDefault: true),
             ]))
+            ->filters([
+                OrderResource::merchantFilter()->label(__('admin.merchant_domain.fields.merchant')),
+                TernaryFilter::make('verified_at')->label(__('admin.merchant_domain.columns.ownership'))->nullable(),
+                SelectFilter::make('cf_ssl_status')->label(__('admin.merchant_domain.columns.certificate'))
+                    ->options(fn (): array => static::getEloquentQuery()->whereNotNull('cf_ssl_status')->where('cf_ssl_status', '!=', '')
+                        ->select('cf_ssl_status')->distinct()->orderBy('cf_ssl_status')->pluck('cf_ssl_status', 'cf_ssl_status')->all()),
+                TernaryFilter::make('is_active')->label(__('admin.merchant_domain.fields.is_active')),
+            ])
             ->recordActions([
                 ViewAction::make()->authorize(fn (MerchantDomain $record): bool => static::canView($record)),
                 Action::make('verify')

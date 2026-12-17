@@ -507,15 +507,17 @@ class OrderListFiltersTest extends TestCase
         $this->makeOrder('SSC-SUMMARY-EUR', 'M-SUMMARY-EUR', ['amount' => '23.00', 'currency' => 'EUR']);
         Filament::bootCurrentPanel();
 
-        Livewire::test(ListOrders::class)
-            ->assertSet('showOrderSummary', false)
+        $page = Livewire::test(ListOrders::class);
+        $filtersId = 'table-filters-'.$page->instance()->getId();
+
+        $page->assertSet('showOrderSummary', false)
             ->assertSeeHtmlInOrder([
                 'class="fi-ta-header-toolbar"',
                 e(__('admin.order.stats.heading')),
                 'aria-controls="order-list-summary"',
-                'aria-controls="order-list-filters"',
+                'aria-controls="'.$filtersId.'"',
                 e(__('admin.order.actions.display_columns')),
-                'id="order-list-filters"',
+                'id="'.$filtersId.'"',
                 e(__('filament-tables::table.filters.actions.reset.label')),
                 'id="order-list-summary"',
             ])
@@ -537,17 +539,19 @@ class OrderListFiltersTest extends TestCase
             ->assertDontSee(__('admin.order.stats.summary_scope'));
     }
 
-    public function test_merchant_can_sort_orders_by_net_settlement_instead_of_converted_amount(): void
+    public function test_merchant_can_sort_orders_by_original_amount_net_settlement_and_creation_time(): void
     {
         $higherNet = $this->makeOrder('SSC-HIGH-NET', 'M-HIGH-NET', [
-            'converted_amount' => '100.00', 'settlement_amount' => '96.70',
+            'amount' => '120.00', 'converted_amount' => '100.00', 'settlement_amount' => '96.70',
         ]);
         $lowerNet = $this->makeOrder('SSC-LOW-NET', 'M-LOW-NET', [
-            'converted_amount' => '110.00', 'settlement_amount' => '90.00',
+            'amount' => '80.00', 'converted_amount' => '110.00', 'settlement_amount' => '90.00',
         ]);
         $crypto = $this->makeOrder('SSC-CRYPTO-NET', 'M-CRYPTO-NET', [
-            'payment_type' => 'crypto', 'settlement_amount' => '0.00',
+            'amount' => '200.00', 'payment_type' => 'crypto', 'settlement_amount' => '0.00',
         ]);
+        $higherNet->forceFill(['created_at' => now()->subDays(2)])->save();
+        $lowerNet->forceFill(['created_at' => now()->subDay()])->save();
         $merchantUser = User::factory()->create(['merchant_id' => $this->merchant->id]);
         $merchantUser->givePermissionTo(Permissions::ORDERS_VIEW);
         $this->actingAs($merchantUser);
@@ -559,7 +563,15 @@ class OrderListFiltersTest extends TestCase
             ->sortTable('settlement_amount')
             ->assertCanSeeTableRecords([$lowerNet, $higherNet, $crypto], inOrder: true)
             ->sortTable('settlement_amount', 'desc')
-            ->assertCanSeeTableRecords([$higherNet, $lowerNet, $crypto], inOrder: true);
+            ->assertCanSeeTableRecords([$higherNet, $lowerNet, $crypto], inOrder: true)
+            ->sortTable('amount', 'asc')
+            ->assertCanSeeTableRecords([$lowerNet, $higherNet, $crypto], inOrder: true)
+            ->sortTable('amount', 'desc')
+            ->assertCanSeeTableRecords([$crypto, $higherNet, $lowerNet], inOrder: true)
+            ->sortTable('created_at', 'asc')
+            ->assertCanSeeTableRecords([$higherNet, $lowerNet, $crypto], inOrder: true)
+            ->sortTable('created_at', 'desc')
+            ->assertCanSeeTableRecords([$crypto, $lowerNet, $higherNet], inOrder: true);
     }
 
     public function test_missing_settlement_snapshot_is_not_shown_as_zero_or_converted_amount(): void
@@ -590,11 +602,12 @@ class OrderListFiltersTest extends TestCase
         $page = Livewire::test($pageClass)->assertOk()->assertTableColumnVisible('merchant.owner.name');
         $this->assertSame(['merchant.owner.name', 'merchant.name'], array_slice(array_keys($page->instance()->getTable()->getColumns()), 0, 2));
 
+        $filtersId = 'table-filters-'.$page->instance()->getId();
         $page->assertSeeHtmlInOrder([
             'class="fi-ta-header-toolbar"',
-            'aria-controls="order-list-filters"',
+            'aria-controls="'.$filtersId.'"',
             e(__('admin.order.actions.display_columns')),
-            'id="order-list-filters"',
+            'id="'.$filtersId.'"',
             e(__('filament-tables::table.filters.actions.reset.label')),
         ])
             ->assertSeeHtml('x-on:click="areFiltersOpen = !areFiltersOpen"')

@@ -77,6 +77,7 @@ class TelegramNotificationRoutesPageTest extends TestCase
 
     public function test_tabs_search_and_filter_show_the_expected_notification_groups(): void
     {
+        Filament::bootCurrentPanel();
         $this->actingAs(User::factory()->create(['is_super_admin' => true, 'merchant_id' => null, 'status' => true]));
         app(TelegramNotificationSettings::class)->save(TelegramNotificationKind::OrderPaid, [
             'enabled' => false, 'template' => '', 'repeat_count' => 5,
@@ -88,8 +89,11 @@ class TelegramNotificationRoutesPageTest extends TestCase
             ->assertCanSeeTableRecords(['order_paid', 'designated_order_created', 'site_products_sync_completed'])
             ->searchTable(__('admin.telegram_routes.kinds.order_paid.label'));
         $this->assertCount(1, $page->instance()->getTableRecords());
-        $page->searchTable('')->filterTable('enabled', '0')
-            ->assertCanSeeTableRecords(['order_paid']);
+        $page->searchTable('')
+            ->assertSeeHtml('data-order-header-filter="enabled"')
+            ->call('applyOrderHeaderFilter', 'enabled', '0')
+            ->assertCanSeeTableRecords(['order_paid'])
+            ->assertCanNotSeeTableRecords(['designated_order_created']);
     }
 
     public function test_invalid_template_is_shown_as_an_action_error(): void

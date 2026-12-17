@@ -42,8 +42,7 @@ class MerchantBalanceTransactionResource extends Resource
         return $table
             ->columns([
                 TextColumn::make('created_at')->label(__('admin.finance.fields.created_at'))->dateTime()->sortable(),
-                TextColumn::make('merchant.name')->label(__('admin.finance.fields.merchant'))->searchable()
-                    ->visible(fn () => (bool) auth()->user()?->isPlatformStaff()),
+                ...OrderResource::merchantColumns(),
                 TextColumn::make('type')->label(__('admin.finance.txn.type'))->badge()
                     ->formatStateUsing(fn (string $state) => __('settlement.txn.types.'.$state))
                     ->color(fn (string $state) => match ($state) {
@@ -75,6 +74,8 @@ class MerchantBalanceTransactionResource extends Resource
                 TextColumn::make('reason')->label(__('admin.finance.txn.reason'))->limit(40)->placeholder('—')->toggleable(),
             ])
             ->filters([
+                OrderResource::agentFilter()->visible(fn (): bool => (bool) auth()->user()?->is_super_admin),
+                OrderResource::merchantFilter(),
                 SelectFilter::make('type')->label(__('admin.finance.txn.type'))->options(fn (): array => __('settlement.txn.types')),
             ])
             ->defaultSort('created_at', 'desc');

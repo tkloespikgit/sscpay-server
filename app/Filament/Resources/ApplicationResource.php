@@ -24,9 +24,9 @@ use Filament\Schemas\Components\Utilities\Get;
 use Filament\Schemas\Schema;
 use Filament\Tables\Columns\IconColumn;
 use Filament\Tables\Columns\TextColumn;
-use Filament\Tables\Enums\FiltersLayout;
 use Filament\Tables\Filters\Filter;
 use Filament\Tables\Filters\SelectFilter;
+use Filament\Tables\Filters\TernaryFilter;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
 
@@ -227,6 +227,7 @@ class ApplicationResource extends Resource
                     })
                     ->searchable(),
 
+                TernaryFilter::make('status')->label(__('admin.application.fields.status')),
                 Filter::make('app_id')
                     ->label(__('admin.application.filters.app_id'))
                     ->schema([
@@ -246,8 +247,7 @@ class ApplicationResource extends Resource
                         $data['website'] ?? null,
                         fn ($q, $website) => $q->where('website', 'like', '%'.$website.'%')
                     )),
-            ], layout: FiltersLayout::AboveContent)
-            ->filtersFormColumns(3)
+            ])
             ->recordActions([
                 ViewAction::make(),
                 EditAction::make(),

@@ -33,7 +33,7 @@ class CryptoAssetBalanceResource extends CryptoFinanceResource
             Display::column('reserved_units', 'current_reserved'),
             TextColumn::make('available')->label(__('crypto.finance.fields.available_units'))
                 ->state(fn (CryptoAssetBalance $record): string => Display::amount($record, $record->availableUnits())),
-            TextColumn::make('updated_at')->label(__('crypto.finance.fields.updated_at'))->dateTime(),
+            TextColumn::make('updated_at')->label(__('crypto.finance.fields.updated_at'))->dateTime()->sortable(),
         ])->filters([
             Display::merchantFilter(),
             ...Display::filters(),

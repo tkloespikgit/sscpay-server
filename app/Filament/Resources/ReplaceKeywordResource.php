@@ -86,7 +86,7 @@ class ReplaceKeywordResource extends Resource
         $columns = [];
 
         if ((bool) auth()->user()?->isPlatformStaff()) {
-            $columns[] = TextColumn::make('merchant.name')->label(__('admin.replace_keyword.fields.merchant'))->searchable()->sortable();
+            $columns[] = TextColumn::make('merchant.name')->label(__('admin.replace_keyword.fields.merchant'))->searchable();
         }
 
         return $table
@@ -95,6 +95,9 @@ class ReplaceKeywordResource extends Resource
                 TextColumn::make('replacement')->label(__('admin.replace_keyword.fields.replacement'))->searchable(),
                 TextColumn::make('created_at')->label(__('admin.replace_keyword.fields.created_at'))->dateTime()->sortable(),
             ]))
+            ->filters([
+                OrderResource::merchantFilter()->label(__('admin.replace_keyword.fields.merchant')),
+            ])
             ->recordActions([
                 ViewAction::make()->authorize(fn (ReplaceKeyword $record): bool => static::canView($record)),
                 EditAction::make()->authorize(fn (ReplaceKeyword $record): bool => static::canEdit($record)),

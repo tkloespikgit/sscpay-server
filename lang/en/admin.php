@@ -562,6 +562,13 @@ return [
             'assigned_merchants_count' => 'Assigned Merchants',
             'deleted_at' => 'Deleted At',
         ],
+        'filters' => [
+            'status' => 'Status',
+            'enabled' => 'Enabled',
+            'disabled' => 'Disabled',
+            'ownership' => 'Channel ownership',
+            'merchant_owned' => 'Merchant-owned',
+        ],
         'sync_statuses' => [
             'synced' => 'Synced',
             'not_synced' => 'Not Synced',
@@ -660,6 +667,10 @@ return [
     ],
 
     'payment_group' => [
+        'filters' => [
+            'enabled' => 'Enabled',
+            'disabled' => 'Disabled',
+        ],
         'model_label' => 'Payment Group',
         'model_label_plural' => 'Payment Groups',
         'method_panel' => [

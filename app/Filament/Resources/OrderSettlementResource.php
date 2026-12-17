@@ -36,11 +36,10 @@ class OrderSettlementResource extends Resource
     {
         return $table
             ->columns([
-                TextColumn::make('merchant.name')->label(__('admin.finance.fields.merchant'))->searchable()
-                    ->visible(fn (): bool => (bool) auth()->user()?->isPlatformStaff()),
+                ...OrderResource::merchantColumns(),
                 TextColumn::make('order.order_no')->label(__('settlement.fields.order'))->searchable(),
                 TextColumn::make('amount')->label(__('settlement.fields.amount'))->money('usd')->sortable(),
-                TextColumn::make('remaining_amount')->label(__('settlement.fields.remaining_amount'))->money('usd'),
+                TextColumn::make('remaining_amount')->label(__('settlement.fields.remaining_amount'))->money('usd')->sortable(),
                 TextColumn::make('reserve_amount')->label(__('settlement.fields.reserve_amount'))->money('usd'),
                 TextColumn::make('available_amount')->label(__('settlement.fields.available_amount'))->money('usd'),
                 TextColumn::make('status')->label(__('admin.finance.fields.status'))->badge()
@@ -57,15 +56,17 @@ class OrderSettlementResource extends Resource
                         : null),
                 TextColumn::make('mode')->label(__('settlement.fields.mode'))
                     ->formatStateUsing(fn (string $state): string => __('settlement.modes.'.$state))->toggleable(),
-                TextColumn::make('cycle_days')->label(__('settlement.fields.cycle_days'))->suffix(' '.__('settlement.days'))->toggleable(),
+                TextColumn::make('cycle_days')->label(__('settlement.fields.cycle_days'))->suffix(' '.__('settlement.days'))->sortable()->toggleable(),
                 TextColumn::make('reserve_percent')->label(__('settlement.fields.reserve_percent'))->suffix('%')->toggleable(isToggledHiddenByDefault: true),
                 TextColumn::make('reserve_days')->label(__('settlement.fields.reserve_days'))->suffix(' '.__('settlement.days'))->toggleable(isToggledHiddenByDefault: true),
-                TextColumn::make('started_at')->label(__('settlement.fields.started_at'))->dateTime()->placeholder('—')->toggleable(),
+                TextColumn::make('started_at')->label(__('settlement.fields.started_at'))->dateTime()->placeholder('—')->sortable()->toggleable(),
                 TextColumn::make('due_at')->label(__('settlement.fields.due_at'))->dateTime()->placeholder('—')->sortable(),
                 TextColumn::make('settled_at')->label(__('settlement.fields.settled_at'))->dateTime()->placeholder('—')->sortable(),
                 TextColumn::make('cancelled_at')->label(__('settlement.fields.cancelled_at'))->dateTime()->placeholder('—')->toggleable(isToggledHiddenByDefault: true),
             ])
             ->filters([
+                OrderResource::agentFilter()->visible(fn (): bool => (bool) auth()->user()?->is_super_admin),
+                OrderResource::merchantFilter(),
                 SelectFilter::make('status')->label(__('admin.finance.fields.status'))->options([
                     'waiting_shipment' => __('settlement.statuses.waiting_shipment'),
                     'pending' => __('settlement.statuses.pending'),

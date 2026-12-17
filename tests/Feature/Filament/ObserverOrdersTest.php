@@ -240,11 +240,13 @@ class ObserverOrdersTest extends TestCase
             'agent_id', 'merchant_id', 'created_from', 'created_to', 'payment_method_id', 'order_no',
             'merchant_order_no', 'transaction_id', 'amount', 'customer_email', 'status', 'shipping_status',
         ], array_keys($table->getFilters()));
-        $this->assertSame(4, $table->getFiltersFormColumns());
+        $this->assertSame(1, $table->getFiltersForm()->getColumns('default'));
+        $this->assertSame(4, $table->getFiltersForm()->getColumns('lg'));
     }
 
     public function test_agent_and_merchant_filters_only_offer_authorized_order_owners_and_keep_export_scoped(): void
     {
+        Filament::bootCurrentPanel();
         $agent = User::factory()->create(['name' => 'Visible Agent', 'merchant_id' => null, 'is_super_admin' => false]);
         $outsideAgent = User::factory()->create(['name' => 'Hidden Agent', 'merchant_id' => null, 'is_super_admin' => false]);
         $this->merchant->update(['owner_id' => $agent->id]);
@@ -266,8 +268,13 @@ class ObserverOrdersTest extends TestCase
         $this->assertSame('Test Merchant', $merchantOptions[$this->merchant->id]);
         $this->assertSame('Platform Merchant', $merchantOptions[$platformMerchant->id]);
         $this->assertArrayNotHasKey($outsideMerchant->id, $merchantOptions);
-        $page->filterTable('agent_id', $agent->id)
-            ->filterTable('merchant_id', $this->merchant->id)
+        $page->assertSeeHtmlInOrder([
+            'data-order-header-filter="agent_id"',
+            'data-order-header-filter="merchant_id"',
+            'data-order-header-filter="payment_method_id"',
+            'data-order-header-filter="status"',
+        ])->call('applyOrderHeaderFilter', 'agent_id', (string) $agent->id)
+            ->call('applyOrderHeaderFilter', 'merchant_id', (string) $this->merchant->id)
             ->assertCanSeeTableRecords([$visible])
             ->assertCanNotSeeTableRecords([$platform, $outside]);
         $rows = $this->spreadsheetRows($this->downloadContents(
@@ -279,6 +286,8 @@ class ObserverOrdersTest extends TestCase
             ->assertCanNotSeeTableRecords([$visible, $outside]);
         Livewire::test(ListOrders::class)->filterTable('merchant_id', $outsideMerchant->id)
             ->assertCanNotSeeTableRecords([$visible, $platform, $outside]);
+        Livewire::test(ListOrders::class)->call('applyOrderHeaderFilter', 'merchant_id', (string) $outsideMerchant->id)
+            ->assertStatus(422);
     }
 
     #[TestWith(['order_no', 'SSC-MATCH', 'SSC-OTHER'])]

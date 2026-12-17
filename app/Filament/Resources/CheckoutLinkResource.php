@@ -36,6 +36,8 @@ use Filament\Schemas\Components\Utilities\Set;
 use Filament\Schemas\Schema;
 use Filament\Tables\Columns\IconColumn;
 use Filament\Tables\Columns\TextColumn;
+use Filament\Tables\Filters\SelectFilter;
+use Filament\Tables\Filters\TernaryFilter;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Model;
 
@@ -425,8 +427,7 @@ class CheckoutLinkResource extends Resource
         if ((bool) auth()->user()?->isPlatformStaff()) {
             $columns[] = TextColumn::make('merchant.name')
                 ->label(__('admin.checkout_link.fields.merchant'))
-                ->searchable()
-                ->sortable();
+                ->searchable();
         }
 
         return $table
@@ -454,6 +455,13 @@ class CheckoutLinkResource extends Resource
                 TextColumn::make('orders_count')->label(__('admin.checkout_link.columns.orders_count'))->sortable(),
                 IconColumn::make('is_active')->label(__('admin.checkout_link.fields.is_active'))->boolean(),
             ]))
+            ->filters([
+                OrderResource::merchantFilter()->label(__('admin.checkout_link.fields.merchant')),
+                SelectFilter::make('currency')->label(__('admin.checkout_link.fields.currency'))
+                    ->options(fn (): array => static::getEloquentQuery()->select('currency')->distinct()
+                        ->orderBy('currency')->pluck('currency', 'currency')->all()),
+                TernaryFilter::make('is_active')->label(__('admin.checkout_link.fields.is_active')),
+            ])
             ->recordActions([
                 ViewAction::make()->authorize(fn (CheckoutLink $record): bool => static::canView($record)),
                 EditAction::make()->authorize(fn (CheckoutLink $record): bool => static::canEdit($record)),

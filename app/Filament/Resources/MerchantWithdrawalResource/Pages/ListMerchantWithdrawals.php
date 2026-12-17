@@ -5,6 +5,7 @@ namespace App\Filament\Resources\MerchantWithdrawalResource\Pages;
 use App\Exceptions\BalanceOperationException;
 use App\Filament\Resources\MerchantWithdrawalResource;
 use App\Filament\Support\FinanceSecurity;
+use App\Filament\Support\HasFinanceHeaderFilters;
 use App\Services\BalanceService;
 use App\Support\Permissions;
 use Filament\Actions\Action;
@@ -15,6 +16,8 @@ use Filament\Resources\Pages\ListRecords;
 
 class ListMerchantWithdrawals extends ListRecords
 {
+    use HasFinanceHeaderFilters;
+
     protected static string $resource = MerchantWithdrawalResource::class;
 
     protected function getHeaderActions(): array

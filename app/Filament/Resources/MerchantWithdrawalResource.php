@@ -50,8 +50,7 @@ class MerchantWithdrawalResource extends Resource
         return $table
             ->columns([
                 TextColumn::make('id')->label('#')->sortable(),
-                TextColumn::make('merchant.name')->label(__('admin.finance.fields.merchant'))->searchable()
-                    ->visible(fn () => (bool) auth()->user()?->isPlatformStaff()),
+                ...OrderResource::merchantColumns(),
                 TextColumn::make('amount')->label(__('admin.finance.withdrawal.amount'))->money('usd')->sortable(),
                 TextColumn::make('status')->label(__('admin.finance.fields.status'))->badge()
                     ->formatStateUsing(fn (string $state) => __('admin.finance.withdrawal.statuses.'.$state))
@@ -68,6 +67,8 @@ class MerchantWithdrawalResource extends Resource
                 TextColumn::make('created_at')->label(__('admin.finance.fields.created_at'))->dateTime()->sortable(),
             ])
             ->filters([
+                OrderResource::agentFilter()->visible(fn (): bool => (bool) auth()->user()?->is_super_admin),
+                OrderResource::merchantFilter(),
                 SelectFilter::make('status')->label(__('admin.finance.fields.status'))->options([
                     'pending' => __('admin.finance.withdrawal.statuses.pending'),
                     'approved' => __('admin.finance.withdrawal.statuses.approved'),

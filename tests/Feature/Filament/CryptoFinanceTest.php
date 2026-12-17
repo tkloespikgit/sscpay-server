@@ -204,15 +204,35 @@ class CryptoFinanceTest extends TestCase
 
     public function test_filters_keep_networks_and_chain_states_distinct(): void
     {
+        Filament::bootCurrentPanel();
         $otherNetwork = CryptoAssetBalance::factory()->create([
             'merchant_id' => $this->merchant->id, 'network' => 'ethereum-mainnet', 'balance_units' => '123456789123456789',
         ]);
         Livewire::test(ManageCryptoAssetBalances::class)->filterTable('network', 'ethereum-mainnet')
             ->assertCanSeeTableRecords([$otherNetwork])->assertCanNotSeeTableRecords([$this->assetBalance]);
-        Livewire::test(ManageCryptoChainEvents::class)->filterTable('chain_status', 'orphaned')->assertCanNotSeeTableRecords([$this->chainEvent]);
+        Livewire::test(ManageCryptoChainEvents::class)
+            ->assertSeeHtmlInOrder(['data-order-header-filter="network"', 'data-order-header-filter="asset"', 'data-order-header-filter="chain_status"'])
+            ->call('applyOrderHeaderFilter', 'chain_status', 'orphaned')
+            ->assertCanNotSeeTableRecords([$this->chainEvent]);
         $this->chainEvent->update(['orphaned_at' => now()]);
         Livewire::test(ManageCryptoChainEvents::class)->filterTable('chain_status', 'orphaned')->assertCanSeeTableRecords([$this->chainEvent])
             ->assertSee(__('crypto.finance.chain_states.orphaned'));
+    }
+
+    public function test_asset_balances_sort_by_last_update(): void
+    {
+        $this->assetBalance->forceFill(['updated_at' => now()])->save();
+        $older = CryptoAssetBalance::factory()->create([
+            'merchant_id' => $this->merchant->id,
+            'network' => 'ethereum-mainnet',
+            'updated_at' => now()->subDay(),
+        ]);
+
+        Livewire::test(ManageCryptoAssetBalances::class)
+            ->sortTable('updated_at', 'asc')
+            ->assertCanSeeTableRecords([$older, $this->assetBalance], inOrder: true)
+            ->sortTable('updated_at', 'desc')
+            ->assertCanSeeTableRecords([$this->assetBalance, $older], inOrder: true);
     }
 
     public function test_notes_are_escaped_in_withdrawal_details(): void
@@ -238,6 +258,8 @@ class CryptoFinanceTest extends TestCase
 
     public function test_crypto_fund_lists_filter_by_merchant_network_asset_and_withdrawal_status(): void
     {
+        Filament::setCurrentPanel('admin');
+        Filament::bootCurrentPanel();
         $this->actingAs($this->reviewer);
         $pending = $this->requestCrypto();
         $other = Merchant::create(['name' => 'Second crypto merchant', 'owner_id' => $this->reviewer->id, 'status' => true]);
@@ -249,7 +271,9 @@ class CryptoFinanceTest extends TestCase
             'status' => 'completed', 'requested_by' => $this->reviewer->id, 'destination_address' => 'TCompletedAddress',
         ]);
 
-        Livewire::test(ManageCryptoAssetBalances::class)->filterTable('merchant_id', (string) $this->merchant->id)
+        Livewire::test(ManageCryptoAssetBalances::class)
+            ->assertSeeHtmlInOrder(['data-order-header-filter="merchant_id"', 'data-order-header-filter="network"', 'data-order-header-filter="asset"'])
+            ->call('applyOrderHeaderFilter', 'merchant_id', (string) $this->merchant->id)
             ->assertCanSeeTableRecords([$this->assetBalance])->assertCanNotSeeTableRecords([$otherBalance]);
         Livewire::test(ManageCryptoAssetBalances::class)->filterTable('network', 'tron-mainnet')
             ->assertCanSeeTableRecords([$otherBalance])->assertCanNotSeeTableRecords([$this->assetBalance]);
@@ -263,19 +287,28 @@ class CryptoFinanceTest extends TestCase
             ->assertCanSeeTableRecords([$pending])->assertCanNotSeeTableRecords([$completed]);
         Livewire::test(ManageCryptoWithdrawals::class)->filterTable('asset', 'ETH')
             ->assertCanSeeTableRecords([$pending])->assertCanNotSeeTableRecords([$completed]);
-        Livewire::test(ManageCryptoWithdrawals::class)->filterTable('status', 'completed')
+        Livewire::test(ManageCryptoWithdrawals::class)
+            ->assertSeeHtmlInOrder(['data-order-header-filter="network"', 'data-order-header-filter="asset"', 'data-order-header-filter="status"'])
+            ->call('applyOrderHeaderFilter', 'status', 'completed')
             ->assertCanSeeTableRecords([$completed])->assertCanNotSeeTableRecords([$pending]);
 
         Livewire::test(ManageCryptoAssetStatements::class)->filterTable('merchant_id', (string) $other->id)
             ->assertSee('TCompletedAddress')->assertDontSee($pending->destination_address);
         Livewire::test(ManageCryptoAssetStatements::class)->filterTable('network', 'ethereum-sepolia')
             ->assertSee($pending->destination_address)->assertDontSee('TCompletedAddress');
-        Livewire::test(ManageCryptoAssetStatements::class)->filterTable('asset', 'USDT')
+        Livewire::test(ManageCryptoAssetStatements::class)
+            ->assertSeeHtml('data-order-header-filter="kind"')
+            ->call('applyOrderHeaderFilter', 'asset', 'USDT')
             ->assertSee('TCompletedAddress')->assertDontSee($pending->destination_address);
         $this->assertNull(Livewire::test(ManageCryptoAssetStatements::class)->instance()->getTable()->getFilter('status'));
 
+        Filament::setCurrentPanel('merchant');
         $this->actingAs($this->requester);
-        Livewire::test(ManageCryptoAssetBalances::class)->assertTableFilterHidden('merchant_id');
+        Livewire::test(ManageCryptoAssetBalances::class)
+            ->assertTableFilterHidden('merchant_id')
+            ->assertDontSeeHtml('data-order-header-filter="merchant_id"')
+            ->call('applyOrderHeaderFilter', 'merchant_id', (string) $other->id)
+            ->assertForbidden();
         Livewire::test(ManageCryptoWithdrawals::class)->assertTableFilterHidden('merchant_id');
         Livewire::test(ManageCryptoAssetStatements::class)->assertTableFilterHidden('merchant_id');
     }

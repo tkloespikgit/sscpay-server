@@ -32,7 +32,9 @@ class CryptoChainEventResource extends CryptoFinanceResource
         return $table->description(__('crypto.finance.chain_help'))->columns([
             TextColumn::make('merchant.name')->label(__('admin.finance.fields.merchant'))->searchable(),
             TextColumn::make('cryptoPaymentRequest.order.order_no')->label(__('admin.finance.txn.order_no'))->searchable(),
-            Display::network(), Display::column('amount_units'),
+            Display::network(),
+            TextColumn::make('asset')->label(__('crypto.config.asset')),
+            Display::column('amount_units'),
             TextColumn::make('transaction_hash')->label(__('crypto.finance.fields.transaction_hash'))->searchable()->limit(20)->copyable(),
             TextColumn::make('event_position')->label(__('crypto.finance.fields.event_position'))->toggleable(),
             TextColumn::make('chain_status')->label(__('crypto.finance.fields.chain_status'))->state(fn (CryptoChainEvent $record): string => Display::eventStatus($record))
@@ -44,6 +46,7 @@ class CryptoChainEventResource extends CryptoFinanceResource
                 ->formatStateUsing(fn (string $state): string => __('crypto.finance.request_states.'.$state)),
             TextColumn::make('block_time')->label(__('crypto.finance.fields.block_time'))->dateTime()->sortable(),
         ])->filters([
+            Display::merchantFilter(),
             ...Display::filters(),
             SelectFilter::make('chain_status')->label(__('crypto.finance.fields.chain_status'))->options(__('crypto.finance.chain_states'))
                 ->query(function (Builder $query, array $data): Builder {

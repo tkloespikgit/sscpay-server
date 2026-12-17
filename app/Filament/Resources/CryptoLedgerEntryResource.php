@@ -34,12 +34,15 @@ class CryptoLedgerEntryResource extends CryptoFinanceResource
             TextColumn::make('id')->label('ID')->sortable(),
             TextColumn::make('merchant.name')->label(__('admin.finance.fields.merchant'))->searchable(),
             TextColumn::make('order.order_no')->label(__('admin.finance.txn.order_no'))->searchable(),
-            Display::network(), Display::column('gross_units'), Display::column('fee_units'), Display::column('amount_units', 'net_units'),
+            Display::network(),
+            TextColumn::make('asset')->label(__('crypto.config.asset')),
+            Display::column('gross_units'), Display::column('fee_units'), Display::column('amount_units', 'net_units'),
             TextColumn::make('cryptoPaymentRequest.status')->label(__('crypto.finance.fields.request_status'))->badge()
                 ->formatStateUsing(fn (string $state): string => __('crypto.finance.request_states.'.$state))
                 ->color(fn (string $state): string => $state === 'credited' ? 'success' : 'warning'),
             TextColumn::make('created_at')->label(__('admin.finance.fields.created_at'))->dateTime()->sortable(),
         ])->filters([
+            Display::merchantFilter(),
             ...Display::filters(),
             SelectFilter::make('crypto_asset_balance_id')->label(__('crypto.finance.fields.balance_id'))
                 ->searchable()

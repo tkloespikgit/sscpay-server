@@ -31,6 +31,8 @@ use Filament\Schemas\Schema;
 use Filament\Support\Enums\Width;
 use Filament\Tables\Columns\IconColumn;
 use Filament\Tables\Columns\TextColumn;
+use Filament\Tables\Filters\SelectFilter;
+use Filament\Tables\Filters\TernaryFilter;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
@@ -125,6 +127,20 @@ class MerchantResource extends Resource
                 TextColumn::make('pending_settlement_balance')->label(__('settlement.balances.pending_settlement'))->money('usd')->toggleable(),
                 TextColumn::make('applications_count')->counts('applications')->label(__('admin.merchant.fields.applications_count')),
                 TextColumn::make('created_at')->label(__('admin.merchant.fields.created_at'))->dateTime()->sortable(),
+            ])
+            ->filters([
+                SelectFilter::make('owner_id')
+                    ->label(__('admin.merchant.fields.owner'))
+                    ->visible(fn (): bool => (bool) auth()->user()?->is_super_admin)
+                    ->options(fn (): array => ['platform' => __('admin.merchant.placeholders.owner_platform')]
+                        + User::query()->whereIn('id', Merchant::query()->select('owner_id'))->orderBy('name')->pluck('name', 'id')->all())
+                    ->searchable()
+                    ->query(fn (Builder $query, array $data): Builder => match ($data['value'] ?? null) {
+                        null, '' => $query,
+                        'platform' => $query->whereNull('owner_id'),
+                        default => $query->where('owner_id', $data['value']),
+                    }),
+                TernaryFilter::make('status')->label(__('admin.merchant.fields.status')),
             ])
             ->recordActions([
                 static::integrationInfoAction(),

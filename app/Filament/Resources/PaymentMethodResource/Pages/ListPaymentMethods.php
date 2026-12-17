@@ -3,6 +3,7 @@
 namespace App\Filament\Resources\PaymentMethodResource\Pages;
 
 use App\Filament\Resources\PaymentMethodResource;
+use App\Filament\Support\HasOrderHeaderFilters;
 use App\Models\Merchant;
 use App\Models\User;
 use Filament\Actions\CreateAction;
@@ -11,7 +12,20 @@ use Livewire\Attributes\Computed;
 
 class ListPaymentMethods extends ListRecords
 {
+    use HasOrderHeaderFilters;
+
     protected static string $resource = PaymentMethodResource::class;
+
+    protected function headerFilterColumns(): array
+    {
+        return [
+            'merchant.name' => 'merchant_id',
+            'payment_type' => 'payment_type',
+            'is_active' => 'is_active',
+            'ownership' => 'ownership',
+            'site_products_exists' => 'product_sync',
+        ];
+    }
 
     #[Computed]
     public function financialMerchant(): ?Merchant

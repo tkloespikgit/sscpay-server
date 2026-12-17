@@ -9,7 +9,6 @@ use Filament\Actions\ViewAction;
 use Filament\Forms\Components\DateTimePicker;
 use Filament\Resources\Resource;
 use Filament\Tables\Columns\TextColumn;
-use Filament\Tables\Enums\FiltersLayout;
 use Filament\Tables\Filters\Filter;
 use Filament\Tables\Filters\SelectFilter;
 use Filament\Tables\Table;
@@ -159,8 +158,7 @@ class LogisticsImportTaskResource extends Resource
                         $data['created_to'] ?? null,
                         fn (Builder $q, string $date): Builder => $q->where('logistics_import_tasks.created_at', '<=', $date)
                     )),
-            ], layout: FiltersLayout::AboveContent)
-            ->filtersFormColumns(3)
+            ])
             ->recordActions([
                 ViewAction::make(),
             ])

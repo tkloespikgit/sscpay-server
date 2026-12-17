@@ -6,7 +6,7 @@ return [
     'defaults_title' => 'Merchant default financial settings',
     'defaults_description' => 'These defaults are copied when a system payment method is newly assigned. Saving the merchant also fills missing settings for existing assignments. Existing independent settings are preserved, including blanks and zero.',
     'effective_description' => 'Fees and reserves show the effective settings for your merchant. Blank overrides inherit channel defaults. Platform administrators maintain these settings.',
-    'merchant_filter' => 'View effective merchant settings',
+    'merchant_filter' => 'Merchant',
     'platform_default_description' => 'Showing channel defaults for fees and reserves. Select a merchant to view effective financial settings for the payment methods available to that merchant.',
     'selected_merchant_description' => 'Showing effective fees, reserves, and settlement terms for :merchant. Blank fees and reserves inherit channel defaults; blank settlement terms inherit merchant defaults.',
     'fee_percent' => 'Transaction fee percentage',

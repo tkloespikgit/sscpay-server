@@ -8,7 +8,6 @@ use App\Filament\Pages\AdminDashboard;
 use App\Filament\Resources\OrderDisputeEventResource\Pages\ListOrderDisputeEvents;
 use App\Filament\Resources\OrderResource;
 use App\Filament\Resources\OrderResource\Pages\ListOrders;
-use App\Filament\Support\OrderTableToolbar;
 use App\Http\Controllers\PluginDownloadController;
 use App\Services\CryptoOrderStatisticsService;
 use App\Support\CryptoFinanceAccess;
@@ -200,15 +199,6 @@ body, .fi-main, .fi-layout {
                 </style>
                 '
             )
-            ->renderHook(TablesRenderHook::HEADER_CELL, function (array $data): string {
-                $livewire = Livewire::current();
-
-                if ($data['isReordering'] || ! $livewire || ! method_exists($livewire, 'renderOrderHeaderFilter')) {
-                    return '';
-                }
-
-                return $livewire->renderOrderHeaderFilter($data['column']);
-            })
             ->renderHook(
                 TablesRenderHook::TOOLBAR_REORDER_TRIGGER_BEFORE,
                 function (): string {
@@ -228,39 +218,12 @@ body, .fi-main, .fi-layout {
                 }
             )
             ->renderHook(
-                TablesRenderHook::TOOLBAR_COLUMN_MANAGER_TRIGGER_BEFORE,
-                function (): string {
-                    $table = OrderTableToolbar::inlineFiltersFor(Livewire::current());
-
-                    if ($table === null) {
-                        return '';
-                    }
-
-                    return $table->getFiltersTriggerAction()
-                        ->badge($table->getActiveFiltersCount())
-                        ->alpineClickHandler('areFiltersOpen = !areFiltersOpen')
-                        ->extraAttributes([
-                            'x-bind:aria-expanded' => 'areFiltersOpen.toString()',
-                            'aria-controls' => 'order-list-filters',
-                        ], merge: true)
-                        ->toHtml();
-                }
-            )
-            // TOOLBAR_AFTER 不传 scopes，通过当前 Livewire 页面限定筛选表单和统计的显示范围。
-            ->renderHook(
                 TablesRenderHook::TOOLBAR_AFTER,
                 function (): string {
                     $livewire = Livewire::current();
-                    $table = OrderTableToolbar::inlineFiltersFor($livewire);
-
-                    if ($table === null) {
-                        return '';
-                    }
-
-                    $filters = view('filament.tables.order-list-filters', ['table' => $table])->render();
 
                     if (! $livewire instanceof ListOrders) {
-                        return $filters;
+                        return '';
                     }
 
                     $summary = $livewire->showOrderSummary ? [
@@ -270,7 +233,7 @@ body, .fi-main, .fi-layout {
                             ? app(CryptoOrderStatisticsService::class)->summarize($livewire->getFilteredTableQuery()) : [],
                     ] : null;
 
-                    return $filters.view('filament.tables.order-list-summary', ['summary' => $summary])->render();
+                    return view('filament.tables.order-list-summary', ['summary' => $summary])->render();
                 }
             )
             ->maxContentWidth('full')

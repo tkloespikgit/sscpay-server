@@ -98,6 +98,34 @@ class MerchantReserveResourceTest extends TestCase
             ->assertActionHidden(TestAction::make('releaseFundFreeze')->table($consumed));
     }
 
+    public function test_reserves_sort_by_displayed_remaining_amount_and_planned_release(): void
+    {
+        $this->createMerchantAndApplication();
+        $user = $this->reserveUser();
+        $base = [
+            'merchant_id' => $this->merchant->id,
+            'status' => MerchantFundFreeze::STATUS_FROZEN,
+            'reason' => 'Reserve sorting fixture',
+            'frozen_at' => '2026-10-15 12:00:00',
+        ];
+        $partial = MerchantFundFreeze::create($base + [
+            'amount' => '25.00', 'remaining_amount' => '5.00', 'release_at' => '2026-11-15 12:00:00',
+        ]);
+        $legacy = MerchantFundFreeze::create($base + [
+            'amount' => '10.00', 'release_at' => '2026-11-14 12:00:00',
+        ]);
+
+        Livewire::actingAs($user)->test(ListMerchantFundFreezes::class)
+            ->sortTable('remaining_amount', 'asc')
+            ->assertCanSeeTableRecords([$partial, $legacy], inOrder: true)
+            ->sortTable('remaining_amount', 'desc')
+            ->assertCanSeeTableRecords([$legacy, $partial], inOrder: true)
+            ->sortTable('release_at', 'asc')
+            ->assertCanSeeTableRecords([$legacy, $partial], inOrder: true)
+            ->sortTable('release_at', 'desc')
+            ->assertCanSeeTableRecords([$partial, $legacy], inOrder: true);
+    }
+
     public function test_zero_total_settlement_entries_show_each_balance_transfer(): void
     {
         $this->createMerchantAndApplication();

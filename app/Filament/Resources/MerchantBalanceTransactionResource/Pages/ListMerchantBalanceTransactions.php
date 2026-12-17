@@ -5,6 +5,7 @@ namespace App\Filament\Resources\MerchantBalanceTransactionResource\Pages;
 use App\Exceptions\BalanceOperationException;
 use App\Filament\Resources\MerchantBalanceTransactionResource;
 use App\Filament\Support\FinanceSecurity;
+use App\Filament\Support\HasFinanceHeaderFilters;
 use App\Services\BalanceService;
 use App\Support\Permissions;
 use Filament\Actions\Action;
@@ -15,6 +16,8 @@ use Filament\Resources\Pages\ListRecords;
 
 class ListMerchantBalanceTransactions extends ListRecords
 {
+    use HasFinanceHeaderFilters;
+
     protected static string $resource = MerchantBalanceTransactionResource::class;
 
     /**

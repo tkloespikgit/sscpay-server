@@ -2,6 +2,7 @@
 
 namespace App\Filament\Pages;
 
+use App\Filament\Support\HasOrderHeaderFilters;
 use App\Models\Merchant;
 use App\Models\PaymentMethod;
 use App\Models\User;
@@ -34,6 +35,7 @@ use Illuminate\Validation\ValidationException;
 
 class TelegramNotificationRoutes extends Page implements HasTable
 {
+    use HasOrderHeaderFilters;
     use InteractsWithTable;
 
     protected static string|\BackedEnum|null $navigationIcon = 'heroicon-o-bell';
@@ -47,6 +49,16 @@ class TelegramNotificationRoutes extends Page implements HasTable
     protected TelegramMessageTemplate $templates;
 
     protected TelegramNotificationRouter $router;
+
+    protected function headerFilterColumns(): array
+    {
+        return ['enabled' => 'enabled'];
+    }
+
+    protected function canApplyHeaderFilters(): bool
+    {
+        return static::canAccess();
+    }
 
     public function boot(TelegramNotificationSettings $settings, TelegramMessageTemplate $templates, TelegramNotificationRouter $router): void
     {

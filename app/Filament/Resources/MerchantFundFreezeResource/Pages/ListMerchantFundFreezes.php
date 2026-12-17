@@ -5,6 +5,7 @@ namespace App\Filament\Resources\MerchantFundFreezeResource\Pages;
 use App\Exceptions\BalanceOperationException;
 use App\Filament\Resources\MerchantFundFreezeResource;
 use App\Filament\Support\FinanceSecurity;
+use App\Filament\Support\HasFinanceHeaderFilters;
 use App\Models\Merchant;
 use App\Services\BalanceService;
 use App\Support\Permissions;
@@ -19,6 +20,8 @@ use Illuminate\Support\Carbon;
 
 class ListMerchantFundFreezes extends ListRecords
 {
+    use HasFinanceHeaderFilters;
+
     protected static string $resource = MerchantFundFreezeResource::class;
 
     protected function getHeaderActions(): array

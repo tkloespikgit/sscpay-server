@@ -16,7 +16,6 @@ use Filament\Forms\Components\DatePicker;
 use Filament\Forms\Components\TextInput;
 use Filament\Resources\Resource;
 use Filament\Tables\Columns\TextColumn;
-use Filament\Tables\Enums\FiltersLayout;
 use Filament\Tables\Filters\Filter;
 use Filament\Tables\Filters\SelectFilter;
 use Filament\Tables\Table;
@@ -271,8 +270,7 @@ class OrderResource extends Resource
                     ->query(fn (Builder $query, array $data): Builder => $query
                         ->when(($data['value'] ?? null) === 'shipped', fn (Builder $q): Builder => $q->whereHas('shipping'))
                         ->when(($data['value'] ?? null) === 'unshipped', fn (Builder $q): Builder => $q->doesntHave('shipping'))),
-            ], layout: FiltersLayout::AboveContent)
-            ->filtersFormColumns(4)
+            ])
             ->recordActions([])
             ->defaultSort('created_at', 'desc');
     }

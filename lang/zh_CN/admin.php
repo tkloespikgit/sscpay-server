@@ -558,6 +558,13 @@ return [
             'assigned_merchants_count' => '已分配商户数',
             'deleted_at' => '删除时间',
         ],
+        'filters' => [
+            'status' => '状态',
+            'enabled' => '启用',
+            'disabled' => '停用',
+            'ownership' => '渠道归属',
+            'merchant_owned' => '商户自有',
+        ],
         'sync_statuses' => [
             'synced' => '已同步',
             'not_synced' => '未同步',
@@ -656,6 +663,10 @@ return [
     ],
 
     'payment_group' => [
+        'filters' => [
+            'enabled' => '启用',
+            'disabled' => '停用',
+        ],
         'model_label' => '支付组',
         'model_label_plural' => '支付组',
         'method_panel' => [

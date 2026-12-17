@@ -29,6 +29,7 @@ class SystemConfigResourceTest extends TestCase
 
     public function test_group_tabs_filter_existing_and_new_groups_without_hiding_their_configuration(): void
     {
+        Filament::bootCurrentPanel();
         $exchange = $this->config('test.exchange', 'exchange', SystemConfig::TYPE_NUMBER, '2');
         $custom = $this->config('test.custom', 'custom_group', SystemConfig::TYPE_STRING, 'custom');
         $ungrouped = $this->config('test.ungrouped', null, SystemConfig::TYPE_STRING, 'ungrouped');
@@ -40,11 +41,16 @@ class SystemConfigResourceTest extends TestCase
             ->assertOk()
             ->assertCanSeeTableRecords([$exchange, $custom, $ungrouped, $reservedGroup])
             ->set('activeTab', 'group:exchange')
+            ->assertSet('tableFilters.group.value', 'group:exchange')
             ->assertCanSeeTableRecords([$exchange])
             ->assertCanNotSeeTableRecords([$custom])
             ->set('activeTab', 'group:custom_group')
             ->assertCanSeeTableRecords([$custom])
             ->assertCanNotSeeTableRecords([$exchange, $ungrouped])
+            ->call('applyOrderHeaderFilter', 'group', 'group:exchange')
+            ->assertSet('activeTab', 'group:exchange')
+            ->assertCanSeeTableRecords([$exchange])
+            ->assertCanNotSeeTableRecords([$custom])
             ->set('activeTab', 'ungrouped')
             ->assertCanSeeTableRecords([$ungrouped])
             ->assertCanNotSeeTableRecords([$exchange, $custom])
@@ -52,9 +58,36 @@ class SystemConfigResourceTest extends TestCase
             ->assertCanSeeTableRecords([$reservedGroup])
             ->assertCanNotSeeTableRecords([$exchange, $custom, $ungrouped])
             ->set('activeTab', 'all')
+            ->assertCanSeeTableRecords([$exchange, $custom, $ungrouped, $reservedGroup])
+            ->assertSeeHtmlInOrder(['data-order-header-filter="group"', 'data-order-header-filter="value_type"'])
+            ->call('applyOrderHeaderFilter', 'group', 'ungrouped')
+            ->assertSet('activeTab', 'ungrouped')
+            ->assertCanSeeTableRecords([$ungrouped])
+            ->assertCanNotSeeTableRecords([$exchange, $custom, $reservedGroup])
+            ->call('applyOrderHeaderFilter', 'group', '')
+            ->assertSet('activeTab', 'all')
+            ->call('applyOrderHeaderFilter', 'value_type', SystemConfig::TYPE_NUMBER)
+            ->assertCanSeeTableRecords([$exchange])
+            ->assertCanNotSeeTableRecords([$custom, $ungrouped, $reservedGroup])
+            ->set('tableDeferredFilters.value_type.value', SystemConfig::TYPE_STRING)
+            ->set('activeTab', 'group:exchange')
+            ->assertSet('tableDeferredFilters.value_type.value', SystemConfig::TYPE_STRING)
+            ->assertCanSeeTableRecords([$exchange])
+            ->call('resetTableFiltersForm')
+            ->assertSet('activeTab', 'all')
             ->assertCanSeeTableRecords([$exchange, $custom, $ungrouped, $reservedGroup]);
 
         $this->assertSame(1, (int) $component->instance()->getTabs()['group:custom_group']->getBadge());
+
+        Livewire::withQueryParams(['tab' => 'group:custom_group'])->test(ListSystemConfigs::class)
+            ->assertSet('tableFilters.group.value', 'group:custom_group')
+            ->assertCanSeeTableRecords([$custom])
+            ->assertCanNotSeeTableRecords([$exchange]);
+
+        Livewire::withQueryParams(['filters' => ['group' => ['value' => 'all']]])->test(ListSystemConfigs::class)
+            ->assertSet('activeTab', 'group:all')
+            ->assertCanSeeTableRecords([$reservedGroup])
+            ->assertCanNotSeeTableRecords([$custom, $exchange]);
     }
 
     public function test_the_list_can_search_configuration_keys_and_descriptions(): void

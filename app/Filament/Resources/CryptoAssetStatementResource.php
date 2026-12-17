@@ -30,7 +30,6 @@ class CryptoAssetStatementResource extends CryptoFinanceResource
     public static function table(Table $table): Table
     {
         return $table->description(__('crypto.finance.statement_help'))->columns([
-            TextColumn::make('created_at')->label(__('admin.finance.fields.created_at'))->dateTime()->sortable(),
             TextColumn::make('merchant.name')->label(__('admin.finance.fields.merchant'))->searchable(),
             TextColumn::make('kind')->label(__('crypto.finance.fields.action'))->badge()
                 ->formatStateUsing(fn (string $state): string => __('crypto.finance.statement_kinds.'.$state))
@@ -46,6 +45,7 @@ class CryptoAssetStatementResource extends CryptoFinanceResource
             TextColumn::make('status')->label(__('crypto.finance.fields.statement_status'))->badge()
                 ->formatStateUsing(fn (CryptoAssetStatement $record, string $state): string => $record->kind === 'withdrawal'
                     ? __('crypto.finance.states.'.$state) : __('crypto.finance.request_states.credited')),
+            TextColumn::make('created_at')->label(__('admin.finance.fields.created_at'))->dateTime()->sortable(),
         ])->filters([
             SelectFilter::make('kind')->label(__('crypto.finance.fields.action'))->options(__('crypto.finance.statement_kinds')),
             Display::merchantFilter(),
