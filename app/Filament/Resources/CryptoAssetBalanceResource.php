@@ -24,7 +24,7 @@ class CryptoAssetBalanceResource extends CryptoFinanceResource
 
     public static function table(Table $table): Table
     {
-        return $table->description(__('crypto.finance.balance_help'))->columns([
+        return $table->arguments(['toolbarDescription' => __('crypto.finance.balance_help')])->columns([
             TextColumn::make('merchant.name')->label(__('admin.finance.fields.merchant'))->searchable(),
             Display::network(),
             TextColumn::make('asset')->label(__('crypto.config.asset')),

@@ -31,8 +31,8 @@ class CryptoWithdrawalResource extends CryptoFinanceResource
 
     public static function table(Table $table): Table
     {
-        return $table->description(__('crypto.finance.withdrawal_help'))->columns([
-            TextColumn::make('id')->label('ID')->sortable()->searchable(),
+        return $table->arguments(['toolbarDescription' => __('crypto.finance.withdrawal_help')])->columns([
+            TextColumn::make('id')->label('ID')->sortable()->searchable()->toggleable(isToggledHiddenByDefault: true),
             TextColumn::make('merchant.name')->label(__('admin.finance.fields.merchant'))->searchable(),
             Display::network(),
             TextColumn::make('asset')->label(__('crypto.config.asset')),

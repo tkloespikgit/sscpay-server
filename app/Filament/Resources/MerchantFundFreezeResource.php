@@ -54,7 +54,7 @@ class MerchantFundFreezeResource extends Resource
     {
         return $table
             ->columns([
-                TextColumn::make('id')->label('#')->sortable(),
+                TextColumn::make('id')->label('#')->sortable()->toggleable(isToggledHiddenByDefault: true),
                 ...OrderResource::merchantColumns(),
                 TextColumn::make('source')->label(__('settlement.reserve.source'))
                     ->state(fn (MerchantFundFreeze $record): string => $record->order_id ? 'rolling' : 'fixed')

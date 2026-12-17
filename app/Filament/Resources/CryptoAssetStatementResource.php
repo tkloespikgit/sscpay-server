@@ -29,7 +29,7 @@ class CryptoAssetStatementResource extends CryptoFinanceResource
 
     public static function table(Table $table): Table
     {
-        return $table->description(__('crypto.finance.statement_help'))->columns([
+        return $table->arguments(['toolbarDescription' => __('crypto.finance.statement_help')])->columns([
             TextColumn::make('merchant.name')->label(__('admin.finance.fields.merchant'))->searchable(),
             TextColumn::make('kind')->label(__('crypto.finance.fields.action'))->badge()
                 ->formatStateUsing(fn (string $state): string => __('crypto.finance.statement_kinds.'.$state))

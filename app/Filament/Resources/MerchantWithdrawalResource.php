@@ -49,7 +49,7 @@ class MerchantWithdrawalResource extends Resource
     {
         return $table
             ->columns([
-                TextColumn::make('id')->label('#')->sortable(),
+                TextColumn::make('id')->label('#')->sortable()->toggleable(isToggledHiddenByDefault: true),
                 ...OrderResource::merchantColumns(),
                 TextColumn::make('amount')->label(__('admin.finance.withdrawal.amount'))->money('usd')->sortable(),
                 TextColumn::make('status')->label(__('admin.finance.fields.status'))->badge()

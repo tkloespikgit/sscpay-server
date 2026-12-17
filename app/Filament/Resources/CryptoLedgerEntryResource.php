@@ -30,7 +30,7 @@ class CryptoLedgerEntryResource extends CryptoFinanceResource
 
     public static function table(Table $table): Table
     {
-        return $table->description(__('crypto.finance.income_help'))->columns([
+        return $table->arguments(['toolbarDescription' => __('crypto.finance.income_help')])->columns([
             TextColumn::make('id')->label('ID')->sortable(),
             TextColumn::make('merchant.name')->label(__('admin.finance.fields.merchant'))->searchable(),
             TextColumn::make('order.order_no')->label(__('admin.finance.txn.order_no'))->searchable(),

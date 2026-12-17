@@ -2,6 +2,12 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
+## 2026-12-17 调整资金列表编号列与支付方式说明布局（当前工作区）
+
+- 虚拟币资金下的六个列表和「支付方式」列表在工具栏左侧显示说明，搜索和筛选位于右侧，窄屏可换行。支付方式说明随商户筛选切换渠道默认配置和该商户生效配置的文案。[工具栏](../app/Filament/Support/TableToolbar.php) · [说明模板](../resources/views/filament/tables/toolbar-description.blade.php)
+- 「保证金流水」「提现管理」「加密资产取款」默认隐藏最左侧的编号列，可在「显示列」中勾选并按编号排序。三个列表沿用各自的默认排序。[保证金流水](../app/Filament/Resources/MerchantFundFreezeResource.php) · [提现管理](../app/Filament/Resources/MerchantWithdrawalResource.php) · [加密资产取款](../app/Filament/Resources/CryptoWithdrawalResource.php)
+- Chrome 核对七个列表的桌面布局、窄屏说明换行和支付方式的商户筛选联动，并验证三个编号列默认隐藏、勾选后显示在首列且可升序和降序。合并回归通过 70 项、784 个断言，Pint、前端构建和 `git diff --check` 通过。
+
 ## 2026-12-17 普通商户仪表板增加上期对比与订单明细（当前工作区）
 
 - 商户仪表板移除「支付方式使用占比」图，继续显示独立的支付成功率区块和原有支付统计页签。[仪表板](../app/Filament/Pages/AdminDashboard.php) · [明细弹窗](../resources/views/filament/pages/dashboard-order-details.blade.php)

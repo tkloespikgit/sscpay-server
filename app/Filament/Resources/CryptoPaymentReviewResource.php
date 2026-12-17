@@ -56,7 +56,7 @@ class CryptoPaymentReviewResource extends CryptoFinanceResource
 
     public static function table(Table $table): Table
     {
-        return $table->description(__('crypto.review.help'))->columns([
+        return $table->arguments(['toolbarDescription' => __('crypto.review.help')])->columns([
             TextColumn::make('order_no')->label(__('admin.finance.txn.order_no'))->searchable(),
             TextColumn::make('merchant.name')->label(__('admin.finance.fields.merchant'))->searchable(),
             TextColumn::make('denomination')->label(__('crypto.order.denomination'))->state(fn (Order $record): string => CryptoOrderDisplay::denomination($record)),
