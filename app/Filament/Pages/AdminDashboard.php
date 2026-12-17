@@ -6,7 +6,6 @@ use App\Filament\Widgets\MerchantBalanceOverview;
 use App\Filament\Widgets\MerchantSalesRanking;
 use App\Filament\Widgets\OrderStatsBreakdownTable;
 use App\Filament\Widgets\OrderTrendChart;
-use App\Filament\Widgets\PaymentMethodBreakdownChart;
 use App\Filament\Widgets\PaymentMethodRanking;
 use App\Filament\Widgets\PaymentSuccessRate;
 use App\Filament\Widgets\StatsOverview;
@@ -97,7 +96,7 @@ class AdminDashboard extends BaseDashboard
 
     public function getSelectedDashboardDimensions(): array
     {
-        abort_unless(static::canViewPlatformMetrics(), 403);
+        abort_unless(static::canAccess(), 403);
 
         $service = app(DashboardService::class);
         $selected = [];
@@ -132,10 +131,15 @@ class AdminDashboard extends BaseDashboard
         return static::canViewPlatformMetrics() && OrderStats::canAccess();
     }
 
+    public static function canViewMetricOrderDetails(): bool
+    {
+        return static::canAccess() && OrderStats::canAccess();
+    }
+
     public function orderDetailsAction(): Action
     {
         return Action::make('orderDetails')
-            ->authorize(fn (): bool => static::canViewPlatformOrderReports())
+            ->authorize(fn (): bool => static::canViewMetricOrderDetails())
             ->modalHeading(__('admin.dashboard.details.heading'))
             ->modalWidth(Width::SevenExtraLarge)
             ->modalSubmitAction(false)
@@ -143,7 +147,10 @@ class AdminDashboard extends BaseDashboard
                 $this->dashboardOrderPage = 1;
             })
             ->modalContent(function (array $arguments): ViewContract {
-                abort_unless(static::canViewPlatformOrderReports(), 403);
+                abort_unless(static::canViewMetricOrderDetails(), 403);
+                $superAdmin = (bool) auth()->user()?->is_super_admin;
+                abort_if(! $superAdmin && (isset($arguments['date']) || isset($arguments['report'])), 403);
+
                 $selection = Validator::make($arguments, [
                     'metric' => ['required', Rule::in(['created', 'paid', 'failed'])],
                     'date' => ['nullable', 'date_format:Y-m-d'],
@@ -153,8 +160,6 @@ class AdminDashboard extends BaseDashboard
                 $metric = $selection['metric'];
                 $date = $selection['date'] ?? null;
                 $report = $selection['report'] ?? null;
-                $superAdmin = (bool) auth()->user()?->is_super_admin;
-                abort_unless($superAdmin || ($date === null && $report === null), 403);
 
                 $service = app(DashboardService::class);
                 $group = null;
@@ -182,7 +187,7 @@ class AdminDashboard extends BaseDashboard
 
     public function changeDashboardOrderPage(int $direction): void
     {
-        abort_unless(static::canViewPlatformOrderReports() && $this->getMountedAction()?->getName() === 'orderDetails', 403);
+        abort_unless(static::canViewMetricOrderDetails() && $this->getMountedAction()?->getName() === 'orderDetails', 403);
         abort_unless(in_array($direction, [-1, 1], true), 422);
 
         $this->dashboardOrderPage = max(1, $this->dashboardOrderPage + $direction);
@@ -430,7 +435,7 @@ class AdminDashboard extends BaseDashboard
             OrderTrendChart::class,
             TransactionAmountTrendChart::class,
             MerchantSalesRanking::class,
-            $showsPlatformMetrics ? PaymentMethodRanking::class : PaymentMethodBreakdownChart::class,
+            ...($showsPlatformMetrics ? [PaymentMethodRanking::class] : []),
         ];
     }
 

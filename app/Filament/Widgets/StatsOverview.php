@@ -32,17 +32,13 @@ class StatsOverview extends StatsOverviewWidget
     #[Computed]
     public function periodComparison(): ?array
     {
-        abort_unless(AdminDashboard::canViewPlatformMetrics(), 403);
+        abort_unless(static::canView(), 403);
 
         return app(DashboardService::class)->comparison(DashboardService::viewerMerchantIds(), $this->pageFilters ?? []);
     }
 
     protected function getDescription(): ?string
     {
-        if (! AdminDashboard::canViewPlatformMetrics()) {
-            return null;
-        }
-
         $comparison = $this->periodComparison;
 
         return $comparison === null ? __('admin.dashboard.comparison.unavailable')
@@ -60,33 +56,24 @@ class StatsOverview extends StatsOverviewWidget
         $superAdmin = (bool) auth()->user()?->is_super_admin;
         $stats = app(DashboardService::class)->summary(DashboardService::viewerMerchantIds(), $this->pageFilters ?? [], completedOnly: $superAdmin);
 
-        if (AdminDashboard::canViewPlatformMetrics()) {
-            $terminal = $stats['paid_orders'] + $stats['unpaid_terminal_orders'];
-            $createdNote = __('admin.dashboard.stats.by_created_date');
-            if (! $superAdmin && ! $stats['is_complete']) {
-                $createdNote .= ' · '.__('admin.dashboard.stats.incomplete');
-            }
-
-            return [
-                $this->comparisonStat('total_orders', __('admin.dashboard.stats.created_orders'), number_format($stats['total_orders']), $createdNote, __('admin.dashboard.details.view_created')),
-                $this->comparisonStat('paid_orders', __('admin.dashboard.stats.paid_orders'), number_format($stats['paid_orders']), __('admin.dashboard.stats.by_paid_date'), __('admin.dashboard.details.view_paid')),
-                $this->comparisonStat('total_amount_usd', __('admin.dashboard.stats.total_amount_usd'), '$'.number_format($stats['total_amount_usd'], 2), __('admin.dashboard.stats.by_paid_date'), __('admin.dashboard.details.view_amount')),
-                $this->comparisonStat('success_rate', __('admin.dashboard.success_rate.rate'), $terminal ? number_format(100 * $stats['paid_orders'] / $terminal, 1).'%' : '—', __('admin.dashboard.stats.success_sample', ['paid' => number_format($stats['paid_orders']), 'terminal' => number_format($terminal)]), __('admin.dashboard.details.view_failed', ['count' => number_format($stats['failed_orders'])])),
-            ];
+        $platform = AdminDashboard::canViewPlatformMetrics();
+        $createdNote = __('admin.dashboard.stats.by_created_date');
+        if (! $superAdmin && ! $stats['is_complete']) {
+            $createdNote .= ' · '.__('admin.dashboard.stats.incomplete');
         }
 
-        $cards = [
-            Stat::make(__('admin.dashboard.stats.total_orders'), number_format($stats['total_orders'])),
-            Stat::make(__('admin.dashboard.stats.paid_orders'), number_format($stats['paid_orders'])),
-            Stat::make(__('admin.dashboard.stats.total_amount_usd'), '$'.number_format($stats['total_amount_usd'], 2)),
-            Stat::make(__('admin.dashboard.stats.failed_orders'), number_format($stats['failed_orders'])),
+        $failedCount = number_format($stats['failed_orders']);
+        $failedLink = __('admin.dashboard.details.view_failed', ['count' => $failedCount]);
+        $terminal = $stats['paid_orders'] + $stats['unpaid_terminal_orders'];
+
+        return [
+            $this->comparisonStat('total_orders', __($platform ? 'admin.dashboard.stats.created_orders' : 'admin.dashboard.stats.total_orders'), number_format($stats['total_orders']), $createdNote, __('admin.dashboard.details.view_created')),
+            $this->comparisonStat('paid_orders', __('admin.dashboard.stats.paid_orders'), number_format($stats['paid_orders']), __('admin.dashboard.stats.by_paid_date'), __('admin.dashboard.details.view_paid')),
+            $this->comparisonStat('total_amount_usd', __('admin.dashboard.stats.total_amount_usd'), '$'.number_format($stats['total_amount_usd'], 2), __('admin.dashboard.stats.by_paid_date'), __('admin.dashboard.details.view_amount')),
+            $platform
+                ? $this->comparisonStat('success_rate', __('admin.dashboard.success_rate.rate'), $terminal ? number_format(100 * $stats['paid_orders'] / $terminal, 1).'%' : '—', __('admin.dashboard.stats.success_sample', ['paid' => number_format($stats['paid_orders']), 'terminal' => number_format($terminal)]), $failedLink)
+                : $this->comparisonStat('failed_orders', __('admin.dashboard.stats.failed_orders'), $failedCount, __('admin.dashboard.stats.by_failed_date'), $failedLink),
         ];
-
-        if (! ($stats['is_complete'] ?? true)) {
-            $cards[0]->description(__('admin.dashboard.stats.incomplete'))->descriptionColor('warning');
-        }
-
-        return $cards;
     }
 
     private function comparisonStat(string $key, string $label, string $value, string $note, string $detailLabel): Stat
@@ -95,10 +82,10 @@ class StatsOverview extends StatsOverviewWidget
         $stat = Stat::make($label, $value);
         $description = e($note);
         $detail = '';
-        if (AdminDashboard::canViewPlatformOrderReports()) {
+        if (AdminDashboard::canViewMetricOrderDetails()) {
             $metric = match ($key) {
                 'total_orders' => 'created',
-                'success_rate' => 'failed',
+                'success_rate', 'failed_orders' => 'failed',
                 default => 'paid',
             };
             $stat->url('#')->extraAttributes([
@@ -110,7 +97,7 @@ class StatsOverview extends StatsOverviewWidget
         }
         $description = '<span style="display: block; color: var(--gray-500);">'.$description.'</span>';
         if ($comparison === null) {
-            $changeText = auth()->user()?->isMerchantManager() ? e(__('admin.dashboard.comparison.no_change_data')) : '';
+            $changeText = auth()->user()?->is_super_admin ? '' : e(__('admin.dashboard.comparison.no_change_data'));
 
             return $stat->description(new HtmlString($description.$changeText.$detail));
         }

@@ -2,6 +2,13 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
+## 2026-12-17 普通商户仪表板增加上期对比与订单明细（当前工作区）
+
+- 商户仪表板移除「支付方式使用占比」图，继续显示独立的支付成功率区块和原有支付统计页签。[仪表板](../app/Filament/Pages/AdminDashboard.php) · [明细弹窗](../resources/views/filament/pages/dashboard-order-details.blade.php)
+- 总订单数、支付成功订单数、总交易金额（USD）和失败订单数增加「较上期」。当前期与上期共用本商户、应用及支付方式范围，沿用已有的可比日期规则，将当天和任一期待汇总日期成对排除。缺少可比日期时显示「较上期 —」。[指标卡](../app/Filament/Widgets/StatsOverview.php) · [统计服务](../app/Services/DashboardService.php)
+- 有「查看订单」权限的商户账号可从四张卡片打开对应订单明细，沿用所选周期、应用和支付方式。明细和分页按当前账号限定为本商户，商户仍无权使用平台的按日及报表行明细入口。
+- SQLite 仪表板、订单统计和客服权限回归通过 153 项、820 个断言。Chrome 使用隔离数据库验证商户对比文案、卡片点击打开订单明细及图表显示。Pint、前端构建与 `git diff --check` 通过。[仪表板回归](../tests/Feature/AdminDashboardTest.php) · [指标回归](../tests/Feature/DashboardWidgetsTest.php)
+
 ## 2026-12-17 统一订单相关侧栏徽标与悬停提示（当前工作区）
 
 - 「组合订单」「订单列表」「争议审核」统一使用气泡图标和数字，分别用黄、红、蓝标识。数字依次统计部分已付的组合订单、待审核的链上订单和有未读回复的争议，沿用当前账号的可见范围。点击徽标直接打开对应筛选，点击菜单名称进入原列表。[徽标模板](../resources/views/filament/components/order-status-navigation.blade.php) · [订单筛选链接](../app/Filament/Support/HasOrderStatusBadgeLink.php) · [争议筛选链接](../app/Filament/Resources/OrderDisputeEventResource.php)

@@ -4,7 +4,10 @@
         @if ($dimensions !== [])
             <p>{{ implode(' · ', $dimensions) }}</p>
         @endif
-        <small style="color: var(--gray-500);">{{ __($completedOnly ? 'admin.dashboard.details.live_note' : 'admin.dashboard.details.manager_live_note') }}</small>
+        @php
+            $liveNote = $completedOnly ? 'live_note' : (auth()->user()?->isPlatformStaff() ? 'manager_live_note' : 'merchant_live_note');
+        @endphp
+        <small style="color: var(--gray-500);">{{ __('admin.dashboard.details.'.$liveNote) }}</small>
     </div>
 
     @if ($orders->isEmpty())

@@ -98,7 +98,9 @@ class AdminDashboardTest extends TestCase
         $this->assertSame([], $rows());
     }
 
-    public function test_manager_metric_orders_are_scoped_to_owned_merchants_and_active_filters(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_metric_orders_are_scoped_to_the_viewer_and_active_filters(bool $isMerchant): void
     {
         $this->createMerchantAndApplication();
         $manager = User::factory()->create(['merchant_id' => null, 'is_super_admin' => false, 'status' => true]);
@@ -119,14 +121,32 @@ class AdminDashboardTest extends TestCase
         $this->makeOrder('MANAGER-OUTSIDE-APPLICATION', 'SECOND', [
             'application_id' => $secondApp->id, 'status' => 'paid', 'paid_at' => now(),
         ]);
-        $this->actingAs($manager);
+        $viewer = $manager;
+        if ($isMerchant) {
+            Filament::setCurrentPanel('merchant');
+            $viewer = User::factory()->create(['merchant_id' => $this->merchant->id, 'is_super_admin' => false, 'status' => true]);
+            $viewer->givePermissionTo(Permissions::ORDERS_VIEW);
+        }
+        $this->actingAs($viewer);
 
         $dashboard = Livewire::withoutLazyLoading()->test(AdminDashboard::class)
             ->assertSet('filters.period', 'today')
             ->assertSee(__('admin.dashboard.details.view_created'))
-            ->assertDontSee(__('admin.dashboard.success_rate.description'))
+            ->assertDontSee(__('admin.dashboard.charts.payment_method_breakdown'))
             ->call('mountAction', 'orderDetails', ['metric' => 'created'])
             ->assertActionMounted('orderDetails');
+
+        if ($isMerchant) {
+            $dashboard->assertSee(__('admin.dashboard.success_rate.description'))
+                ->assertDontSee(__('admin.dashboard.ranking.merchant_heading'))
+                ->assertDontSee(__('admin.dashboard.ranking.heading'));
+            $this->assertStringContainsString(
+                __('admin.dashboard.details.merchant_live_note'),
+                $dashboard->instance()->getMountedAction()->getModalContent()->render(),
+            );
+        } else {
+            $dashboard->assertDontSee(__('admin.dashboard.success_rate.description'));
+        }
 
         $rows = fn () => $dashboard->instance()->getMountedAction()->getModalContent()->getData()['orders']->getCollection()->pluck('order_no')->all();
         $this->assertEqualsCanonicalizing(['MANAGER-METRIC-PAID', 'MANAGER-METRIC-FAILED', 'MANAGER-OUTSIDE-APPLICATION'], $rows());
@@ -146,7 +166,7 @@ class AdminDashboardTest extends TestCase
 
     #[TestWith([false])]
     #[TestWith([true])]
-    public function test_metric_order_details_require_a_platform_account_with_order_permission(bool $isMerchant): void
+    public function test_metric_order_details_require_order_permission(bool $isMerchant): void
     {
         $this->createMerchantAndApplication();
         $viewer = User::factory()->create([
@@ -154,11 +174,11 @@ class AdminDashboardTest extends TestCase
         ]);
         if ($isMerchant) {
             Filament::setCurrentPanel('merchant');
-            $viewer->givePermissionTo(Permissions::ORDERS_VIEW);
         }
         $this->actingAs($viewer);
 
-        Livewire::test(AdminDashboard::class)
+        Livewire::withoutLazyLoading()->test(AdminDashboard::class)
+            ->assertDontSee(__('admin.dashboard.details.view_created'))
             ->call('mountAction', 'orderDetails', ['metric' => 'created'])
             ->assertActionNotMounted();
     }

@@ -93,6 +93,33 @@ class DashboardWidgetsTest extends TestCase
             ->assertSee(__('admin.dashboard.details.view_failed', ['count' => '2']));
     }
 
+    public function test_merchant_comparisons_use_only_its_own_orders_in_the_selected_dimensions(): void
+    {
+        $this->createMerchantAndApplication();
+        $method = $this->makePaymentMethod('merchant_comparison');
+        foreach (['2026-11-01', '2026-11-02'] as $date) {
+            OrderStatsRun::create(['stat_date' => $date, 'completed_at' => now(), 'metrics_version' => OrderStatsRun::CURRENT_METRICS_VERSION]);
+            $this->otherMerchantStat($date, ['created_orders' => 50, 'paid_orders' => 20, 'paid_amount' => '5000.00', 'payment_method_id' => $method->id]);
+        }
+        $this->dailyStat('2026-11-01', ['created_orders' => 10, 'paid_orders' => 4, 'paid_amount' => '100.00', 'failed_orders' => 2, 'payment_method_id' => $method->id]);
+        $this->dailyStat('2026-11-02', ['created_orders' => 12, 'paid_orders' => 6, 'paid_amount' => '125.00', 'failed_orders' => 1, 'payment_method_id' => $method->id]);
+        $this->dailyStat('2026-11-02', ['created_orders' => 40, 'paid_orders' => 30, 'paid_amount' => '4000.00', 'failed_orders' => 5]);
+        $this->actingAs($this->merchantUser());
+        Filament::setCurrentPanel('merchant');
+
+        Livewire::withoutLazyLoading()->test(StatsOverview::class, ['pageFilters' => [
+            'period' => 'yesterday',
+            'application_id' => $this->application->id,
+            'payment_method_id' => $method->id,
+        ]])
+            ->assertSee('$125.00')
+            ->assertSee(__('admin.dashboard.comparison.percent', ['change' => '+20.0']))
+            ->assertSee(__('admin.dashboard.comparison.percent', ['change' => '+50.0']))
+            ->assertSee(__('admin.dashboard.comparison.percent', ['change' => '+25.0']))
+            ->assertSee(__('admin.dashboard.comparison.percent', ['change' => '-50.0']))
+            ->assertDontSee(__('admin.dashboard.details.view_created'));
+    }
+
     public function test_success_rate_uses_the_same_page_filter_and_merchant_scope(): void
     {
         $this->createMerchantAndApplication();
