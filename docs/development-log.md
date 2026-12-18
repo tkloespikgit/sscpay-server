@@ -2,6 +2,11 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
+## 2026-12-18 修复监控上线时的插件协议校验
+
+- 平台监控新增回传路由时改变了 `routes/api.php` 的全文指纹，部署在插件协议检查处停止。将 Healthchecks 和 HetrixTools 的两条路由迁到[独立文件](../routes/platform-monitoring.php)，保留原路径、限流和控制器。商户 API 文件恢复到原协议指纹，四个商城插件沿用原版本和清单。
+- 插件协议检查、五个插件的发布预检、路由缓存、平台监控、部署脚本和商城契约回归均通过。网关插件分发测试初次缺少锁定依赖，安装后重跑全部 14 项通过。生产部署待验证。
+
 ## 2026-12-18 显示组合订单的跳转入口
 
 - [组合订单](../app/Filament/Resources/CombinedOrders/CombinedOrderResource.php)列表、详情和付款记录的商户订单号采用用户确认的 A 方案，有订单查看权限时默认显示橙色文字和细下划线，悬停或键盘聚焦时加深颜色，移除箭头。父单和子单继续打开各自筛选后的订单列表。[链接样式](../resources/views/filament/components/combined-order-merchant-link.blade.php)
