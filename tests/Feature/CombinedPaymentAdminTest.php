@@ -76,6 +76,7 @@ class CombinedPaymentAdminTest extends TestCase
 
         $html = $details->toHtml();
         $this->assertStringContainsString($child->merchant_order_no, $html);
+        $this->assertStringNotContainsString('text-decoration-thickness: 1px', $html);
         $this->assertStringContainsString('198.51.100.51', $html);
         $this->assertStringNotContainsString(OrderResource::getUrl('view', ['record' => $child]), $html);
         $this->get($url)->assertOk();
@@ -95,8 +96,18 @@ class CombinedPaymentAdminTest extends TestCase
         ]);
 
         $user->givePermissionTo(Permissions::ORDERS_VIEW);
-        $this->actingAs($user->fresh())->get(CombinedOrderResource::getUrl('index'))->assertOk()->assertSee($allChildrenUrl);
-        $this->get($url)->assertOk()->assertSee($allChildrenUrl)->assertSee($oneChildUrl);
+        $underlinedOrderNumber = fn (string $number): string => '<span style="text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.2em;">'.e($number).'</span>';
+
+        $this->actingAs($user->fresh())->get(CombinedOrderResource::getUrl('index'))
+            ->assertOk()
+            ->assertSeeHtml($underlinedOrderNumber($own->merchant_order_no))
+            ->assertSee($allChildrenUrl);
+        $this->get($url)
+            ->assertOk()
+            ->assertSeeHtml($underlinedOrderNumber($own->merchant_order_no))
+            ->assertSeeHtml($underlinedOrderNumber($child->merchant_order_no))
+            ->assertSee($allChildrenUrl)
+            ->assertSee($oneChildUrl);
         $this->get($allChildrenUrl)->assertOk()
             ->assertSee($child->merchant_order_no)
             ->assertSee($pendingChild->merchant_order_no)

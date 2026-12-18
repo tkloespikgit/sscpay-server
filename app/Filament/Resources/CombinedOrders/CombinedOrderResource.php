@@ -28,6 +28,7 @@ use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\HtmlString;
 
 class CombinedOrderResource extends Resource
 {
@@ -82,6 +83,9 @@ class CombinedOrderResource extends Resource
                 TextEntry::make('merchant_order_no')->label(__('admin.order.columns.merchant_order_no'))
                     ->copyable(fn (): bool => ! OrderResource::canViewAny())
                     ->wrap()
+                    ->color(fn (): ?string => OrderResource::canViewAny() ? 'primary' : null)
+                    ->formatStateUsing(static::merchantOrderLinkText(...))
+                    ->extraAttributes(['class' => 'combined-order-merchant-link'])
                     ->url(fn (CombinedOrder $record): ?string => static::ordersListUrl($record->id)),
                 TextEntry::make('status')->label(__('admin.order.columns.status'))
                     ->badge()
@@ -155,6 +159,9 @@ class CombinedOrderResource extends Resource
                             TextEntry::make('merchant_order_no')->label(__('admin.order.columns.merchant_order_no'))
                                 ->copyable(fn (): bool => ! OrderResource::canViewAny())
                                 ->wrap()
+                                ->color(fn (): ?string => OrderResource::canViewAny() ? 'primary' : null)
+                                ->formatStateUsing(static::merchantOrderLinkText(...))
+                                ->extraAttributes(['class' => 'combined-order-merchant-link'])
                                 ->url(fn (Order $record): ?string => static::ordersListUrl($record->combined_order_id, $record->order_no)),
                             TextEntry::make('payment_method')->label(__('admin.order.columns.payment_method'))
                                 ->state(fn (Order $record): ?string => OrderResource::paymentMethodLabel($record))
@@ -188,6 +195,9 @@ class CombinedOrderResource extends Resource
                 TextColumn::make('order_no')->label(__('combined.admin.order_no'))->searchable()->copyable(),
                 TextColumn::make('merchant_order_no')->label(__('admin.order.columns.merchant_order_no'))
                     ->searchable()
+                    ->color(fn (): ?string => OrderResource::canViewAny() ? 'primary' : null)
+                    ->formatStateUsing(static::merchantOrderLinkText(...))
+                    ->extraAttributes(['class' => 'combined-order-merchant-link'])
                     ->url(fn (CombinedOrder $record): ?string => static::ordersListUrl($record->id)),
                 TextColumn::make('status')->label(__('admin.order.columns.status'))->badge()
                     ->formatStateUsing(fn (string $state): string => __('combined.admin.states.'.$state))
@@ -246,6 +256,15 @@ class CombinedOrderResource extends Resource
         $user = auth()->user();
 
         return $user instanceof User && CombinedReceiptService::canViewReceipt($user, $record);
+    }
+
+    private static function merchantOrderLinkText(string $state): string|HtmlString
+    {
+        if (! OrderResource::canViewAny()) {
+            return $state;
+        }
+
+        return new HtmlString('<span style="text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.2em;">'.e($state).'</span>');
     }
 
     private static function ordersListUrl(int $combinedOrderId, ?string $childOrderNo = null): ?string
