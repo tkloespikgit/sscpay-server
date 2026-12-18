@@ -923,3 +923,39 @@ V2 使用原建单、查单和发货路径；使用组合付款时，清空插�
 先运行现有 `deploy.sh` 部署平台。它会执行退款凭证及实扣本金的增量迁移，并通过 `plugins:sync` 发布付款侧聚合插件（逐笔退款需要 `1.16.0` 或更高版本）。随后在各收款 WordPress 站更新该插件并确认 WP-Cron 正常运行。按插件[升级说明](../plugins/merchant/sscpay-gateway-aggregator/UPGRADE.md)核对支付渠道的退款事件订阅；在测试环境重发一笔部分退款，核对订单详情中的渠道退款号、本金和手续费。
 
 升级期间收到旧 `refunded` 状态时，`orders:settle-due` 分批对已锁定渠道的订单退避补查；财务也可从订单详情立即查询最新明细。已在旧系统或后台扣过的记录先核对渠道退款凭据，再关联已有退款或确认该笔独立退款。缺少凭据的历史订单保留待核对状态。参见[逐笔退款协议](wordpress/s-system-payment-status-notify.md#逐笔退款通知)。
+
+## 平台监控与通知上线
+
+正常部署会执行增量迁移、前端构建和队列重启。部署后，在「平台管理 → 系统配置 → 监控与通知」启用监控并填写需要接入的 Ping URL。首次上线总开关默认关闭，可先在后台配置，再手动启用。默认状态下，监控不会运行采集、探针或运维投递，外部回传接口不接收事件。Healthchecks.io 和 HetrixTools 各用一枚加密保存的回传令牌，运维 Telegram Bot Token 也加密保存。调度器、监控采集、运维投递与队列的 Ping URL 和运维群 ID 可直接编辑。
+
+| 监控项 | 配置和触发方式 |
+| --- | --- |
+| 网站不可达 | 在独立 HTTPS 探测服务检查生产站点的 `/up`，期望 HTTP 200。建议每分钟探测，连续失败后由该服务直接通知运维群，并推送 down/up 至后台回调。 |
+| 调度器心跳 | 新增每分钟一次的心跳检查，宽限 2 分钟，将所选服务商的 Ping URL 填入「调度器心跳地址」。Laravel 调度每分钟发送一次。 |
+| 监控采集心跳 | 单独新增 1 分钟检查，建议宽限 3 分钟起。将 URL 填入「监控采集 Ping URL」。采集命令成功完成后才发送心跳。 |
+| 运维投递心跳 | 单独新增 1 分钟检查，建议宽限 3 分钟起。将 URL 填入「运维投递 Ping URL」。需要有效的运维群配置。投递执行正常且没有仍未送达的失败消息时才发送心跳，重试耗尽的记录也会阻止心跳恢复。 |
+| 四个队列 | 本次上线将四个队列 Ping URL 留空，后台队列采集和站内积压告警仍可使用。 |
+| 业务积压 | 订单记账、结算、保证金自动释放、链上核验和链上记账每分钟读取到期数据。满 5 分钟且连续两次观测产生预警，满 15 分钟产生严重告警，连续两次正常后恢复。到期规则以对应业务查询为准。 |
+| 支付状态不一致 | 默认暂停。启用时将环境变量 `PLATFORM_MONITOR_PAYMENT_DISCREPANCIES_ENABLED` 设为 `true`，由常规部署刷新配置缓存，并启用平台监控总开关。法币查单确认支付事实仍冲突时按渠道汇总。独立调度每轮最多复查 5 笔，间隔依次为 5、15、30 分钟，之后每小时复查。暂停期间可在通知中心「全部」查看历史记录，未发送的相关消息暂缓投递。 |
+| 汇率拉取及更新时效 | 沿用每小时 `exchange:fetch` 和手动同步。全部失败立即生成严重告警。平台采集每分钟检查配置币种的最后写入时间，2 小时 15 分钟未更新预警，4 小时 15 分钟未更新升级严重。USD 对 USD 不参与检查。恢复以汇率表写入为准，沿用运维机器人及现有投递调度。 |
+
+超级管理员在「系统配置 → 监控与通知」可分别编辑网站可用性、调度器、监控采集和运维投递的外部服务商。这四项默认选择 Healthchecks.io。已经配置的开发库会保留原 Ping URL、令牌值及回传地址。心跳只发往所选服务商，且只接收所选服务商的状态变化。
+
+- **Healthchecks.io** 在系统配置的 `platform_monitoring.healthchecks_token` 生成并保存回传令牌。为对应检查的 up 和 down 事件配置 `POST /api/platform-monitoring/{monitor}`，`{monitor}` 对应 `website`、`scheduler`、`collector` 或 `ops-delivery`。请求头设为 `Content-Type: application/json` 和 `Authorization: Bearer <Healthchecks 回传令牌>`，发送体为 `{"status":"$STATUS","observed_at":"$NOW"}`。如果网站项选 Healthchecks.io，由独立于生产的执行器访问 `/up` 并向 Healthchecks 上报结果。Healthchecks.io 的 Telegram 集成关联实际启用的检查。
+- **HetrixTools** 为 `/up` 创建 Website Monitor，给三个心跳分别创建 Heartbeat Monitor → Cron Job。为每个使用 HetrixTools 的监控项绑定对应的 32 位监控 ID。三个心跳的地址仍填入原有 Ping URL 字段。在 `platform_monitoring.hetrixtools_token` 生成并保存独立的 HetrixTools 回传令牌，在 Contact Lists 的 Webhook URL 填 `https://<生产 API 域名>/api/platform-monitoring/hetrixtools/events`，Webhook Authentication Token 填该令牌。共用一份 Contact List 即可，SSCPay 按监控 ID 路由。HetrixTools 发送原生 `monitor_id`、`monitor_status`（`offline` 或 `online`）和 Unix 秒级 `timestamp`。在同一联系人列表添加现有运维 Telegram 群并关联所用监控。[HetrixTools 回传文档](https://docs.hetrixtools.com/uptime-monitoring-webhook-notifications/) · [Webhook 鉴权](https://docs.hetrixtools.com/webhook-authentication-token/)
+
+两种回传正常接收均返回 HTTP 204。切换前先配置新服务商及其回传，测试首次心跳、故障和恢复。验证后暂停旧检查，避免站外直接投递重复。站外服务商直接向 Telegram 投递这四项告警。若需在整站宕机后补齐后台历史，在 Webhook 前配置独立于生产的持久队列中继，保留原时间戳并按每个监控的事件顺序重试。整站宕机时生产回传地址可能不可达，立即提醒以运维群直发为准。
+
+如果这三个心跳使用 Healthchecks.io，在该项目的 **Project Settings** 创建 **Read-write API Key**，填入 SSCPay「系统配置 → 监控与通知 → Healthchecks 管理 API Key」。同一把项目 Key 需能管理所有在本环境启用的 Healthchecks 心跳。此 Key 与 Healthchecks.io 回传令牌分别配置，加密保存，编辑时不回显。建议三个心跳使用独立项目。[Healthchecks 管理 API](https://healthchecks.io/docs/api/)
+
+从 SSCPay 后台保存监控总开关时，关闭操作会先确认已配置的 Healthchecks 心跳均已暂停。若某项失败，保持 SSCPay 开启并提示检查名称，同时尝试恢复本次已暂停的项。重新开启时仅恢复 SSCPay 记录的检查，由下一次真实心跳确认运行。已在 Healthchecks 人工暂停的检查保持暂停。多台应用实例应共用调度所用的缓存，以便切换时与正在发送的心跳互斥。HetrixTools 的站外网站探测与告警照常运行。
+
+在「监控与通知 → 运维通知」点击「Telegram 运维群绑定」，选择由启用中的超级管理员快速绑定的群或超级群。平台告警直接复用该群及其机器人。群解绑、停用或改绑后，投递暂停，重新明确选择后恢复。留空时沿用「系统配置 → 监控与通知」原有的手动 Bot Token 和群 ID。平台告警的投递记录和重试仍在「运维通知」查看，原「Telegram 通知管理」继续负责业务通知。先在测试环境验证探针超时、恢复、群消息与后台回调。网站故障期间后台回调可能暂时不可达，排障应先看外部监控及其 Telegram 投递记录。
+
+采集和投递检查分别关联所选服务商的运维群 Telegram 集成。确认两项都已收到首次心跳，再分别停止一项任务，核对调度器仍正常、对应检查超时提醒及恢复回传。测试群的接收设置在 Healthchecks 项目内单独配置。
+
+数据库备份继续每 6 小时上传 OSS。平台监控已停止备份心跳和告警。若 Healthchecks 项目中已有备份检查，在部署时暂停该检查，避免外部服务因收不到心跳而继续提醒。
+
+队列页读取默认队列连接，支持 Redis 和数据库驱动。数据库驱动须先拥有正常的 Laravel `jobs` 表。每个环节取最多 200 条，达到上限时计数为下限。Redis 就绪重试任务的年龄可能使用任务创建时间。队列环节基于实际存储状态，可识别等待领取、预留执行和到期重试。定位 Job 内部步骤需要该任务本身提供日志或独立状态。外部心跳在探针排不过去时也可能超时，可结合队列环节和最长等待区分拥堵与 Worker 停止。SSCPay 读取队列失败时仍将任务读数标为不可用，同时对该队列创建严重告警。消费探针超时也由 SSCPay 投递，配置 Ping URL 后仍保留这条路径。若对应检查同时启用了 Healthchecks Telegram，群内可能收到两个来源的消息，可按发送者区分。
+
+手动 AI 分析的数据库变更由 `deploy.sh` 原有迁移步骤执行。超级管理员在「系统配置 → 监控与通知」填写 OpenAI API Key 与支持结构化输出的模型 ID，默认模型为 `gpt-6.1-terra`。Key 保存后不可回显，留空保留已保存的值，清除密钥可停用。服务器需要能通过 HTTPS 访问 `api.openai.com`。到一条未恢复的测试告警点击「AI 分析」，核对结果引用的证据和快照时间。当前只在管理员主动点击时请求 API。

@@ -2,10 +2,39 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
+## 2026-12-18 平台监控首次上线默认关闭
+
+- 首次迁移将平台监控总开关写为关闭，开关由后台维护。暂停状态下跳过调度心跳、监控采集、运维投递和支付状态复查，外部回传接口返回 404。现有 Telegram 通知管理保留原入口，顶部监控铃铛在启用后显示。[默认配置](../database/migrations/2026_12_15_155712_add_platform_monitoring_settings.php) · [调度](../routes/console.php)
+- 以暂存快照在隔离 SQLite 上验证首次安装、监控配置、外部回传、Telegram、订单回调、账务和结算，共 230 项测试、2,079 个断言通过。独立的 OSS 备份和汇率解析改动留在工作区。生产尚未部署，真实外部服务待联调。
+
+## 2026-12-18 修复运维投递心跳和同秒告警回传
+
+- Telegram 重试耗尽且消息仍未送达时，不发送运维投递心跳。即使最后一次尝试中断而未写入失败原因，也继续保留异常状态。失败消息送达后，投递心跳可随任务恢复。[运维投递](../app/Services/PlatformMonitoring/OpsDelivery.php)
+- Healthchecks.io 和 HetrixTools 的同一监控项在同一秒报告故障和恢复时，后台保留一条已恢复告警及两段时间线。覆盖两种到达顺序和同秒重发，较旧事件仍不能覆盖新状态。[告警记录](../app/Services/PlatformMonitoring/MonitorStore.php)
+- 新增回归先复现问题，再验证修复。平台监控、系统配置、日志查看和 Telegram 通知管理共通过 93 项测试、1,141 个断言。外部请求使用模拟响应。未部署、未提交、未推送。
+
+## 2026-12-18 统一 Healthchecks 回传令牌配置键
+
+- Healthchecks.io 回传令牌改用 `platform_monitoring.healthchecks_token`，系统配置列表直接显示实际配置键。新迁移会重命名现有开发库记录，保留令牌密文和回传地址。同步更新后台文案、部署和数据说明。[配置](../app/Support/PlatformMonitoringSettings.php) · [重命名迁移](../database/migrations/2026_12_18_172244_rename_healthchecks_webhook_token_setting.php)
+- 平台监控和系统配置回归通过 65 项、914 个断言，覆盖配置键重命名、回滚后重跑及令牌密文保留。已在本地 MySQL 执行该迁移，批次 45。未部署、未提交、未推送。
+
+## 2026-12-18 监控开关联动 Healthchecks 心跳（当前工作区）
+
+- 后台关闭监控前暂停已配置的调度器、监控采集和运维投递三项 Healthchecks 检查。失败时保留开启状态，指出失败项并尝试恢复这次已暂停的检查。重新开启时仅恢复 SSCPay 发起的暂停，保留人工暂停。HetrixTools 网站检查独立运行。[开关联动](../app/Services/PlatformMonitoring/HealthchecksMonitorSwitch.php) · [配置与启用](../doc/deployment.md#平台监控与通知上线)
+- Healthchecks 项目读写 API Key 放在「系统配置 → 监控与通知」，加密保存且不回显。暂停记录也加密保存，运维无需维护这项内部记录。[新增配置迁移](../database/migrations/2026_12_18_165915_add_healthchecks_monitor_switch_settings.php)
+- 系统配置列表和编辑表单区分 Healthchecks.io 回传令牌、管理 API Key 和 HetrixTools 回传令牌。列表直接展示原配置键，在说明列标明服务商与用途。描述为空的配置也可显示对应说明。系统配置回归通过 26 项、502 个断言。[系统配置列表](../app/Filament/Resources/SystemConfigResource.php)
+- 隔离 SQLite 的平台监控和系统配置回归通过 64 项、903 个断言，覆盖令牌保存、人工暂停、部分暂停失败与恢复重试。外部 API 使用模拟响应，真实项目尚未联调。未部署、未提交、未推送。
+
 ## 2026-12-17 付款站 PayPal JS 和 REST 禁用电子支票（当前工作区）
 
 - 网关插件 `1.20.0` 在[共用建单请求](../plugins/merchant/sscpay-gateway-aggregator/src/Gateways/PayPalRestClient.php)中强制即时付款，保留原订单金额、回跳地址、收货地址限制和幂等键。建单与查单共用[授权链接校验](../plugins/merchant/sscpay-gateway-aggregator/src/Core/PayPalPaymentRecovery.php)，兼容 `payer-action` 和 `approve`。旧订单及在途扣款继续按原流程处理，商户 API 不变。见 [D-101](decisions.md#d-101-paypal-js-和-rest-强制即时付款) 和[升级说明](../plugins/merchant/sscpay-gateway-aggregator/UPGRADE.md)。
 - PHP 8.3 下付款站 23 个测试脚本通过，[建单回归](../plugins/merchant/sscpay-gateway-aggregator/tests/gateway-session-state.php)和会话生命周期测试已加入[插件 CI](../.github/workflows/plugins.yml)。安装包分发、同步和后台下载回归通过 15 项、157 个断言。`plugins:check --base=HEAD`、PHP 语法与 ZIP 校验通过。仅本地构建，尚未发布或在 PayPal 沙箱核验买家可选的付款方式。
+
+## 2026-12-17 外部监控按监控项选择服务商（当前工作区）
+
+- 超级管理员可分别为网站 `/up`、调度器、监控采集和运维投递选择 Healthchecks.io 或 HetrixTools。升级保留既有 Healthchecks.io 的 URL、令牌和回传地址。HetrixTools 使用独立的加密令牌和监控 ID，沿用原有心跳字段及业务触发时机。[配置](../app/Support/PlatformMonitoringSettings.php) · [心跳适配](../app/Services/PlatformMonitoring/ExternalMonitorProvider.php)
+- 两种回传进入相同的故障和恢复流程，沿用原始事件时间去重和拒绝过期回传。外部服务商直接通知运维 Telegram 群，SSCPay 保留站内记录。四个队列 Ping URL 按本次上线方案留空，数据库备份监控继续停用。[回传入口](../app/Http/Controllers/PlatformMonitorWebhookController.php) · [上线步骤](../doc/deployment.md#平台监控与通知上线)
+- 隔离 SQLite 中的监控、系统配置、日志查看和 Telegram 通知管理回归通过 84 项测试、1,001 个断言。验证覆盖混用服务商、无效或已停用的来源、故障与恢复、重复或过期回传，以及外部事件不写入站内 Telegram 投递队列。未提交，未推送，未使用真实服务商账户联调或部署。
 
 ## 2026-12-17 调整资金列表编号列与支付方式说明布局（当前工作区）
 
@@ -31,9 +60,45 @@
 - 平台、商户和观察者后台的 Filament 列表共用订单列表样式。关键词搜索、带数量的筛选按钮和显示列入口按页面能力排列，筛选面板在工具栏下方展开。订单与售后、应用和用户、支付配置、法币和虚拟币资金、平台管理及日志相关列表复用这一入口。[共享工具栏](../app/Filament/Support/TableToolbar.php) · [内联筛选面板](../resources/views/filament/tables/inline-filters.blade.php)
 - 表头下拉可按选项名称搜索。选中后立即生效并同步到工具栏，同列的多选条件按任一匹配，跨列条件同时生效。「全部」清除当前列条件，保留其他未应用的筛选草稿。代理选项、代理名下商户以及观察者授权渠道沿用各页面的可见范围。支付方式的「商户」筛选同时查看该商户可用渠道和生效财务配置。[表头筛选](../app/Filament/Support/HasOrderHeaderFilters.php) · [下拉模板](../resources/views/filament/tables/order-header-filter.blade.php) · [支付方式财务筛选](../app/Filament/Resources/PaymentMethodResource/Pages/ListPaymentMethods.php)
 - 系统配置的分组标签、表头和工具栏使用同一个分组条件。切换其中一个入口会同步其他入口，避免不同组条件叠加后显示空列表。已有分组链接可继续打开对应组。[系统配置分组](../app/Filament/Resources/SystemConfigResource/Pages/ListSystemConfigs.php)
+- 系统配置移除「配置键」和「分组」表头排序，保留分组下拉及按分组、配置键的默认显示顺序。系统配置回归通过 23 项测试、438 个断言。[系统配置列表](../app/Filament/Resources/SystemConfigResource.php)
 - 普通表头和带筛选下拉的表头统一使用双箭头。升序突出上箭头，降序突出下箭头，默认状态两支箭头同色。「所属商户」列保留下拉筛选，取消按商户排序。订单列表可按原始币种金额、净入账金额和创建时间排序。[排序图标](../resources/views/filament/tables/sort-icon.blade.php) · [订单列表](../app/Filament/Resources/OrderResource.php)
 - 保证金流水的「剩余保证金」「计划解冻时间」、订单结算流水的「待结算净额」「结算周期」「周期开始时间」及加密资产余额的「更新时间」支持排序。历史保证金未保存剩余额时，排序按页面显示的原冻结金额计算。加密资产流水的「时间」移到「状态」后，默认按时间倒序。[保证金流水](../app/Filament/Resources/MerchantFundFreezeResource.php) · [订单结算流水](../app/Filament/Resources/OrderSettlementResource.php) · [加密资产余额](../app/Filament/Resources/CryptoAssetBalanceResource.php) · [加密资产流水](../app/Filament/Resources/CryptoAssetStatementResource.php)
 - SQLite 内存库的 Filament 回归通过 684 项、5,977 个断言，4 项网关插件下载测试因本地缺少网关插件依赖未运行。后续财务排序专项通过 32 项、507 个断言，时间列移位后的加密资金回归通过 17 项、207 个断言。Chrome 在三个后台抽查 13 个排序表头并验证筛选与排序可同时生效，另核对了新增的财务排序和时间列位置。[订单筛选回归](../tests/Feature/Filament/OrderListFiltersTest.php) · [商户范围回归](../tests/Feature/Filament/FinanceOwnershipFiltersTest.php) · [加密资金回归](../tests/Feature/Filament/CryptoFinanceTest.php)
+
+## 2026-12-16 监控与告警（系统平台级）
+
+- 超级管理员后台新增监控总览、队列任务、通知中心和顶部告警提醒。总览并列显示 SSCPay 采集和外部回传的状态与时间，支持按状态筛选。通知中心的级别和未读筛选在列表右上方即时生效，系统告警和业务待办标签显示数量。页面支持手动刷新和显示结果总数。告警详情显示影响范围与恢复记录，滚动时保留关闭及处理入口，可直接定位异常任务。[监控后台](../app/Filament/Pages/PlatformMonitoring.php)
+- 新版总览将未恢复告警与采集健康分开展示，监控清单按业务分组。可从总览直接查看和接手告警，按队列筛选任务，或从告警定位到具体任务。告警详情展示触发条件、处理与恢复时间线，以及 SSCPay 运维群的实际投递结果。继续使用现有 Healthchecks.io 心跳、外部回传和 Telegram 配置。[总览页面](../resources/views/filament/platform-monitoring/overview.blade.php)
+- 总览和通知中心新增「快速定位」。告警详情根据已有的本地和外部状态、队列消费探针及任务卡点给出可能原因，并标注读数时间、数据过期和下一步排查入口。[诊断逻辑](../app/Services/PlatformMonitoring/AlertDiagnosis.php)
+- 「查看日志」自动按告警任务和首次发生时间前后各 15 分钟筛选。任务未匹配时展示同时间段候选。受影响订单的入口按完整系统订单号匹配日志正文和嵌套上下文。监控和日志查看专项测试共 44 项通过，覆盖跳转、候选回退和订单号误匹配。[日志查看](../app/Filament/Pages/LogViewer.php)
+- 新增支付状态不一致监控。只采集主动查单确认的法币支付事实差异，按渠道聚合并保留逐笔状态、复查和恢复证据。自动恢复后更新通知中心并复用运维 Telegram 投递，订单日志按系统订单号跳转。[监控服务](../app/Services/PlatformMonitoring/PaymentStatusDiscrepancies.php)
+- 告警详情支持手动调用 OpenAI Responses API。模型和加密 Key 配在「系统配置 → 监控与通知」。调用和结果校验发生在限时后台请求内，只发送字段白名单内的监控证据，保存最近一次成功的分析和快照。没有自动触发分析的入口。已在本机 MySQL 应用新增迁移，已用模拟 API 验证浏览器操作和结果保存。[手动分析服务](../app/Services/PlatformMonitoring/ManualAiDiagnosis.php)
+- 回调、记账、结算和保证金释放告警新增「受影响订单」。可按页查看当前关联订单及任务卡点，独立统计任务数和去重订单数。回调沿用队列采样上限，记账、结算和保证金沿用监控筛选口径。通过本机 MySQL 只读验证：回调 33 个任务关联 23 笔订单、到期结算 6 条、到期释放 10 条。[明细服务](../app/Services/PlatformMonitoring/AlertOrderImpact.php)
+- 组合订单、订单列表和争议审核的侧栏徽标统一使用气泡图标，悬浮时说明数量含义。超级管理员的顶部铃铛可预览未读平台告警、争议及侧栏业务待办，有待处理事项时显示动效。[铃铛组件](../app/Livewire/PlatformMonitorBell.php)
+- 监控覆盖网站可用性、调度器、4 个队列的 11 类任务、数据库备份、订单记账与结算、保证金释放、链上核验与记账及汇率。队列分别统计异常和数据不可用，可单独筛选，并显示卡点、积压量和最长等待时间。[监控架构](architecture.md#平台监控与通知)
+- 数据库备份距上次成功满 12 小时触发严重告警。首次没有成功记录时从首轮采集计时。备份重新上传并校验成功后，关闭同一条告警并按配置发送恢复消息。[备份超时采集](../app/Services/PlatformMonitoring/MonitorStore.php)
+- 汇率全部拉取失败立即告警。部分币种超过 2 小时 15 分钟未更新时预警，超过 4 小时 15 分钟升级为严重。汇率恢复写入后更新告警并按配置发送恢复消息。[汇率监控](../app/Services/PlatformMonitoring/ExchangeRateReadings.php)
+- 系统配置集中管理监控开关、各监控项的 Ping URL、外部回传令牌及运维 Telegram 配置。回传令牌和 Bot Token 加密保存且不回显。Telegram 投递记录独立显示告警状态、送达结果、失败原因和重试次数，每页 20 条，支持「仅看失败」。原 Telegram 通知管理从监控页进入，沿用既有绑定。[投递服务](../app/Services/PlatformMonitoring/OpsDelivery.php) · [部署与验收](../doc/deployment.md#平台监控与通知上线)
+- 代码已恢复到本地工作区，待提交。本地 MySQL 已应用相关迁移。监控、系统配置、通知、订单及资金相关的 SQLite 回归共 199 项测试、1,843 个断言通过，前端构建通过。真实 OpenAI 调用、OSS 备份、外部回传和运维群收件待联调。
+- 12 月 17 日从暂存重新恢复监控代码，合入顶部铃铛的业务待办入口和告警日志定位，保留已提交的侧栏徽标与日志表头筛选。复验监控、日志、系统配置、Telegram 页面及订单徽标共 163 项、1,536 个断言通过，前端构建和 Pint 通过。此次验证使用隔离测试库，暂存备份仍保留。
+- 12 月 17 日将总览的「汇率拉取结果」和「汇率更新时效」归入「业务处理」。监控回归通过 31 项、306 个断言。[监控分组](../app/Services/PlatformMonitoring/MonitorCatalog.php)
+- 12 月 17 日默认暂停「支付状态不一致」监控。暂停期间停止采集、定时复查和相关 Telegram 投递，移出监控总览、当前告警和铃铛计数。历史记录仍可在通知中心「全部」查询，原订单查单和状态同步照常运行。相关回归通过 138 项、1,164 个断言。[监控服务](../app/Services/PlatformMonitoring/PaymentStatusDiscrepancies.php) · [恢复方式](../doc/deployment.md#平台监控与通知上线)
+- 12 月 17 日平台告警可选用已有的超级管理员 Telegram 群绑定。配置只引用绑定和群 ID，投递时使用该绑定的凭证。解绑、停用或改绑后暂停投递，留空沿用原手动配置。投递记录和重试继续使用原运维投递箱。隔离库验证新增配置迁移，Chrome 核对页面入口和选择表单，相关回归通过 75 项、868 个断言。随后在本机 `order_system` 单独应用该配置迁移，通过 Telegram `getChat` 确认原手动绑定为普通群，并补记群类型和名称。该绑定已出现在可选列表，等待管理员选择。此次未发送 Telegram 消息。[绑定解析](../app/Support/PlatformMonitoringSettings.php) · [配置说明](../doc/deployment.md#平台监控与通知上线)
+- 12 月 17 日在本机选定已核实的 Telegram 运维群并验证真实投递。16:32:46 发出一条标注「本地测试」的告警，Telegram 确认写入所选群，消息 ID 为 25。后台告警 #4 对应投递记录 #1，首次成功。测试告警已关闭，未发送第二条恢复消息。
+
+- 12 月 17 日将商户订单回调的最大尝试次数、重试间隔和响应记录长度上限合并到系统配置「监控与通知」，说明统一加上「商户订单回调」前缀，新安装也使用该分组。已在本地 MySQL 应用迁移并核对三项原配置键和值，回调重试逻辑沿用原实现。系统配置和订单回调回归通过 26 项、429 个断言，Pint 通过。改动待提交。[配置迁移](../database/migrations/2026_12_17_163617_move_merchant_order_callback_settings_to_platform_monitoring.php)
+
+- 12 月 17 日统一 Telegram 通知管理与其他监控标签的页头，使用「监控与通知」主标题和共用的顶部标签布局。列表卡片内显示「Telegram 通知管理」标题和说明，位置在搜索筛选栏上方。Telegram 页面与平台监控回归通过 41 项、407 个断言。[页面模板](../resources/views/filament/pages/telegram-notification-routes.blade.php) · [列表配置](../app/Filament/Pages/TelegramNotificationRoutes.php)
+
+- 12 月 17 日新增监控采集和运维投递的独立 Healthchecks 心跳。对应命令正常完成后才上报，外部超时和恢复可回传通知中心。队列读取失败生成严重告警，任务数据仍标为不可用。消费探针超时保留本地运维投递，连续两次观测正常后关闭同一告警并排入恢复消息。本地 MySQL 已应用配置迁移，两个 Ping URL 待填写。隔离回归通过 81 项、916 个断言，真实外部超时及恢复待联调。[部署与验证](../doc/deployment.md#平台监控与通知上线)
+
+- 12 月 17 日在右上角铃铛的告警预览中，用标题左侧的小圆点标记当前账号的未读告警。打开详情后清除已读版本的标记，告警恢复后可再次显示未读圆点。监控与 Telegram 页面回归通过 46 项、444 个断言，前端构建与 Pint 通过。[铃铛模板](../resources/views/filament/components/platform-monitor-bell.blade.php)
+- 12 月 17 日采用选中的 B 款铃铛图标。正常时显示普通线框，有待办时显示带振铃线的线框。铃铛回归通过 1 项、20 个断言，前端构建通过。
+- 12 月 17 日统一铃铛预览内平台告警、业务待办和争议明细的标题缩进。监控回归通过 37 项、358 个断言，前端构建通过。
+- 12 月 17 日增强有待办时的铃铛摆动，缩短提醒间隔并在摆动时略微放大图标，继续遵循系统的减少动态效果设置。铃铛回归与前端构建通过。
+- 12 月 17 日把平台监控配置的编辑区标题改为「平台监控开关」，开关旁显示所选状态及保存后生效的范围。系统配置回归通过 22 项、411 个断言，覆盖切换状态后保存前仍保留原值。
+- 12 月 17 日在监控总览的四个队列消费探针名称下方，按监控任务清单展示各自负责的业务。监控回归通过 37 项、358 个断言，前端构建通过。
+- 12 月 17 日停用数据库备份监控、外部心跳回传和运维告警，移除总览项目和配置入口。每 6 小时的 OSS 备份任务继续运行。历史告警可在「全部」查看，未送达的旧消息停止投递。相关回归通过 81 项、916 个断言，前端构建和 Pint 通过。
 
 ## 2026-12-15 订单详情的两类商品明细仅限系统超级管理员查看（当前工作区）
 

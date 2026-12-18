@@ -5,9 +5,11 @@ namespace App\Services;
 use App\Models\CryptoAddressMonitor;
 use App\Models\SystemConfig;
 use App\Models\User;
+use App\Services\PlatformMonitoring\HealthchecksMonitorSwitch;
 use App\Support\CryptoAssetRegistry;
 use App\Support\CryptoRuntimeSettings;
 use App\Support\CryptoTronAddress;
+use App\Support\PlatformMonitoringSettings;
 use DomainException;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
@@ -21,6 +23,10 @@ final class CryptoRuntimeSettingsService
     public function save(User $actor, SystemConfig $record, #[\SensitiveParameter] array $values, string $statePath = 'data'): SystemConfig
     {
         abort_unless(User::query()->whereKey($actor->id)->where('status', true)->where('is_super_admin', true)->exists(), 403);
+
+        if ($record->config_key === PlatformMonitoringSettings::ENABLED && array_key_exists('config_value', $values)) {
+            return app(HealthchecksMonitorSwitch::class)->save($record, $values['config_value'] === 'true', $statePath.'.value_boolean');
+        }
 
         return DB::transaction(function () use ($record, $values, $statePath): SystemConfig {
             $name = CryptoRuntimeSettings::name($record->config_key);
@@ -41,7 +47,7 @@ final class CryptoRuntimeSettingsService
             if ($name !== null) {
                 $this->validate($name, $value, $field);
             }
-            if ($secret && $fresh->secret_value !== $value) {
+            if ($secret && $name !== null && $fresh->secret_value !== $value) {
                 $environment = in_array($name, ['api_key', 'mainnet_hmac_secret'], true) ? 'mainnet' : 'testnet';
                 $key = CryptoRuntimeSettings::get($environment === 'mainnet' ? 'api_key' : 'testnet_key');
                 $inUse = CryptoAddressMonitor::query()->withoutGlobalScopes()->where('status', '!=', 'cold')

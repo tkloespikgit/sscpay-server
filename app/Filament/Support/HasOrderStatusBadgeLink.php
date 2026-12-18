@@ -25,14 +25,19 @@ trait HasOrderStatusBadgeLink
             $tooltip = trans_choice(self::NAVIGATION_BADGE_TOOLTIP, (int) $count);
 
             $item->badgeTooltip($tooltip)->extraAttributes([
-                'data-order-status-url' => static::getUrl('index', [
-                    'filters' => ['status' => ['values' => [self::NAVIGATION_BADGE_STATUS]]],
-                ]),
+                'data-order-status-url' => static::getNavigationBadgeUrl(),
                 'data-order-status-label' => e($tooltip),
                 'x-init' => 'window.configureOrderStatusNavigation($el)',
             ], merge: true);
         }
 
         return $items;
+    }
+
+    public static function getNavigationBadgeUrl(?string $panel = null): string
+    {
+        return static::getUrl('index', [
+            'filters' => ['status' => ['values' => [self::NAVIGATION_BADGE_STATUS]]],
+        ], panel: $panel);
     }
 }

@@ -9,6 +9,7 @@ use App\Models\User;
 use App\Services\TelegramMessageTemplate;
 use App\Services\TelegramNotificationRouter;
 use App\Services\TelegramNotificationSettings;
+use App\Support\PlatformMonitoringSettings;
 use App\Support\TelegramNotificationKind;
 use Filament\Actions\Action;
 use Filament\Facades\Filament;
@@ -82,9 +83,14 @@ class TelegramNotificationRoutes extends Page implements HasTable
         return static::getNavigationLabel();
     }
 
+    public function getHeading(): string
+    {
+        return PlatformMonitoringSettings::enabled() ? PlatformMonitoring::getNavigationLabel() : $this->getTitle();
+    }
+
     public function getSubheading(): ?string
     {
-        return __('admin.telegram_routes.description');
+        return PlatformMonitoringSettings::enabled() ? null : __('admin.telegram_routes.description');
     }
 
     public static function canAccess(array $parameters = []): bool
@@ -98,7 +104,7 @@ class TelegramNotificationRoutes extends Page implements HasTable
 
     public static function shouldRegisterNavigation(): bool
     {
-        return static::canAccess();
+        return static::canAccess() && ! PlatformMonitoringSettings::enabled();
     }
 
     public function mount(): void
@@ -122,6 +128,8 @@ class TelegramNotificationRoutes extends Page implements HasTable
     public function table(Table $table): Table
     {
         return $table
+            ->heading(PlatformMonitoringSettings::enabled() ? $this->getTitle() : null)
+            ->description(PlatformMonitoringSettings::enabled() ? __('admin.telegram_routes.description') : null)
             ->records(fn (?string $search, array $filters): Collection => $this->notificationRecords($search, $filters))
             ->columns([
                 TextColumn::make('label')->label(__('admin.telegram_routes.notification'))

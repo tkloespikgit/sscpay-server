@@ -10,7 +10,9 @@ use App\Filament\Resources\OrderResource;
 use App\Filament\Resources\OrderResource\Pages\ListOrders;
 use App\Filament\Resources\PaymentGroupResource\Pages\CreatePaymentGroup;
 use App\Filament\Resources\PaymentGroupResource\Pages\EditPaymentGroup;
+use App\Livewire\PlatformMonitorBell;
 use App\Models\Merchant;
+use App\Models\Order;
 use App\Models\PaymentGroup;
 use App\Models\User;
 use App\Services\PaymentGroupMethodService;
@@ -144,6 +146,25 @@ class CombinedPaymentAdminTest extends TestCase
         $empty = CombinedOrderResource::getNavigationItems()[0];
         $this->assertNull($empty->getBadge());
         $this->assertNull($empty->getExtraAttributeBag()->get('data-order-status-url'));
+    }
+
+    public function test_bell_marks_pending_orders_without_increasing_the_unread_count(): void
+    {
+        Filament::setCurrentPanel('admin');
+        $admin = User::factory()->create(['is_super_admin' => true, 'status' => true]);
+        $combined = $this->combinedParent(['status' => 'partially_paid']);
+        $order = $this->makeOrder('CRYPTO-BELL', 'CRYPTO-BELL-1', ['status' => Order::STATUS_CRYPTO_REVIEW]);
+
+        $bell = Livewire::actingAs($admin)->test(PlatformMonitorBell::class)
+            ->assertSeeHtml('data-pending="true"')
+            ->assertDontSeeHtml('fi-icon-btn-badge-ctn')
+            ->assertSeeHtml('filters%5Bstatus%5D%5Bvalues%5D%5B0%5D=partially_paid')
+            ->assertSeeHtml('filters%5Bstatus%5D%5Bvalues%5D%5B0%5D=crypto_review');
+
+        $combined->update(['status' => 'paid']);
+        $bell->call('refreshAlerts')->assertSeeHtml('data-pending="true"');
+        $order->update(['status' => 'paid']);
+        $bell->call('refreshAlerts')->assertSeeHtml('data-pending="false"');
     }
 
     public function test_querying_a_combined_payment_refreshes_the_parent_menu_count(): void

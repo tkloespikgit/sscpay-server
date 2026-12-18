@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Models\Concerns\BelongsToMerchant;
+use Carbon\CarbonInterface;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -94,10 +95,10 @@ class MerchantFundFreeze extends Model
      * 已到期仍冻结中、且设置了计划解冻时间的记录：供自动解冻 sweep 使用。
      * release_at 为 NULL 的记录（只能人工解冻）永远不会被这个 scope 选中。
      */
-    public function scopeDueForAutoRelease(Builder $query): Builder
+    public function scopeDueForAutoRelease(Builder $query, ?CarbonInterface $at = null): Builder
     {
         return $query->where('status', self::STATUS_FROZEN)
             ->whereNotNull('release_at')
-            ->where('release_at', '<=', now());
+            ->where('release_at', '<=', $at ?? now());
     }
 }

@@ -6,6 +6,7 @@ use App\Models\OrderDisputeEvent;
 use App\Models\User;
 use App\Support\Permissions;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Query\Builder as QueryBuilder;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
@@ -40,8 +41,13 @@ final class DisputeReplyReadService
 
     public function unreadEvents(Builder $query, User $viewer, int $baseline): Builder
     {
-        return $query->whereHas('replies', fn (Builder $replies): Builder => $this->unreadReplies($replies, $viewer, $baseline)
-            ->whereColumn('order_dispute_event_replies.merchant_id', 'order_dispute_events.merchant_id'));
+        return $query->whereHas('replies', fn (Builder $replies): Builder => $this->unreadEventReplies($replies, $viewer, $baseline));
+    }
+
+    private function unreadEventReplies(Builder $replies, User $viewer, int $baseline): Builder
+    {
+        return $this->unreadReplies($replies, $viewer, $baseline)
+            ->whereColumn('order_dispute_event_replies.merchant_id', 'order_dispute_events.merchant_id');
     }
 
     public function eventCount(User $viewer): int
@@ -49,6 +55,27 @@ final class DisputeReplyReadService
         $baseline = $this->baseline();
 
         return $baseline === null ? 0 : $this->unreadEvents(OrderDisputeEvent::query(), $viewer, $baseline)->count();
+    }
+
+    /** @return array{count: int, recent: Collection<int, OrderDisputeEvent>} */
+    public function unreadEventPreview(User $viewer): array
+    {
+        $baseline = $this->baseline();
+        if ($baseline === null) {
+            return ['count' => 0, 'recent' => new Collection];
+        }
+
+        $events = $this->unreadEvents(OrderDisputeEvent::query(), $viewer, $baseline);
+        $count = $events->count();
+
+        return [
+            'count' => $count,
+            'recent' => $count === 0 ? new Collection : $events->select(['id', 'event_no'])
+                ->withMax(['replies as latest_unread_reply_id' => fn (Builder $replies): Builder => $this->unreadEventReplies($replies, $viewer, $baseline)], 'id')
+                ->orderByDesc('latest_unread_reply_id')
+                ->limit(3)
+                ->get(),
+        ];
     }
 
     /** @param list<int> $replyIds */

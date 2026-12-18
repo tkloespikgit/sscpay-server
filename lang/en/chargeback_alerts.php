@@ -101,6 +101,7 @@ return [
         'gateway_reference' => 'Platform gateway order reference',
         'invoice' => 'Payment invoice number',
     ],
+    'unlinked' => 'Only alerts without a linked order',
     'match_states' => [
         'pending' => 'Awaiting match',
         'matched' => 'Matched',

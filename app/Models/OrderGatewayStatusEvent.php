@@ -17,7 +17,7 @@ class OrderGatewayStatusEvent extends Model
 
     protected function casts(): array
     {
-        return ['gateway_updated_at' => 'datetime', 'payload' => 'array'];
+        return ['gateway_updated_at' => 'datetime', 'payload' => 'array', 'monitor_snapshot' => 'array'];
     }
 
     public function order(): BelongsTo

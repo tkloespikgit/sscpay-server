@@ -19,6 +19,7 @@ use App\Models\OrderNotificationAttempt;
 use App\Models\PaymentMethod;
 use App\Services\PaymentGateway\Exceptions\PaymentGatewayException;
 use App\Services\PaymentGateway\PaymentGatewayService;
+use App\Services\PlatformMonitoring\PaymentStatusDiscrepancies;
 use App\Support\CryptoCheckoutGuard;
 use App\Support\OrderTelegramSummary;
 use App\Support\TelegramNotificationKind;
@@ -61,6 +62,7 @@ class OrderPaymentStatusService
         private readonly GatewayRefundService $refunds,
         private readonly OrderLifecycleService $lifecycle,
         private readonly CombinedPaymentStatusService $combinedPayments,
+        private readonly PaymentStatusDiscrepancies $discrepancies,
     ) {}
 
     /**
@@ -143,7 +145,7 @@ class OrderPaymentStatusService
      * @throws PaymentGatewayException 插件侧请求失败（含订单不存在 $e->isOrderNotFound()）
      * @throws \RuntimeException 该订单锁定的支付方式未配置查询所需凭证
      */
-    public function queryAndApply(Order $order, bool $checkingReceipt = false): array
+    public function queryAndApply(Order $order, bool $checkingReceipt = false, ?string $requiredGatewayReference = null, ?int $requiredPaymentMethodId = null): array
     {
         $order->refresh();
         if ($order->isCombinedReceipt()) {
@@ -155,6 +157,11 @@ class OrderPaymentStatusService
         $gatewayReference = $order->gatewayOrderReference();
         $expectedVersion = (int) $order->gateway_status_version;
         $method = $order->paymentMethodConfig();
+
+        if (($requiredGatewayReference !== null && $requiredGatewayReference !== $gatewayReference)
+            || ($requiredPaymentMethodId !== null && $requiredPaymentMethodId !== $method?->id)) {
+            throw new \DomainException('The payment attempt changed before the status recheck.');
+        }
 
         if (! $method || empty($method->domain) || empty($method->domain_client_id) || empty($method->domain_client_sk)) {
             throw new \RuntimeException('该订单锁定的支付方式未配置查询所需的凭证（域名/WooCommerce REST API 密钥）。');
@@ -203,7 +210,8 @@ class OrderPaymentStatusService
             $this->applyStatus($order, 'paid', $data, $gatewayReference, allowPaidOverride: true, expectedVersion: $expectedVersion);
         }
         $this->applyStatus($order, $targetStatus, $data, $gatewayReference, allowPaidOverride: true,
-            expectedVersion: $expectedVersion, checkingReceipt: $checkingReceipt);
+            expectedVersion: $expectedVersion, checkingReceipt: $checkingReceipt,
+            queriedChannelId: $checkingReceipt ? null : $method->id);
 
         $allBooked = ! empty($details) && ($data['refunds_complete'] ?? false) === true;
         foreach ($details as $refund) {
@@ -361,10 +369,11 @@ class OrderPaymentStatusService
         ?int $expectedVersion = null,
         bool $queryOnRejection = false,
         bool $checkingReceipt = false,
+        ?int $queriedChannelId = null,
     ): ?string {
         $disabledMethod = null;
         $source = $allowPaidOverride ? 'query' : 'webhook';
-        $result = DB::transaction(function () use ($order, $targetStatus, $payload, $gatewayReference, $source, $checkForbiddenAccount, $expectedVersion, $checkingReceipt, &$disabledMethod): array {
+        $result = DB::transaction(function () use ($order, $targetStatus, $payload, $gatewayReference, $source, $checkForbiddenAccount, $expectedVersion, $checkingReceipt, $queriedChannelId, &$disabledMethod): array {
             Merchant::query()->withoutGlobalScopes()->whereKey($order->merchant_id)->lockForUpdate()->firstOrFail();
             $locked = Order::query()->withoutGlobalScopes()->where('merchant_id', $order->merchant_id)->lockForUpdate()->findOrFail($order->id);
             $old = $locked->status;
@@ -403,7 +412,7 @@ class OrderPaymentStatusService
                 $this->combinedPayments->rejectAmount($locked);
             }
 
-            OrderGatewayStatusEvent::query()->create([
+            $statusEvent = OrderGatewayStatusEvent::query()->create([
                 'merchant_id' => $locked->merchant_id,
                 'order_id' => $locked->id,
                 'gateway_reference' => $gatewayReference,
@@ -433,6 +442,7 @@ class OrderPaymentStatusService
             }
 
             if (! in_array($outcome, ['accepted', 'duplicate'], true)) {
+                $this->discrepancies->capture($locked, $statusEvent, $queriedChannelId);
                 Log::warning('payment_status: 网关状态未覆盖本地事实，需核对审计记录', [
                     'order_id' => $locked->id, 'target_status' => $targetStatus, 'outcome' => $outcome,
                 ]);
@@ -474,6 +484,7 @@ class OrderPaymentStatusService
                 }
             }
             $locked->save();
+            $this->discrepancies->capture($locked, $statusEvent, $queriedChannelId);
             $parent = $this->combinedPayments->apply($locked, $firstPayment);
             $this->accountingService->recordForStatus($locked, $targetStatus, $firstPayment);
             if ($firstPayment) {

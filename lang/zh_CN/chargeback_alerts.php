@@ -58,6 +58,7 @@ return [
     'deadline' => '反馈期限',
     'order_no' => '系统订单号',
     'match_status' => '订单匹配状态',
+    'unlinked' => '仅看未关联订单',
     'descriptor' => '账单描述符',
     'provider_order_reference' => '服务商订单引用',
     'alert_type' => '预警类型',

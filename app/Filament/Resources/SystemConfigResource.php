@@ -9,11 +9,14 @@ use App\Models\SystemConfig;
 use App\Services\CryptoRuntimeSettingsService;
 use App\Services\DisputeReplyReadService;
 use App\Services\MerchantRoleProvisioningService;
+use App\Services\PlatformMonitoring\ExternalMonitorProvider;
 use App\Services\TelegramNotificationRouter;
 use App\Services\TelegramNotificationSettings;
 use App\Support\CryptoRuntimeSettings;
 use App\Support\CryptoSettings;
 use App\Support\OrderStatusColor;
+use App\Support\PlatformMonitoringSettings;
+use Filament\Actions\Action;
 use Filament\Actions\EditAction;
 use Filament\Forms\Components\FileUpload;
 use Filament\Forms\Components\Repeater;
@@ -24,6 +27,7 @@ use Filament\Forms\Components\Toggle;
 use Filament\Resources\Resource;
 use Filament\Schemas\Components\Section;
 use Filament\Schemas\Components\Utilities\Get;
+use Filament\Schemas\Components\Utilities\Set;
 use Filament\Schemas\Schema;
 use Filament\Support\Enums\Width;
 use Filament\Tables\Columns\TextColumn;
@@ -90,24 +94,75 @@ class SystemConfigResource extends Resource
                     ->disabled(),
                 Textarea::make('description')
                     ->label(__('admin.system_config.fields.description'))
-                    ->formatStateUsing(fn (?string $state, ?SystemConfig $record): ?string => CryptoRuntimeSettings::name($record?->config_key) !== null
-                        ? __('crypto.settings.runtime')[CryptoRuntimeSettings::name($record->config_key)] : $state)
+                    ->formatStateUsing(fn (?string $state, ?SystemConfig $record): ?string => static::configurationDescription($state, $record))
                     ->rows(3)
                     ->disabled()
                     ->columnSpanFull(),
             ])->columns(2)->columnSpanFull(),
-            Section::make(__('admin.system_config.fields.config_value'))->schema([
+            Section::make()->schema([
                 TextInput::make('value_string')
                     ->label(__('admin.system_config.fields.config_value'))
-                    ->required(fn (?SystemConfig $record): bool => CryptoRuntimeSettings::name($record?->config_key) === null)
-                    ->visible(fn (Get $get) => $get('value_type') === SystemConfig::TYPE_STRING),
+                    ->required(fn (?SystemConfig $record): bool => CryptoRuntimeSettings::name($record?->config_key) === null
+                        && ! PlatformMonitoringSettings::isPlainPingUrl($record?->config_key)
+                        && $record?->config_key !== PlatformMonitoringSettings::TELEGRAM_CHAT_ID)
+                    ->helperText(fn (?SystemConfig $record): ?string => match (true) {
+                        PlatformMonitoringSettings::isPlainPingUrl($record?->config_key) => __('platform_monitoring.settings.optional_ping_help'),
+                        $record?->config_key === PlatformMonitoringSettings::TELEGRAM_CHAT_ID => __('platform_monitoring.settings.telegram_chat_id_help'),
+                        default => null,
+                    })
+                    ->visible(fn (Get $get, ?SystemConfig $record): bool => $get('value_type') === SystemConfig::TYPE_STRING
+                        && $record?->config_key !== PlatformMonitoringSettings::TELEGRAM_GROUP_BINDING
+                        && ! in_array($record?->config_key, PlatformMonitoringSettings::EXTERNAL_PROVIDERS, true)),
+
+                Select::make('external_provider')
+                    ->label(__('platform_monitoring.settings.external_provider'))
+                    ->options(ExternalMonitorProvider::options())
+                    ->required()
+                    ->live()
+                    ->visible(fn (?SystemConfig $record): bool => in_array($record?->config_key, PlatformMonitoringSettings::EXTERNAL_PROVIDERS, true)),
+
+                TextInput::make('hetrixtools_monitor_id')
+                    ->label(__('platform_monitoring.settings.hetrixtools_monitor_id'))
+                    ->helperText(__('platform_monitoring.settings.hetrixtools_monitor_id_help'))
+                    ->length(32)
+                    ->required()
+                    ->visible(fn (Get $get, ?SystemConfig $record): bool => in_array($record?->config_key, PlatformMonitoringSettings::EXTERNAL_PROVIDERS, true)
+                        && $get('external_provider') === ExternalMonitorProvider::HetrixTools->value),
+
+                Select::make('value_telegram_group_binding')
+                    ->label(__('platform_monitoring.settings.telegram_group_binding'))
+                    ->options(PlatformMonitoringSettings::telegramGroupOptions(...))
+                    ->searchable()
+                    ->placeholder(__('platform_monitoring.settings.telegram_group_binding_manual'))
+                    ->helperText(__('platform_monitoring.settings.telegram_group_binding_help'))
+                    ->visible(fn (?SystemConfig $record): bool => $record?->config_key === PlatformMonitoringSettings::TELEGRAM_GROUP_BINDING),
 
                 TextInput::make('value_secret')
                     ->label(__('admin.system_config.fields.config_value'))
                     ->password()
                     ->autocomplete('new-password')
                     ->maxLength(4096)
-                    ->helperText(__('crypto.settings.secret_help'))
+                    ->revealable(fn (?SystemConfig $record): bool => PlatformMonitoringSettings::isExternalToken($record?->config_key))
+                    ->copyable(fn (?SystemConfig $record, mixed $state): bool => PlatformMonitoringSettings::isExternalToken($record?->config_key) && filled($state))
+                    ->suffixAction(
+                        Action::make('generateExternalToken')
+                            ->label(__('platform_monitoring.settings.generate_external_token'))
+                            ->button()
+                            ->visible(fn (?SystemConfig $record): bool => PlatformMonitoringSettings::isExternalToken($record?->config_key))
+                            ->authorize(fn (SystemConfig $record): bool => PlatformMonitoringSettings::isExternalToken($record->config_key) && static::canEdit($record))
+                            ->action(function (Set $set): void {
+                                $set('value_secret', bin2hex(random_bytes(32)));
+                                $set('clear_secret', false);
+                            }),
+                    )
+                    ->helperText(fn (?SystemConfig $record): string => __(match ($record?->config_key) {
+                        PlatformMonitoringSettings::HEALTHCHECKS_TOKEN => 'platform_monitoring.settings.healthchecks_token_help',
+                        PlatformMonitoringSettings::HETRIXTOOLS_TOKEN => 'platform_monitoring.settings.hetrixtools_token_help',
+                        PlatformMonitoringSettings::HEALTHCHECKS_API_KEY => 'platform_monitoring.settings.healthchecks_api_key_help',
+                        PlatformMonitoringSettings::TELEGRAM_BOT_TOKEN => 'platform_monitoring.settings.telegram_bot_token_help',
+                        PlatformMonitoringSettings::OPENAI_API_KEY => 'platform_monitoring.settings.openai_api_key_help',
+                        default => 'crypto.settings.secret_help',
+                    }))
                     ->visible(fn (?SystemConfig $record): bool => $record?->value_type === SystemConfig::TYPE_SECRET),
 
                 Toggle::make('clear_secret')
@@ -145,7 +200,13 @@ class SystemConfigResource extends Resource
                     ->visible(fn (?SystemConfig $record): bool => $record?->config_key === OrderStatusColor::CONFIG_KEY || CryptoSettings::isObjectKey($record?->config_key)),
 
                 Toggle::make('value_boolean')
-                    ->label(__('admin.system_config.fields.config_value'))
+                    ->label(fn (?SystemConfig $record): string => $record?->config_key === PlatformMonitoringSettings::ENABLED
+                        ? __('platform_monitoring.settings.switch_label')
+                        : __('admin.system_config.fields.config_value'))
+                    ->live(condition: fn (?SystemConfig $record): bool => $record?->config_key === PlatformMonitoringSettings::ENABLED)
+                    ->helperText(fn (?SystemConfig $record, ?bool $state): ?string => $record?->config_key === PlatformMonitoringSettings::ENABLED
+                        ? __('platform_monitoring.settings.'.($state ? 'switch_on' : 'switch_off'))
+                        : null)
                     ->visible(fn (Get $get) => $get('value_type') === SystemConfig::TYPE_BOOLEAN),
 
                 FileUpload::make('value_image')
@@ -155,7 +216,9 @@ class SystemConfigResource extends Resource
                     ->directory('system-configs')
                     ->required()
                     ->visible(fn (Get $get) => $get('value_type') === SystemConfig::TYPE_IMAGE),
-            ])->columnSpanFull(),
+            ])->heading(fn (?SystemConfig $record): string => $record?->config_key === PlatformMonitoringSettings::ENABLED
+                ? __('platform_monitoring.settings.switch_section')
+                : __('admin.system_config.fields.config_value'))->columnSpanFull(),
         ]);
     }
 
@@ -167,6 +230,35 @@ class SystemConfigResource extends Resource
         return collect(SystemConfig::VALUE_TYPES)
             ->mapWithKeys(fn (string $type) => [$type => __('admin.system_config.value_types.'.$type)])
             ->all();
+    }
+
+    private static function configurationDescription(?string $description, ?SystemConfig $record): ?string
+    {
+        $queue = array_search($record?->config_key, PlatformMonitoringSettings::QUEUE_PING_URLS, true);
+        if ($queue !== false) {
+            return __('platform_monitoring.settings.queue_ping_url', ['queue' => $queue]);
+        }
+        $monitor = array_search($record?->config_key, PlatformMonitoringSettings::EXTERNAL_PROVIDERS, true);
+        if ($monitor !== false) {
+            return __('platform_monitoring.settings.provider_description', ['monitor' => __('platform_monitoring.monitors.'.$monitor)]);
+        }
+        $crypto = CryptoRuntimeSettings::name($record?->config_key);
+
+        return match ($record?->config_key) {
+            PlatformMonitoringSettings::ENABLED => __('platform_monitoring.settings.enabled'),
+            PlatformMonitoringSettings::SCHEDULER_PING_URL => __('platform_monitoring.settings.scheduler_ping_url'),
+            PlatformMonitoringSettings::PIPELINE_PING_URLS['collector'] => __('platform_monitoring.settings.collector_ping_url'),
+            PlatformMonitoringSettings::PIPELINE_PING_URLS['ops-delivery'] => __('platform_monitoring.settings.ops_delivery_ping_url'),
+            PlatformMonitoringSettings::HEALTHCHECKS_TOKEN => __('platform_monitoring.settings.healthchecks_token'),
+            PlatformMonitoringSettings::HETRIXTOOLS_TOKEN => __('platform_monitoring.settings.hetrixtools_token'),
+            PlatformMonitoringSettings::HEALTHCHECKS_API_KEY => __('platform_monitoring.settings.healthchecks_api_key'),
+            PlatformMonitoringSettings::TELEGRAM_BOT_TOKEN => __('platform_monitoring.settings.telegram_bot_token'),
+            PlatformMonitoringSettings::TELEGRAM_CHAT_ID => __('platform_monitoring.settings.telegram_chat_id'),
+            PlatformMonitoringSettings::TELEGRAM_GROUP_BINDING => __('platform_monitoring.settings.telegram_group_binding'),
+            PlatformMonitoringSettings::OPENAI_API_KEY => __('platform_monitoring.settings.openai_api_key'),
+            PlatformMonitoringSettings::OPENAI_MODEL => __('platform_monitoring.settings.openai_model'),
+            default => $crypto !== null ? __('crypto.settings.runtime')[$crypto] : $description,
+        };
     }
 
     public static function groupLabel(?string $group): string
@@ -187,22 +279,23 @@ class SystemConfigResource extends Resource
                 TextColumn::make('config_key')
                     ->label(__('admin.system_config.fields.config_key'))
                     ->searchable()
-                    ->sortable()
                     ->wrap(),
                 TextColumn::make('group')
                     ->label(__('admin.system_config.fields.group'))
                     ->badge()
                     ->formatStateUsing(fn (?string $state): string => static::groupLabel($state))
-                    ->placeholder(__('admin.system_config.ungrouped'))
-                    ->sortable(),
+                    ->placeholder(__('admin.system_config.ungrouped')),
                 TextColumn::make('config_value')
                     ->label(__('admin.system_config.fields.config_value'))
                     ->state(fn (SystemConfig $record): ?string => $record->value_type === SystemConfig::TYPE_SECRET
                         ? (filled($record->getRawOriginal('secret_value')) ? __('crypto.settings.secret_set') : null)
                         : $record->config_value)
-                    ->formatStateUsing(fn (?string $state, SystemConfig $record): ?string => $record->value_type === SystemConfig::TYPE_BOOLEAN
-                        ? __('admin.system_config.boolean_values.'.(filter_var($state, FILTER_VALIDATE_BOOLEAN) ? 'true' : 'false'))
-                        : $state)
+                    ->formatStateUsing(fn (?string $state, SystemConfig $record): ?string => match (true) {
+                        $record->config_key === PlatformMonitoringSettings::TELEGRAM_GROUP_BINDING && filled($state) => PlatformMonitoringSettings::telegramGroupOptions()[$state] ?? __('platform_monitoring.settings.invalid_telegram_group_binding'),
+                        in_array($record->config_key, PlatformMonitoringSettings::EXTERNAL_PROVIDERS, true) => ExternalMonitorProvider::options()[PlatformMonitoringSettings::decodeExternalBinding($state)['provider']->value],
+                        $record->value_type === SystemConfig::TYPE_BOOLEAN => __('admin.system_config.boolean_values.'.(filter_var($state, FILTER_VALIDATE_BOOLEAN) ? 'true' : 'false')),
+                        default => $state,
+                    })
                     ->badge(fn (SystemConfig $record): bool => $record->value_type === SystemConfig::TYPE_BOOLEAN)
                     ->color(fn (SystemConfig $record): string => $record->value_type === SystemConfig::TYPE_BOOLEAN
                         && filter_var($record->config_value, FILTER_VALIDATE_BOOLEAN) ? 'success' : 'gray')
@@ -211,8 +304,7 @@ class SystemConfigResource extends Resource
                     ->placeholder(__('admin.system_config.not_set')),
                 TextColumn::make('description')
                     ->label(__('admin.system_config.fields.description'))
-                    ->formatStateUsing(fn (?string $state, SystemConfig $record): ?string => CryptoRuntimeSettings::name($record->config_key) !== null
-                        ? __('crypto.settings.runtime')[CryptoRuntimeSettings::name($record->config_key)] : $state)
+                    ->state(fn (SystemConfig $record): ?string => static::configurationDescription($record->description, $record))
                     ->searchable()
                     ->wrap(),
                 TextColumn::make('value_type')
@@ -281,6 +373,8 @@ class SystemConfigResource extends Resource
                 TelegramNotificationRouter::CONFIG_KEY,
                 TelegramNotificationSettings::CONFIG_KEY,
                 DisputeReplyReadService::BASELINE_CONFIG_KEY,
+                PlatformMonitoringSettings::BACKUP_PING_URL,
+                PlatformMonitoringSettings::HEALTHCHECKS_PAUSE_STATE,
             ]);
     }
 
@@ -296,7 +390,11 @@ class SystemConfigResource extends Resource
 
     public static function canEdit(Model $record): bool
     {
-        return static::canViewAny() && $record->config_key !== DisputeReplyReadService::BASELINE_CONFIG_KEY;
+        return static::canViewAny() && ! in_array($record->config_key, [
+            DisputeReplyReadService::BASELINE_CONFIG_KEY,
+            PlatformMonitoringSettings::BACKUP_PING_URL,
+            PlatformMonitoringSettings::HEALTHCHECKS_PAUSE_STATE,
+        ], true);
     }
 
     public static function canDelete($record): bool

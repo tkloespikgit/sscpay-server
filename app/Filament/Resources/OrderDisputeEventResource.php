@@ -70,13 +70,18 @@ class OrderDisputeEventResource extends Resource
             }, color: 'info')
                 ->badgeTooltip(fn (?string $badge): string => __('admin.order_dispute_event.unread.navigation', ['count' => $badge]))
                 ->extraAttributes([
-                    'data-dispute-unread-url' => static::getUrl('index', ['filters' => ['unread_replies' => ['isActive' => 1]]]),
+                    'data-dispute-unread-url' => static::getUnreadRepliesUrl(),
                     'data-dispute-unread-label' => __('admin.order_dispute_event.unread.navigation', ['count' => ':count']),
                     'x-init' => 'window.configureDisputeUnreadNavigation($el)',
                 ]);
         }
 
         return $items;
+    }
+
+    public static function getUnreadRepliesUrl(?string $panel = null): string
+    {
+        return static::getUrl('index', ['filters' => ['unread_replies' => ['isActive' => 1]]], panel: $panel);
     }
 
     public static function detailUrl(OrderDisputeEvent $record, ?array $filters): string
