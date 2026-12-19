@@ -193,6 +193,21 @@ class ServiceSettingsTest extends TestCase
         $this->assertSame('original-bot-token', $bot->fresh()->bot_token);
     }
 
+    public function test_an_existing_prc_timezone_can_be_saved_when_the_system_uses_utc(): void
+    {
+        config(['app.timezone' => 'UTC']);
+        $merchant = $this->createMerchant();
+        $merchant->update(['timezone' => 'PRC']);
+        $this->actingAs($this->merchantUser($merchant));
+
+        Livewire::test(ServiceSettings::class)
+            ->assertSet('timezoneData.timezone', 'PRC')
+            ->call('saveTimezone')
+            ->assertHasNoErrors();
+
+        $this->assertSame('PRC', $merchant->refresh()->timezone);
+    }
+
     public function test_clearing_timezone_uses_the_system_default(): void
     {
         $merchant = $this->createMerchant();

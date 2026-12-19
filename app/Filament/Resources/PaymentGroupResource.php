@@ -4,6 +4,7 @@ namespace App\Filament\Resources;
 
 use App\Filament\Resources\PaymentGroupResource\Pages;
 use App\Filament\Resources\PaymentGroupResource\RelationManagers\PaymentMethodsRelationManager;
+use App\Filament\Support\TimezoneOptions;
 use App\Models\Merchant;
 use App\Models\PaymentGroup;
 use App\Services\PaymentGroupMethodService;
@@ -133,7 +134,7 @@ class PaymentGroupResource extends Resource
                     ->columnSpanFull(),
                 Select::make('timezone')
                     ->label(__('admin.payment_group.fields.timezone'))
-                    ->options(fn () => collect(\DateTimeZone::listIdentifiers())->mapWithKeys(fn (string $tz) => [$tz => $tz])->all())
+                    ->options(TimezoneOptions::all(...))
                     ->default(fn () => (string) config('app.timezone', 'UTC'))
                     ->searchable()
                     ->helperText(__('admin.payment_group.help.timezone'))

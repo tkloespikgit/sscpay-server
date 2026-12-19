@@ -374,6 +374,29 @@ class PaymentGroupMethodManagementTest extends TestCase
         $this->assertDatabaseHas('payment_group_methods', ['group_id' => $group->id, 'method_id' => $method->id, 'priority' => 333]);
     }
 
+    public function test_group_keeps_the_prc_default_when_edited_after_the_system_timezone_changes(): void
+    {
+        config(['app.timezone' => 'PRC']);
+        $this->actingAs($this->administrator());
+        $merchant = $this->merchant();
+
+        Livewire::test(CreatePaymentGroup::class)
+            ->fillForm($this->creationData($merchant, []))
+            ->call('create')
+            ->assertHasNoFormErrors();
+
+        $group = PaymentGroup::query()->sole();
+        $this->assertSame('PRC', $group->timezone);
+
+        config(['app.timezone' => 'UTC']);
+        Livewire::test(EditPaymentGroup::class, ['record' => $group->id])
+            ->fillForm(['group_name' => 'Renamed group'])
+            ->call('save')
+            ->assertHasNoFormErrors();
+
+        $this->assertSame('PRC', $group->refresh()->timezone);
+    }
+
     public function test_group_creation_atomically_saves_multiple_selected_channels_with_their_individual_weights(): void
     {
         $admin = $this->administrator();

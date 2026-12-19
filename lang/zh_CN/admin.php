@@ -34,6 +34,12 @@ return [
     'log_viewer' => [
         'nav_label' => '日志查看',
         'search_placeholder' => '搜索日志内容或订单号',
+        'all_logs' => '查看全部日志',
+        'correlated_alert' => '告警任务：:task。告警时间：:time。查看前后各 15 分钟的日志，优先显示任务匹配；没有任务匹配时显示同时间段的候选日志。',
+        'correlated_alert_missing' => '找不到此告警，无法定位日志。',
+        'correlated_external' => '此告警来自外部监控，请优先在来源平台查看事件。',
+        'correlated_order' => '按系统订单号 :order 匹配日志。',
+        'correlated_empty' => '当前日志范围内没有匹配记录',
         'scope_description' => '优先读取最近修改的日志文件，大文件从末尾截取，合计最多读取 :size MiB，显示其中最新 :count 条完整记录。筛选和统计仅限已读取记录，完整历史请查看服务器日志。',
     ],
 
@@ -1612,6 +1618,7 @@ return [
             'updated_at' => '更新时间',
         ],
         'groups' => [
+            'platform_monitoring' => '监控与通知',
             'crypto' => '区块链收款',
             'exchange' => '汇率',
             'order' => '订单',

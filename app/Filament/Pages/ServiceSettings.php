@@ -2,6 +2,7 @@
 
 namespace App\Filament\Pages;
 
+use App\Filament\Support\TimezoneOptions;
 use App\Models\Merchant;
 use App\Models\MerchantLogisticsTrackingSetting;
 use App\Models\TelegramBot;
@@ -110,7 +111,7 @@ class ServiceSettings extends Page
                     ->schema([
                         Select::make('timezone')
                             ->label(__('admin.merchant.fields.timezone'))
-                            ->options(fn (): array => collect(\DateTimeZone::listIdentifiers())->mapWithKeys(fn (string $tz): array => [$tz => $tz])->all())
+                            ->options(TimezoneOptions::all(...))
                             ->searchable()
                             ->helperText(__('admin.merchant.help.timezone')),
                     ])
@@ -269,7 +270,7 @@ class ServiceSettings extends Page
         $timezone = $this->timezoneForm->getState()['timezone'] ?? null;
         $timezone = filled($timezone) ? (string) $timezone : null;
 
-        if ($timezone !== null && ! in_array($timezone, \DateTimeZone::listIdentifiers(), true)) {
+        if ($timezone !== null && ! isset(TimezoneOptions::all()[$timezone])) {
             throw ValidationException::withMessages([
                 'timezoneData.timezone' => __('admin.service_settings.validation.timezone'),
             ]);

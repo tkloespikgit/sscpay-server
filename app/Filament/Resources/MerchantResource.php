@@ -7,6 +7,7 @@ use App\Filament\Resources\MerchantResource\Pages;
 use App\Filament\Resources\MerchantResource\RelationManagers\PaymentSettingsRelationManager;
 use App\Filament\Support\FinanceSecurity;
 use App\Filament\Support\MerchantPaymentSettingsForm;
+use App\Filament\Support\TimezoneOptions;
 use App\Models\Application;
 use App\Models\Merchant;
 use App\Models\PaymentGroup;
@@ -90,7 +91,7 @@ class MerchantResource extends Resource
                 TextInput::make('name')->label(__('admin.merchant.fields.name'))->required()->maxLength(100),
                 Select::make('timezone')
                     ->label(__('admin.merchant.fields.timezone'))
-                    ->options(fn () => collect(\DateTimeZone::listIdentifiers())->mapWithKeys(fn (string $tz) => [$tz => $tz])->all())
+                    ->options(TimezoneOptions::all(...))
                     ->searchable()
                     ->default(fn () => (string) config('app.timezone', 'UTC'))
                     ->helperText(__('admin.merchant.help.timezone')),

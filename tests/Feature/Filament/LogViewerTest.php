@@ -233,6 +233,23 @@ class LogViewerTest extends TestCase
             ->assertDontSee('Outside selected level');
     }
 
+    public function test_order_log_link_matches_a_complete_system_order_number(): void
+    {
+        $this->app->instance(LogProvider::class, $this->provider());
+        Filament::setCurrentPanel('admin');
+        $this->actingAs(User::factory()->make(['is_super_admin' => true, 'status' => true]));
+        $this->writeLog('current.log', $this->logLine('2026-10-22 10:00:00', 'Processed (ORD-123) from the queue')
+            .$this->logLine('2026-10-22 10:01:00', 'Nested system reference {"data":{"order_no":"ORD-123"}}')
+            .$this->logLine('2026-10-22 10:02:00', 'Merchant reference {"merchant_order_no":"ORD-123"}')
+            .$this->logLine('2026-10-22 10:03:00', 'Another order ORD-1234 was processed'));
+
+        Livewire::withQueryParams(['order' => 'ORD-123'])->test(LogViewer::class)
+            ->assertSee('Processed (ORD-123) from the queue')
+            ->assertSee('Nested system reference')
+            ->assertDontSee('Merchant reference')
+            ->assertDontSee('Another order ORD-1234 was processed');
+    }
+
     public function test_existing_delete_setting_controls_clear_actions(): void
     {
         config()->set('filament-log-viewer.enable_delete', true);

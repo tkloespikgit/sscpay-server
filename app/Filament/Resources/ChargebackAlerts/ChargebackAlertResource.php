@@ -32,6 +32,7 @@ use Filament\Schemas\Schema;
 use Filament\Support\Enums\Width;
 use Filament\Support\Icons\Heroicon;
 use Filament\Tables\Columns\TextColumn;
+use Filament\Tables\Filters\Filter;
 use Filament\Tables\Filters\SelectFilter;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
@@ -105,6 +106,9 @@ class ChargebackAlertResource extends Resource
         ])->filters([
             SelectFilter::make('service')->label(__('chargeback_alerts.service'))->options(fn (ChargebackAlertDrivers $drivers): array => $drivers->serviceOptions()),
             SelectFilter::make('match_status')->label(__('chargeback_alerts.match_status'))->options(__('chargeback_alerts.match_states')),
+            Filter::make('unlinked')->label(__('chargeback_alerts.unlinked'))
+                ->visible(fn (): bool => (bool) auth()->user()?->is_super_admin)
+                ->query(fn (Builder $query): Builder => $query->whereNull('order_id')),
         ])->recordActions([
             ViewAction::make()->authorize(fn (ChargebackAlert $record): bool => self::canView($record))->modalWidth(Width::SixExtraLarge),
             self::attachAction(),

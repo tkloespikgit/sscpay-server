@@ -33,6 +33,7 @@ return Application::configure(basePath: dirname(__DIR__))
             Route::middleware('web')->group(base_path('routes/checkout.php'));
             Route::middleware('api')->prefix('api')->group(base_path('routes/chargeback-webhooks.php'));
             Route::middleware('api')->prefix('wallet/v1')->group(base_path('routes/wallet.php'));
+            Route::middleware('api')->prefix('api')->group(base_path('routes/platform-monitoring.php'));
         },
     )
     ->withMiddleware(function (Middleware $middleware) {

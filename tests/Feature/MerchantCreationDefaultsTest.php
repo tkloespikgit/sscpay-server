@@ -40,6 +40,7 @@ class MerchantCreationDefaultsTest extends TestCase
 
     public function test_super_administrator_can_create_a_merchant_without_contact_information(): void
     {
+        config(['app.timezone' => 'PRC']);
         $administrator = $this->administrator(true);
         $owner = $this->administrator();
         $this->actingAs($administrator);
@@ -57,6 +58,7 @@ class MerchantCreationDefaultsTest extends TestCase
         $merchant = Merchant::query()->sole();
         $this->assertSame($owner->id, $merchant->owner_id);
         $this->assertSame('Merchant Created by Super Administrator', $merchant->name);
+        $this->assertSame('PRC', $merchant->timezone);
         $this->assertEmptyContactInformation($merchant);
         $this->assertSame([
             'default_fee_percent' => '0.0000',
@@ -95,6 +97,7 @@ class MerchantCreationDefaultsTest extends TestCase
 
     public function test_onboarding_creates_the_merchant_account_and_application_without_contact_information(): void
     {
+        config(['app.timezone' => 'PRC']);
         $manager = $this->administrator();
         $this->actingAs($manager);
         Http::preventStrayRequests();
@@ -117,6 +120,7 @@ class MerchantCreationDefaultsTest extends TestCase
         $merchant = Merchant::query()->sole();
         $this->assertSame($manager->id, $merchant->owner_id);
         $this->assertSame('Northwind Outfitters', $merchant->name);
+        $this->assertSame('PRC', $merchant->timezone);
         $this->assertEmptyContactInformation($merchant);
         $page->assertRedirect(MerchantResource::getUrl('edit', ['record' => $merchant]));
 

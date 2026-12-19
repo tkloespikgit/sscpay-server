@@ -36,6 +36,12 @@ return [
     'log_viewer' => [
         'nav_label' => 'Log Viewer',
         'search_placeholder' => 'Search logs or order numbers',
+        'all_logs' => 'View all logs',
+        'correlated_alert' => 'Alert task: :task. Alert time: :time. Shows task matches within 15 minutes on either side, or candidate logs from that window if no task matches are found.',
+        'correlated_alert_missing' => 'This alert could not be found, so its logs could not be located.',
+        'correlated_external' => 'This alert came from an external monitor. Check the source platform for the event first.',
+        'correlated_order' => 'Showing logs that match system order number :order.',
+        'correlated_empty' => 'No matching entries in the current log range',
         'scope_description' => 'Reads the most recently modified log files, taking the tail of large files. Shows up to :count complete entries from a total read limit of :size MiB. Filters and counts cover these entries. View server logs for the full history.',
     ],
 
@@ -1611,6 +1617,7 @@ return [
             'updated_at' => 'Updated at',
         ],
         'groups' => [
+            'platform_monitoring' => 'Monitoring and notifications',
             'crypto' => 'Blockchain Payments',
             'exchange' => 'Exchange Rate',
             'order' => 'Orders',

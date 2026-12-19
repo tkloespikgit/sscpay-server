@@ -1,6 +1,9 @@
 <?php
 
+use App\Services\PlatformMonitoring\MonitorTransport;
+use App\Services\PlatformMonitoring\PaymentStatusDiscrepancies;
 use App\Services\TelegramNotificationSettings;
+use App\Support\PlatformMonitoringSettings;
 use App\Support\TelegramNotificationKind;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schedule;
@@ -23,6 +26,16 @@ Schedule::command('wallet:preflight --deployed')
     ->createMutexNameUsing('wallet-preflight-'.hash('sha256', (string) gethostname()))
     ->withoutOverlapping(20)
     ->onFailure(fn () => Log::warning('钱包主网预检未通过，请逐资产检查发行包、授权范围和运行开关。'));
+
+Schedule::call(fn () => app(MonitorTransport::class)->scheduler())->name('platform:scheduler-heartbeat')
+    ->everyMinute()->onOneServer()->withoutOverlapping(2)->evenInMaintenanceMode()
+    ->when(PlatformMonitoringSettings::enabled(...));
+Schedule::command('platform:monitor')->everyMinute()->runInBackground()->onOneServer()->withoutOverlapping(5)
+    ->when(PlatformMonitoringSettings::enabled(...));
+Schedule::command('platform:monitor --deliver')->everyMinute()->runInBackground()->onOneServer()->withoutOverlapping(5)
+    ->when(PlatformMonitoringSettings::enabled(...));
+Schedule::command('platform:monitor --recheck-payments')->everyMinute()->runInBackground()->onOneServer()->withoutOverlapping(10)
+    ->when(fn (): bool => PaymentStatusDiscrepancies::enabled() && PlatformMonitoringSettings::enabled());
 
 Schedule::command('order-events:sync')->everyMinute()->withoutOverlapping();
 

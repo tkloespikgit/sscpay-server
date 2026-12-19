@@ -7,9 +7,11 @@ use App\Filament\Support\FinanceSecurity;
 use App\Models\CryptoAddressMonitor;
 use App\Models\SystemConfig;
 use App\Models\User;
+use App\Services\PlatformMonitoring\HealthchecksMonitorSwitch;
 use App\Support\CryptoAssetRegistry;
 use App\Support\CryptoRuntimeSettings;
 use App\Support\CryptoTronAddress;
+use App\Support\PlatformMonitoringSettings;
 use DomainException;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
@@ -22,7 +24,8 @@ final class CryptoRuntimeSettingsService
     /** @param array<string, mixed> $values */
     public function save(User $actor, SystemConfig $record, #[\SensitiveParameter] array $values, string $statePath = 'data'): SystemConfig
     {
-        return DB::transaction(function () use ($actor, $record, $values, $statePath): SystemConfig {
+        $monitorSwitch = $record->config_key === PlatformMonitoringSettings::ENABLED;
+        $saved = DB::transaction(function () use ($actor, $record, $values, $statePath, $monitorSwitch): SystemConfig {
             $admin = User::query()->whereKey($actor->id)->where('status', true)->where('is_super_admin', true)
                 ->whereNull('merchant_id')->lockForUpdate()->first();
             abort_unless($admin, 403);
@@ -37,7 +40,7 @@ final class CryptoRuntimeSettingsService
             $name = CryptoRuntimeSettings::name($fresh->config_key);
             $secret = $fresh->value_type === SystemConfig::TYPE_SECRET;
             $attribute = $secret ? 'secret_value' : 'config_value';
-            if (! array_key_exists($attribute, $values)) {
+            if ($monitorSwitch || ! array_key_exists($attribute, $values)) {
                 return $fresh;
             }
             $value = $values[$attribute];
@@ -53,7 +56,7 @@ final class CryptoRuntimeSettingsService
                     }
                 }
             }
-            if ($secret && $fresh->secret_value !== $value) {
+            if ($secret && $name !== null && $fresh->secret_value !== $value) {
                 $environment = in_array($name, ['api_key', 'mainnet_hmac_secret'], true) ? 'mainnet' : 'testnet';
                 $key = CryptoRuntimeSettings::get($environment === 'mainnet' ? 'api_key' : 'testnet_key');
                 $inUse = CryptoAddressMonitor::query()->withoutGlobalScopes()->where('status', '!=', 'cold')
@@ -74,6 +77,13 @@ final class CryptoRuntimeSettingsService
 
             return $fresh;
         }, 3);
+
+        // Keep remote calls and their recovery state outside the retryable transaction.
+        if ($monitorSwitch && array_key_exists('config_value', $values)) {
+            return app(HealthchecksMonitorSwitch::class)->save($saved, $values['config_value'] === 'true', $statePath.'.value_boolean');
+        }
+
+        return $saved;
     }
 
     public function validate(string $name, #[\SensitiveParameter] mixed $value, string $field): void

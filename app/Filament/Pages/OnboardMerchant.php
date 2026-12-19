@@ -4,6 +4,7 @@ namespace App\Filament\Pages;
 
 use App\Filament\Resources\MerchantResource;
 use App\Filament\Support\MerchantPaymentSettingsForm;
+use App\Filament\Support\TimezoneOptions;
 use App\Models\Application;
 use App\Models\Merchant;
 use App\Models\MerchantPaymentSetting;
@@ -91,7 +92,7 @@ class OnboardMerchant extends Page
                                 ->placeholder(__('admin.merchant.placeholders.owner_platform')),
                             Select::make('merchant_timezone')
                                 ->label(__('admin.merchant.fields.timezone'))
-                                ->options(fn () => collect(\DateTimeZone::listIdentifiers())->mapWithKeys(fn (string $tz) => [$tz => $tz])->all())
+                                ->options(TimezoneOptions::all(...))
                                 ->default(fn () => (string) config('app.timezone', 'UTC'))
                                 ->searchable()
                                 ->helperText(__('admin.merchant.help.timezone')),

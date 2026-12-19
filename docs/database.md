@@ -567,3 +567,14 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 | `sscpay_nonce` | InnoDB；App-ID + nonce 的 SHA-256 主键与规范化 body 摘要，保存 600 秒。相同 body 重投交由事件 / 物流去重，复用 nonce 改 body 拒绝；接收端时间窗口为正负 300 秒，验证完整报文后才写入。 |
 
 商城同单 MySQL 命名锁覆盖建单、回跳查询、付款和物流回传；独立状态写入与核心历史调用置于事务中，核心订单状态仍经 OpenCart 的 `addOrderHistory`（3.x）/ `addHistory`（4.x），不直接修改商城库存。核心表若使用非事务引擎或第三方事件外部副作用，不受扩展表事务完整保护；不能据自有 InnoDB 表回归宣称整个商城跨扩展事务已验证。卸载不删除支付引用与去重记录，重新启用可继续对账。保留其他店铺和支付方式的记录。
+
+## 平台监控
+
+- `platform_monitor_readings` 按监控键保存最近观测、连续次数和聚合数据。外部回调有独立键，时间较旧的回调不覆盖新状态。
+- `platform_monitor_alerts` 保存告警、负责人和状态历史。写入锁定对应的观测行，同一监控键的未恢复事件合并。严重升级及恢复增加版本，`platform_monitor_alert_reads` 按用户保存读到的版本。
+- `platform_monitor_alerts.ai_diagnosis` 保存该告警最近一次成功的手动 AI 分析，含版本、快照时间、模型、脱敏证据和已校验的引用。OpenAI API Key 复用 `system_configs.secret_value` 的加密存储。
+- `platform_monitor_deliveries` 按告警和事件唯一入箱，记录发送时间、退避重试次数及最近的固定失败原因码。成功投递后清除原因码，Telegram 响应和凭证不入库。外部监控事件由提供方投递。采集结果仅包含任务类、环节、计数和等待时间等聚合数据。
+- `system_configs.platform_monitoring.telegram_group_binding` 的配置值保存 Telegram 绑定 ID 和选定的群 ID，复用 `telegram_bots` 的凭证。已选群与当前绑定不一致时暂停投递。
+- `order_gateway_status_events.monitor_snapshot` 保存支付差异监控所需的查单与平台状态，`monitor_pending` 标记待采集记录。历史审计不回填。`platform_payment_discrepancies` 保留逐笔渠道尝试的首末证据、发现和恢复时间、复查计划。采集锁定渠道观测行和订单行，明细与告警在同一事务更新。
+
+Healthchecks.io 回传令牌保存于 `system_configs` 的 `platform_monitoring.healthchecks_token`，HetrixTools 使用 `platform_monitoring.hetrixtools_token`。两者的令牌都存入加密的 `secret_value`。

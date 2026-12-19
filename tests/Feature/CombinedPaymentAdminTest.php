@@ -10,7 +10,9 @@ use App\Filament\Resources\OrderResource;
 use App\Filament\Resources\OrderResource\Pages\ListOrders;
 use App\Filament\Resources\PaymentGroupResource\Pages\CreatePaymentGroup;
 use App\Filament\Resources\PaymentGroupResource\Pages\EditPaymentGroup;
+use App\Livewire\PlatformMonitorBell;
 use App\Models\Merchant;
+use App\Models\Order;
 use App\Models\PaymentGroup;
 use App\Models\User;
 use App\Services\PaymentGroupMethodService;
@@ -74,6 +76,7 @@ class CombinedPaymentAdminTest extends TestCase
 
         $html = $details->toHtml();
         $this->assertStringContainsString($child->merchant_order_no, $html);
+        $this->assertStringNotContainsString('text-decoration-thickness: 1px', $html);
         $this->assertStringContainsString('198.51.100.51', $html);
         $this->assertStringNotContainsString(OrderResource::getUrl('view', ['record' => $child]), $html);
         $this->get($url)->assertOk();
@@ -93,8 +96,18 @@ class CombinedPaymentAdminTest extends TestCase
         ]);
 
         $user->givePermissionTo(Permissions::ORDERS_VIEW);
-        $this->actingAs($user->fresh())->get(CombinedOrderResource::getUrl('index'))->assertOk()->assertSee($allChildrenUrl);
-        $this->get($url)->assertOk()->assertSee($allChildrenUrl)->assertSee($oneChildUrl);
+        $underlinedOrderNumber = fn (string $number): string => '<span style="text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.2em;">'.e($number).'</span>';
+
+        $this->actingAs($user->fresh())->get(CombinedOrderResource::getUrl('index'))
+            ->assertOk()
+            ->assertSeeHtml($underlinedOrderNumber($own->merchant_order_no))
+            ->assertSee($allChildrenUrl);
+        $this->get($url)
+            ->assertOk()
+            ->assertSeeHtml($underlinedOrderNumber($own->merchant_order_no))
+            ->assertSeeHtml($underlinedOrderNumber($child->merchant_order_no))
+            ->assertSee($allChildrenUrl)
+            ->assertSee($oneChildUrl);
         $this->get($allChildrenUrl)->assertOk()
             ->assertSee($child->merchant_order_no)
             ->assertSee($pendingChild->merchant_order_no)
@@ -144,6 +157,25 @@ class CombinedPaymentAdminTest extends TestCase
         $empty = CombinedOrderResource::getNavigationItems()[0];
         $this->assertNull($empty->getBadge());
         $this->assertNull($empty->getExtraAttributeBag()->get('data-order-status-url'));
+    }
+
+    public function test_bell_marks_pending_orders_without_increasing_the_unread_count(): void
+    {
+        Filament::setCurrentPanel('admin');
+        $admin = User::factory()->create(['is_super_admin' => true, 'status' => true]);
+        $combined = $this->combinedParent(['status' => 'partially_paid']);
+        $order = $this->makeOrder('CRYPTO-BELL', 'CRYPTO-BELL-1', ['status' => Order::STATUS_CRYPTO_REVIEW]);
+
+        $bell = Livewire::actingAs($admin)->test(PlatformMonitorBell::class)
+            ->assertSeeHtml('data-pending="true"')
+            ->assertDontSeeHtml('fi-icon-btn-badge-ctn')
+            ->assertSeeHtml('filters%5Bstatus%5D%5Bvalues%5D%5B0%5D=partially_paid')
+            ->assertSeeHtml('filters%5Bstatus%5D%5Bvalues%5D%5B0%5D=crypto_review');
+
+        $combined->update(['status' => 'paid']);
+        $bell->call('refreshAlerts')->assertSeeHtml('data-pending="true"');
+        $order->update(['status' => 'paid']);
+        $bell->call('refreshAlerts')->assertSeeHtml('data-pending="false"');
     }
 
     public function test_querying_a_combined_payment_refreshes_the_parent_menu_count(): void

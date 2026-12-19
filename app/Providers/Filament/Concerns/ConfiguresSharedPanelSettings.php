@@ -5,6 +5,7 @@ namespace App\Providers\Filament\Concerns;
 use App\Filament\Auth\EditProfile;
 use App\Filament\Auth\Login;
 use App\Filament\Pages\AdminDashboard;
+use App\Filament\Resources\CombinedOrders\CombinedOrderResource;
 use App\Filament\Resources\OrderDisputeEventResource\Pages\ListOrderDisputeEvents;
 use App\Filament\Resources\OrderResource;
 use App\Filament\Resources\OrderResource\Pages\ListOrders;
@@ -126,6 +127,11 @@ trait ConfiguresSharedPanelSettings
             ->renderHook(
                 PanelsRenderHook::HEAD_END,
                 fn (): string => view('filament.components.order-status-navigation')->render(),
+            )
+            ->renderHook(
+                PanelsRenderHook::HEAD_END,
+                fn (): string => view('filament.components.combined-order-merchant-link')->render(),
+                scopes: CombinedOrderResource::class,
             )
             ->renderHook(
                 PanelsRenderHook::HEAD_END,

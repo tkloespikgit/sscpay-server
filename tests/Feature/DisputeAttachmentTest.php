@@ -8,6 +8,7 @@ use App\Filament\Resources\OrderDisputeEventResource\Pages\ViewOrderDisputeEvent
 use App\Filament\Resources\OrderDisputeEventResource\RelationManagers\OrderDisputeEventRepliesRelationManager;
 use App\Filament\Resources\SystemConfigResource;
 use App\Filament\Resources\SystemConfigResource\Pages\EditSystemConfig;
+use App\Livewire\PlatformMonitorBell;
 use App\Models\Merchant;
 use App\Models\Order;
 use App\Models\OrderDisputeEvent;
@@ -148,6 +149,30 @@ class DisputeAttachmentTest extends TestCase
         Livewire::withQueryParams(['filters' => ['unread_replies' => ['isActive' => '1']]])
             ->test(ListOrderDisputeEvents::class)
             ->assertCanSeeTableRecords([$event])->assertCanNotSeeTableRecords([$empty]);
+    }
+
+    public function test_bell_previews_unread_disputes_and_clears_reminder_after_reading(): void
+    {
+        Filament::setCurrentPanel('admin');
+        $admin = User::factory()->create(['is_super_admin' => true, 'status' => true]);
+        $operator = User::factory()->create();
+        $event = $this->makeEvent([]);
+        $reply = $this->addReply($event, $operator, 'Waiting for a response');
+        $ownOrder = $this->makeOrder('SSC-2', 'M-2');
+        $own = $this->makeEvent([], ['event_no' => 'OWN-REPLY-CASE', 'order_id' => $ownOrder->id, 'order_no' => $ownOrder->order_no]);
+        $this->addReply($own, $admin, 'Own reply');
+
+        $bell = Livewire::actingAs($admin)->test(PlatformMonitorBell::class)
+            ->assertSee($event->event_no)
+            ->assertSeeHtml(OrderDisputeEventResource::getUrl('view', ['record' => $event], panel: 'admin'))
+            ->assertDontSee($own->event_no)
+            ->assertSeeHtml('fi-icon-btn-badge-ctn')
+            ->assertSeeHtml('data-pending="true"');
+
+        app(DisputeReplyReadService::class)->markRead($admin, $event->id, [$reply->id]);
+        $bell->call('refreshAlerts')->assertDontSee($event->event_no)
+            ->assertDontSeeHtml('fi-icon-btn-badge-ctn')
+            ->assertSeeHtml('data-pending="false"');
     }
 
     public function test_unread_baseline_is_stored_but_cannot_be_edited_from_system_configuration(): void

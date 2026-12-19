@@ -5,8 +5,11 @@ namespace App\Console\Commands;
 use App\Models\ExchangeRate;
 use App\Models\ExchangeRateHistory;
 use App\Models\SystemConfig;
+use App\Services\PlatformMonitoring\ExchangeRateReadings;
+use App\Support\PlatformMonitoringSettings;
 use Illuminate\Console\Command;
 use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Support\Facades\Http;
 
 /**
@@ -33,11 +36,12 @@ class FetchExchangeRates extends Command
 
     protected $description = '拉取配置中支持的币种的实时汇率并批量更新';
 
-    public function handle(): int
+    public function handle(ExchangeRateReadings $monitor): int
     {
         $currencies = SystemConfig::getArray('exchange.supported_currencies', []);
 
         if (empty($currencies)) {
+            $monitor->recordResult([]);
             $this->warn('exchange.supported_currencies is empty, nothing to fetch.');
 
             return self::SUCCESS;
@@ -46,12 +50,21 @@ class FetchExchangeRates extends Command
         $rates = $this->fetchRatesFromProvider($currencies);
 
         if (empty($rates)) {
+            $monitor->recordResult([]);
             $this->error('Failed to fetch rates from provider.');
 
             return self::FAILURE;
         }
 
-        ExchangeRate::updateBatchRates($rates, 'USD');
+        try {
+            ExchangeRate::updateBatchRates($rates, 'USD');
+        } catch (\Throwable $exception) {
+            $monitor->recordResult([]);
+
+            throw $exception;
+        }
+
+        $monitor->recordResult(array_keys($rates));
 
         $this->info('Updated rates for: '.implode(', ', array_keys($rates)));
 
@@ -120,7 +133,13 @@ class FetchExchangeRates extends Command
                     'base' => 'USD',
                     'access_key' => $apiKey,
                 ]);
-        } catch (ConnectionException $e) {
+        } catch (ConnectionException) {
+            return [];
+        } catch (RequestException $exception) {
+            if (! PlatformMonitoringSettings::enabled()) {
+                throw $exception;
+            }
+
             return [];
         }
 

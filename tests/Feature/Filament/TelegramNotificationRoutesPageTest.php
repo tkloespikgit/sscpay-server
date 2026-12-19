@@ -4,12 +4,14 @@ namespace Tests\Feature\Filament;
 
 use App\Filament\Pages\TelegramNotificationRoutes;
 use App\Filament\Resources\SystemConfigResource;
+use App\Models\SystemConfig;
 use App\Models\TelegramBot;
 use App\Models\User;
 use App\Services\PlatformRoleProvisioningService;
 use App\Services\TelegramMessageTemplate;
 use App\Services\TelegramNotificationRouter;
 use App\Services\TelegramNotificationSettings;
+use App\Support\PlatformMonitoringSettings;
 use App\Support\TelegramNotificationKind;
 use Database\Seeders\PermissionSeeder;
 use Filament\Actions\Testing\TestAction;
@@ -49,6 +51,22 @@ class TelegramNotificationRoutesPageTest extends TestCase
         Filament::setCurrentPanel('merchant');
         Livewire::test(TelegramNotificationRoutes::class)->assertForbidden();
         Filament::setCurrentPanel('admin');
+        $this->assertTrue(TelegramNotificationRoutes::shouldRegisterNavigation());
+        $url = TelegramNotificationRoutes::getUrl();
+        $this->assertSame('/admin/telegram-notification-routes', parse_url($url, PHP_URL_PATH));
+        $this->get($url)->assertOk()
+            ->assertSee(__('admin.telegram_routes.description'))
+            ->assertDontSee(__('platform_monitoring.overview'))
+            ->assertDontSeeHtml('platform-monitor-bell-trigger');
+
+        SystemConfig::set(PlatformMonitoringSettings::ENABLED, true);
+        $this->assertFalse(TelegramNotificationRoutes::shouldRegisterNavigation());
+        $this->get($url)->assertOk()->assertSeeInOrder([
+            __('platform_monitoring.overview'),
+            __('platform_monitoring.delivery'),
+            __('platform_monitoring.telegram'),
+            __('admin.telegram_routes.groups.merchant'),
+        ]);
         $page = Livewire::test(TelegramNotificationRoutes::class)->assertOk()
             ->call('setNotificationGroup', 'channel')
             ->mountAction(TestAction::make('edit')->table('order_paid'));

@@ -4,10 +4,12 @@ namespace App\Providers\Filament;
 
 use AchyutN\FilamentLogViewer\FilamentLogViewer;
 use App\Filament\Pages\LogViewer;
+use App\Filament\Pages\PlatformMonitoring;
 use App\Filament\Support\RecentLogProvider;
 use App\Providers\Filament\Concerns\ConfiguresSharedPanelSettings;
 use Filament\Panel;
 use Filament\PanelProvider;
+use Filament\View\PanelsRenderHook;
 
 /**
  * 平台面板：超级管理员 + 商户级管理员登录（见 App\Models\User::canAccessPanel()
@@ -34,6 +36,8 @@ class AdminPanelProvider extends PanelProvider
             ->domain(config('app.platform_domain'));
 
         return $this->applySharedSettings($panel)
+            ->pages([PlatformMonitoring::class])
+            ->renderHook(PanelsRenderHook::USER_MENU_BEFORE, fn () => view('filament.platform-monitoring.bell-hook'))
             ->plugins([
                 // Laravel 日志查看（achyutn/filament-log-viewer）：挂在"平台管理"分组下，仅超管可见。
                 // 导航分组/标签用闭包传入，保证在请求期解析，走 admin.nav / admin.log_viewer 翻译键。
