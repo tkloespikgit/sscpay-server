@@ -108,6 +108,7 @@ class DesignatedOrderTelegramNotificationTest extends TestCase
             'shipping_address_line1' => '123 Main St',
             'shipping_city' => 'City',
             'shipping_country' => 'US',
+            'shipping_state' => 'NY',
             'shipping_zip' => '12345',
             'notify_url' => $domain.'/notify',
             'return_url' => $domain.'/return',

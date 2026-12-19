@@ -98,6 +98,11 @@ final class Gateway {
             $session->data['sscpay_csrf'] = $session->data['sscpay_csrf'] ?? bin2hex(random_bytes(32));
             return $this->view('sscpay_checkout', ['confirm_url' => $this->url('confirm'), 'csrf' => $session->data['sscpay_csrf'],
                 'text' => Text::all($this->language(), $this->channel)]);
+        } catch (AddressValidationException $error) {
+            $text = Text::all($this->language(), $this->channel);
+            $messages = array_map(static fn(string $key): string => $text[$key], $error->messageKeys);
+            $this->json(['code' => 1, 'error' => implode(' ', $messages)], 422);
+            return '';
         } catch (Throwable $error) {
             if (in_array($action, ['notify', 'shipment', 'confirm'], true)) {
                 $this->json(['code' => 1, 'error' => $this->safeError($error)], in_array($action, ['notify', 'shipment'], true) ? 503 : 400);
@@ -177,6 +182,14 @@ final class Gateway {
             if ($isNewRecord) {
                 $this->repository->insert($record);
             }
+            // Keep the same reference on retry, but leave the checkout editable after an address rejection.
+            try {
+                $created = $client->request('create', $payload);
+            } catch (AddressValidationException $error) {
+                throw $error;
+            } catch (Throwable $error) {
+                $creationError = $error;
+            }
             if (empty($record['state']['initialized'])) {
                 $this->repository->transaction(function () use (&$record, $settings) {
                     $this->history($record, (int)$settings['pending_status_id'], 'SSCPay: awaiting payment.');
@@ -184,7 +197,9 @@ final class Gateway {
                     $this->repository->save($record);
                 });
             }
-            $created = $client->request('create', $payload);
+            if (isset($creationError)) {
+                throw $creationError;
+            }
             $remote = $created['order_no'] ?? '';
             $payUrl = $created['payment_url'] ?? $created['pay_url'] ?? '';
             if (!is_string($remote) || $remote === '' || strlen($remote) > 80

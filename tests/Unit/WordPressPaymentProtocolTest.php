@@ -32,7 +32,7 @@ class WordPressPaymentProtocolTest extends TestCase
         });
         Container::setInstance($container);
         require_once dirname(__DIR__).'/Support/WordPressRuntime.php';
-        $GLOBALS['wordpress_orders'] = $GLOBALS['wordpress_options'] = $GLOBALS['wordpress_transients'] = $GLOBALS['wordpress_gateways'] = [];
+        $GLOBALS['wordpress_orders'] = $GLOBALS['wordpress_options'] = $GLOBALS['wordpress_transients'] = $GLOBALS['wordpress_gateways'] = $GLOBALS['wordpress_notices'] = [];
         $GLOBALS['wpdb'] = new \WordPressTestDatabase;
         $GLOBALS['wordpress_http'] = static fn (): never => throw new \RuntimeException('Unexpected WordPress HTTP request.');
     }
@@ -158,6 +158,65 @@ class WordPressPaymentProtocolTest extends TestCase
         $GLOBALS['wpdb']->busy = true;
         $this->assertSame('sscpay_busy', $state::apply($gateway, $order, $this->payload(true), 'query')->get_error_code());
         $this->assertSame(0, wc_get_order(42)->paidCalls);
+    }
+
+    #[DataProvider('channels')]
+    public function test_checkout_only_uses_known_422_address_keys_for_customer_notices(string $channel): void
+    {
+        $gateway = $this->gateway($channel);
+        $order = new class(42, $gateway->id) extends \WC_Order
+        {
+            public function get_shipping_address_1(): string
+            {
+                return '1 Main St';
+            }
+
+            public function get_shipping_country(): string
+            {
+                return 'US';
+            }
+        };
+        $order->save();
+        $GLOBALS['wordpress_http'] = static fn (): array => [
+            'response' => ['code' => 422],
+            'body' => json_encode([
+                'code' => 422, 'msg' => 'Remote diagnostic',
+                'errors' => [
+                    'shipping_address.state' => ['Invalid state'],
+                    'shipping_address.postal_code' => ['<b>Remote text</b>'],
+                    'group_key' => ['Unrelated error'],
+                ],
+            ]),
+        ];
+
+        $GLOBALS['wordpress_locale'] = 'en_US';
+        try {
+            $this->assertSame(['result' => 'failure'], $gateway->process_payment(42));
+            $this->assertSame([
+                'Select a valid US state or territory code, such as IL or AK. Enter a valid US ZIP code, such as 99504, 99504-0932 or 995040932.',
+            ], $GLOBALS['wordpress_notices']['error']);
+        } finally {
+            unset($GLOBALS['wordpress_locale']);
+        }
+    }
+
+    #[DataProvider('channels')]
+    public function test_checkout_directs_the_customer_to_the_store_for_a_422_on_the_saved_address(string $channel): void
+    {
+        $gateway = $this->gateway($channel);
+        $this->order($channel);
+        $GLOBALS['wordpress_http'] = static fn (): array => [
+            'response' => ['code' => 422],
+            'body' => json_encode([
+                'code' => 422, 'msg' => 'Remote diagnostic',
+                'errors' => ['shipping_address' => ['Invalid saved address'], 'shipping_address.zip' => ['Missing ZIP']],
+            ]),
+        ];
+
+        $this->assertSame(['result' => 'failure'], $gateway->process_payment(42));
+        $this->assertStringContainsString('请联系商店客服', $GLOBALS['wordpress_notices']['error'][0]);
+        $this->assertStringContainsString('重试无法更新原订单地址', $GLOBALS['wordpress_notices']['error'][0]);
+        $this->assertSame('WC42', wc_get_order(42)->get_meta('_sscpay_merchant_order_no'));
     }
 
     #[DataProvider('channels')]

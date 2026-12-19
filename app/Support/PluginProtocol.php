@@ -17,6 +17,8 @@ final class PluginProtocol
         return [
             'routes/api.php', 'app/Http/Controllers/Api/OrderController.php',
             'app/Http/Requests/Api/CreateOrderRequest.php', 'app/Http/Requests/Api/SyncOrderShippingRequest.php',
+            'app/Support/ShippingAddress.php', 'resources/data/paypal-address-states.json',
+            'lang/en/shipping_address.php', 'lang/zh_CN/shipping_address.php',
             'app/Http/Middleware/ApiAuthentication.php', 'app/Support/SignatureCanonicalizer.php',
             'app/Services/OrderApiPayload.php', 'app/Services/OrderNotificationService.php',
             'app/Services/MerchantShipmentSyncService.php', 'doc/api.md',

@@ -351,7 +351,7 @@ class PaymentLinkCreationFailureTelegramTest extends TestCase
             'customer_first_name' => 'John', 'customer_last_name' => 'Doe',
             'customer_email' => 'john@example.com', 'customer_phone' => '1234567890',
             'shipping_address_line1' => '123 Main St', 'shipping_city' => 'City',
-            'shipping_country' => 'US', 'shipping_zip' => '12345',
+            'shipping_country' => 'US', 'shipping_state' => 'NY', 'shipping_zip' => '12345',
             'notify_url' => 'https://shop.example.com/notify',
             'return_url' => 'https://shop.example.com/return',
             'cancel_url' => 'https://shop.example.com/cancel',

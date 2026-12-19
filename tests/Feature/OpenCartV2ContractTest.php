@@ -14,6 +14,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\URL;
+use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Sscpay\OpenCart\Gateway;
 use Sscpay\OpenCart\PaymentState;
@@ -28,6 +29,69 @@ class OpenCartV2ContractTest extends TestCase
 {
     use CreatesCombinedPayments;
     use RefreshDatabase;
+
+    public static function addresses(): array
+    {
+        return [
+            '3 PayPal accepts an Illinois code with an Alaska ZIP' => [3, 'paypal', 'shipping_', 'US', 'IL', '99504-0932'],
+            '3 credit card CA billing' => [3, 'creditcard', 'payment_', 'CA', 'ON', 'K1A 0B1'],
+            '4 PayPal accepts a BC code with an Ontario postal code' => [4, 'paypal', 'shipping_', 'CA', 'BC', 'K1A 0B1'],
+            '4 credit card US billing' => [4, 'creditcard', 'payment_', 'US', 'AK', '99504-0932'],
+        ];
+    }
+
+    #[DataProvider('addresses')]
+    public function test_address_422_leaves_checkout_editable_and_accepts_the_correction_on_the_same_reference(
+        int $major, string $channel, string $prefix, string $country, string $state, string $postcode,
+    ): void {
+        $this->setupCombinedPayments();
+        URL::forceScheme('https');
+        $method = $this->combinedMethod();
+        $this->fakeCombinedGateway();
+        $registry = OpenCartRuntime::registry($channel, $major);
+        $registry->get('config')->values['payment_sscpay'.$channel.'_app_id'] = $this->application->app_id;
+        $registry->get('config')->values['payment_sscpay'.$channel.'_api_key'] = $this->application->api_key;
+        $registry->get('request')->get['sscpay_action'] = 'confirm';
+        $model = $registry->get('model_checkout_order');
+        $model->order['shipping_address_1'] = '';
+        $model->order[$prefix.'address_1'] = '1 Main St';
+        $model->order[$prefix.'city'] = $country === 'US' ? 'Anchorage' : 'Ottawa';
+        $model->order[$prefix.'iso_code_2'] = $country;
+        $model->order[$prefix.'zone'] = ['AK' => 'Alaska', 'IL' => 'Illinois', 'ON' => 'Ontario', 'BC' => 'British Columbia'][$state];
+        $model->order[$prefix.'zone_code'] = 'XX';
+        $model->order[$prefix.'postcode'] = '';
+        $repository = new OpenCartRepository;
+        $gateway = new Gateway($registry, $major, $channel, $repository, function (string $url, array $headers, string $json) use (&$response): array {
+            $response = $this->forwardToApi($url, $headers, $json);
+
+            return ['status' => $response->getStatusCode(), 'body' => $response->getContent()];
+        });
+
+        $gateway->index();
+
+        $response->assertUnprocessable()->assertJsonValidationErrors(['shipping_address.zip', 'shipping_address.state']);
+        $this->assertContains('HTTP/1.1 422', $registry->get('response')->headers);
+        $message = json_decode($registry->get('response')->output, true)['error'];
+        $this->assertStringContainsString($country === 'US' ? 'Select a valid US state or territory.' : 'Select a valid Canadian province or territory.', $message);
+        $this->assertStringContainsString($postcode, $message);
+        $this->assertSame([], $model->histories);
+        $this->assertDatabaseCount('orders', 0);
+        $this->assertDatabaseCount('combined_orders', 0);
+        $this->assertSame(0, $method->refresh()->consecutive_failed_times);
+        Http::assertNothingSent();
+        $reference = $repository->find(0, 42)['merchant_order_no'];
+
+        $model->order[$prefix.'zone_code'] = $state;
+        $model->order[$prefix.'postcode'] = $postcode;
+        $gateway->confirm();
+
+        $response->assertOk();
+        $order = Order::sole();
+        $this->assertSame($reference, $order->merchant_order_no);
+        $this->assertSame($state, $order->shipping_state);
+        $this->assertSame($postcode, $order->shipping_zip);
+        $this->assertCount(1, $model->histories);
+    }
 
     public static function gateways(): array
     {
@@ -85,13 +149,7 @@ class OpenCartV2ContractTest extends TestCase
         $registry->get('db')->price = '4000.0000';
         $repository = new OpenCartRepository;
         $transport = function (string $url, array $headers, string $json): array {
-            $parsedHeaders = [];
-            foreach ($headers as $header) {
-                [$key, $value] = explode(': ', $header, 2);
-                $parsedHeaders[$key] = $value;
-            }
-            $response = $this->withHeaders($parsedHeaders)->postJson(parse_url($url, PHP_URL_PATH), json_decode($json, true));
-            $response->assertOk();
+            $response = $this->forwardToApi($url, $headers, $json)->assertOk();
 
             return ['status' => $response->getStatusCode(), 'body' => $response->getContent()];
         };
@@ -149,5 +207,16 @@ class OpenCartV2ContractTest extends TestCase
         }
         $this->assertCount(1, $repository->find(0, 42)['state']['shipments']);
         $this->assertSame(2, $registry->get('model_checkout_order')->order['order_status_id']);
+    }
+
+    private function forwardToApi(string $url, array $headers, string $json): TestResponse
+    {
+        $parsedHeaders = [];
+        foreach ($headers as $header) {
+            [$key, $value] = explode(': ', $header, 2);
+            $parsedHeaders[$key] = $value;
+        }
+
+        return $this->withHeaders($parsedHeaders)->postJson(parse_url($url, PHP_URL_PATH), json_decode($json, true));
     }
 }

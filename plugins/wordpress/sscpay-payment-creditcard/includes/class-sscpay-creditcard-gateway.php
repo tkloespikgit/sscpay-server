@@ -541,6 +541,55 @@ class SSCPay_Creditcard_Gateway extends WC_Payment_Gateway {
 		return WC()->api_request_url( $this->id . '_return' );
 	}
 
+	/** 只按服务端标出的字段生成结账提示，原始错误留在商家订单备注中。 */
+	private function payment_failure_notice( WP_Error $error, array $payload ): string {
+		$data    = $error->get_error_data();
+		$errors  = 422 === ( $data['status'] ?? null ) ? ( $data['response']['errors'] ?? array() ) : array();
+		$country = $payload['shipping_address']['country'] ?? '';
+		$country = is_string( $country ) ? strtoupper( trim( $country ) ) : '';
+		$zh      = 0 === stripos( determine_locale(), 'zh' );
+		$notices = array();
+
+		if ( isset( $errors['shipping_address'] ) ) {
+			return $zh
+				? __( '请联系商店客服核对原订单的州省和邮编。重试无法更新原订单地址，请勿重复付款。', 'sscpay-payment-creditcard' )
+				: __( 'Contact the store to check the state or province and postal code on your original order. Retrying cannot update the saved address. Do not pay again.', 'sscpay-payment-creditcard' );
+		}
+
+		if ( in_array( $country, array( 'US', 'CA' ), true ) ) {
+			if ( isset( $errors['shipping_address.state'] ) ) {
+				if ( 'US' === $country ) {
+					$notices[] = $zh
+						? __( '请选择有效的美国州代码，例如 IL 或 AK。', 'sscpay-payment-creditcard' )
+						: __( 'Select a valid US state or territory code, such as IL or AK.', 'sscpay-payment-creditcard' );
+				} else {
+					$notices[] = $zh
+						? __( '请选择有效的加拿大省或地区代码，例如 ON 或 BC。', 'sscpay-payment-creditcard' )
+						: __( 'Select a valid Canadian province or territory code, such as ON or BC.', 'sscpay-payment-creditcard' );
+				}
+			}
+			if ( isset( $errors['shipping_address.zip'] ) || isset( $errors['shipping_address.postal_code'] ) ) {
+				if ( 'US' === $country ) {
+					$notices[] = $zh
+						? __( '请填写有效的美国邮编，例如 99504、99504-0932 或 995040932。', 'sscpay-payment-creditcard' )
+						: __( 'Enter a valid US ZIP code, such as 99504, 99504-0932 or 995040932.', 'sscpay-payment-creditcard' );
+				} else {
+					$notices[] = $zh
+						? __( '请填写有效的加拿大邮编，例如 K1A 0B1 或 K1A0B1。', 'sscpay-payment-creditcard' )
+						: __( 'Enter a valid Canadian postal code, such as K1A 0B1 or K1A0B1.', 'sscpay-payment-creditcard' );
+				}
+			}
+		}
+
+		if ( $notices ) {
+			return implode( ' ', $notices );
+		}
+
+		return $zh
+			? __( '发起支付失败，请重试同一订单或联系商店客服。', 'sscpay-payment-creditcard' )
+			: __( 'Payment could not be started. Retry the same order or contact the store.', 'sscpay-payment-creditcard' );
+	}
+
 	/**
 	 * 处理支付：调用 /order/create 并跳转到支付链接。
 	 *
@@ -649,14 +698,7 @@ class SSCPay_Creditcard_Gateway extends WC_Payment_Gateway {
 
 			SSCPay_Creditcard_Logger::log( '下单失败 订单 #' . $order->get_id() . ' :: ' . $message, 'error' );
 
-			wc_add_notice(
-				sprintf(
-					/* translators: %s: 错误信息 */
-					__( '发起支付失败：%s', 'sscpay-payment-creditcard' ),
-					$message
-				),
-				'error'
-			);
+			wc_add_notice( $this->payment_failure_notice( $result, $payload ), 'error' );
 
 			return array( 'result' => 'failure' );
 		}

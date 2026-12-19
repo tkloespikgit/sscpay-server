@@ -192,6 +192,10 @@ function get_option(string $name, mixed $default = false): mixed
 {
     return $GLOBALS['wordpress_options'][$name] ?? $default;
 }
+function determine_locale(): string
+{
+    return $GLOBALS['wordpress_locale'] ?? 'zh_CN';
+}
 function get_site_transient(string $name): mixed
 {
     return $GLOBALS['wordpress_transients'][$name] ?? false;
@@ -306,7 +310,10 @@ function wp_strip_all_tags(string $text): string
 {
     return strip_tags($text);
 }
-function wc_add_notice(string $text, string $type): void {}
+function wc_add_notice(string $text, string $type): void
+{
+    $GLOBALS['wordpress_notices'][$type][] = $text;
+}
 function home_url(string $path): string
 {
     return 'https://shop.example'.$path;
@@ -323,7 +330,7 @@ if (! defined('HOUR_IN_SECONDS')) {
 }
 foreach (['paypal', 'creditcard'] as $channel) {
     define('SSCPAY_'.strtoupper($channel).'_GATEWAY_ID', 'sscpay_'.$channel);
-    define('SSCPAY_'.strtoupper($channel).'_VERSION', '1.2.3');
+    define('SSCPAY_'.strtoupper($channel).'_VERSION', '1.3.0');
     foreach (['logger', 'signature', 'api-client', 'order-helper', 'order-state', 'gateway', 'webhook', 'updater', 'ad-tracking'] as $module) {
         require_once dirname(__DIR__, 2).'/plugins/wordpress/sscpay-payment-'.$channel.'/includes/class-sscpay-'.$channel.'-'.$module.'.php';
     }

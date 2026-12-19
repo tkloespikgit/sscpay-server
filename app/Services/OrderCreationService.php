@@ -29,6 +29,7 @@ use App\Services\PaymentGateway\PaymentGatewayService;
 use App\Support\CryptoCheckoutGuard;
 use App\Support\CryptoNetworkPolicy;
 use App\Support\OrderTelegramSummary;
+use App\Support\ShippingAddress;
 use Brick\Math\BigDecimal;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\Cache;
@@ -308,6 +309,8 @@ class OrderCreationService
 
             return $existing;
         }
+
+        $data = array_replace($data, ShippingAddress::validatedOrderFields($data, saved: $parent !== null));
 
         // 2. 金额公式铁律
         if (! Order::isAmountValid($data['subtotal'], $data['shipping_fee'], $data['discount'], $data['tax'],
@@ -626,6 +629,9 @@ class OrderCreationService
 
         $originalReference = $order->gatewayOrderReference();
 
+        // 旧单和付款站可能都已保存原地址。同号重试不会采用这次请求里的新地址。
+        ShippingAddress::validatedOrderFields($order->only(['shipping_country', 'shipping_state', 'shipping_zip']), saved: true);
+
         if (filled($order->designated_payment_method_key)) {
             $method = $this->resolveDesignatedPaymentMethod(
                 $merchant,
@@ -930,13 +936,13 @@ class OrderCreationService
                 'phone' => $order->customer_phone,
             ],
             // 本系统只采集收货地址，账单地址与收货地址同值。
-            'billing_address' => $address = [
+            'billing_address' => $address = ShippingAddress::normalize([
                 'country' => $order->shipping_country,
                 'state' => $order->shipping_state,
                 'city' => $order->shipping_city,
                 'address' => trim($order->shipping_address_line1.' '.$order->shipping_address_line2),
                 'zip' => $order->shipping_zip,
-            ],
+            ]),
             'shipping_address' => $address,
             // 商品明细用匹配/创建/直连结果（而非商户下单时传的明细）同步给 WordPress。
             'items' => collect($matched['items'])->map(fn (array $matchedItem) => [

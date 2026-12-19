@@ -313,7 +313,11 @@
                     </div>
                 @endunless
 
-                @include('checkout.partials.field', ['name' => 'zip', 'required' => false, 'autocomplete' => 'postal-code'])
+                @include('checkout.partials.field', [
+                    'name' => 'zip',
+                    'required' => in_array(old('country', $recommendedCountry), ['US', 'CA'], true),
+                    'autocomplete' => 'postal-code',
+                ])
             </div>
         </section>
 
@@ -401,6 +405,23 @@
         });
     </script>
 
+    <script data-checkout-postcode>
+        (() => {
+            const country = document.getElementById('country');
+            const zip = document.getElementById('zip');
+            const marker = document.getElementById('zip-required');
+            let previousCountry = country.value;
+            const updatePostcode = () => {
+                if (country.value !== previousCountry) zip.value = '';
+                previousCountry = country.value;
+                zip.required = ['US', 'CA'].includes(country.value);
+                marker.hidden = !zip.required;
+            };
+            country.addEventListener('change', updatePostcode);
+            updatePostcode();
+        })();
+    </script>
+
     @if ($googleMapsKey)
         <script>
             // Google Places 自动填充。选中一个地址后把各字段拆开回填。
@@ -449,7 +470,7 @@
                 countrySelect.addEventListener('change', () => {
                     const country = searchCountry();
                     if (country !== previousCountry) {
-                        for (const id of ['city', 'state', 'zip']) document.getElementById(id).value = '';
+                        for (const id of ['city', 'state']) document.getElementById(id).value = '';
                     }
                     previousCountry = country;
                     stateInput.required = Boolean(stateRules[country]);
@@ -484,9 +505,12 @@
                     // 缺失的省州、邮编也要清空，不能沿用上一次所选地址的值。
                     document.getElementById('state').value = normalizeState(placeCountry,
                         get(stateType), get(stateType, 'short_name'));
-                    document.getElementById('zip').value = get('postal_code');
                     countrySelect.value = placeCountry;
                     countrySelect.dispatchEvent(new Event('change', { bubbles: true }));
+                    const postalCode = get('postal_code');
+                    const suffix = get('postal_code_suffix');
+                    document.getElementById('zip').value = placeCountry === 'US' && /^\d{5}$/.test(postalCode) && /^\d{4}$/.test(suffix)
+                        ? `${postalCode}-${suffix}` : postalCode;
                 });
 
                 // 在地址框里按回车会触发表单提交，而此时客户往往只是想选中

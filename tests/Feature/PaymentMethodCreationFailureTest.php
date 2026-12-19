@@ -554,7 +554,7 @@ class PaymentMethodCreationFailureTest extends TestCase
             'tax' => '0.00',
             'amount' => '100.00',
             'customer' => ['first_name' => 'John', 'last_name' => 'Doe', 'email' => 'john@example.com'],
-            'shipping_address' => ['line1' => '123 Main St', 'city' => 'City', 'country' => 'US'],
+            'shipping_address' => ['line1' => '123 Main St', 'city' => 'Boston', 'country' => 'US', 'state' => 'MA', 'zip' => '02108'],
             'items' => [[
                 'product_id' => 'SOURCE-001',
                 'product_url' => 'https://shop.example.com/product/1',

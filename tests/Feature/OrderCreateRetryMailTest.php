@@ -95,7 +95,7 @@ class OrderCreateRetryMailTest extends TestCase
             'tax' => '0.00',
             'amount' => '100.00',
             'customer' => ['first_name' => 'John', 'last_name' => 'Doe', 'email' => 'john@example.com'],
-            'shipping_address' => ['line1' => '123 Main St', 'city' => 'City', 'country' => 'US'],
+            'shipping_address' => ['line1' => '123 Main St', 'city' => 'Boston', 'country' => 'US', 'state' => 'MA', 'zip' => '02108'],
             'items' => [[
                 'product_id' => 'SKU1',
                 'product_url' => $domain.'/product/1',

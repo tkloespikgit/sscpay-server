@@ -66,7 +66,7 @@ jobs:
       - name: Test plugin behavior and distribution
         run: php artisan test --compact tests/Unit/WordPressPaymentProtocolTest.php tests/Feature/PluginDistributionTest.php tests/Feature/WordPressV2ContractTest.php tests/Feature/SyncPluginReleasesTest.php tests/Feature/DeploymentScriptTest.php tests/Unit/OpenCartPaymentProtocolTest.php tests/Feature/OpenCartGatewayTest.php tests/Feature/OpenCartV2ContractTest.php tests/Feature/OpenCartDistributionTest.php tests/Feature/OpenCartStorageTest.php
       - name: Test server v2 contract
-        run: php artisan test --compact tests/Feature/CombinedPaymentTest.php tests/Feature/OrderCustomerIpTest.php tests/Feature/OrderNotificationRetryTest.php
+        run: php artisan test --compact tests/Feature/CombinedPaymentTest.php tests/Feature/OrderCustomerIpTest.php tests/Feature/OrderShippingAddressTest.php tests/Feature/OrderNotificationRetryTest.php
       - name: Test gateway checkout sessions
         run: |
           php plugins/merchant/sscpay-gateway-aggregator/tests/gateway-session-state.php

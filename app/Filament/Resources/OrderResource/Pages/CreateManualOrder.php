@@ -11,6 +11,7 @@ use App\Models\PaymentGroup;
 use App\Models\SystemConfig;
 use App\Services\ManualOrderService;
 use App\Support\Permissions;
+use App\Support\ShippingAddress;
 use Filament\Forms\Components\Repeater;
 use Filament\Forms\Components\Select;
 use Filament\Forms\Components\TextInput;
@@ -20,6 +21,7 @@ use Filament\Schemas\Components\Grid;
 use Filament\Schemas\Components\Section;
 use Filament\Schemas\Components\Utilities\Get;
 use Filament\Schemas\Schema;
+use Illuminate\Validation\ValidationException;
 
 /**
  * 手工创建支付订单（4.4 节）。权限：商户管理员、订单管理员（Panel 层面
@@ -88,6 +90,7 @@ class CreateManualOrder extends Page
         $viewer = auth()->user();
         $canPickMerchant = (bool) $viewer?->isPlatformStaff();
         $isViewerMerchantManager = (bool) $viewer?->isMerchantManager();
+        $requiresState = static fn (Get $get): bool => in_array(strtoupper(trim((string) $get('shipping_country'))), ['US', 'CA'], true);
         // 兜底值必须与 SystemConfigSeeder 保持一致并包含 USD（基准币种）。
         $currencies = SystemConfig::getArray('exchange.supported_currencies', ['USD', 'EUR', 'JPY', 'GBP']);
 
@@ -133,9 +136,9 @@ class CreateManualOrder extends Page
                         TextInput::make('shipping_address_line1')->label(__('admin.create_manual_order.fields.address_line1'))->required(),
                         TextInput::make('shipping_address_line2')->label(__('admin.create_manual_order.fields.address_line2')),
                         TextInput::make('shipping_city')->label(__('admin.create_manual_order.fields.city'))->required(),
-                        TextInput::make('shipping_state')->label(__('admin.create_manual_order.fields.state')),
-                        TextInput::make('shipping_country')->label(__('admin.create_manual_order.fields.country'))->required()->maxLength(2)->placeholder('DE'),
-                        TextInput::make('shipping_zip')->label(__('admin.create_manual_order.fields.zip'))->required(),
+                        TextInput::make('shipping_state')->label(__('admin.create_manual_order.fields.state'))->required($requiresState)->maxLength(100),
+                        TextInput::make('shipping_country')->label(__('admin.create_manual_order.fields.country'))->required()->maxLength(2)->placeholder('DE')->live(onBlur: true),
+                        TextInput::make('shipping_zip')->label(__('admin.create_manual_order.fields.zip'))->required()->maxLength(20),
                     ]),
                 ]),
 
@@ -205,6 +208,22 @@ class CreateManualOrder extends Page
     public function create(ManualOrderService $service): void
     {
         $data = $this->form->getState();
+
+        $address = ShippingAddress::normalize([
+            'country' => $data['shipping_country'],
+            'state' => $data['shipping_state'] ?? null,
+            'zip' => $data['shipping_zip'] ?? null,
+        ]);
+        $errors = [];
+        foreach (ShippingAddress::errors($address) as $field => $message) {
+            $errors['data.shipping_'.$field] = $message;
+        }
+        if ($errors !== []) {
+            throw ValidationException::withMessages($errors);
+        }
+        $data['shipping_country'] = $address['country'];
+        $data['shipping_state'] = $address['state'];
+        $data['shipping_zip'] = $address['zip'];
 
         $merchantId = $data['merchant_id'];
         unset($data['merchant_id']); // 不是 OrderCreationService 期望的字段，单独传 Merchant 模型

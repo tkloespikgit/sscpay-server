@@ -20,6 +20,9 @@
 <div @class(['sm:col-span-2' => $span])>
     <label for="{{ $name }}" class="block text-sm font-medium">
         {{ __('checkout.fields.'.$name) }}
+        @if ($name === 'zip')
+            <span id="zip-required" aria-hidden="true" @if (! $required) hidden @endif>*</span>
+        @endif
     </label>
     <input
         type="{{ $type }}"

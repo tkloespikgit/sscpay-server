@@ -36,7 +36,7 @@ class ApplicationAutoDiscountTest extends TestCase
             'group_key' => 'default', 'payment_method_key' => 'discount',
             'subtotal' => $subtotal, 'discount' => '2.00', 'shipping_fee' => '0.00', 'tax' => '0.00', 'amount' => $amount,
             'customer_first_name' => 'John', 'customer_last_name' => 'Doe', 'customer_email' => 'john@example.com', 'customer_phone' => null,
-            'shipping_address_line1' => '123 Main St', 'shipping_city' => 'City', 'shipping_country' => 'US', 'shipping_zip' => null,
+            'shipping_address_line1' => '123 Main St', 'shipping_city' => 'City', 'shipping_country' => 'US', 'shipping_state' => 'MA', 'shipping_zip' => '02108',
             'notify_url' => 'https://shop.example.com/notify', 'return_url' => 'https://shop.example.com/return', 'cancel_url' => 'https://shop.example.com/cancel',
             'items' => [['product_id' => '1', 'product_url' => 'https://shop.example.com/product/1', 'product_name' => 'Product', 'unit_price' => $subtotal, 'quantity' => 1]],
         ];

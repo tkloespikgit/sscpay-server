@@ -219,9 +219,10 @@ POST {BASE_URL}/api/order/create
 | `shipping_address.line1` | string ≤255 | ✅ | 地址行 1                                                                                      |
 | `shipping_address.line2` | string ≤255 | 否 | 地址行 2                                                                                      |
 | `shipping_address.city` | string ≤100 | ✅ | 城市                                                                                         |
-| `shipping_address.state` | string ≤100 | 否 | 州/省                                                                                        |
+| `shipping_address.state` | string ≤100 | 美加必填 | 美国州或地区、加拿大省或地区使用两位代码，其他国家保持原规则                                                                                        |
 | `shipping_address.country` | string(2) | ✅ | ISO 3166-1 alpha-2（如 `DE`、`US`）                                                            |
-| `shipping_address.zip` | string ≤20 | 否 | 邮编，部分电商网站结账页不采集该字段时可不传                                                                    |
+| `shipping_address.zip` | string ≤20 | 美加必填其一 | 邮编，保留前导零，详见下方规则 |
+| `shipping_address.postal_code` | string ≤20 | 同上 | 邮编别名，`zip` 未传、为 null 或空字符串时使用                                                                    |
 | `items` | array ≥1 | ✅ | 商品明细                                                                                       |
 | `items[].product_sku` | string ≤64 | 否 | 商户侧商品编号                                                                                    |
 | `items[].product_id` | string ≤64 | ✅ | 商户侧商品唯一标识,wordpress 传入 商品 的product_id                                                      |
@@ -236,6 +237,31 @@ POST {BASE_URL}/api/order/create
 | `send_mail` | string，`Y`/`N` | 否 | 是否给客户发送付款链接邮件，`Y` 请求发送、`N` 或不传不发送。需在应用中开启邮件并配置完整的发件人、发信驱动及凭证，发送统一使用该应用配置；应用缺配置时记录发送失败，不使用支付方式或平台账号。邮件正文里的付款链接固定用本次下单返回的 `pay_url` |
 | `ad_params` | object | 否 | 广告追踪参数，按广告平台分 key 透传（目前支持 `meta`/`google`/`tiktok`），用于[广告转化通知](#广告转化通知可选)，系统原样落库、不校验里面的具体字段 |
 | `sign` | string | ✅ | 见[签名算法](#鉴权与签名三个接口通用)                                                                      |
+
+### 美加收货地址校验
+
+按实际发送的 JSON 签名，地址只能放在请求体的 `shipping_address` 中。优先传 `zip`，也可只传 `postal_code`。两者均有值时采用 `zip`。国家、州省代码和加拿大邮编接受小写，保存为大写。其他国家仍可不填邮编和省州。
+
+| 国家 | 省州 | 邮编 |
+|---|---|---|
+| 美国 `US` | 两位州或地区代码，例如 `AK` | 五位字符串 `99504` 或 [ZIP+4](https://faq.usps.com/s/article/ZIP-Code-The-Basics) `99504-0932`，连写 `995040932` 也会保留后四位并补连字符 |
+| 加拿大 `CA` | 两位省或地区代码，例如 `ON` | 六个字母和数字交替，中间的空格可省略，`k1a0b1` 保存为 `K1A 0B1` |
+
+平台分别校验[省州代码](https://developer.paypal.com/reference/state-codes)和邮编格式，不检查两者是否匹配。例如 `state` 为 `IL`，`postal_code` 为 `99504-0932` 时，地址校验通过。系统保留提交的州代码和完整邮编。
+
+首次建单时，字段缺失或格式有误会返回 HTTP 422。不会创建订单、调用支付渠道或改变渠道失败计数。按 `errors` 的字段名定位错误，文案随语言变化。修正后可用同一商户订单号、新时间戳和新 nonce 重新签名提交。例如 `postal_code` 为 `99504-093` 时，扩展码少一位，接口会返回以下响应。
+
+```json
+{
+  "code": 422,
+  "msg": "请填写美国邮编，使用 5 位数字或 ZIP+4 格式，例如 99504 或 99504-0932。",
+  "errors": {
+    "shipping_address.postal_code": ["请填写美国邮编，使用 5 位数字或 ZIP+4 格式，例如 99504 或 99504-0932。"]
+  }
+}
+```
+
+若 `errors` 还包含独立的 `shipping_address` 键，说明已落库的原单地址无法用于补建。请联系商户核对原订单及付款站记录。同号重试不会更新原地址，避免反复请求或直接换号重复收款。
 
 ### 成功响应（HTTP 200）
 
@@ -605,7 +631,7 @@ if (! $appId || ! $timestamp || ! $nonce || ! hash_equals($expected, $sign)) {
 | HTTP | `error_code` | 出现的接口 | 说明 |
 |---|---|---|---|
 | 401 | — | 全部 | 鉴权失败（参数缺失/时间戳过期/Nonce 重复/App-ID 无效/签名错误） |
-| 422 | — （字段错误） | 全部 | 建单/物流返回 `{code:422,msg:"Validation failed",errors}`；查询返回 `{message,errors}` |
+| 422 | — （字段错误） | 全部 | 建单和物流返回 `{code:422,msg,errors}`，建单地址错误的 `msg` 带纠错提示。查询返回 `{message,errors}` |
 | 422 | `AMOUNT_MISMATCH` | `/order/create` | `amount` 与公式计算结果差超过 0.01 |
 | 422 | `ITEMS_SUBTOTAL_MISMATCH` | `/order/create` | `subtotal` 与明细之和对不上 |
 | 422 | `MINIMUM_AMOUNT_NOT_MET` | `/order/create` | 折算 USD 金额不足以承担渠道手续费 |

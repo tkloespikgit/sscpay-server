@@ -15,6 +15,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\URL;
+use Illuminate\Testing\TestResponse;
 use PaymentGatewayAggregator\Core\OrderManager;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionClass;
@@ -58,8 +59,7 @@ class WordPressV2ContractTest extends TestCase
         }
     }
 
-    #[DataProvider('channels')]
-    public function test_storefront_checkout_sends_the_browser_address_to_the_receiving_woo_order(string $channel): void
+    private function setupStorefront(string $channel): object
     {
         $this->setupCombinedPayments();
         $this->group->update(['is_combine_payment_enabled' => false]);
@@ -68,8 +68,7 @@ class WordPressV2ContractTest extends TestCase
         $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.15']);
 
         require_once dirname(__DIR__).'/Support/WordPressRuntime.php';
-        require_once base_path('plugins/merchant/sscpay-gateway-aggregator/src/Core/OrderManager.php');
-        $GLOBALS['wordpress_orders'] = $GLOBALS['wordpress_transients'] = $GLOBALS['wordpress_gateways'] = [];
+        $GLOBALS['wordpress_orders'] = $GLOBALS['wordpress_transients'] = $GLOBALS['wordpress_gateways'] = $GLOBALS['wordpress_notices'] = [];
         $GLOBALS['wpdb'] = new \WordPressTestDatabase;
         $prefix = 'SSCPay_'.ucfirst($channel);
         $gateway = (new ReflectionClass($prefix.'_Gateway'))->newInstanceWithoutConstructor();
@@ -79,9 +78,14 @@ class WordPressV2ContractTest extends TestCase
             'live_app_id' => $this->application->app_id, 'live_api_key' => $this->application->api_key,
             'group_key' => $this->group->group_key,
         ];
-        $customerIp = $channel === 'paypal' ? '198.51.100.42' : '2001:db8::42';
         $storeOrder = new class(42, $gateway->id) extends \WC_Order
         {
+            public string $country = 'US';
+
+            public string $state = 'AK';
+
+            public string $postcode = '99504';
+
             public function __call(string $method, array $args): mixed
             {
                 return match ($method) {
@@ -89,41 +93,44 @@ class WordPressV2ContractTest extends TestCase
                     'get_billing_last_name' => 'Doe',
                     'get_billing_email' => 'jane@example.com',
                     'get_billing_address_1' => '1 Main St',
-                    'get_billing_city' => 'City',
-                    'get_billing_country' => 'US',
+                    'get_billing_city' => $this->country === 'US' ? 'Anchorage' : 'Ottawa',
+                    'get_billing_country' => $this->country,
+                    'get_billing_state' => $this->state,
+                    'get_billing_postcode' => $this->postcode,
                     default => parent::__call($method, $args),
                 };
             }
         };
         $storeOrder->set_customer_ip_address('203.0.113.42');
         $storeOrder->save();
+
+        return $gateway;
+    }
+
+    /** @return array{array, TestResponse} */
+    private function processStorefrontPayment(object $gateway, string $customerIp = '198.51.100.42'): array
+    {
         $previousTransport = $GLOBALS['wordpress_http'] ?? null;
-        $GLOBALS['wordpress_http'] = function (string $url, array $args) use ($customerIp): array {
+        $GLOBALS['wordpress_http'] = function (string $url, array $args) use ($customerIp, &$response): array {
             $body = json_decode($args['body'], true);
             $this->assertSame($customerIp, $body['customer_ip']);
             $container = Container::getInstance();
             Container::setInstance($this->app);
             try {
                 $response = $this->postJson(parse_url($url, PHP_URL_PATH), $body, $args['headers']);
-                $response->assertOk();
 
                 return ['response' => ['code' => $response->getStatusCode()], 'body' => $response->getContent()];
             } finally {
                 Container::setInstance($container);
             }
         };
-        Http::fake(['https://shop.example.com/wp-json/payment-plugin/v1/pay*' => function (Request $request) {
-            $body = $request->data();
-            $remoteOrderId = OrderManager::createOrder(array_replace($body, ['items' => []]));
-
-            return Http::response(['code' => 0, 'data' => ['pay_url' => 'https://pay.example.com/session', 'wp_order_id' => $remoteOrderId]]);
-        }]);
-
         $server = $_SERVER;
         $_SERVER['REMOTE_ADDR'] = $customerIp;
         $_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.43';
         try {
             $result = $this->pluginCall(fn () => $gateway->process_payment(42));
+
+            return [$result, $response];
         } finally {
             $_SERVER = $server;
             if ($previousTransport === null) {
@@ -132,12 +139,79 @@ class WordPressV2ContractTest extends TestCase
                 $GLOBALS['wordpress_http'] = $previousTransport;
             }
         }
+    }
 
+    #[DataProvider('channels')]
+    public function test_storefront_checkout_sends_the_browser_address_to_the_receiving_woo_order(string $channel): void
+    {
+        $gateway = $this->setupStorefront($channel);
+        $customerIp = $channel === 'paypal' ? '198.51.100.42' : '2001:db8::42';
+        require_once base_path('plugins/merchant/sscpay-gateway-aggregator/src/Core/OrderManager.php');
+        Http::fake(['https://shop.example.com/wp-json/payment-plugin/v1/pay*' => function (Request $request) {
+            $body = $request->data();
+            $remoteOrderId = OrderManager::createOrder(array_replace($body, ['items' => []]));
+
+            return Http::response(['code' => 0, 'data' => ['pay_url' => 'https://pay.example.com/session', 'wp_order_id' => $remoteOrderId]]);
+        }]);
+
+        [$result, $response] = $this->processStorefrontPayment($gateway, $customerIp);
+
+        $response->assertOk();
         $this->assertSame('success', $result['result']);
         $order = Order::sole();
         $this->assertSame($customerIp, $order->checkout_customer_ip);
         $this->assertSame('192.0.2.15', $order->customer_ip);
         $this->assertSame($customerIp, wc_get_order($order->wp_order_id)->get_customer_ip_address());
+    }
+
+    public static function storefrontAddresses(): array
+    {
+        $cases = [];
+        foreach (self::channels() as $label => [$channel]) {
+            $cases[$label.' US'] = [$channel, 'US', 'IL', '99504-0932', '美国州代码', '美国邮编'];
+            $cases[$label.' Canada'] = [$channel, 'CA', 'BC', 'K1A 0B1', '加拿大省或地区代码', '加拿大邮编'];
+        }
+
+        return $cases;
+    }
+
+    #[DataProvider('storefrontAddresses')]
+    public function test_checkout_shows_address_errors_for_422_and_reuses_the_merchant_number_after_correction(
+        string $channel, string $country, string $state, string $postcode, string $stateLabel, string $zipLabel,
+    ): void {
+        $gateway = $this->setupStorefront($channel);
+        $this->fakeCombinedGateway();
+        $storeOrder = wc_get_order(42);
+        $storeOrder->country = $country;
+        $storeOrder->state = 'ZZ';
+        $storeOrder->postcode = '';
+        $storeOrder->save();
+
+        [$result, $response] = $this->processStorefrontPayment($gateway);
+
+        $response->assertUnprocessable()->assertJsonValidationErrors(['shipping_address.state', 'shipping_address.zip']);
+        $this->assertSame(['result' => 'failure'], $result);
+        $notice = $GLOBALS['wordpress_notices']['error'][0];
+        $this->assertStringContainsString($stateLabel, $notice);
+        $this->assertStringContainsString($zipLabel, $notice);
+        $this->assertStringNotContainsString('匹配', $notice);
+        $this->assertStringNotContainsString('shipping_address', $notice);
+        $this->assertDatabaseCount('orders', 0);
+        Http::assertNothingSent();
+
+        $storeOrder = wc_get_order(42);
+        $number = $storeOrder->get_meta('_sscpay_merchant_order_no');
+        $this->assertNotEmpty($number);
+        $this->assertSame('', $storeOrder->get_meta('_sscpay_payment_url'));
+        $storeOrder->state = $state;
+        $storeOrder->postcode = $postcode;
+        $storeOrder->save();
+        [$result, $response] = $this->processStorefrontPayment($gateway);
+
+        $response->assertOk()->assertJsonPath('data.merchant_order_no', $number);
+        $this->assertSame('success', $result['result']);
+        Http::assertSent(fn (Request $request): bool => $request['shipping_address']['state'] === $state
+            && $request['shipping_address']['zip'] === $postcode);
     }
 
     public function test_receiving_woo_order_does_not_record_the_api_peer_when_older_systems_omit_the_address(): void

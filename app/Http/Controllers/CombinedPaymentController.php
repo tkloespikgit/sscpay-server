@@ -15,6 +15,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Support\Carbon;
+use Illuminate\Validation\ValidationException;
 
 class CombinedPaymentController extends Controller
 {
@@ -65,6 +66,16 @@ class CombinedPaymentController extends Controller
             return $this->error($parent, $error->errorCode, $error->httpStatus);
         } catch (PaymentGatewayException) {
             return $this->error($parent, 'GATEWAY_ERROR', 502);
+        } catch (ValidationException $error) {
+            if (! isset($error->errors()['shipping_address'])) {
+                throw $error;
+            }
+
+            return response()->json([
+                'code' => 422,
+                'msg' => $error->errors()['shipping_address'][0],
+                'errors' => $error->errors(),
+            ], 422)->header('Cache-Control', 'private, no-store');
         } catch (MinimumAmountNotMetException|NoAvailablePaymentMethodException) {
             return $this->error($parent, 'COMBINE_PAYMENT_UNAVAILABLE');
         } catch (LockTimeoutException) {

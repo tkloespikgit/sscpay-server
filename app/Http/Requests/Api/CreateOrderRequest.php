@@ -3,6 +3,7 @@
 namespace App\Http\Requests\Api;
 
 use App\Models\Order;
+use App\Support\ShippingAddress;
 use Illuminate\Contracts\Validation\Validator;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Http\Exceptions\HttpResponseException;
@@ -63,6 +64,7 @@ class CreateOrderRequest extends FormRequest
             'shipping_address.state' => ['nullable', 'string', 'max:100'],
             'shipping_address.country' => ['required', 'string', 'size:2'],
             'shipping_address.zip' => ['nullable', 'string', 'max:20'],
+            'shipping_address.postal_code' => ['nullable', 'string', 'max:20'],
 
             'items' => ['required', 'array', 'min:1'],
             'items.*.product_sku' => ['nullable', 'string', 'max:64'],
@@ -95,7 +97,28 @@ class CreateOrderRequest extends FormRequest
 
     public function validationData(): array
     {
-        return array_replace(parent::validationData(), ['customer_ip' => $this->json('customer_ip')]);
+        return array_replace(parent::validationData(), [
+            'customer_ip' => $this->json('customer_ip'),
+            'shipping_address' => $this->json('shipping_address'),
+        ]);
+    }
+
+    public function after(): array
+    {
+        return [
+            function (Validator $validator): void {
+                $address = $this->json('shipping_address');
+                if (! is_array($address)) {
+                    return;
+                }
+
+                foreach (ShippingAddress::errors($address) as $field => $message) {
+                    $key = 'shipping_address.'.$field;
+                    $validator->errors()->forget($key);
+                    $validator->errors()->add($key, $message);
+                }
+            },
+        ];
     }
 
     /**
@@ -104,6 +127,7 @@ class CreateOrderRequest extends FormRequest
     public function toOrderCreationData(): array
     {
         $validated = $this->validated();
+        $address = ShippingAddress::normalize($validated['shipping_address']);
 
         return array_merge($validated, [
             'customer_first_name' => $validated['customer']['first_name'],
@@ -113,9 +137,9 @@ class CreateOrderRequest extends FormRequest
             'shipping_address_line1' => $validated['shipping_address']['line1'],
             'shipping_address_line2' => $validated['shipping_address']['line2'] ?? null,
             'shipping_city' => $validated['shipping_address']['city'],
-            'shipping_state' => $validated['shipping_address']['state'] ?? null,
-            'shipping_country' => $validated['shipping_address']['country'],
-            'shipping_zip' => $validated['shipping_address']['zip'] ?? null,
+            'shipping_state' => $address['state'] ?? null,
+            'shipping_country' => $address['country'],
+            'shipping_zip' => $address['zip'],
             'checkout_customer_ip' => $validated['customer_ip'] ?? null,
             'customer_ip' => $this->ip(),
             'user_agent' => $this->userAgent(),
@@ -132,7 +156,7 @@ class CreateOrderRequest extends FormRequest
         throw new HttpResponseException(
             response()->json([
                 'code' => 422,
-                'msg' => 'Validation failed',
+                'msg' => $validator->errors()->first('shipping_address.*') ?: 'Validation failed',
                 'errors' => $validator->errors(),
             ], 422)
         );

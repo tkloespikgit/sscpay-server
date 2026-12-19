@@ -3,6 +3,17 @@ namespace Sscpay\OpenCart;
 
 use RuntimeException;
 
+/** Only carry local message keys. Remote messages may include customer data. */
+final class AddressValidationException extends RuntimeException {
+    /** @var string[] */
+    public array $messageKeys;
+
+    public function __construct(array $messageKeys) {
+        parent::__construct('Invalid shipping address.', 422);
+        $this->messageKeys = $messageKeys;
+    }
+}
+
 final class Client {
     private $transport;
     private string $url;
@@ -41,6 +52,25 @@ final class Client {
         $result = call_user_func($this->transport, $this->url . '/api/order/' . $action, $headers,
             json_encode($body, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
         $json = json_decode((string)($result['body'] ?? ''), true);
+        if ($action === 'create' && ($result['status'] ?? 0) === 422 && ($json['code'] ?? null) === 422
+            && is_array($json['errors'] ?? null)) {
+            $errors = $json['errors'];
+            $country = $body['shipping_address']['country'] ?? '';
+            $keys = [];
+            if (isset($errors['shipping_address'])) {
+                $keys[] = 'error_saved_address';
+            } elseif (in_array($country, ['US', 'CA'], true)) {
+                if (isset($errors['shipping_address.state'])) {
+                    $keys[] = 'error_state_' . $country;
+                }
+                if (isset($errors['shipping_address.zip']) || isset($errors['shipping_address.postal_code'])) {
+                    $keys[] = 'error_postcode_' . $country;
+                }
+            }
+            if ($keys) {
+                throw new AddressValidationException($keys);
+            }
+        }
         if (($result['status'] ?? 0) !== 200 || !is_array($json) || ($json['code'] ?? null) !== 0) {
             $code = is_array($json) && is_int($json['code'] ?? null) ? $json['code'] : 0;
             throw new RuntimeException('SSCPay request failed (HTTP ' . (int)($result['status'] ?? 0) . ', code ' . $code . ').');

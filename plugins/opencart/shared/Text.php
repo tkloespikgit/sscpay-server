@@ -30,6 +30,11 @@ final class Text {
             'text_update_hint' => $zh ? '检查本项目发布服务中的版本。升级前备份文件和数据库；3.x 重新上传安装包，4.x 解压后覆盖 extension/sscpay 目录，保留配置和订单表。不要先卸载。' : 'Checks this project release service. Back up files and database first. For 3.x, upload the installer again. For 4.x, extract and replace extension/sscpay files while preserving settings and payment tables. Keep both payment methods installed.',
             'text_download' => $zh ? '下载安装包' : 'Download package',
             'error_payment' => $zh ? '支付暂时无法处理，请刷新状态或重试同一订单；如已扣款请联系商店。' : 'Payment could not be processed. Refresh the status or retry the same order. Contact the store if charged.',
+            'error_saved_address' => $zh ? '原订单的收货地址有误，重试无法修改。请联系商店客服。' : 'The original shipping address is invalid. Retrying cannot change it. Please contact the store.',
+            'error_state_US' => $zh ? '请选择有效的美国州或地区。' : 'Select a valid US state or territory.',
+            'error_state_CA' => $zh ? '请选择有效的加拿大省或地区。' : 'Select a valid Canadian province or territory.',
+            'error_postcode_US' => $zh ? '请填写有效的美国邮编，例如 99504、99504-0932 或 995040932。' : 'Enter a valid US ZIP code, such as 99504, 99504-0932 or 995040932.',
+            'error_postcode_CA' => $zh ? '请填写有效的加拿大邮编，例如 K1A 0B1 或 K1A0B1。' : 'Enter a valid Canadian postal code, such as K1A 0B1 or K1A0B1.',
             'error_admin' => $zh ? '操作未完成。请检查权限、HTTPS 地址、凭证、支付组、状态映射及订单或物流字段后重试。' : 'Operation failed. Check permissions, HTTPS URLs, credentials, payment group, status mappings, and order or shipment fields.',
         ];
         $fields = [

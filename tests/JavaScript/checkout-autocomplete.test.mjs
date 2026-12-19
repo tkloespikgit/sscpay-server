@@ -8,13 +8,14 @@ const blade = readFileSync(new URL('../../resources/views/checkout/show.blade.ph
 const stateRules = readFileSync(new URL('../../resources/data/paypal-address-states.json', import.meta.url), 'utf8');
 const script = blade.slice(blade.indexOf('function initCheckoutAutocomplete()'), blade.indexOf('</script>', blade.indexOf('function initCheckoutAutocomplete()')))
     .replace('@json(\\App\\Support\\CheckoutAddress::stateRules())', stateRules);
+const postcodeScript = blade.match(/<script data-checkout-postcode>([\s\S]*?)<\/script>/)[1];
 
-function setup(countries, selected = countries[0]) {
-    const elements = Object.fromEntries(['address_line1', 'city', 'state', 'zip', 'country'].map(id => [id, {
+function setup(countries, selected = countries[0], useGoogle = true) {
+    const elements = Object.fromEntries(['address_line1', 'city', 'state', 'zip', 'zip-required', 'country'].map(id => [id, {
         value: '',
         listeners: {},
-        addEventListener(name, callback) { this.listeners[name] = callback; },
-        dispatchEvent(event) { this.listeners[event.type]?.(event); },
+        addEventListener(name, callback) { (this.listeners[name] ??= []).push(callback); },
+        dispatchEvent(event) { this.listeners[event.type]?.forEach(callback => callback(event)); },
     }]));
     elements.country.options = [{ value: '' }, ...countries.map(value => ({ value }))];
     elements.country.value = selected;
@@ -31,7 +32,8 @@ function setup(countries, selected = countries[0]) {
         google: { maps: { places: { Autocomplete } } },
         Event: class { constructor(type) { this.type = type; } },
     });
-    vm.runInContext(`${script}\ninitCheckoutAutocomplete();`, context);
+    vm.runInContext(postcodeScript, context);
+    if (useGoogle) vm.runInContext(`${script}\ninitCheckoutAutocomplete();`, context);
     return {
         elements,
         autocomplete,
@@ -102,6 +104,41 @@ test('未知省州不能直接采用任意 Google 简称', () => {
     const { choose, elements } = setup(['US']);
     choose('US', 'Unknown State', 'ZZ');
     assert.equal(elements.state.value, '');
+});
+
+for (const useGoogle of [false, true]) {
+    test(`${useGoogle ? 'Google' : '手动'} 模式仅美加要求邮编，切换国家时清空旧值`, () => {
+        const { elements } = setup(['US', 'CA', 'DE'], 'US', useGoogle);
+        assert.equal(elements.zip.required, true);
+        assert.equal(elements['zip-required'].hidden, false);
+        elements.zip.value = '99504';
+        elements.country.dispatchEvent({ type: 'change' });
+        assert.equal(elements.zip.value, '99504');
+        elements.country.value = 'CA';
+        elements.country.dispatchEvent({ type: 'change' });
+        assert.equal(elements.zip.required, true);
+        assert.equal(elements.zip.value, '');
+        elements.zip.value = 'K1A 0B1';
+        elements.country.value = 'DE';
+        elements.country.dispatchEvent({ type: 'change' });
+        assert.equal(elements.zip.required, false);
+        assert.equal(elements['zip-required'].hidden, true);
+        assert.equal(elements.zip.value, '');
+    });
+}
+
+test('首次选中美国地址时合并 ZIP+4，已带后缀的邮编不重复拼接', () => {
+    const { choose, elements } = setup(['US'], '');
+    for (const postalCode of ['99504', '99504-0932']) {
+        choose('US', 'Alaska', 'AK', [
+            { types: ['postal_code'], long_name: postalCode },
+            { types: ['postal_code_suffix'], long_name: '0932' },
+        ]);
+        assert.equal(elements.zip.required, true);
+        assert.equal(elements.zip.value, '99504-0932');
+    }
+    choose('US', 'Alaska', 'AK', [{ types: ['postal_code'], long_name: '99504' }]);
+    assert.equal(elements.zip.value, '99504');
 });
 
 test('检索限定于当前可选国家，切换国家同步更新（包括超过五个国家）', () => {
@@ -246,6 +283,6 @@ test('新地址缺少州或邮编时清空旧值；地址框回车不提交表�
     assert.equal(elements.state.value, '');
     assert.equal(elements.zip.value, '');
     let prevented = false;
-    elements.address_line1.listeners.keydown({ key: 'Enter', preventDefault() { prevented = true; } });
+    elements.address_line1.dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault() { prevented = true; } });
     assert.equal(prevented, true);
 });

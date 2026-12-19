@@ -72,6 +72,16 @@ class OrderController extends Controller
             return $this->errorResponse($e->errorCode(), $e->getMessage(), 409);
         } catch (NoAvailablePaymentMethodException $e) {
             return $this->errorResponse($e->errorCode(), $e->getMessage(), 409);
+        } catch (ValidationException $e) {
+            if (! isset($e->errors()['shipping_address'])) {
+                throw $e;
+            }
+
+            return response()->json([
+                'code' => 422,
+                'msg' => $e->errors()['shipping_address'][0],
+                'errors' => $e->errors(),
+            ], 422);
         } catch (PaymentGatewayException $e) {
             // 远程创建支付订单失败：订单已落库，用同一商户单号重试可自动补创建。
             return $this->errorResponse('GATEWAY_ERROR', $e->getMessage(), 502);

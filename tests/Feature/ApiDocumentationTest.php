@@ -44,7 +44,7 @@ class ApiDocumentationTest extends TestCase
 
         $response->assertOk()->assertSeeHtml('<html lang="'.$htmlLocale.'"');
         foreach (['/api/order/create', '/api/order/query', '/api/order/ship', '/api/fulfillment/shipment',
-            'App-ID', 'Timestamp', 'X-Nonce', 'HMAC-SHA256', 'merchant_order_no', 'sign'] as $text) {
+            'App-ID', 'Timestamp', 'X-Nonce', 'HMAC-SHA256', 'merchant_order_no', 'sign', 'shipping_address.postal_code', 'ZIP+4', 'K1A 0B1'] as $text) {
             $response->assertSee($text);
         }
         $xpath = $this->document($response->getContent());

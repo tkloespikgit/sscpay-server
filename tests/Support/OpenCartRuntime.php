@@ -162,7 +162,8 @@ class OpenCartRuntime
         return ['order_id' => 42, 'store_id' => 0, 'order_status_id' => 0, 'total' => '100.0000',
             'currency_code' => 'USD', 'currency_value' => '1.00000000', 'firstname' => 'Jane', 'lastname' => 'Doe',
             'email' => 'jane@example.test', 'telephone' => '123456', 'shipping_address_1' => '1 Main St',
-            'shipping_city' => 'City', 'shipping_iso_code_2' => 'US'];
+            'shipping_city' => 'Anchorage', 'shipping_iso_code_2' => 'US',
+            'shipping_zone' => 'Alaska', 'shipping_zone_code' => 'AK', 'shipping_postcode' => '99504-0932'];
     }
 
     public static function registry(string $channel = 'paypal', int $major = 3): OpenCartRegistry

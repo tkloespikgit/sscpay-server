@@ -7,6 +7,7 @@ use App\Rules\CheckoutEmail;
 use App\Rules\InternationalPhone;
 use App\Services\Checkout\TurnstileService;
 use App\Support\CheckoutAddress;
+use App\Support\ShippingAddress;
 use Illuminate\Contracts\Validation\Validator;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Support\Facades\Cache;
@@ -35,12 +36,12 @@ class CreateCheckoutOrderRequest extends FormRequest
 
     protected function prepareForValidation(): void
     {
-        if (is_string($this->input('country')) && is_string($this->input('state'))) {
-            $normalized = CheckoutAddress::normalizeState($this->input('country'), $this->input('state'));
-            if ($normalized !== null) {
-                $this->merge(['state' => $normalized]);
-            }
+        $address = $this->only(['country', 'state', 'zip']);
+        if (is_string($address['country'] ?? null) && is_string($address['state'] ?? null)) {
+            $address['state'] = CheckoutAddress::normalizeState($address['country'], $address['state']) ?? $address['state'];
         }
+
+        $this->merge(ShippingAddress::normalize($address));
     }
 
     public function rules(): array
@@ -135,7 +136,13 @@ class CreateCheckoutOrderRequest extends FormRequest
 
     protected function withValidator(Validator $validator): void
     {
-        $validator->after(function (Validator $validator) {
+        $validator->after(function (Validator $validator): void {
+            foreach (ShippingAddress::errors($this->only(['country', 'state', 'zip']), 'en') as $field => $message) {
+                if (! $validator->errors()->has($field)) {
+                    $validator->errors()->add($field, $message);
+                }
+            }
+
             $this->assertHumanSubmission($validator);
             $this->assertNotTooFast($validator);
             $this->assertWithinRateLimits($validator);

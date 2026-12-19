@@ -104,7 +104,7 @@ trait CreatesCombinedPayments
             'currency' => 'USD', 'group_key' => 'combine', 'subtotal' => '4000.00',
             'shipping_fee' => '0.00', 'discount' => '0.00', 'tax' => '0.00', 'amount' => '4000.00',
             'customer' => ['first_name' => 'John', 'last_name' => 'Doe', 'email' => 'john@example.com'],
-            'shipping_address' => ['line1' => '123 Main St', 'city' => 'City', 'country' => 'US'],
+            'shipping_address' => ['line1' => '123 Main St', 'city' => 'Boston', 'country' => 'US', 'state' => 'MA', 'zip' => '02108'],
             'items' => [[
                 'product_id' => 'SOURCE-001', 'product_url' => 'https://shop.example.com/product/1',
                 'product_name' => 'Original Product', 'unit_price' => $overrides['subtotal'] ?? '4000.00', 'quantity' => 1,

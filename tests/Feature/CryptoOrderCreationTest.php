@@ -155,7 +155,7 @@ class CryptoOrderCreationTest extends TestCase
         $data = $this->body();
         unset($data['customer'], $data['shipping_address']);
         $data += ['customer_first_name' => 'John', 'customer_last_name' => 'Doe', 'customer_email' => 'john@example.com',
-            'customer_phone' => null, 'shipping_address_line1' => '123 Main', 'shipping_city' => 'City', 'shipping_country' => 'US', 'shipping_zip' => null];
+            'customer_phone' => null, 'shipping_address_line1' => '123 Main', 'shipping_city' => 'City', 'shipping_country' => 'US', 'shipping_state' => 'MA', 'shipping_zip' => '02108'];
         $order = app(ManualOrderService::class)->createOrder($data, $this->merchant, $this->application, 1);
         $this->assertSame('crypto', $order->payment_type);
         $this->assertSame('manual', $order->source);
@@ -209,7 +209,7 @@ class CryptoOrderCreationTest extends TestCase
             'merchant_order_no' => 'CRYPTO-001', 'platform' => 'wordpress', 'currency' => 'USD', 'group_key' => 'crypto',
             'subtotal' => '100.00', 'shipping_fee' => '0.00', 'discount' => '0.00', 'tax' => '0.00', 'amount' => '100.00',
             'customer' => ['first_name' => 'John', 'last_name' => 'Doe', 'email' => 'john@example.com'],
-            'shipping_address' => ['line1' => '123 Main St', 'city' => 'City', 'country' => 'US'],
+            'shipping_address' => ['line1' => '123 Main St', 'city' => 'Boston', 'country' => 'US', 'state' => 'MA', 'zip' => '02108'],
             'items' => [['product_id' => '1', 'product_url' => 'https://shop.example.com/product/1', 'product_name' => 'Product', 'unit_price' => '100.00', 'quantity' => 1]],
             'notify_url' => 'https://shop.example.com/notify', 'return_url' => 'https://shop.example.com/return', 'cancel_url' => 'https://shop.example.com/cancel',
         ], $overrides);

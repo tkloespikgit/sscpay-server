@@ -64,12 +64,16 @@ final class Payload {
             $subtotal = Decimal::add($subtotal, $fee);
         }
         $prefix = !empty($order['shipping_address_1']) ? 'shipping_' : 'payment_';
+        $country = strtoupper(trim((string)($order[$prefix . 'iso_code_2'] ?? '')));
+        $zoneCode = trim((string)($order[$prefix . 'zone_code'] ?? ''));
+        $state = in_array($country, ['US', 'CA'], true) && $zoneCode !== ''
+            ? strtoupper($zoneCode) : ($order[$prefix . 'zone'] ?? '');
         $address = [
             'line1' => self::text($order[$prefix . 'address_1'] ?? '', 255),
             'line2' => self::text($order[$prefix . 'address_2'] ?? '', 255),
             'city' => self::text($order[$prefix . 'city'] ?? '', 100),
-            'state' => self::text($order[$prefix . 'zone'] ?? '', 100),
-            'country' => strtoupper((string)($order[$prefix . 'iso_code_2'] ?? '')),
+            'state' => self::text($state, 100),
+            'country' => $country,
             'zip' => self::text($order[$prefix . 'postcode'] ?? '', 20),
         ];
         if ($address['line1'] === '' || $address['city'] === '' || !preg_match('/^[A-Z]{2}$/D', $address['country'])

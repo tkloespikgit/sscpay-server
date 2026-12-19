@@ -217,6 +217,41 @@ class OpenCartGatewayTest extends TestCase
         }
     }
 
+    public static function addressErrors(): array
+    {
+        return [
+            'state only' => [
+                ['shipping_address.state' => ['invalid code']],
+                '请选择有效的美国州或地区。',
+            ],
+            'postal alias' => [
+                ['shipping_address.postal_code' => ['<script>secret</script>'], 'customer.phone' => ['private phone number']],
+                '请填写有效的美国邮编，例如 99504、99504-0932 或 995040932。',
+            ],
+            'original order' => [
+                ['shipping_address' => ['original order'], 'shipping_address.state' => ['invalid state']],
+                '原订单的收货地址有误，重试无法修改。请联系商店客服。',
+            ],
+        ];
+    }
+
+    #[DataProvider('addressErrors')]
+    public function test_address_422_uses_only_local_messages_for_recognized_fields(array $errors, string $message): void
+    {
+        $registry = OpenCartRuntime::registry();
+        $registry->get('config')->values['config_language'] = 'zh-cn';
+        $registry->get('request')->get['sscpay_action'] = 'confirm';
+        $gateway = new Gateway($registry, 3, 'paypal', new OpenCartRepository, fn () => [
+            'status' => 422,
+            'body' => json_encode(['code' => 422, 'msg' => 'untrusted details', 'errors' => $errors]),
+        ]);
+
+        $gateway->index();
+
+        $this->assertContains('HTTP/1.1 422', $registry->get('response')->headers);
+        $this->assertSame(['code' => 1, 'error' => $message], json_decode($registry->get('response')->output, true));
+    }
+
     public function test_payment_method_shapes_support_legacy_and_modern_four_x_checkout(): void
     {
         $gateway = new Gateway(OpenCartRuntime::registry('creditcard', 4), 4, 'creditcard', new OpenCartRepository);

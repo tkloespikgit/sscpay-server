@@ -218,21 +218,23 @@ class CheckoutLinkTest extends TestCase
     {
         $link = $this->createLink(['google_maps_browser_key' => 'merchant-test-key']);
         foreach ([
-            ['US', 'California', 'CA', 'Los Angeles'],
-            ['CA', 'Ontario', 'ON', 'Toronto'],
-            ['JP', 'Tokyo', 'TOKYO-TO', 'Shibuya'],
-            ['IN', 'Maharashtra', 'Maharashtra', 'Mumbai'],
-            ['IT', 'Roma', 'RM', 'Roma'],
-            ['MX', 'Quintana Roo', 'Q ROO', 'Cancún'],
-        ] as [$country, $state, $expected, $city]) {
-            $this->post('/c/'.$link->slug, $this->validPayload(compact('country', 'state', 'city')))
+            ['US', 'California', 'CA', 'Los Angeles', '900011234', '90001-1234'],
+            ['CA', 'Ontario', 'ON', 'Toronto', 'v6b1a1', 'V6B 1A1'],
+            ['JP', 'Tokyo', 'TOKYO-TO', 'Shibuya', '150-0001', '150-0001'],
+            ['IN', 'Maharashtra', 'Maharashtra', 'Mumbai', '400001', '400001'],
+            ['IT', 'Roma', 'RM', 'Roma', '00100', '00100'],
+            ['MX', 'Quintana Roo', 'Q ROO', 'Cancún', null, null],
+        ] as [$country, $state, $expected, $city, $zip, $expectedZip]) {
+            $this->post('/c/'.$link->slug, $this->validPayload(compact('country', 'state', 'city', 'zip')))
                 ->assertRedirect('https://gateway.example.com/pay/abc');
             $order = Order::withoutGlobalScopes()->latest('id')->firstOrFail();
             $this->assertSame($expected, $order->shipping_state);
+            $this->assertSame($expectedZip, $order->shipping_zip);
             $this->assertSame($city, $order->shipping_city);
             Http::assertSent(fn ($request) => str_contains($request->url(), '/payment-plugin/v1/pay')
                 && $request['shipping_address']['country'] === $country
                 && $request['shipping_address']['state'] === $expected
+                && $request['shipping_address']['zip'] === $expectedZip
                 && $request['shipping_address']['city'] === $city
                 && $request['billing_address'] === $request['shipping_address']);
         }
@@ -264,13 +266,27 @@ class CheckoutLinkTest extends TestCase
         Http::assertNothingSent();
     }
 
+    public function test_checkout_rejects_missing_or_malformed_postal_codes_before_creating_orders(): void
+    {
+        $link = $this->createLink();
+        $this->post('/c/'.$link->slug, $this->validPayload(['country' => 'US', 'state' => 'California', 'zip' => null]))
+            ->assertSessionHasErrors(['zip' => __('shipping_address.US.zip', [], 'en')]);
+
+        $this->post('/c/'.$link->slug, $this->validPayload(['country' => 'CA', 'state' => 'Ontario', 'zip' => 'V6B 1A']))
+            ->assertSessionHasErrors(['zip' => __('shipping_address.CA.zip', [], 'en')]);
+        $this->get('/c/'.$link->slug)->assertOk()->assertSee(__('shipping_address.CA.zip', [], 'en'));
+
+        $this->assertDatabaseCount('orders', 0);
+        Http::assertNothingSent();
+    }
+
     public function test_checkout_without_google_key_normalizes_selected_state_names(): void
     {
         $link = $this->createLink(['google_maps_browser_key' => null]);
         $this->get('/c/'.$link->slug)->assertSee('state-select')->assertDontSee('maps.googleapis.com');
 
-        foreach ([['US', 'California', 'CA'], ['CA', 'Ontario', 'ON'], ['IT', 'Roma', 'RM']] as [$country, $state, $expected]) {
-            $this->post('/c/'.$link->slug, $this->validPayload(compact('country', 'state')))
+        foreach ([['US', 'California', 'CA', '90001'], ['CA', 'Ontario', 'ON', 'M5V 2T6'], ['IT', 'Roma', 'RM', '00100']] as [$country, $state, $expected, $zip]) {
+            $this->post('/c/'.$link->slug, $this->validPayload(compact('country', 'state', 'zip')))
                 ->assertRedirect('https://gateway.example.com/pay/abc');
             $this->assertSame($expected, Order::withoutGlobalScopes()->latest('id')->firstOrFail()->shipping_state);
             Http::assertSent(fn ($request) => str_contains($request->url(), '/payment-plugin/v1/pay')

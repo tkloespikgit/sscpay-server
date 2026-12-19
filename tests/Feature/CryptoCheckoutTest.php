@@ -796,7 +796,7 @@ class CryptoCheckoutTest extends TestCase
         $original = $monitor->paymentRequest->order;
         $data = $original->only(['currency', 'subtotal', 'shipping_fee', 'discount', 'tax', 'amount',
             'customer_first_name', 'customer_last_name', 'customer_email', 'customer_phone', 'shipping_address_line1', 'shipping_city', 'shipping_country', 'shipping_zip']);
-        $data += ['merchant_order_no' => 'new-quote', 'group_key' => $group->group_key,
+        $data += ['shipping_state' => 'NY', 'merchant_order_no' => 'new-quote', 'group_key' => $group->group_key,
             'items' => [['product_id' => '1', 'product_url' => 'https://shop.example/product', 'product_name' => 'Test', 'unit_price' => '100', 'quantity' => 1]]];
         Http::preventStrayRequests();
         $order = app(OrderCreationService::class)->createOrder($data, $this->merchant, $this->application, 'manual');
