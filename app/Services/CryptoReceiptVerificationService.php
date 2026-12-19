@@ -143,11 +143,12 @@ final class CryptoReceiptVerificationService
                 'last_error_code' => null, 'processed_at' => null, 'next_attempt_at' => $this->retryAt($receipt, $request),
                 'confirmation_block_height' => null, 'confirmation_target_height' => null, 'observed_confirmations' => null, 'confirmation_failures' => 0];
             if ($observation['state'] === 'pending') {
+                $missingCredit = $request->credited_at !== null && $existing->isNotEmpty();
                 foreach ($existing as $event) {
                     $event->update(['confirmed_at' => null]);
                 }
-                $receipt->update([...$changes, 'status' => $request->credited_at ? 'review' : 'pending',
-                    'last_error_code' => $request->credited_at ? 'credited_transaction_unavailable' : null]);
+                $receipt->update([...$changes, 'status' => $missingCredit ? 'review' : 'pending',
+                    'last_error_code' => $missingCredit ? 'credited_transaction_unavailable' : null]);
                 $this->stopExhausted($receipt, $request, $order);
 
                 return;

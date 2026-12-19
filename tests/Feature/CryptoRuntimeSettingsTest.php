@@ -2,6 +2,9 @@
 
 namespace Tests\Feature;
 
+use App\Filament\Resources\SystemConfigResource\Pages\EditSystemConfig;
+use App\Filament\Resources\SystemConfigResource\Pages\ListSystemConfigs;
+use App\Models\Merchant;
 use App\Models\SystemConfig;
 use App\Models\User;
 use App\Services\CryptoAddressMonitorService;
@@ -9,12 +12,17 @@ use App\Services\CryptoRuntimeSettingsService;
 use App\Services\TatumReadClient;
 use App\Support\CryptoCheckoutGuard;
 use App\Support\CryptoRuntimeSettings;
+use Database\Seeders\PermissionSeeder;
 use DomainException;
+use Filament\Actions\Testing\TestAction;
+use Filament\Auth\MultiFactor\App\AppAuthentication;
+use Filament\Facades\Filament;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Validation\ValidationException;
+use Livewire\Livewire;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 use Tests\Concerns\CreatesCryptoMonitor;
@@ -24,6 +32,107 @@ class CryptoRuntimeSettingsTest extends TestCase
 {
     use CreatesCryptoMonitor;
     use RefreshDatabase;
+
+    public function test_mainnet_activation_requires_a_fresh_code_in_the_modal_and_on_the_edit_page(): void
+    {
+        $actor = User::factory()->create(['is_super_admin' => true, 'status' => true]);
+        $this->actingAs($actor);
+        Filament::setCurrentPanel('admin');
+        $auth = app(AppAuthentication::class);
+        $actor->saveAppAuthenticationSecret($auth->generateSecret());
+        $code = $auth->getCurrentCode($actor, $actor->getAppAuthenticationSecret());
+        $checkout = SystemConfig::where('config_key', 'crypto.mainnet_checkout_enabled')->sole();
+        $sweep = SystemConfig::where('config_key', 'crypto.mainnet_sweep.usdt_trc20')->sole();
+
+        $page = Livewire::test(EditSystemConfig::class, ['record' => $checkout->id])
+            ->fillForm(['value_boolean' => true])->call('save')->assertHasFormErrors(['mfa_code']);
+        $this->assertSame('false', $checkout->refresh()->config_value);
+        $page->fillForm(['mfa_code' => $code])->call('save')->assertHasNoFormErrors()->assertSet('data.mfa_code', null);
+        $this->assertSame('true', $checkout->refresh()->config_value);
+
+        $modal = Livewire::test(ListSystemConfigs::class)->callAction(TestAction::make('edit')->table($sweep), [
+            'value_boolean' => true, 'mfa_code' => $code,
+        ])->assertHasActionErrors(['mfa_code']);
+        $this->assertSame([__('admin.finance.security.invalid_code')], $modal->errors()->get('mountedActions.0.data.mfa_code'));
+        $this->assertSame('false', $sweep->refresh()->config_value);
+
+        Livewire::test(EditSystemConfig::class, ['record' => $checkout->id])
+            ->fillForm(['value_boolean' => false])->call('save')->assertHasNoFormErrors();
+        $this->assertSame('false', $checkout->refresh()->config_value);
+    }
+
+    public function test_an_emergency_pause_is_immediate_and_resuming_requires_a_verified_super_admin(): void
+    {
+        $actor = User::factory()->create(['is_super_admin' => true, 'status' => true]);
+        $this->actingAs($actor);
+        Filament::setCurrentPanel('admin');
+        $pause = SystemConfig::where('config_key', 'crypto.sweep_paused')->sole();
+        Livewire::test(ListSystemConfigs::class)->callAction(TestAction::make('edit')->table($pause), [
+            'value_boolean' => true,
+        ])->assertHasNoActionErrors();
+        $this->assertSame('true', $pause->refresh()->config_value);
+
+        Livewire::test(ListSystemConfigs::class)->callAction(TestAction::make('edit')->table($pause), [
+            'value_boolean' => false, 'mfa_code' => '123456',
+        ])->assertHasActionErrors(['mfa_code']);
+        $this->assertSame('true', $pause->refresh()->config_value);
+
+        $auth = app(AppAuthentication::class);
+        $actor->saveAppAuthenticationSecret($auth->generateSecret());
+        Livewire::test(ListSystemConfigs::class)->callAction(TestAction::make('edit')->table($pause), [
+            'value_boolean' => false, 'mfa_code' => $auth->getCurrentCode($actor, $actor->getAppAuthenticationSecret()),
+        ])->assertHasNoActionErrors();
+        $this->assertSame('false', $pause->refresh()->config_value);
+    }
+
+    #[DataProvider('unauthorizedActors')]
+    public function test_only_an_active_platform_super_admin_can_manage_the_switches(bool $enabled, bool $super, bool $merchant): void
+    {
+        $this->seed(PermissionSeeder::class);
+        $actor = User::factory()->create([
+            'status' => $enabled, 'is_super_admin' => $super,
+            'merchant_id' => $merchant ? Merchant::create(['name' => 'Merchant', 'contact_person' => 'Tester',
+                'contact_phone' => '123456', 'contact_email' => 'merchant@example.test'])->id : null,
+        ]);
+        $this->actingAs($actor);
+        Filament::setCurrentPanel('admin');
+        $record = SystemConfig::where('config_key', 'crypto.sweep_paused')->sole();
+        Livewire::test(ListSystemConfigs::class)->assertForbidden();
+        Livewire::test(EditSystemConfig::class, ['record' => $record->id])->assertForbidden();
+
+        $this->expectException(HttpException::class);
+        app(CryptoRuntimeSettingsService::class)->save($actor, $record, ['config_value' => 'true']);
+    }
+
+    public static function unauthorizedActors(): array
+    {
+        return [
+            'merchant' => [true, false, true],
+            'agent' => [true, false, false],
+            'inactive super admin' => [false, true, false],
+            'inconsistent merchant account' => [true, true, true],
+        ];
+    }
+
+    #[DataProvider('mainnetActions')]
+    public function test_switch_service_checks_totp_even_if_the_form_is_bypassed(string $name): void
+    {
+        $actor = User::factory()->create(['is_super_admin' => true, 'status' => true]);
+        $record = SystemConfig::where('config_key', 'crypto.'.$name)->sole();
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage(__('admin.finance.security.not_bound'));
+        app(CryptoRuntimeSettingsService::class)->save($actor, $record, ['config_value' => 'true']);
+    }
+
+    public static function mainnetActions(): array
+    {
+        return [
+            'checkout master' => ['mainnet_checkout_enabled'],
+            'sweep master' => ['mainnet_sweep_enabled'],
+            'asset checkout' => ['mainnet_checkout.eth'],
+            'asset sweep' => ['mainnet_sweep.usdt_erc20'],
+        ];
+    }
 
     public function test_database_flags_override_legacy_config_and_false_does_not_turn_into_truthy_text(): void
     {

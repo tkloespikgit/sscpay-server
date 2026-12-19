@@ -52,6 +52,7 @@ class EditAdmin extends EditRecord
         } else {
             $record->syncRoles([app(PlatformRoleProvisioningService::class)->provisionMerchantManagerRole()]);
         }
+        app(PlatformRoleProvisioningService::class)->invalidateWalletAccessAfterEdit($record);
 
         return $record;
     }

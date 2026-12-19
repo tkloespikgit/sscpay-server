@@ -108,13 +108,20 @@ class CryptoConfigurationTest extends TestCase
     public function test_seed_is_repeatable_and_never_overwrites_saved_template_changes(): void
     {
         $this->seed(CryptoPaymentTemplatesSeeder::class);
+        $this->assertEqualsCanonicalizing([
+            'crypto_bitcoin_btc', 'crypto_litecoin_ltc', 'crypto_ethereum_eth', 'crypto_ethereum_usdt', 'crypto_tron_usdt',
+        ], PaymentMethodConfigMap::query()->where('payment_type', 'crypto')->where('is_active', true)->pluck('payment_config_tag')->all());
         $map = PaymentMethodConfigMap::query()->where('name', 'Crypto / Ethereum')->sole();
-        $map->update(['fields' => [['key' => 'custom', 'label' => 'Custom']], 'is_active' => false]);
+        $map->update(['name' => 'Custom ETH', 'fields' => [['key' => 'custom', 'label' => 'Custom']], 'is_active' => false]);
+        $bitcoin = PaymentMethodConfigMap::query()->where('name', 'Crypto / Bitcoin')->sole();
+        $bitcoin->update(['payment_config_tag' => 'custom_bitcoin']);
 
         $this->seed(CryptoPaymentTemplatesSeeder::class);
 
         $this->assertDatabaseCount('payment_method_config_maps', 5);
+        $this->assertSame('custom_bitcoin', $bitcoin->refresh()->payment_config_tag);
         $this->assertFalse($map->refresh()->is_active);
+        $this->assertSame('Custom ETH', $map->name);
         $this->assertSame([['key' => 'custom', 'label' => 'Custom']], $map->fields);
     }
 }

@@ -1,0 +1,204 @@
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { request } from 'node:https';
+import type { Environment } from './hd.js';
+import { derivePublicAddress } from './hd.js';
+import { contracts } from './payment-config.js';
+import { InputError, type PublicWallet } from './wallet.js';
+
+export interface Binding {
+    ref: string;
+    owner: string;
+    merchant_id: string;
+    method_id: string;
+    version: 1;
+    environment: Environment;
+    network: string;
+    asset: string;
+    source_fingerprint: string;
+    path: string;
+    script: string;
+    contract_address: string | null;
+}
+
+export interface Item {
+    ref: string;
+    request_ref: string;
+    version: number;
+    index: number;
+    address: string;
+    status: string;
+    credited: boolean;
+    review: boolean;
+    evidence: { tx_hash: string; position: string; units: string }[];
+}
+
+export const fileLimit = 8 * 1024 * 1024;
+export function valid(condition: unknown): asserts condition {
+    if (!condition) throw new InputError('同步资料不完整或与当前钱包不符，请核对授权、网络和地址。');
+}
+
+export function fields(data: unknown, keys: string[]): asserts data is Record<string, unknown> {
+    valid(data !== null && typeof data === 'object' && !Array.isArray(data) &&
+        Object.keys(data).length === keys.length && keys.every(key => Object.hasOwn(data, key)));
+}
+
+export function parseJson(json: string): unknown {
+    valid(typeof json === 'string' && Buffer.byteLength(json) <= fileLimit);
+    const data: unknown = JSON.parse(json);
+    valid(JSON.stringify(data) === json);
+    return data;
+}
+
+export function ref(value: unknown): asserts value is string {
+    valid(typeof value === 'string' && /^[a-f0-9]{64}$/.test(value));
+}
+
+export function timestamp(value: unknown): asserts value is string {
+    valid(typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value) &&
+        new Date(value).toISOString() === value);
+}
+
+export function trustedOrigin(value: string): string {
+    if (typeof value === 'string' && /^https:\/\/[a-z0-9.-]+(?::[0-9]+)?\/?$/.test(value) && value.length <= 255) {
+        try {
+            const parsed = new URL(value);
+            if (parsed.origin === value.replace(/\/$/, '') && !parsed.hostname.endsWith('.')) return parsed.origin;
+        } catch { /* Report the same error for every malformed origin. */ }
+    }
+    throw new InputError('请输入可信的 HTTPS 站点，例如 https://pay.example.com，不要填写路径或参数。');
+}
+
+export function verifyBinding(wallet: PublicWallet, data: unknown): Binding {
+    fields(data, ['ref', 'version', 'owner', 'merchant_id', 'method_id', 'environment', 'network', 'asset',
+        'source_fingerprint', 'path', 'script', 'contract_address']);
+    ref(data.ref);
+    const id = (value: unknown) => typeof value === 'string' && /^[1-9]\d{0,19}$/.test(value);
+    valid(data.version === 1 && id(data.method_id) && id(data.merchant_id) && typeof data.owner === 'string' &&
+        (/^user:[1-9]\d{0,19}$/.test(data.owner) || data.owner === 'merchant:' + data.merchant_id));
+    const branch = wallet.branches.find(b => b.fingerprint === data.source_fingerprint);
+    valid(branch && wallet.summary.environment === data.environment && branch.network === data.network &&
+        branch.asset === data.asset && branch.path === data.path && branch.script === data.script);
+    if (branch.asset === 'USDT') {
+        const token = data.contract_address;
+        valid(typeof token === 'string' && token.length > 0);
+        const isEvm = branch.network.startsWith('ethereum-');
+        const allowed = data.environment === 'mainnet' ? contracts('mainnet') :
+            contracts('testnet', { sepolia: isEvm ? token : '', shasta: isEvm ? '' : token });
+        valid(token === (isEvm ? allowed.ethereum : allowed.tron));
+    } else valid(data.contract_address === null);
+    for (const index of [0, 1]) valid(derivePublicAddress(branch, index) === branch.addresses[index]);
+    return data as unknown as Binding;
+}
+
+export function verifyItem(wallet: PublicWallet, binding: Binding, value: unknown): Item {
+    fields(value, ['ref', 'request_ref', 'version', 'index', 'address', 'status', 'credited', 'review', 'evidence']);
+    ref(value.ref);
+    ref(value.request_ref);
+    valid(typeof value.index === 'number' && Number.isSafeInteger(value.index) && value.index >= 2 &&
+        value.index <= 2147483647 && typeof value.version === 'number' && Number.isSafeInteger(value.version) &&
+        value.version >= 1 && typeof value.status === 'string' && /^[a-z_]{1,24}$/.test(value.status) &&
+        typeof value.credited === 'boolean' && typeof value.review === 'boolean' && Array.isArray(value.evidence));
+    const branch = wallet.branches.find(b => b.fingerprint === binding.source_fingerprint);
+    valid(branch && derivePublicAddress(branch, value.index) === value.address);
+    const seen = new Set<string>();
+    for (const event of value.evidence) {
+        fields(event, ['tx_hash', 'position', 'units']);
+        valid(typeof event.tx_hash === 'string' && /^(?:0x)?[0-9a-fA-F]{64}$/.test(event.tx_hash) &&
+            typeof event.position === 'string' && /^(vout|log|native):(0|[1-9]\d{0,19})$/.test(event.position) &&
+            typeof event.units === 'string' && /^[1-9]\d{0,77}$/.test(event.units));
+        const key = event.tx_hash.toLowerCase().replace(/^0x/, '') + ':' + event.position;
+        valid(!seen.has(key));
+        seen.add(key);
+    }
+    return value as unknown as Item;
+}
+
+export function hash(value: string): string {
+    return createHash('sha256').update(value).digest('hex');
+}
+
+export function deviceKey(): string {
+    const device = generateKeyPairSync('ed25519');
+    return device.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
+}
+
+export interface SyncRequest {
+    origin: string;
+    method: 'POST' | 'GET';
+    path: string;
+    headers: Record<string, string>;
+    body: string;
+    signal: AbortSignal;
+}
+
+export type Transport = (request: SyncRequest) => Promise<{ status: number; json: string }>;
+
+// Node HTTPS does not follow redirects. No renderer network access, cookies or shared session.
+export const httpsTransport: Transport = options => new Promise((resolve, reject) => {
+    const signal = AbortSignal.any([options.signal, AbortSignal.timeout(20_000)]);
+    const req = request(trustedOrigin(options.origin) + options.path, {
+        method: options.method, headers: options.headers, signal, agent: false, rejectUnauthorized: true,
+    }, response => {
+        const status = response.statusCode ?? 0;
+        if (status !== 200) {
+            response.destroy();
+            return resolve({ status, json: '' });
+        }
+        if (!/^application\/json(?:;|$)/i.test(response.headers['content-type'] ?? '')) {
+            response.destroy();
+            return reject(new Error());
+        }
+        const chunks: Buffer[] = [];
+        let size = 0;
+        response.on('data', (part: Buffer) => {
+            size += part.length;
+            if (size > fileLimit) {
+                response.destroy();
+                reject(new Error());
+            } else chunks.push(part);
+        });
+        response.on('error', reject);
+        response.on('end', () => {
+            if (!response.complete) return reject(new Error());
+            resolve({ status, json: Buffer.concat(chunks).toString('utf8') });
+        });
+    });
+    req.on('error', reject);
+    req.end(options.body);
+});
+
+export async function signedRequest(
+    transport: Transport, signal: AbortSignal, origin: string, key: string, path: string,
+    auth: { code: string } | { token: string },
+) {
+    signal.throwIfAborted();
+    valid(trustedOrigin(origin) === origin);
+    if ('code' in auth) {
+        ref(auth.code);
+        valid(path === '/wallet/v1/pair');
+    } else {
+        ref(auth.token);
+        valid(path === '/wallet/v1/bindings' || /^\/wallet\/v1\/addresses\/[a-f0-9]{64}$/.test(path) ||
+            /^\/wallet\/v1\/sweep-check\/[a-f0-9]{64}\?(?:automatic=1&)?destination_key=[a-f0-9]{64}$/.test(path) ||
+            /^\/wallet\/v1\/addresses\?binding=[a-f0-9]{64}&limit=100(?:&cursor=[a-f0-9]{64})?$/.test(path));
+    }
+    const device = createPrivateKey({ key: Buffer.from(key, 'base64'), format: 'der', type: 'pkcs8' });
+    valid(device.asymmetricKeyType === 'ed25519');
+    const method = 'code' in auth ? 'POST' : 'GET';
+    const token = 'token' in auth ? auth.token : '';
+    const body = 'code' in auth ? JSON.stringify({
+        code: auth.code, public_key: Buffer.from(createPublicKey(device).export({ format: 'jwk' }).x!, 'base64url').toString('base64'),
+    }) : '';
+    const time = String(Math.floor(Date.now() / 1000));
+    const nonce = randomBytes(16).toString('hex');
+    const bytes = Buffer.from([method, origin, path, time, nonce, hash(body), hash(token)].join('\n'));
+    const headers: Record<string, string> = {
+        Accept: 'application/json', 'X-Wallet-Time': time, 'X-Wallet-Nonce': nonce,
+        'X-Wallet-Signature': sign(null, bytes, device).toString('base64'),
+    };
+    if (token) headers.Authorization = 'Bearer ' + token;
+    else headers['Content-Type'] = 'application/json';
+    const result = await transport({ origin, path, method, body, headers, signal });
+    signal.throwIfAborted();
+    return result;
+}

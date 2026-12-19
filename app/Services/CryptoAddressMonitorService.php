@@ -60,13 +60,7 @@ final class CryptoAddressMonitorService
             $this->tatum->assertCredentialsConfigured($environment);
             $ttl = $this->ttl($fresh);
             $uuid = (string) Str::uuid();
-            $base = CryptoRuntimeSettings::get('webhook_base_url');
-            $parts = is_string($base) ? parse_url($base) : false;
-            if (! is_array($parts) || ($parts['scheme'] ?? null) !== 'https' || empty($parts['host'])
-                || isset($parts['user']) || isset($parts['pass']) || isset($parts['query']) || isset($parts['fragment'])
-                || ! in_array($parts['path'] ?? '', ['', '/'], true) || strlen($base) > 300) {
-                throw new DomainException('A dedicated HTTPS webhook origin must be configured.');
-            }
+            $base = CryptoRuntimeSettings::webhookBase();
             $monitor = CryptoAddressMonitor::query()->create([
                 'merchant_id' => $merchantId, 'crypto_payment_request_id' => $fresh->id, 'crypto_address_id' => $fresh->crypto_address_id,
                 'generation' => $generation, 'callback_uuid' => $uuid,

@@ -2,11 +2,15 @@
 
 namespace Tests\Feature;
 
+use App\Exceptions\BalanceOperationException;
 use App\Filament\Resources\OrderResource\Pages\ViewOrder;
 use App\Jobs\QueryCryptoAddressCheck;
 use App\Models\CryptoAddressCheck;
 use App\Models\CryptoAddressMonitor;
+use App\Models\CryptoAssetBalance;
 use App\Models\CryptoChainEvent;
+use App\Models\CryptoPaymentRequest;
+use App\Models\CryptoPaymentResolution;
 use App\Models\CryptoWebhookReceipt;
 use App\Models\Order;
 use App\Services\CryptoAddressCheckService;
@@ -25,6 +29,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use Livewire\Livewire;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Concerns\CreatesCryptoFinance;
 use Tests\Concerns\CreatesCryptoHistory;
 use Tests\TestCase;
@@ -474,6 +479,118 @@ class CryptoReceiptPollingTest extends TestCase
         $this->assertDatabaseCount('crypto_ledger_entries', 0);
     }
 
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_pending_gas_top_up_temporarily_blocks_withdrawal_until_the_node_excludes_usdt_income(bool $reconciled): void
+    {
+        [$monitor, $rpc] = $this->historyFixture('USDT');
+        $this->fakeHistoryRpc($rpc);
+        $request = $this->creditFromWebhook($monitor);
+        $resolution = $reconciled ? $this->adjustCredit($request)->refresh() : null;
+        $hash = str_repeat('e', 64);
+        $receipt = app(TatumWebhookService::class)->receive($monitor, [
+            'subscriptionType' => 'ADDRESS_EVENT', 'txId' => $hash, 'to' => $monitor->address->address,
+        ], 'gas top up', 'raw');
+        $settlement = app(CryptoSettlementService::class);
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+        $this->assertSame('pending', $receipt->fresh()->status);
+        $this->assertNull($receipt->fresh()->last_error_code);
+        $this->assertNotNull($receipt->fresh()->next_attempt_at);
+        $this->assertSame('waiting', $settlement->settle($request->merchant_id, $request->id));
+        $this->assertNull($request->fresh()->review_reason);
+        try {
+            $this->requestCrypto(user: $this->cryptoUser($request->merchant_id));
+            $this->fail('Withdrawal succeeded while the receipt was unresolved.');
+        } catch (BalanceOperationException $e) {
+            $this->assertSame(__('crypto.finance.errors.review'), $e->getMessage());
+        }
+
+        $this->addHistoryTransfer($rpc, $monitor, 101, $hash, '1');
+        $rpc['blocks'][101]['transactions'][0]['value'] = '0x123';
+        $rpc['receipts']['0x'.$hash]['logs'] = [];
+        $this->travel(1)->minutes();
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+        $this->assertSame('ignored', $receipt->fresh()->status);
+        $this->assertSame('credited', $settlement->settle($request->merchant_id, $request->id));
+        $this->assertNull($request->fresh()->review_reason);
+        $this->assertSame('pending', $this->requestCrypto(user: $this->cryptoUser($request->merchant_id))->status);
+        $this->assertSame($request->net_units, $this->assetBalance->fresh()->balance_units);
+        $this->assertDatabaseCount('crypto_chain_events', 1);
+        $this->assertDatabaseCount('crypto_ledger_entries', 1);
+        if ($resolution !== null) {
+            $this->assertNotSame($resolution->evidence_hash, app(CryptoPaymentEvidenceService::class)->capture($request->order)['hash']);
+            $this->assertSame($resolution->evidence_snapshot, $resolution->fresh()->evidence_snapshot);
+            $this->assertSame($resolution->evidence_hash, $resolution->fresh()->evidence_hash);
+        }
+    }
+
+    public function test_unknown_new_hash_after_credit_still_escalates_when_retries_are_exhausted(): void
+    {
+        [$monitor, $rpc] = $this->historyFixture();
+        $this->fakeHistoryRpc($rpc);
+        $this->creditFromWebhook($monitor);
+        $receipt = app(TatumWebhookService::class)->receive($monitor, [
+            'subscriptionType' => 'ADDRESS_EVENT', 'txId' => str_repeat('d', 64), 'from' => $monitor->address->address,
+        ], 'unconfirmed outgoing hint', 'raw');
+        $receipt->update(['verification_attempts' => 47]);
+
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+
+        $this->assertSame('verification_exhausted', $receipt->fresh()->last_error_code);
+        $this->assertSame('verification_exhausted', $monitor->paymentRequest->fresh()->review_reason);
+        $this->assertDatabaseCount('crypto_ledger_entries', 1);
+    }
+
+    public function test_loss_of_the_credited_transaction_and_its_block_still_prevents_withdrawal(): void
+    {
+        [$monitor, $rpc] = $this->historyFixture();
+        $this->fakeHistoryRpc($rpc);
+        $this->creditFromWebhook($monitor);
+        $rpc['receipts'] = [];
+        $rpc['blocks'][100]['hash'] = $this->historyHash(500);
+        $this->receive($monitor, 'notification after a fork');
+
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+
+        $this->assertNotNull(CryptoChainEvent::query()->sole()->orphaned_at);
+        $this->assertSame('credited_chain_reorg', $monitor->paymentRequest->fresh()->review_reason);
+        $missing = $this->receive($monitor, 'same credited transaction remains absent after the fork');
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+        $this->assertSame('review', $missing->fresh()->status);
+        $this->assertSame('credited_transaction_unavailable', $missing->fresh()->last_error_code);
+        $this->assertDatabaseCount('crypto_ledger_entries', 1);
+        $this->expectException(BalanceOperationException::class);
+        $this->expectExceptionMessage(__('crypto.finance.errors.review'));
+        $this->requestCrypto(user: $this->cryptoUser($monitor->merchant_id));
+    }
+
+    public function test_outgoing_hint_with_an_additional_usdt_log_cannot_hide_behind_an_unresolved_callback(): void
+    {
+        [$monitor, $rpc] = $this->historyFixture('USDT');
+        $this->fakeHistoryRpc($rpc);
+        $request = $this->creditFromWebhook($monitor);
+        $this->adjustCredit($request);
+        $webhooks = app(TatumWebhookService::class);
+        $pending = $webhooks->receive($monitor, [
+            'subscriptionType' => 'ADDRESS_EVENT', 'txId' => str_repeat('e', 64), 'to' => $monitor->address->address,
+        ], 'unknown transaction', 'raw');
+        $hash = str_repeat('f', 64);
+        $this->addHistoryTransfer($rpc, $monitor, 100, $hash, '1');
+        $receipt = $webhooks->receive($monitor, [
+            'subscriptionType' => 'ADDRESS_EVENT', 'txId' => $hash, 'from' => $monitor->address->address,
+        ], 'outgoing hint with incoming transfer', 'raw');
+
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+
+        $this->assertSame('pending', $pending->fresh()->status);
+        $this->assertSame('verified', $receipt->fresh()->status);
+        $this->assertDatabaseHas('crypto_chain_events', ['transaction_hash' => $hash, 'amount_units' => '1']);
+        $this->assertSame('review', app(CryptoSettlementService::class)->settle($request->merchant_id, $request->id));
+        $this->assertSame('resolved_evidence_changed', $request->fresh()->review_reason);
+        $this->assertDatabaseCount('crypto_ledger_entries', 1);
+        $this->assertSame($request->net_units, $this->assetBalance->fresh()->balance_units);
+    }
+
     public function test_reinclusion_already_at_full_depth_cannot_silently_replace_a_credited_block(): void
     {
         [$monitor, $rpc] = $this->historyFixture();
@@ -516,6 +633,26 @@ class CryptoReceiptPollingTest extends TestCase
         $this->assertSame('verification_exhausted', $original->fresh()->last_error_code);
         $this->assertSame(Order::STATUS_CRYPTO_REVIEW, $monitor->paymentRequest->order->fresh()->status);
         $this->assertDatabaseCount('crypto_ledger_entries', 0);
+    }
+
+    private function creditFromWebhook(CryptoAddressMonitor $monitor): CryptoPaymentRequest
+    {
+        Queue::fake();
+        $this->receive($monitor);
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+        $this->artisan('crypto:settle-payments')->assertSuccessful();
+        $this->assetBalance = CryptoAssetBalance::query()->sole();
+
+        return $monitor->paymentRequest->fresh();
+    }
+
+    private function adjustCredit(CryptoPaymentRequest $request): CryptoPaymentResolution
+    {
+        $this->reviewer = $this->cryptoUser(null);
+        $this->reviewer->givePermissionTo(Permissions::CRYPTO_PAYMENTS_RECONCILE);
+        $this->merchant->update(['owner_id' => $this->reviewer->id]);
+
+        return $this->reconcileCrypto($request);
     }
 
     private function receive(CryptoAddressMonitor $monitor, string $raw = 'first signed body'): CryptoWebhookReceipt

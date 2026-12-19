@@ -1,0 +1,26 @@
+<?php
+
+return [
+    'title' => 'Import wallet settings',
+    'help' => 'Select a public configuration exported by SSCPay Wallet. New methods start disabled with the fees and limit entered here. Existing methods keep their settings.',
+    'package' => 'Public configuration file',
+    'custody' => 'The merchant authorizes access for its own methods. The owning administrator authorizes access for shared methods. Assignment allows payments only. Use a separate recovery phrase for each custodian.',
+    'invalid' => 'Use HTTPS or localhost and select the original sscpay-payment-config.json file under 32 KiB. Never select a backup, recovery phrase or private key.',
+    'checking' => 'Verifying settings and addresses…',
+    'mainnet' => 'Mainnet',
+    'testnet' => 'Testnet',
+    'verify' => 'Compare each fingerprint and both addresses on your wallet device. Public keys cannot prove spending access. Verify recovery first.',
+    'select' => 'Select payment methods to import',
+    'fingerprint' => 'Source fingerprint',
+    'prefix' => 'Payment method name prefix',
+    'system' => 'System method (owned by me, no merchant assignments)',
+    'limit' => 'Enter 0 for no limit. Review each method before enabling it.',
+    'confirm' => 'Confirm import',
+    'unavailable' => 'The method bound to :tag was deleted, transferred or is outside your control. Check the previous binding. No changes were made.',
+    'branch' => 'Branch path, script or binding version',
+    'changed' => 'The following setting differs from the original binding for :tag — :field. Verify the source. No changes were made.',
+    'write_failed' => 'The entire batch was rolled back. Check the database and concurrent imports before retrying.',
+    'immutable' => 'Imported methods keep their ownership, receiving branch and template. Import separately for a new owner or source and retain the original method.',
+    'completed' => 'Created :created disabled methods and reused :existing existing methods',
+    'ids' => 'Payment method IDs are :ids. Review fees, limits and merchant access before enabling them.',
+];

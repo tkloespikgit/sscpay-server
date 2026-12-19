@@ -9,6 +9,21 @@ Schedule::command('exchange:fetch')->hourly();
 
 Schedule::command('db:backup:upload')->everySixHours();
 
+// 每个节点独立保存下载文件，共享缓存时也要分别追赶部署后才就绪的安装包。
+Schedule::command('wallet:sync')
+    ->everyTenMinutes()->runInBackground()
+    ->when(fn (): bool => trim((string) config('wallet-release.public_key')) !== '')
+    ->createMutexNameUsing('wallet-release-'.hash('sha256', (string) gethostname()))
+    ->withoutOverlapping(30)
+    ->onFailure(fn () => Log::warning('钱包正式版同步失败，已保留原下载版本，下轮自动重试。'));
+
+Schedule::command('wallet:preflight --deployed')
+    ->everyFifteenMinutes()->runInBackground()
+    ->when(fn (): bool => (bool) (config('crypto-mainnet.checkout') || config('crypto-mainnet.sweep') || config('crypto-mainnet.automatic')))
+    ->createMutexNameUsing('wallet-preflight-'.hash('sha256', (string) gethostname()))
+    ->withoutOverlapping(20)
+    ->onFailure(fn () => Log::warning('钱包主网预检未通过，请逐资产检查发行包、授权范围和运行开关。'));
+
 Schedule::command('order-events:sync')->everyMinute()->withoutOverlapping();
 
 Schedule::command('gateway:sync-payer-receipts')->everyMinute()->runInBackground()->withoutOverlapping(30)->onOneServer()

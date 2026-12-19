@@ -20,11 +20,13 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
+use Tests\Concerns\ApprovesWalletRollout;
 use Tests\Concerns\CreatesTestOrders;
 use Tests\TestCase;
 
 class CryptoOrderCreationTest extends TestCase
 {
+    use ApprovesWalletRollout;
     use CreatesTestOrders;
     use RefreshDatabase;
 
@@ -100,6 +102,35 @@ class CryptoOrderCreationTest extends TestCase
         Http::preventStrayRequests();
         $this->sendOrder()->assertStatus(409)->assertJsonPath('error_code', 'NO_AVAILABLE_PAYMENT_METHOD');
         $this->sendOrder(['payment_method_key' => $method->method_code])->assertStatus(422)->assertJsonPath('error_code', 'PAYMENT_METHOD_NOT_AVAILABLE');
+        $this->assertDatabaseCount('orders', 0);
+        Http::assertNothingSent();
+    }
+
+    public function test_approved_mainnet_accepts_an_order_then_stops_new_orders_without_losing_idempotency(): void
+    {
+        $method = $this->arrangeChannel();
+        $method->update(['config' => array_replace($method->config, ['network' => 'ethereum-mainnet'])]);
+        Http::preventStrayRequests();
+        $this->enableMainnet($method);
+        $this->sendOrder()->assertOk()->assertJsonPath('data.payment_type', 'crypto');
+        $order = Order::query()->sole();
+        SystemConfig::set('crypto.mainnet_checkout.eth', false);
+        $this->sendOrder()->assertOk()->assertJsonPath('data.order_no', $order->order_no);
+        $this->sendOrder(['merchant_order_no' => 'new-disabled'])->assertStatus(409);
+        $this->assertDatabaseCount('orders', 1);
+        Http::assertNothingSent();
+    }
+
+    public function test_production_rejects_testnet_and_unapproved_mainnet_before_order_creation(): void
+    {
+        $method = $this->arrangeChannel();
+        Http::preventStrayRequests();
+        config(['app.env' => 'production']);
+        foreach (['ethereum-sepolia', 'ethereum-mainnet'] as $network) {
+            $method->update(['config' => array_replace($method->config, ['network' => $network])]);
+            $this->sendOrder()->assertStatus(409)->assertJsonPath('error_code', 'NO_AVAILABLE_PAYMENT_METHOD');
+            $this->sendOrder(['payment_method_key' => $method->method_code])->assertStatus(422)->assertJsonPath('error_code', 'PAYMENT_METHOD_NOT_AVAILABLE');
+        }
         $this->assertDatabaseCount('orders', 0);
         Http::assertNothingSent();
     }

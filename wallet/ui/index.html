@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>SSCPay Wallet</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/renderer.js" type="module"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><img src="/logo.png" width="40" height="40" alt="">SSCPay <span>Wallet</span></div>
+    <div class="tools"><button id="networks" type="button" hidden>网络与验收状态</button><span class="offline"><i></i><span id="mainnetState">主网只读</span></span><button id="lock" type="button" hidden>锁定钱包</button></div>
+  </header>
+  <main id="view"></main>
+  <div class="feedback" role="alert" id="notice" hidden></div>
+  <footer><span>SSCPay Wallet　·　v0.9.0</span><span>验收候选版　·　主网交易默认关闭</span></footer>
+</body>
+</html>

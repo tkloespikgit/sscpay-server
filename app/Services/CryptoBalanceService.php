@@ -203,7 +203,7 @@ final class CryptoBalanceService
         foreach ($resolved as $entry) {
             $order = $entry->order;
             if ($order->cryptoRequests->contains(fn ($r) => $r->review_reason !== null || $r->status === 'review')
-                || $this->evidence->capture($order)['hash'] !== $order->latestCryptoResolution->evidence_hash) {
+                || $this->evidence->compareResolution($order->latestCryptoResolution, $this->evidence->capture($order)) !== 'unchanged') {
                 throw new BalanceOperationException(__('crypto.finance.errors.review'));
             }
         }
@@ -212,6 +212,8 @@ final class CryptoBalanceService
             ->whereHas('cryptoPaymentRequest', fn ($query) => $query->forMerchant($balance->merchant_id)
                 ->where(fn ($requests) => $requests->where('status', '!=', 'credited')
                     ->orWhereNotNull('review_reason')
+                    ->orWhereHas('webhookReceipts', fn ($receipts) => $receipts->forMerchant($balance->merchant_id)
+                        ->whereIn('status', ['pending', 'confirming', 'review']))
                     ->orWhereHas('chainEvents', fn ($events) => $events->forMerchant($balance->merchant_id)
                         ->where(fn ($state) => $state->whereNotNull('orphaned_at')->orWhereNull('verified_at')->orWhereNull('confirmed_at')))))->exists()) {
             throw new BalanceOperationException(__('crypto.finance.errors.review'));
@@ -318,7 +320,7 @@ final class CryptoBalanceService
             $previous = CryptoPaymentResolution::query()->forMerchant($merchantId)->where('order_id', $orderId)->whereIn('action', ['accept', 'adjust'])->latest('id')->first();
             $requests = CryptoCheckoutGuard::requests($order);
             $needsReview = CryptoCheckoutGuard::needsReview($order, $requests);
-            if ($previous?->evidence_hash === $evidence['hash'] && ! $needsReview) {
+            if ($previous && ! $needsReview && $this->evidence->compareResolution($previous, $evidence) === 'unchanged') {
                 throw new BalanceOperationException(__('crypto.review.errors.unchanged'));
             }
             if (! $income && (! $needsReview || ! CryptoCheckoutGuard::canCreditOrder($order, manual: true) || $evidence['gross'] === '0' || ! $evidence['last_event'])) {

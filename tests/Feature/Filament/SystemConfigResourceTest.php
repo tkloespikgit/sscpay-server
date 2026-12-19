@@ -37,7 +37,7 @@ class SystemConfigResourceTest extends TestCase
         $this->actingAs($this->superAdmin());
 
         $component = Livewire::test(ListSystemConfigs::class)
-            ->set('tableRecordsPerPage', 50)
+            ->searchTable('test.')
             ->assertOk()
             ->assertCanSeeTableRecords([$exchange, $custom, $ungrouped, $reservedGroup])
             ->set('activeTab', 'group:exchange')
@@ -149,7 +149,7 @@ class SystemConfigResourceTest extends TestCase
         $action = TestAction::make('edit')->table($config);
 
         $component = Livewire::test(ListSystemConfigs::class)
-            ->set('tableRecordsPerPage', 50);
+            ->searchTable($config->config_key);
         $table = $component->instance()->getTable();
         $this->assertNull($table->getRecordUrl($config));
         $this->assertNull($table->getAction('edit')->record($config)->getUrl());
@@ -234,7 +234,7 @@ class SystemConfigResourceTest extends TestCase
         $this->actingAs($this->superAdmin());
 
         Livewire::test(ListSystemConfigs::class)
-            ->set('tableRecordsPerPage', 50)
+            ->set('activeTab', 'group:security')
             ->assertCanSeeTableRecords([$ordinary])
             ->assertCanNotSeeTableRecords([$template]);
     }

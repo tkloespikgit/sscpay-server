@@ -4,16 +4,19 @@ namespace Tests\Feature;
 
 use App\Models\PaymentMethod;
 use App\Services\CryptoCheckoutService;
+use App\Support\CryptoNetworkPolicy;
 use Database\Factories\CryptoPublicAccountFactory;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use PHPUnit\Framework\Attributes\DataProviderExternal;
+use Tests\Concerns\ApprovesWalletRollout;
 use Tests\Concerns\CreatesCryptoCheckout;
 use Tests\TestCase;
 
 class CryptoCheckoutRequestCountTest extends TestCase
 {
+    use ApprovesWalletRollout;
     use CreatesCryptoCheckout;
     use RefreshDatabase;
 
@@ -29,10 +32,6 @@ class CryptoCheckoutRequestCountTest extends TestCase
             'ethereum' => 'evm',
             'tron' => 'tron',
         };
-        $this->setCryptoSettings(['crypto.'.$policy.'_min_confirmations.'.$network => '3']);
-        if ($policy !== 'evm') {
-            $this->setCryptoSettings(['crypto.genesis_hashes.'.$network => $this->blockHash(0)]);
-        }
         $method = PaymentMethod::findOrFail($existing->payment_method_id);
         $config = [
             'config_version' => '1', 'asset' => $asset, 'network' => $network,
@@ -44,6 +43,7 @@ class CryptoCheckoutRequestCountTest extends TestCase
             $config['contract_address'] = $contract;
         }
         $method->update(['config' => $config]);
+        $this->enableMainnet($method);
         $height = 100;
         $this->fakePaymentNetwork($network, $asset, $height);
         $service = app(CryptoCheckoutService::class);
@@ -56,7 +56,7 @@ class CryptoCheckoutRequestCountTest extends TestCase
         foreach (['first' => $warmBudget + $coldLookups, 'warm' => $warmBudget, 'advanced' => $warmBudget + 1] as $scenario => $budget) {
             $before = Http::recorded()->count();
             $order = $this->makeOrder($scenario, $scenario, ['status' => 'pending', 'payment_type' => 'crypto', 'payment_method_id' => $method->id]);
-            $url = route('payment.crypto.status', $order->payment_link_token, false);
+            $url = config('app.url').route('payment.crypto.status', $order->payment_link_token, false);
             $service->initialize($order);
             $this->postJson($url, ['action' => 'open', 'request_id' => null])->assertAccepted();
             $this->assertSame($before, Http::recorded()->count());
@@ -87,7 +87,7 @@ class CryptoCheckoutRequestCountTest extends TestCase
                 if ($path === '/wallet/getnowblock' || $path === '/wallet/getblockbynum') {
                     $number = $path === '/wallet/getnowblock' ? $height : $request['num'];
 
-                    return Http::response(['blockID' => $this->blockHash($number), 'block_header' => ['raw_data' => [
+                    return Http::response(['blockID' => $number === 0 ? CryptoNetworkPolicy::GENESIS[$network] : $this->blockHash($number), 'block_header' => ['raw_data' => [
                         'number' => $number, 'timestamp' => now()->getTimestampMs(), 'parentHash' => $this->blockHash(max(0, $number - 1)),
                     ]]]);
                 }
@@ -96,7 +96,7 @@ class CryptoCheckoutRequestCountTest extends TestCase
                     'eth_chainId' => '0x1',
                     'eth_getBlockByNumber' => $this->evmHeader($params[0] === 'latest' ? $height : hexdec($params[0])),
                     'getblockchaininfo' => ['chain' => 'main', 'blocks' => $height, 'bestblockhash' => $this->blockHash($height), 'initialblockdownload' => false],
-                    'getblockhash' => $this->blockHash($params[0]),
+                    'getblockhash' => $params[0] === 0 ? CryptoNetworkPolicy::GENESIS[$network] : $this->blockHash($params[0]),
                     'getblock' => ['hash' => $params[0], 'height' => hexdec(substr($params[0], 0, 16)),
                         'previousblockhash' => $this->blockHash(max(0, hexdec(substr($params[0], 0, 16)) - 1)), 'time' => now()->timestamp],
                 };

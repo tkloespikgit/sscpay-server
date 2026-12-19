@@ -56,6 +56,12 @@ return [
         'permissions' => [
             'applications_manage' => '管理应用',
             'payment_methods_manage' => '管理支付方式',
+            'crypto_wallet_import' => '导入钱包公开配置',
+            'crypto_wallet_pair' => '配对只读钱包设备',
+            'crypto_wallet_export' => '导出钱包地址清单',
+            'crypto_wallet_sweep_check' => '核对 BTC 和 LTC 手动归集凭证',
+            'crypto_wallet_evm_sweep_check' => '核对 ETH 和 ERC20 手动归集凭证',
+            'crypto_wallet_tron_sweep_check' => '核对 USDT-TRC20 手动归集凭证',
             'payment_groups_manage' => '管理支付组',
             'replace_keywords_view' => '查看关键词替换',
             'replace_keywords_manage' => '管理商品名称替换规则',

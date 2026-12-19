@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\Merchant;
 use App\Models\SystemConfig;
+use App\Models\User;
 use App\Support\Permissions;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
@@ -115,8 +116,8 @@ class MerchantRoleProvisioningService
                 }
                 $count = 0;
 
-                Merchant::query()->select('id')->chunkById(100, function ($merchants) use ($desiredByLabel, &$count) {
-                    $this->syncMerchantBatch($merchants->modelKeys(), $desiredByLabel);
+                Merchant::query()->select('id')->chunkById(100, function ($merchants) use ($desiredByLabel, $permissionIds, &$count) {
+                    $this->syncMerchantBatch($merchants->modelKeys(), $desiredByLabel, $permissionIds);
                     $count += $merchants->count();
                 });
 
@@ -133,8 +134,9 @@ class MerchantRoleProvisioningService
      *
      * @param  list<int>  $merchantIds
      * @param  array<string, list<int>>  $desiredByLabel
+     * @param  array<string, int>  $permissionIds
      */
-    private function syncMerchantBatch(array $merchantIds, array $desiredByLabel): void
+    private function syncMerchantBatch(array $merchantIds, array $desiredByLabel, array $permissionIds): void
     {
         $roles = Role::query()->whereIntegerInRaw('merchant_id', $merchantIds)->where('guard_name', 'web')
             ->whereIn('name', array_keys($desiredByLabel))->get(['id', 'merchant_id', 'name']);
@@ -170,6 +172,28 @@ class MerchantRoleProvisioningService
         foreach (array_chunk($additions, 400) as $rows) {
             DB::table($pivotTable)->insert($rows);
         }
+
+        $required = [Permissions::CRYPTO_WALLET_PAIR, Permissions::PAYMENT_METHODS_MANAGE];
+        $affected = [];
+        foreach ($required as $name) {
+            $affected = array_merge($affected, $removals[$permissionIds[$name]] ?? []);
+        }
+        if ($affected === [] || ! DB::getSchemaBuilder()->hasTable('crypto_wallet_devices')) {
+            return;
+        }
+
+        // 角色同步直接修改中间表，需绕开旧权限缓存，保留其他角色和直授仍有效的设备。
+        User::query()->whereIntegerInRaw('merchant_id', $merchantIds)
+            ->whereHas('roles', fn (Builder $query) => $query->whereKey($affected))
+            ->whereIn('id', DB::table('crypto_wallet_devices')->select('actor_id')->whereNull('revoked_at'))
+            ->with(['roles.permissions', 'permissions'])->lockForUpdate()
+            ->chunkById(100, function (Collection $users) use ($required): void {
+                foreach ($users as $user) {
+                    if (array_diff($required, $user->getAllPermissions()->pluck('name')->all())) {
+                        app(CryptoWalletAccessService::class)->revokeActor($user->id);
+                    }
+                }
+            });
     }
 
     private function ensureTemplateConfig(): void
@@ -211,6 +235,7 @@ class MerchantRoleProvisioningService
             'merchant_admin' => [
                 'label' => self::MERCHANT_ADMIN_LABEL,
                 'permissions' => array_values(array_diff(Permissions::merchantScoped(), [
+                    ...Permissions::wallet(),
                     Permissions::CRYPTO_PAYMENTS_CONFIRM,
                     Permissions::COMBINED_ORDERS_CONFIRM,
                 ])),

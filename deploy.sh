@@ -5,7 +5,7 @@ usage() {
     cat <<'HELP'
 用法：bash deploy.sh [--no-pull] [--check]
 
-默认快速前进更新当前 Git 分支，然后安装依赖、构建前端、迁移、发布插件、刷新缓存并重启队列。
+默认快速前进更新当前 Git 分支，然后安装依赖、构建前端、迁移、发布插件、刷新缓存并重启队列。恢复访问后自动检查并同步钱包正式版。
 --no-pull  部署已检出的代码，适用于 CI 或重试失败的部署。
 --check    仅检查账号、工具、Git 工作区和目录权限。
 
@@ -372,6 +372,7 @@ run_step '检查 API 与插件版本同步' "$deploy_php" artisan plugins:check 
 run_step '预检全部插件发布' "$deploy_php" artisan plugins:sync --dry-run --no-interaction
 run_step '执行增量数据库迁移' "$deploy_php" artisan migrate --force --no-interaction
 run_step '同步权限目录与平台商户级管理员角色' "$deploy_php" artisan db:seed --class=PermissionSeeder --force --no-interaction
+run_step '补齐缺失的区块链支付模板' "$deploy_php" artisan db:seed --class=CryptoPaymentTemplatesSeeder --force --no-interaction
 run_step '初始化区块链地址补查计划' "$deploy_php" artisan crypto:check-addresses --initialize --no-interaction
 run_step '缓存路由' "$deploy_php" artisan route:cache --no-interaction
 run_step '同步 Telegram 快速绑定回调' "$deploy_php" artisan telegram:register-webhook --if-configured --no-interaction
@@ -380,4 +381,11 @@ run_step '发布全部插件及下载索引' "$deploy_php" artisan plugins:sync 
 run_step '通知队列进程重启' "$deploy_php" artisan queue:restart --no-interaction
 run_step '恢复站点访问' "$deploy_php" artisan up --no-interaction
 deploy_maintenance=0
+if ! run_step '预检钱包正式版' "$deploy_php" artisan wallet:sync --dry-run --no-interaction ||
+    ! run_step '同步钱包正式版' "$deploy_php" artisan wallet:sync --no-interaction; then
+    printf '\n警告，%s失败。本次保留原下载版本，站点已恢复访问。请检查钱包发布日志。\n' "$deploy_step" >&2
+fi
+if ! run_step '核对钱包主网准入' "$deploy_php" artisan wallet:preflight --deployed --verify-archives --no-interaction; then
+    printf '\n警告，钱包主网预检未通过，请核对签名安装包和每项主网许可。未修改主网开关。\n' >&2
+fi
 printf '\n部署完成：%s\n' "$(git rev-parse --short HEAD)"

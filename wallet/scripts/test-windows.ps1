@@ -1,0 +1,172 @@
+#Requires -Version 7.4
+# Run installed code only on a fresh, unprivileged CI job.
+param(
+    [Parameter(Mandatory)][ValidatePattern('\A(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}\z')][string] $Version,
+    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string] $CertificateSha256,
+    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string] $InstallerSha256,
+    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string] $AppSha256,
+    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string] $UninstallerSha256
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$product = 'SSCPay Wallet'
+$wallet = Split-Path -Parent $PSScriptRoot
+
+function Assert-WalletSignature([string] $Path, [string] $ExpectedSha256) {
+    $file = Get-Item -LiteralPath $Path
+    if ($file.PSIsContainer -or $file.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected a regular file for $Path."
+    }
+    $stream = [IO.File]::OpenRead($Path)
+    $reader = [Reflection.PortableExecutable.PEReader]::new($stream)
+    try {
+        # Only accept the exact bytes verified by osslsigncode on the signing runner.
+        $stream.Position = 0
+        if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) -ne $ExpectedSha256) {
+            throw "Signed file digest mismatch for $Path."
+        }
+        # For the PE certificate table the address is a file offset. Expect one WIN_CERTIFICATE.
+        $entry = $reader.PEHeaders.PEHeader.CertificateTableDirectory
+        if ($entry.Size -le 8 -or $entry.Size -gt 1MB -or
+            $entry.RelativeVirtualAddress + $entry.Size -ne $stream.Length) {
+            throw "Missing or malformed certificate table on $Path."
+        }
+        $stream.Position = $entry.RelativeVirtualAddress
+        $binary = [IO.BinaryReader]::new($stream)
+        if ($binary.ReadUInt32() -ne $entry.Size -or $binary.ReadUInt16() -ne 0x0200 -or $binary.ReadUInt16() -ne 2) {
+            throw "Expected a single embedded PKCS#7 signature on $Path."
+        }
+        $cms = [Security.Cryptography.Pkcs.SignedCms]::new()
+        $cms.Decode($binary.ReadBytes($entry.Size - 8))
+        if ($cms.ContentInfo.ContentType.Value -ne '1.3.6.1.4.1.311.2.1.4' -or $cms.SignerInfos.Count -ne 1 -or
+            $cms.SignerInfos[0].DigestAlgorithm.Value -ne '2.16.840.1.101.3.4.2.1') {
+            throw "Expected an Authenticode signature with SHA-256 on $Path."
+        }
+        # Trust only the pinned DER fingerprint for this check. Never import a root certificate.
+        $signer = $cms.SignerInfos[0].Certificate
+        if (!$signer -or $signer.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256) -ne $CertificateSha256) {
+            throw "Unexpected signing certificate on $Path."
+        }
+        $cms.CheckSignature($true)
+    } finally {
+        $reader.Dispose()
+    }
+}
+
+function Assert-WalletPayload([string] $Directory, [string] $Uninstaller) {
+    $exe = Join-Path $Directory "$product.exe"
+    Assert-WalletSignature $exe $AppSha256
+    Assert-WalletSignature $Uninstaller $UninstallerSha256
+    $reader = [Reflection.PortableExecutable.PEReader]::new([IO.File]::OpenRead($exe))
+    try {
+        if ($reader.PEHeaders.CoffHeader.Machine -ne [Reflection.PortableExecutable.Machine]::Amd64) {
+            throw 'Expected a Windows x64 wallet executable.'
+        }
+    } finally {
+        $reader.Dispose()
+    }
+    $resources = Join-Path $Directory 'resources'
+    $package = Get-Content -LiteralPath (Join-Path $resources 'app\package.json') -Raw | ConvertFrom-Json
+    if ($package.name -cne 'sscpay-wallet' -or $package.version -cne $Version -or
+        $package.productName -cne $product -or $package.main -cne 'dist/src/main.js' -or
+        (Test-Path -LiteralPath (Join-Path $resources 'default_app.asar'))) {
+        throw 'Unexpected packaged application or version.'
+    }
+    $page = Get-Content -LiteralPath (Join-Path $resources 'app\ui\index.html') -Raw
+    if (!$page.Contains("v$Version</span>") -or !$page.Contains('正式发布版 · 主网默认只读')) {
+        throw 'The wallet UI has an incorrect version or distribution channel.'
+    }
+}
+
+function Invoke-WalletProcess([string] $Path, [string] $ExpectedSha256, [string[]] $Arguments, [int[]] $ExpectedExitCodes = @(0)) {
+    Assert-WalletSignature $Path $ExpectedSha256
+    $start = [Diagnostics.ProcessStartInfo]::new($Path)
+    $start.WorkingDirectory = $PSScriptRoot
+    $start.UseShellExecute = $false
+    foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        if (!$process.WaitForExit(120000)) {
+            $process.Kill($true)
+            throw "Timed out running $Path."
+        }
+        if ($process.ExitCode -notin $ExpectedExitCodes) {
+            throw "Unexpected exit code $($process.ExitCode) from $Path."
+        }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+    $env:RUNNER_ARCH -ne 'X64' -or ![Environment]::Is64BitProcess) {
+    throw 'Use an isolated GitHub-hosted Windows x64 runner.'
+}
+if ($env:ACTIONS_ID_TOKEN_REQUEST_URL) { throw 'Do not run the installer in an OIDC-enabled job.' }
+if ([version]$Version -le [version]'0.8.0' -or ($Version.Split('.') | Where-Object { [int]$_ -gt 65535 })) {
+    throw 'A release version compatible with Windows is required.'
+}
+$installer = Join-Path $wallet "release\stable\SSCPay-Wallet-$Version-win32-x64.exe"
+Assert-WalletSignature $installer $InstallerSha256
+$metadata = [Diagnostics.FileVersionInfo]::GetVersionInfo($installer)
+if ($metadata.ProductName -cne $product -or $metadata.ProductVersion -cnotin @($Version, "$Version.0")) {
+    throw 'Installer metadata does not match the expected wallet version.'
+}
+
+$directory = Join-Path $env:LOCALAPPDATA "Programs\$product"
+$data = Join-Path $env:LOCALAPPDATA "$product\User Data"
+$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) "$product.lnk"
+$entry = "Software\Microsoft\Windows\CurrentVersion\Uninstall\$product"
+$registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser', 'Registry32')
+if ((Test-Path -LiteralPath $directory) -or (Test-Path -LiteralPath $data) -or
+    (Test-Path -LiteralPath $shortcut) -or $registry.OpenSubKey($entry)) {
+    throw 'Test requires a clean user profile.'
+}
+
+# Exercise the real per-user installer without opening or creating a wallet.
+$marker = Join-Path $data 'preserve-during-wallet-test.txt'
+[IO.Directory]::CreateDirectory($data) | Out-Null
+[IO.File]::WriteAllText($marker, $InstallerSha256)
+Invoke-WalletProcess $installer $InstallerSha256 @('/S')
+$exe = Join-Path $directory "$product.exe"
+$uninstaller = Join-Path $directory 'Uninstall.exe'
+Assert-WalletPayload $directory $uninstaller
+$key = $registry.OpenSubKey($entry, $true)
+if (!$key -or $key.GetValue('DisplayVersion') -cne $Version -or $key.GetValue('DisplayName') -cne $product -or
+    $key.GetValue('InstallLocation') -ne $directory -or $key.GetValue('UninstallString') -ne ('"' + $uninstaller + '"') -or
+    $key.GetValue('QuietUninstallString') -ne ('"' + $uninstaller + '" /S')) {
+    throw 'The per-user uninstall registration is incorrect.'
+}
+try {
+    # Emulate a newer installed version on this disposable runner. A refusal must leave it intact.
+    $higher = '65535.65535.65535'
+    if ([version]$Version -lt [version]$higher) {
+        $key.SetValue('DisplayVersion', $higher)
+        Invoke-WalletProcess $installer $InstallerSha256 @('/S') -ExpectedExitCodes @(1, 2)
+        if ($key.GetValue('DisplayVersion') -cne $higher) { throw 'Installer allowed a downgrade.' }
+    }
+} finally {
+    $key.SetValue('DisplayVersion', $Version)
+    $key.Dispose()
+}
+Invoke-WalletProcess $installer $InstallerSha256 @('/S')
+Assert-WalletPayload $directory $uninstaller
+$link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+if ($link.TargetPath -ne $exe -or $link.Arguments) { throw 'Unexpected Start menu shortcut.' }
+
+Invoke-WalletProcess $exe $AppSha256 @('--self-test')
+Invoke-WalletProcess $exe $AppSha256 @('--self-test', "--user-data-dir=$data") -ExpectedExitCodes @(1)
+if (Test-Path -LiteralPath (Join-Path $data 'addresses.sqlite')) { throw 'Self-test touched real wallet storage.' }
+Invoke-WalletProcess $uninstaller $UninstallerSha256 @('/S')
+# NSIS can spawn a temporary copy to remove its own file.
+$timer = [Diagnostics.Stopwatch]::StartNew()
+while ((Test-Path -LiteralPath $directory) -or (Test-Path -LiteralPath $shortcut) -or $registry.OpenSubKey($entry)) {
+    if ($timer.Elapsed.TotalSeconds -gt 60) { throw 'Uninstall left registration or program files behind.' }
+    Start-Sleep -Milliseconds 300
+}
+$registry.Dispose()
+if ([IO.File]::ReadAllText($marker) -cne $InstallerSha256 -or (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $InstallerSha256) {
+    throw 'User data or installer changed during the test.'
+}
+Write-Output "SSCPay Wallet $Version Windows x64 installation, isolated startup and uninstall passed."

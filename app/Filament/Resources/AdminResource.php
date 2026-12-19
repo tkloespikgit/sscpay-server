@@ -3,6 +3,7 @@
 namespace App\Filament\Resources;
 
 use App\Filament\Resources\AdminResource\Pages;
+use App\Filament\Support\WalletAccessAction;
 use App\Models\User;
 use App\Rules\UniqueAccountEmail;
 use Filament\Actions\DeleteAction;
@@ -119,6 +120,7 @@ class AdminResource extends Resource
                 TernaryFilter::make('status')->label(__('admin.admin.fields.status')),
             ])
             ->recordActions([
+                WalletAccessAction::permissions(),
                 EditAction::make(),
                 DeleteAction::make(),
             ])

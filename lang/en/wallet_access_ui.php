@@ -1,0 +1,78 @@
+<?php
+
+return [
+    'title' => 'Read-only wallet',
+    'guide' => [
+        'title' => 'Sweep guide',
+        'status' => 'Mainnet is read-only by default · Auto-sweep is off by default',
+        'screenshot' => 'Desktop example of the five network checks. Refer to your own wallet for current status.',
+        'release' => [
+            'title' => 'Download SSCPay Wallet',
+            'empty' => 'No signed release is available for download yet.',
+            'version' => 'Current release v:version',
+            'verify' => 'Save the archive, manifest and signature for your platform in one folder. Keep the original filenames and follow step 1 below to verify the signature before installing.',
+            'windows_verify' => 'The Windows installer uses a self-signed certificate. Windows may show “Unknown publisher”. Verify the Ed25519 signature in step 1, then check the installer and certificate. A publisher name alone cannot confirm the source.',
+            'windows_check' => 'Check the installer and certificate fingerprint in PowerShell',
+            'windows_commands' => 'Open PowerShell in the download folder and run these commands one line at a time. They read the file without launching the installer.',
+            'windows_compare' => 'The first value is the installer SHA-256 hash. The second is the SHA-256 certificate fingerprint. Compare both with the values for this version from an independent trusted source. If a command fails, a value is missing or different, or Windows blocks installation, stop and contact your administrator. Keep system protections enabled and do not install a root certificate.',
+            'macos_verify' => 'Requires Apple Silicon and macOS 13 or later. The app uses a local Ad Hoc signature. Apple has not notarized it, so macOS may block it. Follow step 1 to verify the separate Ed25519 release signature, version and SHA-256 hash of the ZIP file.',
+            'macos_upgrade' => 'Before upgrading, check your encrypted backup and pending transactions, then quit the old version. Do not delete Keychain entries or wallet data.',
+            'macos_install' => 'After verification, unzip the file, drag SSCPay Wallet.app into Applications and open it there. If macOS blocks the app or warns of damage or malware, stop and contact your administrator.',
+            'unavailable' => ':platform is not available yet',
+            'archive' => 'Download for :platform',
+            'manifest' => 'Manifest',
+            'signature' => 'Signature',
+        ],
+        'custody' => [
+            'merchant' => 'Only authorized staff can pair methods owned by your merchant. The original custodian sweeps assigned system methods. Payment access does not grant pairing, export or signing rights.',
+            'agent' => 'As a merchant manager, you can pair only system methods originally bound to your account. Pair and sweep separately for each order merchant. Merchants control their own methods.',
+            'super' => 'As a super administrator, you can pair only system methods originally bound to your account. You can revoke access to other methods in an emergency, but cannot pair, export or sign for their owners. Handle one order merchant at a time.',
+        ],
+        'stop_title' => 'Stop signing if an address, amount or receipt looks wrong',
+        'stop' => 'Stop auto-sweep and lock the wallet. Revoke wallet access under Read-only wallet for this method. Without a scope selector, revocation covers the entire method. Revocation cannot cancel signed transactions. Keep the records and check the original funding and sweep hashes before retrying.',
+        'steps' => [
+            'verify' => [
+                'title' => 'Verify the signature before installing',
+                'body' => 'Obtain the verifier, Ed25519 release public key and expected version from an independent trusted source. In the trusted verifier directory, replace the placeholders and brackets below with the package path, public key path and version number (without v). Run the command and install only if the verifier confirms the signature, version and SHA-256 hash of an official release.',
+            ],
+            'backup' => [
+                'title' => 'Separate custody and rehearse recovery',
+                'body' => 'Keep recovery phrases, fee accounts and treasury wallets separate by custodian and site. Use separate wallets for testnet and mainnet. Sign on only one device. Back up and restore offline. Under Import wallet settings, select only sscpay-payment-config.json and compare fingerprints, the first two addresses, networks and contracts. Never upload a recovery phrase, private key or backup.',
+            ],
+            'pair' => [
+                'title' => 'Pair one order merchant at a time',
+                'body' => 'Check pairing and network-specific sweep permissions. Under Read-only wallet → Pair a read-only device, select the merchant and verify your authenticator code. Within five minutes, enter the trusted HTTPS site and paste the pairing data in Addresses and balances. Verify the owner and source before syncing. After unassignment, pairing for history allows reconciliation only.',
+            ],
+            'fees' => [
+                'title' => 'Check fees for each network',
+                'body' => 'Check unspent outputs and miner fees on BTC Testnet3 and LTC testnet. Allow for gas on Sepolia ETH and fund USDT-ERC20 fees only with test ETH. Check activation, energy, bandwidth and any TRX shortfall for USDT-TRC20 on Shasta. Use registered contracts for test tokens. Mainnet requires approval for this channel and source on a release build. Check the official contract and dedicated funding address.',
+            ],
+            'manual' => [
+                'title' => 'Sweep a small test payment manually',
+                'body' => 'Choose a credited source with no pending review. Verify the receipt on an independent node and check the merchant, full treasury address, amount and fees before signing locally. Confirm delivery, remaining balance and actual fees on chain. Sweeps leave the order ledger and merchant withdrawals unchanged.',
+            ],
+            'auto' => [
+                'title' => 'Enable auto-sweep only if needed',
+                'body' => 'After a confirmed manual transfer for the same source, merchant and destination, set a threshold, per-transfer and daily limits, fee and funding caps, and an authorization period in Auto-sweep. Review a dry run and enable locally. Minimizing keeps it running. Locking manually or exiting requires fresh authorization.',
+            ],
+        ],
+    ],
+    'permissions' => 'Wallet permissions',
+    'permissions_help' => 'Changes apply only to this merchant manager. Removing pairing permission immediately revokes all wallet devices and pending codes for this account.',
+    'saved' => 'Wallet permissions updated for this account',
+    'merchant' => 'Order merchant',
+    'pair' => 'Pair a read-only device',
+    'pair_help' => 'Allow access to receiving addresses and order status for the selected merchant on this channel, including past orders. Access lasts 30 days. Pairing a new device replaces the previous one for this account, channel and merchant.',
+    'issue' => 'Generate a one-time code',
+    'copy' => 'Click to select, copy the entire code and paste it into your SSCPay wallet within 5 minutes. Keep it private and clear your clipboard after pairing.',
+    'clear' => 'Clear the code from this page',
+    'close' => 'Close',
+    'export' => 'Export address list',
+    'export_help' => 'Download receiving addresses and order status for the selected merchant on this channel, including past orders. Keep the JSON file private.',
+    'download' => 'Download JSON',
+    'revoke' => 'Revoke wallet access',
+    'scope' => 'Revoke access for',
+    'all' => 'All merchants on this channel',
+    'revoke_help' => 'All devices and unused codes within the selected scope expire immediately. If no selector appears, this covers the entire channel. Downloaded files remain available.',
+    'revoked' => 'Revoked :count devices or pending pairing codes',
+];

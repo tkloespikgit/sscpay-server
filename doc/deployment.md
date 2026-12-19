@@ -11,6 +11,11 @@
 - [2. 目录与权限（www-data 属主）](#2-目录与权限www-data-属主)
 - [3. 生产环境变量（.env）](#3-生产环境变量env)
 - [3.1 Telegram 快速绑定](#31-telegram-快速绑定)
+- [3.2 区块链系统配置与升级](#32-区块链系统配置与升级)
+  - [3.2.5 钱包只读同步与离线清单](#325-钱包只读同步与离线清单)
+  - [3.2.11 钱包自动发布](#3211-钱包自动发布)
+    - [macOS 自有签名与安装](#macos-自有签名与安装)
+    - [Windows 证书与原生回归](#windows-证书与原生回归)
 - [3.3 法币渠道 WordPress 授权](#33-法币渠道-wordpress-授权)
 - [3.4 WeTech 拒付预警配置](#34-wetech-拒付预警配置)
 - [4. Crontab 定时任务](#4-crontab-定时任务)
@@ -246,7 +251,9 @@ BTC 测试需在独立数据库／Redis 环境填写以下后台键；这里的 
 
 常规部署会通过 `PermissionSeeder` 登记「确认收款」权限。要开放给商户，超级管理员在「角色权限分配」中为相应角色勾选「确认收款」并保存。该角色还需具备「查看订单」。模板会同步到各商户的同名角色，角色成员只能确认自己商户尚未入账的待审核链上订单。在订单详情的「区块链信息」点击「确认收款」，核对应收、已收和差额，填写原因并使用本人的动态验证码提交。
 
-初次配置缺少区块链支付模板时，运行 `CryptoPaymentTemplatesSeeder`。权限目录由[日常自动部署](#9-日常自动部署)同步，商户角色按现有授权流程分配。测试步骤和验收结果记录沿用[开发方案第 13 节](../docs/blockchain-payment-plan.md#13-测试容量与实施顺序)。仅关闭 `crypto.checkout_enabled` 会停止新建链上订单，已有订单继续处理；其余开关是独立的运维控制，关闭会停止对应监听／核验／补查／入账能力。
+**钱包公开配置导入。** [日常自动部署](#9-日常自动部署)登记 `crypto_wallet.import` 并补齐五种链上支付模板。商户默认角色和平台共享的「商户级管理员」角色均不自动获得导入权限。超级管理员可在「角色权限分配」中为指定角色同时勾选「管理支付方式」和「导入钱包公开配置」，保存后同步到所有商户的同名默认角色，新商户也沿用此模板。撤权时取消勾选并保存，重新部署不会恢复已撤销的授权。导入时使用本人的动态验证码。服务器不需要安装桌面钱包，也不要上传助记词、私钥或加密备份。
+
+测试步骤和验收结果记录沿用[开发方案第 13 节](../docs/blockchain-payment-plan.md#13-测试容量与实施顺序)。仅关闭 `crypto.checkout_enabled` 会停止新建链上订单，已有订单继续处理；其余开关是独立的运维控制，关闭会停止对应监听／核验／补查／入账能力。
 
 #### 3.2.1 BTC 测试网络、钱包和平台凭证
 
@@ -276,11 +283,13 @@ BTC 测试需在独立数据库／Redis 环境填写以下后台键；这里的 
 
 #### 3.2.2 支付方式配置填写表
 
+SSCPay Wallet 从 0.2.0 起可直接[导出并批量导入](../docs/sscpay-wallet-development-plan.md#第二阶段试用)。浏览器本地校验依赖 Web Crypto，生产后台使用 HTTPS，开发可使用 localhost。反向代理和调试工具不要记录 Livewire 请求正文。导入只创建停用渠道，不分配商户或启用链上收款。已有导入记录的环境请保留钱包绑定及审计表，回退应用版本前先停用相关渠道，避免旧版修改绑定来源。
+
 使用 Sparrow 管理 BTC 钱包时，可按 [Sparrow 收款与归集教程](sparrow-bitcoin-wallet.md) 从账户公钥离线导出本表所需的接收分支公钥，并与钱包中的接收地址核对。
 
 配置莱特币时，请按 [LTC 莱特币收款教程](litecoin-wallet.md) 准备 Legacy 收款钱包、核对接收分支并填写 `Crypto / Litecoin` 模板。该教程也列出了两个网络的创世区块哈希和本地归集步骤。
 
-若模板列表没有 `Crypto / Bitcoin`，先在该测试环境执行 `php artisan db:seed --class=CryptoPaymentTemplatesSeeder --force --no-interaction`；它只补缺失模板，已有同名模板不会被覆盖。权限按现有角色管理流程分配，系统配置仍仅超级管理员可编辑。
+若模板列表没有 `Crypto / Bitcoin`，先按 `crypto_bitcoin_btc` 标签检查是否改名、停用或与其他模板冲突。尚未运行自动部署的测试环境可用 `php artisan db:seed --class=CryptoPaymentTemplatesSeeder --force --no-interaction` 补齐缺失模板。系统配置仍仅超级管理员可编辑。
 
 新建测试支付方式，首轮直接归属测试商户；若使用管理员共享渠道，则先授权给该商户。名称可填“BTC 测试收款”，唯一代码例如 `btc_test`；支付类型选“区块链支付”，模板选 `Crypto / Bitcoin` 并启用。已有法币渠道不能直接切换支付类型。模板的网络默认主网，必须主动切换到测试网络。
 
@@ -372,7 +381,191 @@ php artisan queue:restart --no-interaction
 
 两轮查询不等于两次 HTTP 调用：分页、链身份／链头、ETH 内部转账和发现交易后的 RPC 核验分别计费。真实测试需记录 Tatum Credits、索引延迟、各网络 API 权限及完成耗时。
 
+#### 3.2.5 钱包只读同步与离线清单
+
+第三阶段适用于已通过公开配置导入并建立来源绑定的渠道。桌面端可核对历史地址和收款状态。服务器不接收钱包私钥，也不发送归集指令。仅启用链上收款或手工填写扩展公钥不会产生设备授权。
+
+**上线前检查**
+
+1. 将 `APP_URL` 设为钱包实际访问的 HTTPS 站点根地址，例如 `https://pay.example.com`，使用小写主机名，不附路径、查询参数或默认端口。服务端签发配对码及导出离线清单都要求该配置和 PHP Sodium 的 `sodium_crypto_sign_verify_detached` 可用。检查实际 PHP-FPM 运行环境，不能只检查 CLI。各实例保持相同的 `APP_URL` 和原有 `APP_KEY`。站点变更前先撤销旧授权，变更后重新配对。
+2. 按[日常自动部署](#9-日常自动部署)发布。[部署脚本](../deploy.sh)缓存配置、执行增量迁移、登记权限、补齐支付模板并缓存路由。检查[三张新表](../docs/database.md#钱包只读授权与地址版本)及 `php artisan route:list --path=wallet/v1 --no-interaction` 的五条路由（含第四阶段凭证核查）。同步由桌面端主动发起，不新增定时任务或队列，也不要求服务器安装 Electron。
+3. 为 `/wallet/v1/*` 提供可信 TLS 证书，确保 Laravel 识别到 HTTPS 和正确的外部主机及端口。[项目默认](../bootstrap/app.php)只信任 Cloudflare 网段的代理头。保留请求方法、原始路径、查询参数顺序、正文、`Authorization`、`X-Wallet-Time`、`X-Wallet-Nonce` 和 `X-Wallet-Signature`。关闭该路径的缓存、重定向和交互式挑战。服务器与设备均需校时，签名允许相差 120 秒。
+4. 禁止代理、CDN、应用调试及错误追踪工具记录钱包接口和后台 Livewire 的请求与响应正文。剔除认证头、签名、随机值、地址引用和查询参数，避免把配对码、凭证、清单或动态验证码写进日志。排查时使用路由名、状态码、耗时和数据库访问审计。
+
+**授权与撤销**
+
+- 操作者须有「管理支付方式」。按需分别授予「导入钱包公开配置」`crypto_wallet.import`、「配对只读钱包设备」`crypto_wallet.pair`、「导出钱包地址清单」`crypto_wallet.export`、「核对 BTC 和 LTC 手动归集凭证」`crypto_wallet.sweep_check`、「核对 ETH 和 ERC20 手动归集凭证」`crypto_wallet.evm_sweep_check` 和「核对 USDT-TRC20 手动归集凭证」`crypto_wallet.tron_sweep_check`。商户默认角色和平台共享角色均不自动获得这六项权限。商户角色模板会同步至各商户同名默认角色。给代理单独授权时，超级管理员在「平台管理 → 管理员」选择目标商户级管理员的「钱包权限」，用本人动态验证码确认。
+- 在「支付方式 → 只读钱包」选择配对或导出，使用本人动态验证码。商户自有渠道只允许该商户账号操作。系统渠道只允许原归属管理员操作，每次选择一个启用中的订单商户。解除渠道分配后，原授权无法继续同步。确有历史地址时，渠道所有者可为该商户单独重新配对查账。此时不能归集，重新分配后须再次配对。超级管理员不能代其他所有者配对或下载清单。
+- 将一次性配对内容在 5 分钟内粘贴到自己的钱包，核对站点和商户后完成兑换，随后清空剪贴板。设备授权有效 30 天。同账号、渠道和商户完成新配对后旧设备失效。遗失设备时立即选择「撤销钱包授权」并通过动态验证码。系统渠道所有者可以选择单个商户或整个渠道，超级管理员可紧急撤销其他渠道的全部授权。撤销同时清除范围内的待用配对码，已下载的数据仍需另行保护。
+- 收回配对或支付方式管理权限后，后台角色同步与账号编辑会检查实际权限，仍有其他有效授权的账号可继续使用。账号停用、账号所属商户或超级管理员身份变更会撤销旧设备。后台禁用或软删除商户、软删除渠道时，模型事件撤销对应范围内的配对码和令牌，恢复后需重新配对。直接批量更新数据库会绕过模型事件。仅停用收款渠道仍保留历史对账权限。
+
+**容量与验收**
+
+离线文件 `sscpay-wallet-addresses.json` 最多包含 5,000 个地址，最大 8 MiB。更大的范围使用在线同步，每页最多 100 条。[同步服务](../app/Services/CryptoWalletSyncService.php)在首次快照和每轮增量开始时，持有绑定行锁，按每批 200 个地址扫描该商户、该渠道的全部历史记录，续页沿用本轮版本上限。减小页长无法减少首轮扫描量。上线前用接近实际规模的测试数据检查首屏耗时、数据库锁等待、版本表增长和同一共享渠道并发访问。桌面端单次 HTTPS 请求超时为 20 秒，大渠道应错峰同步。
+
+在独立测试环境验证两个商户共用渠道时互不可见、旧地址状态变化能进入后续同步、单商户撤销不影响另一商户。检查多实例共享限流缓存。[默认限流](../app/Providers/AppServiceProvider.php)为配对每 IP 每分钟 10 次，读取每 IP 每分钟 240 次且每令牌每分钟 60 次。遇到 `429` 应降低请求频率。来源或历史配置快照无法核实时，先核对原绑定、分配及报价记录，避免通过修改来源绕过检查。
+
+### 3.2.6 BTC 和 LTC 测试网手动归集
+
+第四阶段沿用上一节的设备授权和部署流程。`deploy.sh` 调用的 `PermissionSeeder` 登记新增的凭证核查权限，无新增服务端迁移、签名进程或定时任务。允许配对设备通过 HTTPS 访问 `GET /wallet/v1/sweep-check/{ref}`，保留签名中的 `destination_key` 查询参数并从日志剔除。该值可关联已知地址。每次请求都重新核实原保管方、实际订单商户、配对权限和归集凭证核查权限。撤销核查权限会阻止新归集和原交易重播，不影响仍获授权的普通同步。
+
+[钱包试用](../docs/sscpay-wallet-development-plan.md#第四阶段试用)仅限 BTC Testnet3 和 LTC 测试网。使用可信的 [Esplora 兼容索引器](https://github.com/Blockstream/esplora/blob/master/API.md)，须支持区块头、创世块、链顶、地址统计、UTXO、交易原文、Merkle 证明、花费状态、6 区块费率和交易广播。远端用 HTTPS，本机可用回环 HTTP。节点禁止跳转，不在地址中填写认证信息或查询参数。先确认与平台配置为同一网络，缺少接口、交易证明或可靠费率时停止。保护桌面账号、系统密钥库及[本地交易档案](../docs/database.md#钱包手动归集记录)。每个收款来源只运行一台签名设备。迁移或回退前停止签名，保存原设备并查清全部在途交易，恢复钱包备份不会恢复该设备的输入占用。
+
+### 3.2.7 Sepolia 测试网手动归集
+
+1. 按上一节保留 HTTPS、签名头、路径和查询参数。日常部署已用 `PermissionSeeder` 同步 `crypto_wallet.evm_sweep_check`。第五阶段没有新平台迁移、常驻任务或服务器签名依赖。仅在相应测试账户上按需授权。撤销该权限会阻止新核查与原文重播，设备上仍可查询已签交易。
+2. 核对 `crypto.evm_min_confirmations.ethereum-sepolia`。使用 USDT-ERC20 时，`crypto.test_tokens.ethereum-sepolia` 须登记独立的六位小数测试合约，与收款配置一致，转账模拟须返回 true。更换合约前核对旧渠道及在途任务。禁止将正式 USDT 地址填作测试合约。
+3. 用[桌面钱包](../docs/sscpay-wallet-development-plan.md#第五阶段试用)连接可信 Sepolia JSON-RPC。须支持链 ID 11155111、最新与最终确定区块、待处理状态、按区块哈希读取账户与合约、模拟调用、估算 Gas、优先费、原文广播、交易查询及回执。代币来源 ETH 不足时需要节点支持在模拟与估费中临时覆盖余额。仅接受 HTTPS 或回环 HTTP，地址中不带用户名、密码、查询参数或片段。节点会收到地址、哈希和调用数据。避免代理记录敏感请求。
+4. 每个保管方用独立备份和总钱包。仅用测试 ETH 准备手续费账户。先做低额测试，逐笔查到最终确认。发现广播结果不明、合约回滚、nonce 冲突或区块变化时先保留[归集记录](../docs/database.md#钱包手动归集记录)并复核，禁止清空状态重做。
+
+### 3.2.8 Shasta 测试网手动归集
+
+1. 复用设备授权、签名和「核查归集凭证」路由。按 3.2.6 保留 HTTPS 与签名查询参数，过滤日志中的敏感值。常规部署的 `PermissionSeeder` 会登记 `crypto_wallet.tron_sweep_check`，仅给负责该测试钱包的人员授权。没有新增平台数据库迁移、后台任务或签名依赖。原配对权限和其他网络的核查权限不能用于 Shasta 转出。
+2. 在创建测试报价前设置 `crypto.tron_min_confirmations.tron-shasta`、`crypto.genesis_hashes.tron-shasta` 和 `crypto.test_tokens.tron-shasta`。按[钱包常量](../wallet/src/core/tron.ts)独立核实 Shasta 创世块。使用专用六位小数测试合约，要求 `decimals()`、`balanceOf(address)` 和 `transfer(address,uint256)` 可模拟，转出返回 true 并有唯一对应的 Transfer。下单快照、绑定与当前设置须兼容，确认数取两者较高值。更换配置前先处理在途交易和未撤回的委托。
+3. [钱包 0.6.0](../docs/sscpay-wallet-development-plan.md#第六阶段试用)使用可信的 Shasta FullNode HTTP 接口，须支持 `/wallet` 和 `/walletsolidity`，使用 HTTPS 或仅本机 HTTP。提供区块详情、交易和固化回执、账户资源、链参数、`triggerconstantcontract`、`getdelegatedresourcev2`、`getcandelegatedmaxsize`、`gettransactioncountbyblocknum` 及 `/wallet/broadcasthex`。优先使用独立节点，老节点或限流网关可能无法完成多次复核与过期区块扫描。勿把节点密钥写在地址里。
+4. 使用独立的测试单签钱包。先小额核对激活、可用能量与带宽、补款和手续费，再查每笔交易的固化结果。委托只动用本保管方专用账户已有的可委托能量。撤权后仍能查链，继续、回收及原文重播需要原保管方在原商户及渠道下重新授权。保留[本机档案](../docs/database.md#钱包手动归集记录)。切勿删除数据库、并行启动同一助记词或将测试备份用于正式资产。
+
+### 3.2.9 自动归集测试环境
+
+1. 先部署兼容版本的 Laravel 应用，再按[启动说明](../docs/sscpay-wallet-development-plan.md#第一阶段试用)更新独立桌面钱包。原部署脚本、钱包设备配对及各网络归集核查权限继续适用。没有新的服务端迁移、调度器或代签服务，不在服务器保存自动归集开关或私钥。
+2. 网关保留完整设备签名与原始 URL。自动查询固定为 `GET /wallet/v1/sweep-check/{ref}?automatic=1&destination_key={摘要}`，顺序不能变，禁止缓存并在代理和应用日志中隐藏凭证及查询参数。保留手动接口的原始格式。旧服务器不支持新查询时停止自动操作，禁止改用手动接口绕过。核对 `auto-sweep-check` 和 `auto-sweep-denied` 访问审计。
+3. 在同一台可信设备上操作。核对系统时钟、系统安全存储、独立的测试备份、节点限流和本地通知。每个来源先完成有效报价内的普通收款、入账和向指定总钱包手动归集，查链确认后才能在[钱包内手动开启](../docs/sscpay-wallet-development-plan.md#第七阶段试用)。费用账户使用 [Sepolia](#327-sepolia-测试网手动归集) 或 [Shasta](#328-shasta-测试网手动归集) 既有分支。无需启用开机启动。
+4. 核对试运行、审批、首次小额转出、重复入账防护、急停和重启关闭。自动归集不改变平台对账规则。紧急情况先在钱包全部关闭，再视情况撤销设备配对。升级、迁移或回退前核清在途交易，保留系统密钥库和[本机记录](../docs/database.md#钱包手动归集记录)，禁止用旧快照重置当日额度。
+
+### 3.2.10 钱包候选包与回退
+
+**0.9.0 的本地候选包仅供验收，五种资产主网转出关闭。** 中英文「支付方式 → 归集指南」和静态界面图随网站部署。正式包走[自动发布](#3211-钱包自动发布)。本节的候选包构建用于独立验收，日常网站部署无需安装 Electron 或手工打包。
+
+**构建与核对**
+
+1. 在独立可信构建机核查锁文件和版本，按[钱包启动说明](../docs/sscpay-wallet-development-plan.md#第一阶段试用)安装独立依赖。用 Node.js 24.7 以上版本。在 `wallet/` 运行 `npm audit`、`npm test` 和 `npm run test:desktop`。桌面回归需要图形会话。另用 `node --test dist/test/capacity.acceptance.js` 执行容量测试。预留数 GB 临时空间。
+2. 在 macOS Apple Silicon 构建机执行 `npm run package:mac`、`npm run package:linux` 和 `npm run package:win`。需有 macOS 开发工具、npm 离线缓存及准确版本的 Electron 包。Windows 交叉构建另用 NSIS 3 与 7-Zip（`brew install makensis sevenzip`），不会安装到支付服务器。若缺失，从 [Electron 官方发布页](https://github.com/electron/electron/releases)取得与锁文件一致的 `electron-v45.8.2-darwin-arm64.zip`、`electron-v45.8.2-linux-x64.zip` 和 `electron-v45.8.2-win32-x64.zip` 放入 `wallet/release/cache/`。[打包程序](../wallet/scripts/package.mjs)比对锁定版本和 SHA-256，重新编译、从缓存安装运行依赖，归档中包含 `components.json`。仅在可信构建机对自行生成的包运行 `npm run test:package` 和 `npm run test:windows`。后者静态解包核对，原生安装测试由隔离的 Windows 任务执行。检查所有编译模块、界面、服务文件和权限，并在匹配的系统上隔离启动。跨平台检查不会启动另一系统的包。
+3. 当前产物为 `release/SSCPay-Wallet-0.9.0-darwin-arm64-candidate.zip`、`release/SSCPay-Wallet-0.9.0-linux-x64-candidate.tar.gz` 和 `release/SSCPay-Wallet-0.9.0-win32-x64-candidate.exe`。macOS 候选包与正式包使用同一套 [Ad Hoc 签名与解包自检](#macos-自有签名与安装)。候选包不能作为正式版分发。
+4. 如需进行候选包验签演练，在隔离环境使用独立测试密钥对 `<安装包>.json` 原始字节做 Ed25519 签名，保存为 `<安装包>.sig` 的 64 字节二进制。也可在三份候选包完成上述检查后，在已安装 `osslsigncode` 的构建机执行 `WALLET_EXPORT_TEST=all npm run test:windows-sign`。脚本使用临时证书重签 Windows 包，再用同一对临时 Ed25519 密钥签署并复核三份候选清单。输出到 `release/self-signed-test-*/`，仅保留测试包、清单、签名和公钥材料。即使签名有效，服务器也拒绝发布候选清单。
+5. 操作者从独立可信渠道获取校验工具、预期版本和发布公钥，核实公钥指纹。在受保护的本机目录保留安装包及同名 `.json` 和 `.sig`。从可信版本的 `wallet/` 工作区运行下列命令。`ARCHIVE` 为原始归档路径，`TRUSTED_PUBLIC_KEY` 为 Ed25519 SPKI PEM 公钥路径，`EXPECTED_VERSION` 为独立确认的版本号，不带 `v`。确认输出为正式包且平台与设备匹配后才解包。禁止使用下载包自带的验证程序建立信任。
+
+```bash
+npm run verify:release -- "$ARCHIVE" "$TRUSTED_PUBLIC_KEY" "$EXPECTED_VERSION"
+```
+
+**安装与启动**
+
+- Windows 10/11 x64 使用受支持且已更新的本地用户环境。安装前按[自有签名说明](#windows-证书与原生回归)验签，核对独立获取的证书指纹及安装包 SHA-256。遇到系统阻止或核对失败时停止安装。退出旧版后双击安装，当前用户可从开始菜单打开。安装目录为 `%LOCALAPPDATA%\Programs\SSCPay Wallet`，卸载只删除程序文件及注册项，保留 `%LOCALAPPDATA%\SSCPay Wallet\User Data` 和独立备份。升级或卸载前先核清在途交易。每个保管人使用独立的 Windows 用户，数据路径不允许重定向或目录联接，导出及备份使用支持硬链接的本地 NTFS 目录。系统[安全存储](https://www.electronjs.org/docs/latest/api/safe-storage)无法防御同用户下的恶意进程。
+- macOS 13 及以上的 Apple Silicon 设备按[安装说明](#macos-自有签名与安装)完成验签并安装。新版本首次启动只打开本机钱包，核验来源和旧交易。勿复制运行中的数据库。测试机可用应用内可执行文件的 `--self-test` 在隔离目录核对首页和沙箱后退出，此模式不能打开备份或签名。
+- Linux x64 仅支持非 root 本地图形桌面。需要 Chromium 用户命名空间沙箱、桌面密钥库、[图形会话目标](https://www.freedesktop.org/software/systemd/man/latest/systemd.special.html)及 [loginctl](https://man7.org/linux/man-pages/man1/loginctl.1.html)。[Electron 的锁屏事件](https://www.electronjs.org/docs/latest/api/power-monitor)未覆盖 Linux。程序检查本机图形会话的 UID、座席、活动状态和锁定提示，使用期间每两秒核查并在签名和最终授权时复核。无法确认时停签。先实测桌面锁屏会同步更新 `LockedHint` 且程序确实锁定，特别是快速切换用户和短暂锁屏。不能可靠上报的桌面不得作为签名机。禁用明文密钥后端，禁止以 `--no-sandbox` 绕开限制。
+- Linux 验签成功后以签名机普通用户解包到全新的 `~/.local/opt/sscpay-wallet`，确认所有文件仅本人可修改。放置[用户服务](../wallet/scripts/sscpay-wallet.service)后在该用户本地图形会话执行下列命令。此服务启动同一桌面钱包，关闭后不重启，不提供 HTTP 签名服务，不保存解锁口令，不做无人值守重启。开关始终由保管方本人限时开启。
+
+```bash
+install -d -m 700 "$HOME/.config/systemd/user"
+install -m 600 "$HOME/.local/opt/sscpay-wallet/sscpay-wallet.service" "$HOME/.config/systemd/user/sscpay-wallet.service"
+systemctl --user daemon-reload
+systemctl --user start sscpay-wallet.service
+systemctl --user status sscpay-wallet.service
+```
+
+**停签与回退**
+
+1. 先「停止自动归集并锁定」，记录受影响来源、原交易 ID、手续费、额度和在途状态。必要时由原保管人按商户撤销设备，或由超级管理员紧急撤销整渠道。后台停用受影响的新收款入口时保留历史监听、补查、回调、核验与审计。撤权无法撤回已发交易。
+2. 完全退出桌面程序。Linux 另执行 `systemctl --user stop sscpay-wallet.service`。对停止写入的[本地交易库及恢复文件](../docs/database.md#钱包手动归集记录)、系统密钥库和原备份分别保全。禁止同时运行两台签名设备、删库、恢复旧快照重置占用或退回旧版撤权记录。
+3. 若平台需回退到不支持这些权限检查的版本，先在网关阻断归集核查路径，保留其他支付接口。钱包优先使用同版或更高版本的已验证修复包。旧程序无法证明理解新记录时，仅可在隔离环境只读核对，不能降级签名。保留当前数据库和历史绑定。
+4. 重新上线前使用第二个可信节点逐笔确认原交易、补费、委托和余款。核对订单及台账，解除重复广播风险。保管方与财务分别复核后，在原有效范围重新配对，先手动试转，最后才按来源低限额恢复自动归集。执行[故障交接与复核](../docs/sscpay-wallet-development-plan.md#125-演练和交接)。
+
 ---
+
+### 3.2.11 钱包自动发布
+
+正常发版只需开发者提高 [wallet/package.json](../wallet/package.json) 的版本、同步锁文件并合并到受保护的 `main`。例如在 `wallet/` 执行 `npm version patch --no-git-tag-version --ignore-scripts`，一起提交 `package.json` 和 `package-lock.json`。版本用三段十进制整数，每段不超过 65535，须高于 `0.8.0` 及上一正式版。无需打标签、后台上传或人工点发布。普通网站改动不触发钱包重打包。首次合并钱包前需完成下列配置。若合并时未启用工作流，启用后需再次递增版本才会触发。
+
+**首次启用**
+
+1. 在仓库保护 `main`，限制直接推送和绕过审查，重点审查工作流、依赖、签名和上传脚本。按 [GitHub 环境说明](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) 创建 `wallet-windows` 与 `wallet-publish`，仅允许受保护的 `main` 分支部署。将审核放在合并前，环境若要求人工批准就会等待审批。限制工作流运行和制品读取权限。
+2. 准备独立的 Ed25519 软件发布密钥对，离线备份。将公钥原始 32 字节的标准 Base64（保留补位）设为仓库变量及服务器的 `WALLET_RELEASE_PUBLIC_KEY`。另通过独立可信渠道向下载方提供同一公钥的 SPKI PEM、指纹和预期版本。发布密钥与钱包资金密钥、设备密钥、`APP_KEY` 分开，禁止把助记词、钱包备份或签名私钥传给支付服务器。
+3. 准备禁止公共访问、从未启用版本控制的私有 OSS 桶。已开启或暂停版本控制的桶无法保证[禁止同名覆盖](https://help.aliyun.com/zh/oss/developer-reference/putobject)。不要更改现有备份桶的保护策略，可单独建桶。CI 有[读取桶版本状态](https://help.aliyun.com/zh/oss/developer-reference/getbucketversioning)的权限，读写权限限于指定前缀下的 `wallet-incoming/*`，需 `GetObject`、`PutObject`，允许写入私有 [Object ACL](https://help.aliyun.com/zh/oss/developer-reference/acl-1/)。无需删除权限。服务器读账号只需读取该前缀。
+
+| 配置位置 | 配置内容 |
+|---|---|
+| `wallet-windows` 环境 Secrets | `WALLET_WINDOWS_PFX`（加密的 `windows.pfx` 转单行 Base64）、`WALLET_WINDOWS_PFX_PASSWORD`（PFX 密码） |
+| `wallet-publish` 环境 Secrets | `WALLET_RELEASE_SIGNING_KEY`（Ed25519 私钥 PKCS#8 DER 转 Base64）、`WALLET_OSS_ACCESS_KEY_ID`、`WALLET_OSS_ACCESS_KEY_SECRET`（CI 发布账号） |
+| 仓库 Variables | `WALLET_WINDOWS_CERT_SHA256`（自签证书 DER 的 64 位十六进制 SHA-256，无冒号，独立于 Secrets）、`WALLET_RELEASE_PUBLIC_KEY`、`WALLET_OSS_BUCKET`、`WALLET_OSS_REGION`（如 `cn-hangzhou`）、`WALLET_OSS_PREFIX`（可空）。全部就绪后设 `WALLET_RELEASE_ENABLED=true` |
+| 服务器 [.env](../.env.example) | 启用 PHP sodium，设 `WALLET_RELEASE_DISK=oss`、`WALLET_RELEASE_PUBLIC_KEY`。独立桶使用与 CI 相同的桶、地域、前缀变量及单独的只读 `WALLET_OSS_ACCESS_KEY_ID`、`WALLET_OSS_ACCESS_KEY_SECRET`。省略 `WALLET_OSS_BUCKET` 时沿用站点 `OSS_*`，需 `OSS_SSL=true` 且桶及前缀匹配。部署时重建配置缓存 |
+
+#### macOS 自有签名与安装
+
+Mac 构建使用 Apple Silicon 运行器和系统自带的 `codesign`。无需 Apple 开发者账号、开发者证书、公证密钥或单独的 macOS 签名环境。流水线不会将应用提交给 Apple，也不需要商店账号。旧环境中钱包专用的 Apple 凭据已不再使用，可在确认没有其他工作流依赖后撤销。
+
+- [签名脚本](../wallet/scripts/sign-mac.sh)从内到外给动态库、框架、辅助进程和主应用做 Ad Hoc 签名。保留 Hardened Runtime。由于 Ad Hoc 没有 Team ID，加载内置 Electron 框架的应用进程保留 JIT 和[库验证例外](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.cs.disable-library-validation)。后者会减弱进程对外来库的防护，安装和运行目录不得允许不受信任的用户写入。
+- [解包测试](../wallet/test/packaged.e2e.mjs)检查应用标识、版本、签名、授权项和沙箱，实际启动后篡改隔离副本，要求严格验签失败。Ad Hoc 只检查应用内容完整性。发布者身份由独立可信的 Ed25519 公钥和最终 ZIP 的签名清单验证。
+- 商户从「支付方式 → 归集指南」下载 macOS ZIP、同名 JSON 与 SIG。先按[清单验签](#3210-钱包候选包与回退)核实版本、签名和文件摘要。解压后将 `SSCPay Wallet.app` 放入「应用程序」。仅支持 Apple Silicon、macOS 13 及以上。**未经 Apple 公证，Gatekeeper 可能阻止打开。** 本机启动通过不代表下载到另一台 Mac 后会获准运行。系统拦截、提示损坏或风险时停止安装并联系管理员，保留系统防护。参见 [Apple 安全打开应用说明](https://support.apple.com/zh-cn/102445)。
+- 升级前先停签，核清在途交易，确认加密备份可恢复，完全退出旧版后再替换应用。保留用户目录与钥匙串。升级后[系统钥匙串可能重新询问授权](https://www.electronjs.org/docs/latest/api/safe-storage)。若凭据或原交易记录无法解密，保持停签，先核实安装包来源和在途交易。不要清理数据、重置钥匙串或重复转账。
+
+#### Windows 证书与原生回归
+
+Windows 版由 SSCPay 后台直接分发，使用自有代码签名证书及独立的 Ed25519 清单签名。无需申请 Azure 签名账户或向商店提交应用。**自签证书不具备 Windows 默认公信力**，可能出现未知发布者、不受信任或阻止安装。请阅读[微软对各签名方式的说明](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options)。若商户设备要求公信签名，该方式无法满足其安装策略。
+
+**首次配置或到期换证**
+
+1. 在受控 Mac 或 Linux 电脑上准备 OpenSSL 3 或更高版本。在 `wallet/` 运行下方命令。指定仓库外不存在的目录，输入 16 到 128 个字符的独立密码。不要在聊天、命令行参数、日志或支付服务器保存密码和 PFX。
+
+```bash
+npm run certificate:win -- "$HOME/SSCPay-Windows-Signing"
+```
+
+2. [生成工具](../wallet/scripts/create-windows-certificate.sh)创建 RSA 3072 位、有效期 730 天、仅用于代码签名的自签证书。离线备份加密私钥包 `windows.pfx` 并另存密码。公开证书为 `windows.pem`，其 DER 指纹为 `windows.sha256`。禁止安装为系统根证书。不得复用钱包助记词、设备密钥或 Ed25519 发布私钥。
+3. 将 PFX 的单行 Base64 和密码分别设为上表 `wallet-windows` 环境的两个 Secrets。可在安装了 GitHub CLI 的受控终端将 PFX 直接送入指定仓库的 Secret（先核实 `gh repo view` 指向正确仓库）。在 GitHub 的环境设置中单独录入密码。将 `windows.sha256` 的内容设为仓库变量 `WALLET_WINDOWS_CERT_SHA256`，供签名和无凭据检查任务共同使用。
+
+```bash
+set -o pipefail
+openssl base64 -A -in "$HOME/SSCPay-Windows-Signing/windows.pfx" | gh secret set WALLET_WINDOWS_PFX --env wallet-windows
+```
+
+4. 换证时使用新目录，更新环境和仓库变量，并独立通知商户新指纹。自签流程未使用外部时间戳服务，须在到期前以新证书发布更高版本。私钥泄露时停止发布、下架受影响版本并轮换密钥。不要仅依靠证书显示名识别发布者。
+
+**发版与验收**
+
+- [签名任务](../.github/workflows/wallet-windows-sign.yml)仅在受保护的主分支和环境使用 PFX。[签名脚本](../wallet/scripts/sign-windows.mjs)通过 [osslsigncode](https://github.com/mtrojnar/osslsigncode) 先签署并验签 x64 主程序和卸载程序，再通过 [NSIS](../wallet/scripts/windows.nsi) 组装，最后签署并验签安装器。指纹、有效期、用途、签名或密码不符时停止，不自动降为无签名构建。
+- [Windows 回归](../wallet/scripts/test-windows.ps1)在独立的无签名权限环境核对三个文件与上游已验签的 SHA-256、内嵌证书指纹及签名，验证安装、重装、拒绝降级、开始菜单、系统加密、隔离启动、异常参数、卸载和用户文件保留。测试不修改系统信任。正式安装器的最终字节由 Ed25519 清单绑定。
+- 本地在构建候选包后安装 `osslsigncode` 并执行 `npm run test:windows-sign`。该测试临时生成独立的两套验收密钥，将签过的主程序及卸载器重新打包、签署安装器、解包核对并验证篡改拒绝。测试密钥不用于正式分发。
+- 商户在「支付方式 → 归集指南」下载同版 EXE、JSON 与 SIG。从独立的可信渠道获取 Ed25519 公钥、预期版本、安装包 SHA-256 和 Windows 证书 DER SHA-256，执行[清单验签](#3210-钱包候选包与回退)并按下载页的 PowerShell 提示比对两项摘要。无证书、验签失败、资料不全、系统阻止时停止安装并联系平台。不要关闭安全防护、绕过系统拦截或将自签证书导入受信任根。
+
+#### 部署和下载
+
+- [发布工作流](../.github/workflows/wallet-release.yml)检查推送前后的版本及锁文件，执行回归并构建三个平台。macOS 完成 [Ad Hoc 签名](../wallet/scripts/sign-mac.sh)及解包启动测试，Linux 核对归档内容及用户服务，Windows 完成两轮 [Authenticode 签名](../.github/workflows/wallet-windows-sign.yml)及安装测试。各平台通过后才用[独立发布密钥](../wallet/scripts/release-ci.mjs)签署三份清单。[上传程序](../wallet/scripts/stage-oss.php)先校验三个包，再将归档和清单写入私有桶、回读，最后上传签名。同名不同内容会失败。中断时可在制品保留期内重跑原工作流的失败发布任务，避免重新构建同版文件。
+- [部署脚本](../deploy.sh)在恢复站点后运行 `php artisan wallet:sync --dry-run` 与 `php artisan wallet:sync`。含 `--no-pull` 的正常部署同样检查，`--check` 仅检查部署条件。未配公钥或仍是 0.8.0 时跳过。预检只核对签名、元数据和大小，正式同步时校验安装包 SHA-256。已发布相同版本时只复核本地文件，回退网站不会降级钱包。
+- [同步服务](../app/Services/WalletReleaseService.php)只读 `wallet-incoming/<版本>/` 下的 `SSCPay-Wallet-<版本>-darwin-arm64.zip`、`SSCPay-Wallet-<版本>-linux-x64.tar.gz`、`SSCPay-Wallet-<版本>-win32-x64.exe` 及各自的 `.json`、`.sig`。签名覆盖原始正式清单，使用 64 字节二进制。默认 `WALLET_RELEASE_DISK=local` 供外部流水线直接投递到 `storage/app/private/wallet-incoming/<版本>/`，不会从 Git 或本地候选包目录取包。
+- 三个平台共九个文件同时通过才会在 `storage/app/private/wallet-releases/` 内原子切换。新的本地版本目录含自动生成的 `platforms.json`，应随目录完整保留。已有双平台本地版本在下一个三平台版本发布前继续可用，不允许同版补包。维护中、版本变化、缺包、验签失败或 OSS 故障都保留原下载版。检查部署输出、工作流和应用告警。已配置公钥时，[调度器](../routes/console.php)每十分钟重试，须保持每分钟运行 `schedule:run`。若构建失败或根本未触发，定时同步不会代替构建。
+- 下载目录必须持久化，禁止 Web 直连。预留历史版本、临时下载和新归档空间。多节点优先共享支持 `flock` 及同卷原子重命名的私有存储。独立磁盘需逐节点运行调度、确保主机名唯一并保持会话粘性，节点版本一致后再切流量。
+- 有支付方式管理权限的账号从「支付方式 → 归集指南」下载当前版本的安装包、清单和签名。按[验签步骤](#3210-钱包候选包与回退)核对后自行安装。支持 Windows x64、macOS Apple Silicon 和 Linux x64。自动发布不会静默安装、开启自动归集或开放主网转出。
+- 紧急下架时在所有节点清空 `WALLET_RELEASE_PUBLIC_KEY` 并重建配置缓存，停用仓库发布开关，保全已发布目录与审计信息。停用工作流本身不会撤回已发布包。查明原因后使用更高版本修复并核实签名，密钥泄露时同时更换信任公钥并独立通知下载方。已安装客户端按[停签与回退](#3210-钱包候选包与回退)处置。
+
+---
+
+### 3.2.12 钱包主网准入与停签
+
+**升级不会自动收取主网订单或归集。** 从 0.9.0 起，即便旧库已开启通用区块链收款，主网新单仍需独立准入。升级前先盘点存量渠道。缺少钱包绑定、跨保管方复用、未通过验收的主网渠道暂停新单和新地址，既有地址仍应保持监听、补查、核验和入账服务。生产环境不接收测试网新单。不要在生产导入用于开发的助记词或测试配置。
+
+1. **部署并检查。** 沿用 `deploy.sh`。增量迁移补 13 项布尔设置与来源索引，不重置已选值。部署在整版同步后运行 `php artisan wallet:preflight --deployed --verify-archives --no-interaction`。没有主网名单时保持只读。已申请开放时核对签名清单、安装包摘要、配置和验收范围。预检异常发出告警，保留网站及原有监听，不代改财务开关。每个配置了主网名单的节点每 15 分钟重查本地条件，不轮询外部节点。检查调度器、队列、失败任务、回调验签和后台日志。
+2. **隔离测试。** 在非生产环境按第 3.2 节配置测试凭据、HTTPS 回调、测试合约、确认数与创世块。执行 `php artisan wallet:preflight --environment=testnet --asset=eth --probe --no-interaction`。省略 `--asset` 检查全部资产。显式指定 `--probe` 才对配置的节点做只读检查，包括链身份、规范链头、新鲜度和最终性。此命令不创建订阅，也不验证实际通知。用已验签的正式安装包和隔离测试钱包完成[逐链联调及证据表](../docs/sscpay-wallet-development-plan.md#124-逐链证据表)。如服务商无法提供对应测试链、历史交易或通知能力，先保持该资产关闭。
+3. **确定试运行范围。** 在生产由原保管方创建全新主网钱包，离线恢复验证后导入公开包。选择对应商户和一个渠道，设置小额风控上限。执行 `php artisan wallet:preflight --asset=eth --merchant=17 --method=42 --no-interaction`，示例 ID 替换为实际值。授权未配置时退出码为 1，合法绑定仍会显示 `scopeRef` 和 `scopeDigest`。后者固定 APP_URL、订单商户、支付方式、原保管方、绑定版本、来源指纹和资产。更换任何一项须重新核对。共享渠道必须逐个订单商户核准。
+4. **只开放试收与手动。** 在受控验收机的 `wallet/` 内，使用与正式包相同的代码版本执行下列命令。变量 `WALLET_SHA256` 是独立核验的正式安装包摘要，`SCOPE` 为上一步完整的 `scopeRef`（商户 ID、渠道 ID 与摘要，以点分隔），`EVIDENCE_DIR` 存放脱敏报告。仅在复核人核实原件和资金所有者明确授权后使用输出。
+
+```bash
+npm run build
+node dist/test/evidence.js approve ETH "$WALLET_SHA256" "$SCOPE" "$EVIDENCE_DIR/ETH.json"
+```
+
+将整行结果放入部署环境变量 `SSCPAY_MAINNET_APPROVALS`。多个范围用英文逗号分隔，同一范围仅保留一条。将 `SSCPAY_MAINNET_CHECKOUT` 和 `SSCPAY_MAINNET_SWEEP` 分别限制为所需资产，暂时留空 `SSCPAY_MAINNET_AUTOMATIC`。三份名单使用 `btc,ltc,eth,usdt_erc20,usdt_trc20` 中的明确名称，不支持通配符。变更部署配置后通过正常部署刷新各节点缓存及队列。报告只在验收机保存。部署记录是受信任运维人员对证据摘要的确认，无法证明链上事实或人员身份，须保护环境配置的写权限。
+
+5. **开关和钱包授权。** 配置主网专用凭据、HMAC、回调和[链参数](../app/Support/CryptoNetworkPolicy.php)。在「系统配置」核对通用收款和四项处理开关。启用 `crypto.mainnet_checkout_enabled`、`crypto.mainnet_checkout.eth`，需要手动归集时再启用 `crypto.mainnet_sweep_enabled`、`crypto.mainnet_sweep.eth`。开启需有权的超级管理员进行动态验证码校验。指定商户渠道再运行上面的预检，加 `--probe`。只对通过核对的范围启用支付方式。签名设备核验正式发行包，单次启动进程设置 `SSCPAY_WALLET_MAINNET=1`。普通启动、本地开发和候选包仍只读。解锁后在「主网授权与手续费账户」逐来源核对原生确认框，补费和能量委托按需单独允许。此时仍未启动自动归集。
+6. **小额实测后再启用自动。** 先确认同一来源、商户和总钱包的手动归集交易及费用，独立核实账本未变。使用下列命令生成并核验主网试运行报告。首条命令只执行一次，填写 `scopeDigest` 及全部证据后再执行第二条。注意保留已填写文件。
+
+```bash
+( set -C; umask 077; node dist/test/evidence.js canary-template ETH "$WALLET_SHA256" > "$EVIDENCE_DIR/ETH-canary.json" )
+node dist/test/evidence.js approve ETH "$WALLET_SHA256" "$SCOPE" "$EVIDENCE_DIR/ETH.json" "$EVIDENCE_DIR/ETH-canary.json"
+```
+
+用新记录替换同一范围的手动记录，仅将通过的资产加入 `SSCPAY_MAINNET_AUTOMATIC`。按上文部署、复检。在钱包重新确认该来源允许自动归集，设置低限额和短期限，先试运行再手动开启。报告中的 `testContract` 在主网模板预填固定正式合约。任何新安装包版本或摘要变化都须重新验收，旧放行记录不会自动迁移。后台不会核实设备是否真的运行指定二进制，安装者必须独立验签。
+
+**紧急处理。** 立即在设备停止并锁定，后台将 `crypto.sweep_paused` 置为真以阻断所有网络的新归集核查，必要时撤销设备。仅暂停某一资产可关闭对应 `crypto.mainnet_sweep.*`。需要停收时另关对应 `crypto.mainnet_checkout.*`。不要停掉已付款地址的核验或重建钱包库。已发出的交易不可撤回，最后一次授权核对和发往节点之间仍有时间窗口。逐笔查原哈希和手续费余额，确认没有未决签名和重复补款风险后再恢复。解除全局急停须重新做动态验证码校验。
 
 ### 3.3 法币渠道 WordPress 授权
 
@@ -658,6 +851,8 @@ sudo crontab -u www-data -e
 
 ## 9. 日常自动部署
 
+每次正常部署恢复访问后自动[检查和发布钱包](#3211-钱包自动发布)。签名安装包还未就绪时平台照常提供上一版，调度器每十分钟重新检查。
+
 已有站点以仓库根目录的 [deploy.sh](../deploy.sh) 作为日常上线入口。首次使用前将脚本所在版本部署到服务器，确认站点运行账号能拉取 Git、写入项目目录，并已按前文配置 `.env`、原有 `APP_KEY`、数据库、Redis 和插件存储。服务器需具备 Git、Composer、符合第 1 节要求的 Node/npm 和 `flock`（Linux 的 util-linux），PHP 还需安装 ZIP 扩展。
 
 ```bash
@@ -686,9 +881,11 @@ npm 缓存固定为本站 `storage/app/deploy-cache/npm`，通过大小写两种
 
 `--check` 执行上述预检及 Git 工作区/上游分支检查后退出，不创建部署锁、拉取代码、进入维护模式、执行迁移或发布文件；Git 状态检查关闭可选索引锁。正式部署也会自动执行同样的预检，失败时站点保持原访问状态。预检反映当前文件系统权限，后续磁盘空间、外部存储或并发变更造成的失败仍按部署错误处理。
 
-脚本先检查工作区干净并取得本机部署锁，使用维护模式保护更新窗口，通过 `git pull --ff-only` 更新当前分支；随后安装生产 PHP 依赖、构建前端、更新 Filament 资源并缓存当前环境配置。插件协议检查与 `plugins:sync --dry-run` 在迁移前完成，提前发现协议遗漏、构建错误、版本冲突或降级；之后执行 `migrate --force`、权限同步、路由缓存、`telegram:register-webhook --if-configured`、视图缓存、`plugins:sync`、`queue:restart`，全部成功才恢复站点访问。Telegram 全部未配置时跳过，已配置时按[快速绑定说明](#31-telegram-快速绑定)同步回调；注册期间站点仍处维护模式，实际投递需恢复访问后验证。`filament:upgrade` 会清除配置、路由和视图缓存，因此这些最终缓存必须在它之后生成。
+脚本先检查工作区干净并取得本机部署锁，使用维护模式保护更新窗口，通过 `git pull --ff-only` 更新当前分支，随后安装生产 PHP 依赖、构建前端、更新 Filament 资源并缓存当前环境配置。插件协议检查与 `plugins:sync --dry-run` 在迁移前完成，提前发现协议遗漏、构建错误、版本冲突或降级。之后执行 `migrate --force`、权限同步、链上支付模板补建、区块链地址补查计划初始化、路由缓存、`telegram:register-webhook --if-configured`、视图缓存、`plugins:sync`、`queue:restart`，全部成功才恢复站点访问。Telegram 全部未配置时跳过，已配置时按[快速绑定说明](#31-telegram-快速绑定)同步回调。注册期间站点仍处维护模式，实际投递需恢复访问后验证。`filament:upgrade` 会清除配置、路由和视图缓存，因此这些最终缓存必须在它之后生成。
 
 每次迁移后，脚本自动执行 `php artisan db:seed --class=PermissionSeeder --force --no-interaction`，补齐 `web` 权限记录、刷新权限缓存，并按预设同步平台共享的「商户级管理员」角色。若旧版本建号时提示缺少 `crypto_finance.view`，升级后用超级管理员打开「平台管理 → 管理员」，按登录账号查找。已有记录时，确认账号类型为「商户级管理员」并保存，以补上角色绑定。没有记录时可重新创建。
+
+权限同步后，脚本执行 `php artisan db:seed --class=CryptoPaymentTemplatesSeeder --force --no-interaction`，逐项检查 BTC、LTC、ETH、USDT-ERC20 和 USDT-TRC20。仅当默认名称和标签都未被使用时才新增模板，已有模板的名称、字段、标签和启停状态均保持不变。若标签重复、模板被停用或名称被其他模板占用，需由超级管理员核实。补建模板不会创建支付渠道或打开链上收款开关。
 
 首次登记 `combined_orders.confirm` 时，`PermissionSeeder` 会为已有「查看组合订单」权限的商户「财务管理员」角色和对应模板补上「确认组合订单尾款」。保留其他权限、自建角色和用户绑定。再次部署会保留之后的撤销操作。超级管理员可直接操作，平台「商户级管理员」无此权限。商户操作人须具备查看和确认权限，绑定身份验证器后在组合订单详情核对尾款并输入本人动态验证码。上传的凭证保存在 `storage/app/private`，多实例部署须共享并持久化该目录。
 

@@ -4,11 +4,54 @@
 
 ## 1. 系统职责与技术栈
 
+[SSCPay Wallet](sscpay-wallet-development-plan.md) 是独立的 Electron 桌面工程。[主进程](../wallet/src/main.ts)限制本地资源和文件选择，[会话](../wallet/src/core/session.ts)负责助记词核对、加密备份、锁定和公开配置导出。钱包离线派生五个分支，平台部署不安装桌面依赖。见 [D-102](decisions.md#d-102-钱包首版离线恢复与地址核对)。
+
+**0.9.0 主网边界（当前工作区）**　五资产默认只读，以下第 1～8 阶段记录保留历史范围。新单候选、组合拆分、指定渠道、锁定后的财务快照、初始收银台、新地址和新报价共用 [CryptoNetworkPolicy](../app/Support/CryptoNetworkPolicy.php)。先按 `forMerchant` 保留自有与共享渠道，再核对网络、原保管方、历史公钥冲突和[部署核准范围](../app/Support/CryptoMainnetRollout.php)。收款与转出独立，关闭新收款不撤销历史核验和入账。测试网新单仅允许 local、testing、staging。
+
+[归集凭证](../app/Services/CryptoWalletSweepCheckService.php)在手动和自动请求中分别核验作用域、签名、设备、急停、冻结区块和已入账证据。服务端只能拒绝或返回证据。桌面[本次解锁授权](../wallet/src/core/mainnet.ts)与[自动归集策略](../wallet/src/core/auto-policy.ts)在本地核实原始来源和权限。锁定或撤权后仍可查原交易。费账户派生、总钱包、交易和预算均留本机。部署、验收、连续检查和回退见[运行手册](../doc/deployment.md#3212-钱包主网准入与停签)与 [D-115](decisions.md#d-115-逐资产主网准入与原保管方隔离)。
+
+后台[支付方式列表](../app/Filament/Resources/PaymentMethodResource/Pages/ListPaymentMethods.php)的[导入操作](../app/Filament/Support/ImportWalletAction.php)只接收[浏览器预检](../resources/js/wallet-package.js)通过的公开 JSON。[配置包校验](../app/Services/CryptoWalletPackageService.php)匹配启用模板、重算指纹与地址。[导入服务](../app/Services/CryptoWalletImportService.php)提交时重验权限、归属、配置和动态验证码，事务内创建停用渠道、记录版本化来源及审计。导入不创建订单、预留地址或访问外部节点。商户协议及单笔下单流程不变。见 [D-103](decisions.md#d-103-钱包公开配置与渠道绑定)。
+
+第三阶段的[桌面同步](../wallet/src/core/sync.ts)支持在线配对和导入离线地址清单。[协议校验](../wallet/src/core/sync-protocol.ts)核对用户输入的 HTTPS 站点、来源指纹、网络、合约和派生路径，按本地公钥与索引重算地址。[本地 SQLite](../wallet/src/core/sync-store.ts)分开保存在线和离线记录，设备认证私钥与令牌经操作系统安全存储加密后才落盘。地址、订单状态与余额观察值仍需保护。用户可通过[本地指定节点](../wallet/src/core/balances.ts)独立核对交易位置、金额和余额。设备签名仅用于请求认证，这一阶段不签署或广播链上交易。
+
+第四阶段仅开放已在线配对的 **BTC Testnet3 原生 P2WPKH 和 LTC 测试网透明 P2PKH 手动归集**。每批固定一个站点、钱包保管方、渠道、订单商户及接收分支。同一代理给甲乙两家商户分配一个渠道时，应分别预览和签名。系统渠道的保管方是原绑定的代理或超管账号。商户自有渠道由商户保管，代导入、渠道分配和紧急撤权都不转移保管权。
+
+1. [手动归集](../wallet/src/core/manual-sweeps.ts)从单个授权范围选择最多 5 个地址、20 个输入。预览、签名前和已签交易落盘前均向后台逐项核对授权与证据。离线清单只供对账。发现同一钱包关联多个在线保管方时停止签名。
+2. [节点适配器](../wallet/src/core/utxo-node.ts)连接操作者指定的 Esplora 兼容索引器，固定创世块，核实规范区块、交易包含证明、前序交易原文及每个未花费输出。预览、签名前与签后重复核对输入、区块哈希、高度和金额。每笔来款取本地 3 个确认、原报价与当前策略中最高的确认要求。按节点的 6 区块费率向上取整，预览有效 3 分钟，输入或报价变化须重新核对。
+3. 主进程显示原生确认框，要求核对完整目标并重新验证备份。一次性的[独立签名进程](../wallet/src/sign-process.cts)解密备份并[重算钱包、分支与归属范围](../wallet/src/core/sign-request.ts)。[签名器](../wallet/src/core/utxo-sign.ts)在本地构造 PSBT，只接受全额转至一个目标且无找零的交易。矿工费从输入扣除，受单批上限、实际虚拟字节费率上限及输入总额 5% 限制。粉尘或不足以覆盖新增手续费的输入会使整批停止。
+4. 主进程再次验签，先将已签交易和占用写入[本地归集记录](database.md#钱包手动归集记录)，再向节点广播。广播成功只表示节点已接收。用户主动查询原交易，核对全部输入的花费交易、目标实收、费用、交易原文及区块，达到 3 个确认才记为已确认。超时后仅在节点明确查无原交易且所有输入未花费时，才能重新授权、核验并手动重播同一份签名数据。冲突或重组须人工复核。
+
+第五阶段新增 [Sepolia 手动归集](sscpay-wallet-development-plan.md#第五阶段试用)，限 ETH 普通转入与已登记 USDT 测试合约。接收分支不变。[手续费地址](../wallet/src/core/hd.ts)从独立硬化账户派生，仅供同一保管方补费，平台不接收该扩展公钥。
+
+1. [本地流程](../wallet/src/core/evm-sweeps.ts)每次选择一个已配对渠道内的一个订单地址。平台与[独立节点](../wallet/src/core/evm-node.ts)均须核准来款位置和区块。复核合约、最终状态、待处理余额和交易序号，排除有合约代码的接收方及未核准的资金变动。未登记合约时不能排查任意代币。
+2. 原生 ETH 先留足最高 Gas 费。USDT 先模拟合约，缺 ETH 时由手续费账户仅补一次缺口。后续操作重查上一步的最终回执。仅有可核实的本次补款余量时，才可以回收到原手续费账户。先前费用计入总预算。使用 [EIP-1559](https://eips.ethereum.org/EIPS/eip-1559) 交易，[签名器](../wallet/src/core/evm-sign.ts)从本地备份重新派生，只签指定网络、资产、金额、费用和目标。每步均需独立核对与手动确认。
+3. [本地记录](database.md#钱包手动归集记录)锁定原订单地址和发送地址的 nonce。主进程复验签名，加密落盘后提交节点。查链核对区块、执行结果、实际 Gas 与转账日志。执行失败计费，冲突锁定，重播只能使用原签名。不能通过移除授权、切换商户或重启重置占用。详见 [D-107](decisions.md#d-107-sepolia-归集分步授权与补费隔离)。
+
+第六阶段增加 [Shasta USDT-TRC20 手动归集](sscpay-wallet-development-plan.md#第六阶段试用)。收款账户和手续费账户使用不同硬化分支，配置包、服务器和渲染进程均不获得签名密钥。
+
+1. [归集流程](../wallet/src/core/tron-sweeps.ts)固定站点、保管方、实际订单商户、原渠道、来款证明、总钱包和预算。逐步重查前序固化回执和当前授权。后台同时核对总钱包及手续费账户的地址摘要，已签名后发往节点前再次核对。
+2. [节点适配](../wallet/src/core/tron-node.ts)核实 Shasta 链、收款事件、账户状态、代币余额、委托和资源费率。[本地策略](../wallet/src/core/tron-policy.ts)计算激活、已有能量委托、TRX 补差、USDT 转出、撤回和余费回收，每次只生成一笔需人工确认的交易。各步共同占用原费用预算。
+3. [签名进程](../wallet/src/core/tron-sign.ts)独立重算交易并验证派生地址，主进程验签并[加密归档](../wallet/src/core/tron-journal.ts)后广播。未决交易占用发送账户。只有查明过期且未执行才可重新预览。依据见 [D-108](decisions.md#d-108-shasta-归集按保管方核算资源和补款)。
+
+第七阶段为以上五种资产增加[限时自动归集](sscpay-wallet-development-plan.md#第七阶段试用)，仅在桌面测试钱包中手动开启。服务器继续只提供收款凭证。
+
+1. [本机策略](../wallet/src/core/auto-policy.ts)把完整授权范围、独立总钱包、可信节点、限额和时效绑定到一个版本。自动核查在设备签名请求中使用 `automatic=1`，后台额外要求原始准确普通入账、有效期内入块、无人工处置或未清异常。禁止把其他订单商户、其他保管方、其他目标或先前的自动转出当作手动验收。
+2. [主进程](../wallet/src/main.ts)按当前会话串行唤醒[调度器](../wallet/src/core/auto-runner.ts)。启用须试运行、重新输入目标、密码及原附加口令，并通过系统弹窗。一次性[授权及签名进程](../wallet/src/core/auto-grant.ts)只封装获准的测试分支和必要的手续费子密钥。最小化或闲置后清除手动会话，仅保留已批准的限时执行。手动锁定、系统锁屏、休眠、关窗和退出都会清除授权。
+3. [五资产执行器](../wallet/src/core/auto-engine.ts)复用手动流程的构造、验签、加密归档和节点核对。先查原记录再处理新款，每步检查授权及[本机预算](../wallet/src/core/auto-journal.ts)。自动模式不做重签、替换或冲突解锁。恢复时单独核对手动接管的后继交易。见 [D-109](decisions.md#d-109-限时自动归集由钱包保管方逐来源开启)。
+
+第八阶段提供[验收候选版与测试边界](sscpay-wallet-development-plan.md#第八阶段验收)。后台[中英文归集指南](../resources/views/filament/resources/payment-method-resource/wallet-guide.blade.php)按保管人角色说明权限。管理后台和商户后台「支付方式」顶部的[钱包图文教程](../app/Filament/Resources/PaymentMethodResource/Pages/WalletTutorial.php)沿用该授权和下载入口。[教程页面](../resources/views/filament/resources/payment-method-resource/pages/wallet-tutorial.blade.php)在[演示截图](../public/images/wallet-tutorial)上按原图比例标注操作位置。五资产共用安装、导入和配对步骤，按资产切换手动归集和自动策略，详见[操作说明](../doc/blockchain-local-sweep-guide.md)。教程中的资产选择仅影响页面显示。历史配对只保留核对能力，共享渠道仍需当前有效的分配才返回归集凭证。手动和自动转出都在节点发送前复核，包含 ERC20 补费账户与原目标。归档后撤权保留原签名及占用。见 [D-110](decisions.md#d-110-钱包候选包与逐链安全验收)。
+
+- [正式包构建与签名](../.github/workflows/wallet-release.yml)由受保护的流水线完成。[站点部署](../deploy.sh)恢复访问后执行 [wallet:sync](../app/Console/Commands/SyncWalletRelease.php)，[调度器](../routes/console.php)每十分钟检查迟到的版本。[发布服务](../app/Services/WalletReleaseService.php)按代码版本验签，Windows x64、macOS Apple Silicon、Linux x64 三份安装包均通过才切换私有下载目录。[下载入口](../app/Http/Controllers/WalletDownloadController.php)受面板登录及支付方式管理权限保护，仅提供当前版。Windows 使用[自有证书](../wallet/scripts/sign-windows.mjs)并固定证书 SHA-256，macOS 使用 [Ad Hoc 签名](../wallet/scripts/sign-mac.sh)并解包启动验证。网站以同一 Ed25519 发布公钥验证三个最终安装包的清单与摘要。见 [D-111](decisions.md#d-111-钱包随部署自动发布)、[D-112](decisions.md#d-112-windows-钱包签名与三平台发布)、[D-113](decisions.md#d-113-windows-自有签名与后台直发) 和 [D-114](decisions.md#d-114-macos-自有签名与三平台直发)。
+- [打包](../wallet/scripts/package.mjs)和[客户端验签](../wallet/scripts/verify-release.mjs)在支付服务器之外运行。[Linux 用户服务](../wallet/scripts/sscpay-wallet.service)运行同一个 Electron 桌面程序，依赖[本地活跃图形会话](../wallet/src/linux-session.ts)和系统密钥库。桌面主进程始终单实例，启动后须人工授权。
+- [本地记录](database.md#钱包手动归集记录)先按钱包、来源和输入或地址排除已归集项，逐一重算其余候选。独立的[容量回归](../wallet/test/capacity.acceptance.ts)、[进程中断演练](../wallet/test/crash-recovery.test.ts)和[证据核对](../wallet/test/evidence.ts)不进入分发包。见[安装与故障回退](../doc/deployment.md#3210-钱包候选包与回退)。
+
+已入账订单新增交易通知时，按 [D-105](decisions.md#d-105-已入账订单收到新交易通知时独立核验) 区分尚未落块的新交易与原收款证据丢失。未查明的收件会阻止取款，确认无匹配收入的补费不改变原始收入或人工核准快照。
+
 新版区块链收款已接入统一下单和付款页，新下单由系统配置 `crypto.checkout_enabled` 控制（新安装默认关闭）。新的 ETH 报价在 1 wei 之后再向上取整到 8 位并按 8 位显示，账本仍是 wei，见 [D-78](decisions.md#d-78-eth-报价与显示使用-8-位小数)。API、手工下单和公开收款链接共用 `OrderCreationService`：法币渠道继续插件流程，链上渠道保存原始汇率 USD 参考值、独立收款附表及本地付款链接。顾客首次打开付款页后，页面自动提交 `open`，`CryptoCheckoutService` 才在后台准备地址和报价，完成订阅与历史补查。未打开的订单不调用 Tatum。报价有效时复用原地址，失效后须显式重新报价，新地址与旧地址永久分别绑定。
 
 付款二维码由 `CryptoCheckoutPresenter` 按冻结报价生成：BTC／LTC 使用带十进制数量的支付 URI，ETH／ERC20 使用 EIP-681 的网络 ID、最小单位整数及冻结合约。TRC20 显示收款地址、纯地址二维码和应付数量，并提供分别复制地址与金额；用户在钱包内填写金额、核对后转账。页面不连接 TRON 钱包或发起签名、广播。ERC20 缺少合约快照时也保留地址二维码；非 ready 状态不下发地址、支付 URI 或二维码。到账仍由原服务端链上核验与入账流程确认。真实钱包扫码仍待验收，见 [D-68](decisions.md#d-68-带金额付款二维码与-trc20-地址展示)。
 
-Tatum 回调、按地址历史线索及 EVM／UTXO／TRON 核验复用既有链上服务。2026-11-18 起取消持续扫块：首次退订后第 3／7 天各安排一轮整单地址补查，每 3 小时派发；付款链接重开和后台手动查询按需执行，见 [D-65](decisions.md#d-65-退订后两轮地址补查替代持续扫块)。`CryptoSettlementService` 将净额加密余额、账本、订单付款事实和首次通知一起提交；同单其他请求有款或补查未完成时阻止自动入账。法币余额与网关状态入口保持隔离。真实 Tatum／钱包、MySQL 并发及长期地址规模尚未验收；订单展示与异常款处理已增加，归集工具与教程网页待完成，不能据模拟测试开放生产收款。边界见[方案第 6.12 节](blockchain-payment-plan.md#612-统一下单付款页与重开第七批默认关闭)。
+Tatum 回调、按地址历史线索及 EVM／UTXO／TRON 核验复用既有链上服务。2026-11-18 起取消持续扫块：首次退订后第 3／7 天各安排一轮整单地址补查，每 3 小时派发；付款链接重开和后台手动查询按需执行，见 [D-65](decisions.md#d-65-退订后两轮地址补查替代持续扫块)。`CryptoSettlementService` 将净额加密余额、账本、订单付款事实和首次通知一起提交；同单其他请求有款或补查未完成时阻止自动入账。法币余额与网关状态入口保持隔离。真实 Tatum／钱包、MySQL 并发及长期地址规模尚未验收。现已提供订单展示、异常款处理和钱包图文教程。自动归集仅限测试网，不能据模拟测试开放生产收款。边界见[方案第 6.12 节](blockchain-payment-plan.md#612-统一下单付款页与重开第七批默认关闭)。
 
 回调核验按交易合并本轮开始前已排队的收件，保留每份投递证据；之后新到的回调仍触发新观察，历史查询也可重新核查规范链。新 EVM／TRON 订阅按 Tatum 链能力选择 `finality=final`，能力缓存 24 小时；接口失败或结构不符时短缓存一分钟并沿用普通通知。BTC／LTC 不发送该参数。通知接口使用自己的链名：莱特币主网／测试网为 `litecoin-core-mainnet`／`litecoin-core-testnet`，Shasta 为 `tron-testnet`。创建、回查、能力表和回调按这些名字核对；库内网络名、地址派生和创世块配置保持不变。确认数沿用报价冻结的门槛。每分钟任务按有待确认交易的网络读取链头，到达目标高度后提前重查交易，最终性、收款地址和金额仍由逐笔核验确定。按时足额入块后可以跨天等待。未识别或无法持续核实的线索仍有重试上限。见 [D-93](decisions.md#d-93-区分报价入块期限和确认等待时间)。
 
@@ -58,6 +101,13 @@ flowchart TD
 这是主要职责图，非完整状态机；远端 HTTP 建单在本地订单事务提交后执行。
 
 ## 2. 请求入口与访问边界
+
+**钱包只读访问与归集前核查**
+
+- 后台[只读钱包操作](../app/Filament/Support/WalletAccessAction.php)通过[授权服务](../app/Services/CryptoWalletAccessService.php)校验动态验证码、角色权限和原绑定。商户渠道限本商户账号，系统渠道限原归属管理员，每次配对或导出只选一个订单商户。超级管理员可紧急撤销其他渠道授权，这项能力不授予读取权限。授权和回收步骤见[部署说明](../doc/deployment.md#325-钱包只读同步与离线清单)。
+- [独立路由](../routes/wallet.php)挂在 `/wallet/v1`，使用 `api` 中间件组及[专用限流](../app/Providers/AppServiceProvider.php)。[控制器](../app/Http/Controllers/CryptoWalletController.php)约束 HTTPS、请求方法、原始 URI 和正文格式。[设备服务](../app/Services/CryptoWalletDeviceService.php)验证 Ed25519 签名、时间和随机值。配对码一次兑换，后续读取同时验证令牌和签名。每次都在事务中重新检查账号、商户、渠道归属、分配记录和来源快照。设备不使用商户 API 密钥或后台登录会话。
+- [地址服务](../app/Services/CryptoWalletAddressService.php)核对原订单、地址分配、公钥来源与报价快照，汇总付款状态、审核标记和已入账交易证据。来源无法核实时整次读取失败。[同步服务](../app/Services/CryptoWalletSyncService.php)按请求刷新[地址版本](database.md#钱包只读授权与地址版本)，支持快照、增量分页、单地址复核及离线导出。同步只读本地收款数据，写入设备、访问审计和版本记录，不触发链上补查、下单或入账。
+- `GET /wallet/v1/sweep-check/{ref}` 在设备配对权限之外按网络核查[单独的权限](../app/Support/Permissions.php)。BTC 和 LTC 使用 `crypto_wallet.sweep_check`，Sepolia 使用 `crypto_wallet.evm_sweep_check`，Shasta 使用 `crypto_wallet.tron_sweep_check`。[核查服务](../app/Services/CryptoWalletSweepCheckService.php)检查原订单与渠道、入账证据、人工补查状态和冻结网络策略，拒绝被其他保管方或无绑定旧渠道复用的分支，以及命中已知订单地址、预留地址或本分支核对地址的目标。跨商户检查只判断有无冲突，不返回其他商户资料。成功返回当前绑定、地址证据、最低确认数和逐笔来款的区块位置。Sepolia 另返回当前登记的代币合约，ETH 未登记时为空。Shasta 返回已登记测试合约和创世块哈希，检查日志在交易内的位置。平台不保管签名密钥、不下发目标、不广播交易。归集不记商户取款、不改订单净入账或结算余额。
 
 链上待审核订单的「确认收款」入口由订单详情和异常款页面共用。具备订单查看及确认权限时，打开弹窗会通过 `CryptoAddressCheckService::requestManual()` 查询整单历史地址。[弹窗](../app/Filament/Support/InteractsWithCryptoReceipt.php)等查询完成后重新加载收款金额和差额。商户可以接受已确认的少付款，实际入账仍须核对实收、明确接受差额并通过动态验证码。见 [D-98](decisions.md#d-98-首次人工确认收款时查询链上交易)。
 
@@ -331,6 +381,8 @@ API 创建、查询及上传物流统一保留兼容 `status`（待结算映射�
 | `orders:notify-unshipped-overdue` | 每分钟读取通知配置，按系统时区在指定时刻执行，防重叠且单节点。默认每天 10:00 汇总支付满 10 天仍未发货的订单，排除软删除、支付后起算及组合父单未付清的订单。时间、天数和开关可配置，物流跟踪开关不影响提醒 |
 
 ## 6. 按任务定位
+
+钱包接入回归覆盖[配置包校验](../tests/Feature/CryptoWalletPackageTest.php)、[导入和原绑定保护](../tests/Feature/Filament/CryptoWalletImportTest.php)、[权限与设备撤销](../tests/Feature/Filament/CryptoWalletAccessActionTest.php)、[多商户隔离、设备签名与归集核查](../tests/Feature/CryptoWalletSyncTest.php)。桌面归集见[归属与重启恢复](../wallet/test/manual-sweeps.test.ts)、[交易签名](../wallet/test/utxo-sign.test.ts)、[模拟节点](../wallet/test/utxo-node.test.ts)和[独立签名进程](../wallet/test/sweep.e2e.ts)。
 
 物流异常统一在 `LogisticsTrackingSyncService` 判定：`Exception` / `DeliveryFailure` / `Expired` 立即标异常；未签收超时与轨迹无更新分别读取系统配置 `logistics_tracking.no_delivery_days` / `logistics_tracking.stale_days`（默认 15 / 5 天，按连续 24 小时计算）。无事件时从发货时间计算轨迹陈旧；当前 `Delivered` 清除异常。保存时锁定当前商户的运单，避免重复回调重复提醒，并拒绝换号后的旧查询结果。换号清空旧 Provider 轨迹、签收、查询及异常字段，同号编辑保留。
 

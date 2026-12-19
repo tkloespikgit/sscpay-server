@@ -1,0 +1,18 @@
+[Unit]
+Description=SSCPay Wallet (local graphical session)
+Requisite=graphical-session.target
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/opt/sscpay-wallet
+ExecStart=%h/.local/opt/sscpay-wallet/sscpay-wallet
+Restart=no
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+StandardOutput=null
+StandardError=null
+UnsetEnvironment=NODE_OPTIONS NODE_PATH ELECTRON_RUN_AS_NODE ELECTRON_DISABLE_SANDBOX ELECTRON_ENABLE_LOGGING LD_PRELOAD LD_LIBRARY_PATH

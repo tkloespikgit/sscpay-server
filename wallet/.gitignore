@@ -1,0 +1,15 @@
+node_modules/
+dist/
+*.backup
+*.backup.*
+*.sscw
+*.tmp
+*.tsbuildinfo
+.env*
+test-results/
+wallet-data/
+release/
+*.pfx
+*.p12
+*.key
+*.pem

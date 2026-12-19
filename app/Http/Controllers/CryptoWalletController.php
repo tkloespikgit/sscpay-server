@@ -1,0 +1,71 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Services\CryptoWalletDeviceService;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
+
+final class CryptoWalletController extends Controller
+{
+    public function __invoke(Request $request, CryptoWalletDeviceService $devices): JsonResponse
+    {
+        try {
+            $operation = substr($request->route()->getName(), strlen('wallet.'));
+            $body = $request->getContent();
+            $uri = $request->getRequestUri();
+            abort_unless($request->isSecure() && strlen($body) <= 512 && strlen($uri) <= 512, 400);
+            $key = '';
+            $params = [];
+            if ($operation === 'pair') {
+                $fields = json_decode($body, true, 3);
+                abort_unless($request->isJson() && $request->getRealMethod() === 'POST'
+                    && $uri === '/wallet/v1/pair' && ! $request->hasHeader('Authorization')
+                    && is_array($fields) && array_keys($fields) === ['code', 'public_key']
+                    && is_string($fields['code']) && is_string($fields['public_key'])
+                    && preg_match('/^[a-f0-9]{64}$/D', $fields['code'])
+                    && json_encode($fields, JSON_UNESCAPED_SLASHES) === $body, 400);
+                $token = $fields['code'];
+                $key = $fields['public_key'];
+            } else {
+                abort_unless($request->getRealMethod() === 'GET' && $body === '', 400);
+                abort_unless(preg_match('/^Bearer ([a-f0-9]{64})$/D', (string) $request->header('Authorization'), $match), 401);
+                $token = $match[1];
+                if ($operation === 'addresses') {
+                    $query = $request->query->all();
+                    abort_unless(! array_diff(array_keys($query), ['binding', 'limit', 'cursor'])
+                        && is_string($query['binding'] ?? null) && preg_match('/^[0-9a-f]{64}$/D', $query['binding'])
+                        && is_string($query['limit'] ?? '100') && preg_match('/^([1-9][0-9]?|100)$/D', $query['limit'] ?? '100')
+                        && $uri === '/wallet/v1/addresses?'.http_build_query($query), 400);
+                    abort_if(isset($query['cursor']) && (! is_string($query['cursor']) || ! preg_match('/^[0-9a-f]{64}$/D', $query['cursor'])), 409);
+                    $params = $query + ['limit' => '100'];
+                } elseif ($operation === 'address') {
+                    $params = ['ref' => $request->route('ref')];
+                    abort_unless($uri === '/wallet/v1/addresses/'.$params['ref'], 400);
+                } elseif ($operation === 'sweep-check') {
+                    $destination = $request->query('destination_key');
+                    $automatic = $request->query('automatic') === '1';
+                    $prefix = $automatic ? '?automatic=1&destination_key=' : '?destination_key=';
+                    abort_unless(is_string($destination) && preg_match('/^[0-9a-f]{64}$/D', $destination)
+                        && $uri === '/wallet/v1/sweep-check/'.$request->route('ref').$prefix.$destination, 400);
+                    $params = ['ref' => $request->route('ref'), 'destination_key' => $destination, 'automatic' => $automatic];
+                } else {
+                    abort_unless($uri === '/wallet/v1/bindings', 400);
+                }
+            }
+            $result = $devices->respond($operation, [
+                'method' => $request->getRealMethod(), 'origin' => $request->getSchemeAndHttpHost(), 'uri' => $uri,
+                'time' => (string) $request->header('X-Wallet-Time'), 'nonce' => (string) $request->header('X-Wallet-Nonce'),
+                'signature' => (string) $request->header('X-Wallet-Signature'), 'body' => $body, 'token' => $token, 'key' => $key,
+            ], $params);
+
+            return response()->json($result, 200, ['Cache-Control' => 'private, no-store'], JSON_UNESCAPED_SLASHES);
+        } catch (ValidationException|HttpExceptionInterface $exception) {
+            $status = $exception instanceof ValidationException ? 422 : $exception->getStatusCode();
+
+            return response()->json(['error' => 'wallet_request_denied'], $status, ['Cache-Control' => 'private, no-store']);
+        }
+    }
+}

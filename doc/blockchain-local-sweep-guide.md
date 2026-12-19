@@ -1,12 +1,28 @@
 # 本地钱包归集操作教程
 
+在管理后台或商户后台打开「支付方式 → 钱包图文教程」，先选资产。点「对比五种资产的手续费」查看[费用与归集差异](../docs/assets/sscpay-wallet-tutorial.png)。第一次使用请从安装与备份开始，已配对用户可点「直接看手动归集」。点击截图可放大，红框编号对应操作说明。后台仅导入 `sscpay-payment-config.json`，加密备份、助记词和密码留在本地。
+
+五种资产共用安装、配置和配对说明。通用图中的渠道和地址仅供示意，收款和归集都须核对实际保管人、订单商户、渠道与网络。手动归集和自动策略会随所选资产切换。
+
+- BTC 和 LTC 共用勾选与查链图，分别展示净实收。BTC 最高费率用 sat/vB，整批费用用 sat。LTC 对应用 litoshi/vB 和 litoshi。手动归集最多选同一来源的 5 个地址、20 个输入，全额转到一个目标且无找零。自动归集按单个订单地址判断。
+- Sepolia ETH 直接从订单来款预留本笔最高 Gas。USDT-ERC20 另设 ETH 补费上限，订单地址有足够 ETH 时可以跳过补费。补款和转出需分别核实，转出后按记录判断是否可回收余费。
+- Shasta USDT-TRC20 按预览检查激活、能量与带宽。按需授权测试 TRX 补差或已有质押的能量委托，逐步核实固化回执。
+
+有支付方式管理权限的用户可打开「支付方式 → 归集指南」。按设备下载当前版本的安装包、清单与签名，按[验签说明](deployment.md#3210-钱包候选包与回退)核对独立确认的版本、Ed25519 签名和安装包 SHA-256。若提示尚未发布，请等待[自动发布流程](deployment.md#3211-钱包自动发布)完成。资料不全、核对异常或系统阻止时请停止安装，不要导入根证书或关闭防护。
+
+- **macOS 13 及以上，Apple Silicon**。使用 [Ad Hoc 签名](deployment.md#macos-自有签名与安装)，未经 Apple 公证，系统可能阻止打开。验签后解压 ZIP，把 SSCPay Wallet.app 拖到「应用程序」。升级前核对加密备份及在途交易，完全退出旧版。保留钥匙串和钱包数据。
+- **Windows x64**。采用[自有证书](deployment.md#windows-证书与原生回归)，系统可能显示未知发布者。另按页面提示核对证书指纹。退出旧版后运行安装包，安装后从开始菜单打开。卸载保留钱包数据。
+- **Linux x64**。按[安装与启动说明](deployment.md#3210-钱包候选包与回退)用普通用户解包，使用支持沙箱和系统密钥库的本地图形桌面。
+
 整理日期：2026-11-11。适用资产：BTC、LTC、ETH、USDT-ERC20、USDT-TRC20。
 
-**状态：自研本地工具的操作流程设计稿，工具尚未实现或通过资金测试。** 本文中的“查询余额”“生成归集计划”等为拟定功能名称，不是现有软件的真实菜单。当前不能按本文在系统中点击执行；工具交付时须补齐版本、实际界面、截图和逐链测试结果。总体规则见[区块链收款方案](../docs/blockchain-payment-plan.md)。
+钱包工具的开发安排见 [SSCPay Wallet 开发方案](../docs/sscpay-wallet-development-plan.md)。下文侧重手动操作和逐链测试，测试网自动归集的开关、限额和故障恢复见[第七阶段试用](../docs/sscpay-wallet-development-plan.md#第七阶段试用)。
+
+**当前为[钱包 0.8.1 验收候选版](../docs/sscpay-wallet-development-plan.md#第八阶段验收)**。后台「支付方式 → 归集指南」提供中英文说明。先按[发布与回退步骤](deployment.md#3210-钱包候选包与回退)验签。本地候选包即使有测试签名也禁止分发。从「支付方式 → 导入钱包配置」创建停用渠道，再从「只读钱包」按订单商户单独配对。见[保管与结算分工](../docs/sscpay-wallet-development-plan.md#43-授权边界)。离线清单只供对账。测试网手动归集分别按 [BTC / LTC 操作步骤](../docs/sscpay-wallet-development-plan.md#第四阶段试用)、[Sepolia ETH / USDT-ERC20 操作步骤](../docs/sscpay-wallet-development-plan.md#第五阶段试用)和 [Shasta USDT-TRC20 操作步骤](../docs/sscpay-wallet-development-plan.md#第六阶段试用)执行。手动模式逐笔确认。自动模式默认关闭，须在本机按来源开启限时授权，重启不恢复开关。主网转出默认关闭。0.9.0 仅在[正式包、渠道与设备均核准](deployment.md#3212-钱包主网准入与停签)后可按[主网流程](../docs/sscpay-wallet-development-plan.md#主网验收与运行)操作。总体规则见[区块链收款方案](../docs/blockchain-payment-plan.md)。
 
 本教程按链和资产区分，不要求为每种资产安装不同品牌钱包。目标是使用一个本地工具，在操作者设备上管理地址、签名和广播。服务器与 Tatum 都不接收钱包私钥；Tatum 只提供公开链数据、行情或已签名交易的节点广播能力。
 
-交付形式已确定为管理后台独立的“资金归集教程”网页，供商户按资产与环境逐步操作；本文件作为网页教程的内容依据，实际页面尚未开发。页面入口、图文、下载、地址导出权限和密钥输入边界见[方案第 10.5 节](../docs/blockchain-payment-plan.md)。网页只提供指引，所有钱包解锁和签名在本地工具完成。
+当前后台已有[归集指南和下载入口](../resources/views/filament/resources/payment-method-resource/wallet-guide.blade.php)。下文保留通用钱包流程与逐链验收场景，涉及找零、记录导出等其他工具的行为时，以 [SSCPay Wallet 图文教程](../app/Filament/Resources/PaymentMethodResource/Pages/WalletTutorial.php)所列版本能力为准。页面入口、图文、下载、地址导出权限和密钥输入边界见[方案第 10.5 节](../docs/blockchain-payment-plan.md)。网页只提供指引，所有钱包解锁和签名在本地工具完成。
 
 ## 1. 所有资产共用的准备步骤
 

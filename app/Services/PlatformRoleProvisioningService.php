@@ -2,8 +2,16 @@
 
 namespace App\Services;
 
+use App\Exceptions\BalanceOperationException;
+use App\Filament\Support\FinanceSecurity;
+use App\Models\User;
 use App\Support\Permissions;
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
+use SensitiveParameter;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 use Spatie\Permission\PermissionRegistrar;
@@ -22,6 +30,55 @@ use Spatie\Permission\PermissionRegistrar;
 class PlatformRoleProvisioningService
 {
     public const ROLE_MERCHANT_MANAGER = '商户级管理员';
+
+    /** 在账号编辑事务中，完成角色同步后检查设备授权，避免重新启用账号时恢复历史设备。 */
+    public function invalidateWalletAccessAfterEdit(User $account): void
+    {
+        if (! DB::getSchemaBuilder()->hasTable('crypto_wallet_devices')) {
+            return;
+        }
+
+        $actor = User::query()->lockForUpdate()->findOrFail($account->id);
+        if (! $actor->status || $account->wasChanged(['merchant_id', 'is_super_admin'])
+            || ! $actor->can(Permissions::PAYMENT_METHODS_MANAGE) || ! $actor->can(Permissions::CRYPTO_WALLET_PAIR)) {
+            app(CryptoWalletAccessService::class)->revokeActor($actor->id);
+        }
+    }
+
+    /** @param array{permissions: list<string>, mfa_code: string} $data */
+    public function syncWalletPermissions(User $actor, User $manager, #[SensitiveParameter] array $data): void
+    {
+        DB::transaction(function () use ($actor, $manager, $data): void {
+            $operator = User::query()->lockForUpdate()->findOrFail($actor->id);
+            $account = User::query()->lockForUpdate()->findOrFail($manager->id);
+            if (! $operator->is_super_admin || ! $operator->status || ! $account->isMerchantManager()) {
+                throw new AuthorizationException;
+            }
+
+            Validator::make($data, [
+                'permissions' => ['present', 'array', 'list'],
+                'permissions.*' => ['string', 'distinct:strict', Rule::in(Permissions::wallet())],
+                'mfa_code' => ['required', 'string', 'digits:6'],
+            ])->validate();
+            try {
+                FinanceSecurity::assertVerified($operator, $data['mfa_code']);
+            } catch (BalanceOperationException $exception) {
+                throw ValidationException::withMessages(['mfa_code' => $exception->getMessage()]);
+            }
+
+            $current = $account->permissions()->whereIn('name', Permissions::wallet())->pluck('name')->all();
+            $removed = array_diff($current, $data['permissions']);
+            foreach ($removed as $name) {
+                $account->revokePermissionTo($name);
+            }
+            if ($added = array_diff($data['permissions'], $current)) {
+                $account->givePermissionTo($added);
+            }
+            if (in_array(Permissions::CRYPTO_WALLET_PAIR, $removed, true)) {
+                app(CryptoWalletAccessService::class)->revokeActor($account->id);
+            }
+        });
+    }
 
     public function provisionMerchantManagerRole(): Role
     {

@@ -4,11 +4,13 @@ namespace Tests\Feature;
 
 use App\Exceptions\BalanceOperationException;
 use App\Models\CryptoAddress;
+use App\Models\CryptoAddressAllocation;
 use App\Models\CryptoAddressCheck;
 use App\Models\CryptoChainEvent;
 use App\Models\CryptoLedgerEntry;
 use App\Models\CryptoPaymentRequest;
 use App\Models\CryptoPaymentResolution;
+use App\Models\CryptoPublicAccount;
 use App\Models\CryptoWebhookReceipt;
 use App\Models\Merchant;
 use App\Models\Order;
@@ -17,9 +19,11 @@ use App\Services\CryptoBalanceService;
 use App\Services\CryptoPaymentEvidenceService;
 use App\Services\CryptoQuoteService;
 use App\Services\CryptoSettlementService;
+use App\Services\CryptoWalletAddressService;
 use App\Services\OrderPaymentStatusService;
 use App\Services\OrderShippingService;
 use App\Support\Permissions;
+use Database\Factories\CryptoPublicAccountFactory;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
@@ -449,6 +453,128 @@ class CryptoPaymentReconciliationTest extends TestCase
         $this->assertSame('credited', app(CryptoSettlementService::class)->settle($second->merchant_id, $second->id));
     }
 
+    public function test_wallet_uses_the_adjusted_proof_even_when_current_gross_returns_to_the_original_income(): void
+    {
+        $request = $this->walletQuote('80');
+        $extra = CryptoChainEvent::factory()->create([
+            'merchant_id' => $request->merchant_id, 'crypto_payment_request_id' => $request->id,
+            'amount_units' => '20', 'event_position' => 'native:0', 'block_height' => 151,
+            'verified_at' => now(), 'confirmed_at' => now(),
+        ]);
+        $this->assertSame('100', $this->reconcileCrypto($request)->gross_after_units);
+        $extra->update(['orphaned_at' => now(), 'confirmed_at' => null]);
+        $this->assertSame('80', $this->reconcileCrypto($request)->gross_after_units);
+        $adjusted = $this->walletItem($request);
+        $this->assertTrue($adjusted['credited']);
+        $this->assertFalse($adjusted['review']);
+        $this->assertSame(['80'], array_column($adjusted['evidence'], 'units'));
+
+        $extra->update(['orphaned_at' => null, 'confirmed_at' => now()]);
+        $changed = $this->walletItem($request);
+        $this->assertTrue($changed['review']);
+        $this->assertSame([], $changed['evidence']);
+        $this->assertSame('100', $request->order->cryptoIncome->gross_units);
+        $this->assertNull($request->fresh()->review_reason);
+    }
+
+    public function test_wallet_splits_an_accepted_order_by_quote_and_checks_the_whole_snapshot_on_single_address_reads(): void
+    {
+        $first = $this->walletQuote('20');
+        $second = $this->walletQuote('30', $first);
+        $this->assertSame('50', $this->reconcileCrypto($first)->gross_after_units);
+        $this->assertSame('resolved', $second->fresh()->status);
+        foreach ([$first, $second] as $request) {
+            $item = $this->walletItem($request);
+            $event = $request->chainEvents()->sole();
+            $this->assertTrue($item['credited']);
+            $this->assertFalse($item['review']);
+            $this->assertSame([['tx_hash' => $event->transaction_hash, 'position' => 'native:0', 'units' => $event->amount_units]], $item['evidence']);
+        }
+
+        $first->chainEvents()->sole()->update(['block_hash' => str_repeat('f', 64)]);
+        $changed = $this->walletItem($second);
+        $this->assertTrue($changed['review']);
+        $this->assertSame([], $changed['evidence']);
+    }
+
+    public function test_wallet_does_not_present_an_approved_internal_trace_as_native_income(): void
+    {
+        $request = $this->walletQuote('50', position: 'trace:0');
+        $this->reconcileCrypto($request);
+        $item = $this->walletItem($request);
+
+        $this->assertTrue($item['review']);
+        $this->assertSame([], $item['evidence']);
+    }
+
+    public function test_wallet_distinguishes_the_reviewed_receipt_from_new_unresolved_hints(): void
+    {
+        $request = $this->walletQuote('50');
+        $receipt = ['merchant_id' => $request->merchant_id, 'crypto_payment_request_id' => $request->id,
+            'signature_mode' => 'address_history'];
+        CryptoWebhookReceipt::factory()->create([
+            ...$receipt, 'transaction_hash' => $request->chainEvents()->sole()->transaction_hash,
+            'status' => 'review', 'last_error_code' => 'manual_review_required',
+            'processed_at' => now(), 'last_checked_at' => now(), 'verification_attempts' => 1,
+        ]);
+        $this->reconcileCrypto($request);
+        $this->assertFalse($this->walletItem($request)['review']);
+
+        $new = CryptoWebhookReceipt::factory()->create($receipt);
+        $this->assertTrue($this->walletItem($request)['review']);
+        $new->update(['status' => 'ignored', 'processed_at' => now(), 'last_checked_at' => now(), 'verification_attempts' => 1]);
+        $this->assertFalse($this->walletItem($request)['review']);
+    }
+
+    private function walletQuote(string $amount, ?CryptoPaymentRequest $previous = null, string $position = 'native:0'): CryptoPaymentRequest
+    {
+        $order = $previous?->order ?? $this->makeOrder((string) Str::ulid(), (string) Str::uuid(), [
+            'payment_type' => 'crypto', 'payment_method_id' => $this->creditedRequest->payment_method_id,
+            'settlement_amount' => '0', 'converted_amount' => '100',
+        ]);
+        $account = $previous ? CryptoPublicAccount::query()->sole() : CryptoPublicAccount::factory()->create();
+        $index = $previous ? 3 : 2;
+        $owner = ['merchant_id' => $order->merchant_id, 'order_id' => $order->id, 'payment_method_id' => $order->payment_method_id];
+        $location = ['address' => CryptoPublicAccountFactory::ETH_ADDRESSES[$index], 'derivation_index' => $index];
+        $allocation = CryptoAddressAllocation::factory()->create([
+            ...$owner, ...$location, 'crypto_public_account_id' => $account->id, 'status' => 'derived', 'recovery_checked_at' => now(),
+        ]);
+        $address = CryptoAddress::factory()->create([
+            ...$owner, ...$location, 'crypto_address_allocation_id' => $allocation->id,
+            'source_fingerprint' => $account->fingerprint, 'scan_from_block' => 100,
+        ]);
+        $request = CryptoPaymentRequest::factory()->create([
+            ...$owner, ...$this->creditedRequest->only(['network', 'asset', 'decimals', 'due_units', 'fee_units', 'net_units']),
+            'crypto_address_id' => $address->id, 'replaces_request_id' => $previous?->id,
+            'quote_snapshot' => [...$this->creditedRequest->quote_snapshot, 'payment_config_snapshot' => $allocation->public_config_snapshot],
+            'status' => 'review', 'review_reason' => 'underpayment',
+        ]);
+        CryptoChainEvent::factory()->create([
+            'merchant_id' => $request->merchant_id, 'crypto_payment_request_id' => $request->id,
+            'amount_units' => $amount, 'event_position' => $position, 'block_height' => 150,
+            'verified_at' => now(), 'confirmed_at' => now(),
+        ]);
+
+        return $request;
+    }
+
+    /** @return array<string, mixed> */
+    private function walletItem(CryptoPaymentRequest $request): array
+    {
+        $scope = [
+            'binding' => [
+                'merchant_id' => (string) $request->merchant_id, 'method_id' => (string) $request->payment_method_id,
+                'network' => $request->network, 'asset' => $request->asset, 'ref' => hash('sha256', 'wallet'),
+                'source_fingerprint' => $request->cryptoAddress->source_fingerprint,
+            ],
+            'config' => collect($request->quote_snapshot['payment_config_snapshot'])->sortKeys()->all(),
+        ];
+        $service = app(CryptoWalletAddressService::class);
+        $rows = $service->addresses($scope)->where('a.id', $request->crypto_address_id)->get();
+
+        return $service->items($scope, $rows)[$request->crypto_address_id];
+    }
+
     public function test_bad_totp_and_revoked_permission_cannot_reconcile(): void
     {
         $request = $this->newReviewPayment('50000000000000000');
@@ -508,6 +634,56 @@ class CryptoPaymentReconciliationTest extends TestCase
         $hash = app(CryptoPaymentEvidenceService::class)->capture($request->order)['hash'];
         $this->assertSame($resolution->evidence_hash, $hash);
         $this->assertSame('credited', app(CryptoSettlementService::class)->settle($request->merchant_id, $request->id));
+    }
+
+    #[TestWith(['original_changed'])]
+    #[TestWith(['missing_proof'])]
+    #[TestWith(['matching_event'])]
+    public function test_resolution_compatibility_is_limited_to_proven_unrelated_new_receipts(string $case): void
+    {
+        $request = $this->creditedRequest;
+        $data = ['merchant_id' => $request->merchant_id, 'crypto_payment_request_id' => $request->id,
+            'crypto_address_monitor_id' => $request->current_monitor_id, 'status' => 'ignored',
+            'processed_at' => now(), 'last_checked_at' => now(), 'verification_attempts' => 1];
+        $original = CryptoWebhookReceipt::factory()->create($data);
+        $this->reconcileCrypto();
+        if ($case === 'original_changed') {
+            $original->update(['status' => 'pending', 'processed_at' => null]);
+        } elseif ($case === 'missing_proof') {
+            $data['last_checked_at'] = null;
+        } else {
+            $data['transaction_hash'] = $this->chainEvent->transaction_hash;
+        }
+        CryptoWebhookReceipt::factory()->create($data);
+
+        $this->assertSame('review', app(CryptoSettlementService::class)->settle($request->merchant_id, $request->id));
+        $this->assertSame('resolved_evidence_changed', $request->fresh()->review_reason);
+        $this->assertDatabaseCount('crypto_payment_resolutions', 1);
+    }
+
+    public function test_ignored_top_up_after_manual_acceptance_preserves_the_form_hash_and_cannot_justify_an_adjustment(): void
+    {
+        $request = $this->newReviewPayment('50000000000000000');
+        $resolution = $this->reconcileCrypto($request);
+        CryptoWebhookReceipt::factory()->create([
+            'merchant_id' => $request->merchant_id, 'crypto_payment_request_id' => $request->id,
+            'signature_mode' => 'address_history', 'status' => 'ignored', 'processed_at' => now(),
+            'last_checked_at' => now(), 'verification_attempts' => 1,
+        ]);
+        $this->assertSame('credited', app(CryptoSettlementService::class)->settle($request->merchant_id, $request->id));
+        $this->assertSame('pending', $this->requestCrypto()->status);
+        try {
+            $code = $this->cryptoCode($this->reviewer);
+            $this->refreshCryptoHistory();
+            app(CryptoBalanceService::class)->reconcileOrder($request->merchant_id, $request->order_id, $this->reviewer,
+                (string) Str::uuid(), $resolution->evidence_hash, 'Stale form', $code);
+            $this->fail('An earlier confirmation form cannot authorize a later capture.');
+        } catch (BalanceOperationException $e) {
+            $this->assertSame(__('crypto.review.errors.changed'), $e->getMessage());
+        }
+        $this->expectException(BalanceOperationException::class);
+        $this->expectExceptionMessage(__('crypto.review.errors.unchanged'));
+        $this->reconcileCrypto($request);
     }
 
     public function test_audit_records_cannot_be_edited(): void

@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Models\Concerns\BelongsToMerchant;
 use App\Models\Scopes\MerchantScope;
+use App\Services\CryptoWalletAccessService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
@@ -12,6 +13,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 class PaymentMethod extends Model
@@ -100,10 +102,33 @@ class PaymentMethod extends Model
             if ($model->isDirty('payment_type')) {
                 throw ValidationException::withMessages(['payment_type' => __('crypto.validation.type_immutable')]);
             }
+            $ownerChanged = $model->isDirty(['owner_id', 'merchant_id']);
+            $configChanged = $model->isDirty('config') && collect($model->config)->sortKeys()->all()
+                !== collect($model->getOriginal('config'))->sortKeys()->all();
+            if (($ownerChanged || $configChanged || $model->isDirty('config_map_id')) && $model->hasWalletBinding()) {
+                $field = $ownerChanged ? 'owner_id' : 'config_map_id';
+                throw ValidationException::withMessages([$field => __('wallet_import.immutable')]);
+            }
             if ($model->isDirty('is_active') && $model->is_active && $model->getOriginal('is_active') === false) {
                 $model->consecutive_failed_times = 0;
             }
         });
+
+        static::softDeleted(function (self $model): void {
+            app(CryptoWalletAccessService::class)->revokeFor($model);
+        });
+    }
+
+    public function hasWalletBinding(bool $usePreloaded = false): bool
+    {
+        if (! $this->exists || $this->payment_type !== 'crypto') {
+            return false;
+        }
+        if ($usePreloaded && array_key_exists('wallet_binding_id', $this->getAttributes())) {
+            return $this->wallet_binding_id !== null;
+        }
+
+        return DB::table('crypto_wallet_bindings')->where('payment_method_id', $this->id)->exists();
     }
 
     /** 平台直管商户只能使用超级管理员或历史未归属的系统渠道。 */

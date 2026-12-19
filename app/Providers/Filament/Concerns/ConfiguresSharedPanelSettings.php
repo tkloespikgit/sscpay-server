@@ -9,9 +9,11 @@ use App\Filament\Resources\OrderDisputeEventResource\Pages\ListOrderDisputeEvent
 use App\Filament\Resources\OrderResource;
 use App\Filament\Resources\OrderResource\Pages\ListOrders;
 use App\Http\Controllers\PluginDownloadController;
+use App\Http\Controllers\WalletDownloadController;
 use App\Services\CryptoOrderStatisticsService;
 use App\Support\CryptoFinanceAccess;
 use App\Support\Permissions;
+use App\Support\WalletReleaseManifest;
 use Filament\Auth\MultiFactor\App\AppAuthentication;
 use Filament\Http\Middleware\Authenticate;
 use Filament\Http\Middleware\AuthenticateSession;
@@ -95,6 +97,14 @@ trait ConfiguresSharedPanelSettings
                     ->can(Permissions::PAYMENT_METHODS_MANAGE)
                     ->middleware('throttle:60,1')
                     ->name('plugins.gateway.download');
+
+                Route::get('/wallet/download/{version}/{platform}/{part}', WalletDownloadController::class)
+                    ->where('version', '[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}')
+                    ->whereIn('platform', array_keys(WalletReleaseManifest::PLATFORMS))
+                    ->whereIn('part', ['archive', 'manifest', 'signature'])
+                    ->can(Permissions::PAYMENT_METHODS_MANAGE)
+                    ->middleware('throttle:30,1,wallet-download')
+                    ->name('wallet.download');
             })
             ->renderHook(
                 PanelsRenderHook::USER_MENU_BEFORE,

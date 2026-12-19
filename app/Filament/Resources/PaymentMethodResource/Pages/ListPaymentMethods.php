@@ -4,17 +4,58 @@ namespace App\Filament\Resources\PaymentMethodResource\Pages;
 
 use App\Filament\Resources\PaymentMethodResource;
 use App\Filament\Support\HasOrderHeaderFilters;
+use App\Filament\Support\ImportWalletAction;
+use App\Filament\Support\WalletAccessAction;
 use App\Models\Merchant;
 use App\Models\User;
+use App\Services\CryptoWalletImportService;
+use Filament\Actions\Action;
 use Filament\Actions\CreateAction;
 use Filament\Resources\Pages\ListRecords;
+use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\Computed;
+use Livewire\Attributes\Locked;
+use SensitiveParameter;
 
 class ListPaymentMethods extends ListRecords
 {
     use HasOrderHeaderFilters;
 
     protected static string $resource = PaymentMethodResource::class;
+
+    /** @var array{json: string, templates: array<string,int>}|null */
+    #[Locked]
+    public ?array $walletPreview = null;
+
+    #[Locked]
+    public bool $walletPairingIssued = false;
+
+    public function dehydrateWalletPreview(): void
+    {
+        if (($this->mountedActions[0]['name'] ?? null) !== 'importWallet') {
+            $this->walletPreview = null;
+        }
+    }
+
+    public function previewWalletPackage(#[SensitiveParameter] mixed $json, CryptoWalletImportService $service): ?string
+    {
+        abort_unless($this->getMountedAction()?->getName() === 'importWallet' && ImportWalletAction::allowed(), 403);
+        $this->walletPreview = null;
+        $index = array_key_last($this->mountedActions);
+        $this->mountedActions[$index]['data']['selected'] = [];
+        if (! is_string($json)) {
+            return __('wallet_package.format');
+        }
+
+        try {
+            $this->walletPreview = $service->preview(auth()->user(), $json);
+        } catch (ValidationException $exception) {
+            return $exception->errors()['package'][0] ?? __('wallet_package.format');
+        }
+        $this->mountedActions[$index]['data']['selected'] = array_keys($this->walletPreview['templates']);
+
+        return null;
+    }
 
     protected function headerFilterColumns(): array
     {
@@ -79,6 +120,14 @@ class ListPaymentMethods extends ListRecords
     protected function getHeaderActions(): array
     {
         return [
+            Action::make('walletTutorial')
+                ->label(__('wallet_tutorial.title'))
+                ->icon('heroicon-o-academic-cap')
+                ->color('gray')
+                ->visible(fn (): bool => WalletTutorial::canAccess())
+                ->url(fn (): string => PaymentMethodResource::getUrl('wallet-tutorial')),
+            WalletAccessAction::guide(),
+            ImportWalletAction::make(),
             CreateAction::make(),
         ];
     }

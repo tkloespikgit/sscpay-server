@@ -58,6 +58,12 @@ return [
         'permissions' => [
             'applications_manage' => 'Manage applications',
             'payment_methods_manage' => 'Manage payment methods',
+            'crypto_wallet_import' => 'Import public wallet configuration',
+            'crypto_wallet_pair' => 'Pair read-only wallet devices',
+            'crypto_wallet_export' => 'Export wallet address lists',
+            'crypto_wallet_sweep_check' => 'Check BTC and LTC manual sweep evidence',
+            'crypto_wallet_evm_sweep_check' => 'Check ETH and ERC20 manual sweep evidence',
+            'crypto_wallet_tron_sweep_check' => 'Check USDT-TRC20 manual sweep evidence',
             'payment_groups_manage' => 'Manage payment groups',
             'replace_keywords_view' => 'View keyword replacements',
             'replace_keywords_manage' => 'Manage product name replacements',

@@ -3,9 +3,11 @@
 namespace App\Filament\Resources;
 
 use App\Filament\Resources\SystemConfigResource\Pages;
+use App\Filament\Support\FinanceSecurity;
 use App\Filament\Support\SystemConfigForm;
 use App\Models\PaymentMethod;
 use App\Models\SystemConfig;
+use App\Models\User;
 use App\Services\CryptoRuntimeSettingsService;
 use App\Services\DisputeReplyReadService;
 use App\Services\MerchantRoleProvisioningService;
@@ -146,7 +148,11 @@ class SystemConfigResource extends Resource
 
                 Toggle::make('value_boolean')
                     ->label(__('admin.system_config.fields.config_value'))
+                    ->live(condition: fn (?SystemConfig $record): bool => CryptoRuntimeSettings::name($record?->config_key) !== null)
                     ->visible(fn (Get $get) => $get('value_type') === SystemConfig::TYPE_BOOLEAN),
+
+                FinanceSecurity::codeField()
+                    ->visible(fn (?SystemConfig $record, Get $get): bool => CryptoRuntimeSettings::requiresVerification($record, (bool) $get('value_boolean'))),
 
                 FileUpload::make('value_image')
                     ->label(__('admin.system_config.fields.config_value'))
@@ -286,7 +292,9 @@ class SystemConfigResource extends Resource
 
     public static function canViewAny(): bool
     {
-        return (bool) auth()->user()?->is_super_admin;
+        $actor = auth()->user();
+
+        return $actor instanceof User && $actor->status && $actor->is_super_admin && $actor->merchant_id === null;
     }
 
     public static function canCreate(): bool

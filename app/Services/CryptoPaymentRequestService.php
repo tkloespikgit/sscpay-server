@@ -13,6 +13,7 @@ use App\Models\PaymentMethod;
 use App\Models\SystemConfig;
 use App\Support\CryptoAssetRegistry;
 use App\Support\CryptoCheckoutGuard;
+use App\Support\CryptoNetworkPolicy;
 use App\Support\CryptoVerificationPolicy;
 use Carbon\CarbonImmutable;
 use DomainException;
@@ -82,6 +83,9 @@ final class CryptoPaymentRequestService
                 return $existing;
             }
 
+            if (! CryptoNetworkPolicy::allowsCheckout($method, $merchantId)) {
+                throw new DomainException('Crypto checkout is unavailable.');
+            }
             if (CryptoLedgerEntry::query()->forMerchant($merchantId)->where('order_id', $orderId)->exists()) {
                 throw new DomainException('Order has already been credited.');
             }

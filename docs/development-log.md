@@ -2,6 +2,127 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
+## 2026-12-19 SSCPay Wallet 0.9.0 主网开发与隔离验收（当前工作区）
+
+- 按[第九至十四阶段](sscpay-wallet-development-plan.md#主网验收与运行)接入 BTC、LTC、ETH、USDT-ERC20、USDT-TRC20 的主网链参数和手动、自动执行路径。默认关闭。主网 ETH 和 TRX 专户使用独立硬化账户。每次解锁按站点、保管方、商户和来源授权，已归档交易撤权后仍能查链。上次版本的测试网截图只说明操作流程。
+- [收款准入](../app/Support/CryptoNetworkPolicy.php)覆盖路由、指定渠道、快照、地址和新报价。保留已创建订单的监听、核验及幂等。主网整包禁止跨保管方复用，旧绑定冲突、原代理停用或商户改归属时阻断新收款。共享渠道核查设备冲突和逐商户验收范围。新增[运行开关及索引](database.md#钱包配置导入)并保留历史审计。
+- [准入核对](../app/Console/Commands/WalletPreflight.php)接入发布后检查与每节点定时任务。按[运行手册](../doc/deployment.md#3212-钱包主网准入与停签)独立验签和复核后才配置逐范围记录。更换 APP_URL、保管人、商户、支付方式、来源或已发布版本后，原记录不再适用。部署人员对报告原件和范围负责。记录本身不证明真实交易或独立复核人身份。
+- 钱包 286 项、桌面 11 项、候选打包和签名 4 项通过，网站前端构建与配置包浏览器校验 6 项通过。macOS Apple Silicon 本机启动通过，Windows x64 和 Linux x64 已核验制品，未在对应系统启动。三平台使用临时验收签名，未正式发布。PHP 与钱包的 30 组隔离管道测试覆盖五资产、两种环境和三类保管人，另用合成制品验证证据工具输出、签名和 PHP 放行规则。
+- PHP 8.3、SQLite 内存库和编译后钱包的扩大回归共选中 1,444 项，1,441 项通过、18,649 个断言，3 项专属 MySQL 的测试已另在独立实例上通过。新增部署告警、安装包同大小篡改与预检定向复测 6 项、86 个断言通过。PHP 语法检查、Pint、部署脚本语法及相对链接检查通过。以上为相关用例，未执行无关的完整项目套件。
+- MySQL 8.0.33 使用临时数据目录和禁网 socket，包含 15 项并发测试的首轮 100 项通过。指纹索引迁移、重跑、回滚、恢复通过，组合支付并发单测及最后一轮钱包同步和预检 83 项通过。各轮有重叠。未连接业务库。
+- 尚无真实账户、充值通知、正式签名包、主网试收试转或外部独立验收证据。未操作实际资金。不能识别其他站点或其他设备曾否恢复同一助记词，不可由系统开关撤回已发往节点的交易。逐资产保持关闭。
+
+## 2026-12-19 钱包图文教程覆盖五种资产（当前工作区）
+
+- [教程](../app/Filament/Resources/PaymentMethodResource/Pages/WalletTutorial.php)沿用原来的双面板入口和授权。新增 BTC、LTC、ETH、USDT-ERC20 的手动归集和自动策略，和原 USDT-TRC20 共用前置步骤。新增 17 张本机桌面截图，共 41 张。BTC 与 LTC 共用勾选、设置、查链及策略图，分别演示矿工费和目标实收。
+- [页面](../resources/views/filament/resources/payment-method-resource/pages/wallet-tutorial.blade.php)新增[手续费对照表](assets/sscpay-wallet-tutorial.png)、按资产和步骤定位、跳过无需补费或回收的分支。刷新保留当前步骤，原有单步骤链接仍可用。示例按钱包 0.8.1 的测试网界面编写，旧手册的通用验收场景与应用当前操作边界已在[手册开头](../doc/blockchain-local-sweep-guide.md)区分。
+- PHP 8.3 配合 SQLite 内存库运行下载、权限与导入回归，46 项、1296 个断言通过。钱包侧归集、签名及自动执行相关测试 86 项通过。Chrome 在中英文、浅色和深色、两种电脑与两种手机宽度下核对 164 组截图与布局，另验证资产切换、定位、条件跳转、放大及下载弹窗。前端构建和 Pint 通过。全部使用隔离演示数据，未广播真实交易，未修改钱包执行逻辑或主网限制，未部署。
+
+## 2026-12-19 支付方式增加钱包图文教程（当前工作区）
+
+- 管理后台和商户后台在「支付方式」增加[钱包图文教程](../app/Filament/Resources/PaymentMethodResource/Pages/WalletTutorial.php)，复用归集指南的权限、保管人提示和下载入口。保留原归集指南，未调整收款、配对或签名权限。
+- [教程页面](../resources/views/filament/resources/payment-method-resource/pages/wallet-tutorial.blade.php)分为安装与备份、配置收款、配对与收款、手动归集、自动归集五章。用本地后台、客户付款页和 SSCPay Wallet 0.8.1 截取 24 张演示图，叠加编号与红框，支持中英文说明、跳转和放大。[查看页面示例](assets/sscpay-wallet-tutorial.png)。
+- PHP 8.3 在 SQLite 内存库运行钱包下载、权限和导入测试，45 项通过，共 1016 个断言。前端构建、Pint 和两端路由检查通过。本地浏览器核对了全部步骤、手机和电脑布局、深色模式、截图放大及下载弹窗。使用隔离数据模拟测试网订单及归集，未发送链上交易，未部署。
+
+## 2026-12-19 macOS 取消 Apple 公证，三平台自有签名直发（当前工作区）
+
+- [钱包版本](../wallet/package.json)和锁文件递增至 0.8.1。0.8.0 保持验收版本，不能直接提升为正式包。按 [D-114](decisions.md#d-114-macos-自有签名与三平台直发)，从[发布流程](../.github/workflows/wallet-release.yml)删除单独的 Apple 凭据环境、公证任务和未签名 ZIP 中转。[打包程序](../wallet/scripts/package.mjs)为候选和正式 Mac 包调用同一[本地签名脚本](../wallet/scripts/sign-mac.sh)。三个最终文件仍由同一独立 Ed25519 密钥签署各自的清单，没有改变资金、租户权限或主网限制。
+- 首次实测发现 Ad Hoc 签名缺少 Team ID，原强化运行时下虽然验签通过，应用无法加载 Electron Framework。保留运行时强化，仅对主应用和加载框架的助手程序配置库验证例外。[实包测试](../wallet/test/packaged.e2e.mjs)覆盖签名、授权项、隔离启动和篡改识别。[下载区](../resources/views/filament/resources/payment-method-resource/wallet-guide.blade.php)增加中英文系统要求、校验和升级提示。安装与首次配置见[部署手册](../doc/deployment.md#3211-钱包自动发布)。
+- 0.8.1 本机生成三平台候选包，用[临时私钥](../wallet/test/windows-signing.e2e.mjs)对三份清单签名并复核。临时副本另用一次性密钥构建正式格式，实测 Mac 启动、Linux 解包、Windows 内外签名与安装器内容，三包交给 PHP 隔离发布服务预检、同步和重复同步，结果依次为 `ready`、`published` 和 `unchanged`。重新验签全部通过。钱包 244 项、Electron 桌面 10 项、PHP 8.3 SQLite 内存库 146 项 1432 个断言通过。前端构建、Pint、actionlint、版本检查和 Shell 语法检查通过。
+- 未提交或推送，未配置线上凭据、运行远端工作流或上传 OSS。本机站点缺少正式公钥，部署预检跳过。未在 Windows、Linux 原生桌面安装，也未在另一台 Mac 上验证下载后首次启动及升级时的钥匙串授权。自有签名不能保证系统放行。候选包只用于隔离验收，禁止用测试公钥配置生产站点。
+
+## 2026-12-19 Windows 改用自有签名直接分发（当前工作区）
+
+- 按用户要求从[发布流程](../.github/workflows/wallet-release.yml)移除 Azure 登录、云签名和 OIDC 写权限。保留三平台一起发布及独立的 Ed25519 发行签名。Windows 使用[独立生成的自签证书](../wallet/scripts/create-windows-certificate.sh)，[受保护任务](../.github/workflows/wallet-windows-sign.yml)加签主程序、卸载器和最终安装器，按证书指纹验证。详见 [D-113](decisions.md#d-113-windows-自有签名与后台直发) 与[首次设置](../doc/deployment.md#windows-证书与原生回归)。
+- [后台下载区](../resources/views/filament/resources/payment-method-resource/wallet-guide.blade.php)中英文提示说明 Windows 信任限制，提供只读的文件摘要和证书指纹核对方式。未变更支付流程、资金权限和数据库。
+- PHP 8.3、SQLite 内存库 45 项、567 个断言，钱包 244 项，另有[真实 Windows 文件自签回归](../wallet/test/windows-signing.e2e.mjs)通过。用临时证书签署 0.8.0 候选包内外三份程序，重组安装包、解包、比对、Ed25519 验签及篡改拒绝均通过。临时工作区另用 0.8.1 模拟流水线两个签名阶段，核对归档及版本。PowerShell 自签文件校验、前端构建、Pint、actionlint 通过。
+- 自签证书可能触发 Windows 安全警告。未改变系统信任，未执行 Windows 原生安装及卸载。临时密钥已清理，验收包只保留公钥。没有生成或上传正式私钥、触发线上工作流、提交软件商店或生产发布。正式签名环境仍须一次性配置。
+
+## 2026-12-19 Windows 钱包与三平台自动发布（当前工作区）
+
+- 新增 [Windows x64 安装器](../wallet/scripts/windows.nsi)、[运行目录检查](../wallet/src/core/windows.ts)和[两轮 Authenticode 签名](../.github/workflows/wallet-windows-sign.yml)。主程序与卸载器先签，安装器再签，独立 Windows 任务校验发布者和时间戳并运行安装测试。更新 Apple 证书申请说明（现已由 [macOS 自有签名](../doc/deployment.md#macos-自有签名与安装)替代）及 [Windows 发布配置](../doc/deployment.md#windows-证书与原生回归)。
+- [后台](../resources/views/filament/resources/payment-method-resource/wallet-guide.blade.php)增加 Windows 下载及中英文验签提示。三份归档、三份清单、三份签名均通过才发布。旧双平台本地目录继续提供原版。新部署仍执行同一条 `wallet:sync`。见 [D-112](decisions.md#d-112-windows-钱包签名与三平台发布)。
+- 本地验证通过。PHP 8.3、SQLite 内存库下 140 项、1232 个断言，钱包 244 项，macOS 桌面回归 6 项。已构建 0.8.0 三平台候选包。macOS 隔离启动，Linux 解包核对，Windows 使用 7-Zip 和 PowerShell 检查实际安装包中的 x64 主程序、卸载器和版本。另在临时副本模拟 0.8.1 两步打包及同版覆盖拒绝。前端构建、Pint、actionlint 和工作流脚本语法检查通过。
+- 本机为 Apple Silicon，未运行原生 Windows 安装、重装、拒绝降级、启动和卸载，未使用 Azure 或 Apple 真实凭据。临时密钥及模拟 OSS 仅用于回归。未推送、上传或生产发布。候选包禁止商户分发。Windows 原生用例须在正式发布前由流水线通过。
+
+## 2026-12-19 钱包版本检查与自动发布（当前工作区）
+
+- 为消除每次手工发布的步骤，在[受保护的主分支工作流](../.github/workflows/wallet-release.yml)接入递增版本检查、双平台构建、Apple 签名与公证、Ed25519 清单签名、私有 OSS 回读和同名冲突拒绝。服务端支持独立的只读存储配置，未增加数据库迁移或修改资金授权。
+- [部署脚本](../deploy.sh)恢复服务后自动运行[预检与同步](../app/Console/Commands/SyncWalletRelease.php)，[计划任务](../routes/console.php)每十分钟补查。旧版继续服务到新包齐备。[支付方式归集指南](../resources/views/filament/resources/payment-method-resource/wallet-guide.blade.php)显示受权限保护的安装包、清单、签名和 SHA-256。见 [D-111](decisions.md#d-111-钱包随部署自动发布) 和[首次配置](../doc/deployment.md#3211-钱包自动发布)。
+- 验证通过。PHP 8.3、SQLite 内存库下的发布、部署、下载权限及既有插件回归共 130 项、1117 个断言。钱包测试 240 项，含临时 Ed25519 密钥、模拟 OSS 中断与冲突以及 Node 签名、PHP 发布、客户端下载验签互操作。候选包两项检查通过，macOS 已隔离启动，Linux 仅检查归档。临时副本递增到 0.8.1，实际完成两平台未签名构建并核对界面及版本。前端构建、两条下载路由、脚本语法及 Pint 均通过。
+- 项目仍为 0.8.0 验收版，预检跳过。未执行线上工作流、Apple 正式签名公证、真实 OSS 上传、生产部署或主网转出。Windows 暂无分发包。使用真实证书和环境前须验证分支保护、凭据、存储授权及多节点切换。
+
+## 2026-12-19 SSCPay Wallet 第八阶段本地安全验收与上线准备（当前工作区）
+
+- [钱包 0.8.0](sscpay-wallet-development-plan.md#第八阶段验收)提供网络状态、[后台中英文归集指南](../resources/views/filament/resources/payment-method-resource/wallet-guide.blade.php)、[逐资产证据表及离线核对工具](sscpay-wallet-development-plan.md#124-逐链证据表)、[安装验签与回退](../doc/deployment.md#3210-钱包候选包与回退)。Linux 提供图形桌面用户服务。无需新依赖、平台迁移或在支付服务器常驻签名进程。见 [D-110](decisions.md#d-110-钱包候选包与逐链安全验收)。
+- 修正历史配对可取得归集凭证、部分手动路径遗漏其他渠道恢复地址和 ERC20 补费账户检查的问题。五个分支在发送前复核，签后撤权保留原交易和占用。BTC/LTC 在应用入口外的底层签名函数也禁止主网。加固[本地 SQLite 文件和恢复文件](../wallet/src/core/local-file.ts)、来源读取、候选筛选、[Linux 会话检查](../wallet/src/linux-session.ts)和启动参数限制。
+- PHP 8.3.35、SQLite 内存库相关回归 1,211 项、12,104 断言通过。随后保留[三种保管人 × 五资产跨端回归](../tests/Feature/CryptoWalletSyncTest.php)，打开 `SSCPAY_WALLET_INTEROP=1` 重跑钱包组 149 项、3,508 断言通过，包含 15 个跨端用例、396 次签名请求，和前述套件有重叠。进程管道连接真实 Laravel 路由和[编译客户端](../wallet/test/laravel-interop.mjs)，密钥库及入账为测试替身，核对越权、撤权、历史只读、另一商户正常和账本未变。独立临时 MySQL 8.0.33 的钱包与并发测试 136 项、1,328 断言通过，包含[三进程兑换配对码和跨商户并发导入](../tests/Feature/MySqlSettlementConcurrencyTest.php)。
+- Node 26.13.1 钱包测试 237 项通过，含五资产[进程中断恢复](../wallet/test/crash-recovery.test.ts) 10 项，子进程分别在写入中及提交后被强制终止，使用模拟的签名密文验证真实 SQLite 事务与占用。Electron 10 项、根前端 69 项、分发包检查 2 项通过。根前端和桌面构建、Pint、5 条设备路由、部署脚本语法和空白检查通过。本次钱包 `npm audit` 未报告已知漏洞。
+- [容量测试](../wallet/test/capacity.acceptance.ts)两项通过，单个 Sepolia 来源派生 366,000 个测试地址，写入 3,660 个批次，模拟 36,600 个已占用来源。一轮对比中空队列扫描从 19,979 ms 降至 78 ms，新增索引使测试库从约 346 MB 增至 437 MB。500 条后中断、限流、超时、重启续传共 2,000 条并筛选 200 笔候选耗时 2,932 ms。最终复跑空队列扫描 80 ms，断点追赶 2,591 ms。另用 4,000 个 BTC 地址核对同交易不同输出，最终复跑 8 ms。以上为本机样本，无法据此推算平台全链路峰值或全部历史地址积压时的吞吐。
+- 本地 `wallet/release/` 的 macOS arm64 ZIP 摘要为 `5a215bb050950771311130da93f9a9f9fb458c8721d62077ff3a402d564e0184`，Linux x64 tar.gz 摘要为 `b4c3cb1a9d1eb4e730658f003fd1ff3a8888079c0042bd2b1f1421ff391fdcf8`。已比对两个包中的编译模块、界面和清单，macOS ad hoc 签名检查及临时目录真实启动通过，Linux 仅静态检查。两套五资产空证据表均按预期被拒绝。归档和空表仅为本机产物，重新构建后必须重新核对摘要。
+- **未放行。** 未使用真实钱包或资金，未在生产安装、部署、启用自动归集。两包均无正式发布签名，尚缺 Apple 公证、独立安全复核、Linux 实机锁屏与系统密钥库、跨物理设备恢复、硬件断电、实际 TLS 与回调、逐链真实收款归集和取款、平台容量及逐链小额试运行证据。五种资产主网转出全部保持关闭。
+
+## 2026-12-19 SSCPay Wallet 第七阶段五资产限时自动归集（当前工作区）
+
+- [钱包 0.7.0](sscpay-wallet-development-plan.md#第七阶段试用)提供默认关闭的本地开关、试运行、来源与网络级停止、全局急停、脱敏告警及导出。按原保管方、订单商户、来源和资产分别授权。开启前复核同目标手动归集，授权到期或停止后须本人重新开启。最小化和闲置会隐藏钱包，保留限时任务。锁屏、休眠、手动锁定、重启不保留授权。
+- [调度器](../wallet/src/core/auto-runner.ts)驱动[五资产执行器](../wallet/src/core/auto-engine.ts)，沿用原测试网交易检查和单设备防重。[限时密钥](../wallet/src/core/auto-grant.ts)仅在内存保存授权，按[本机快照及流水](database.md#钱包手动归集记录)预占原款、费用及补款上限。签名写入与尝试标记同事务，管理进程核对原哈希、手动接管的后继和预算回退。未新增依赖。
+- [自动凭证查询](../app/Http/Controllers/CryptoWalletController.php)保留手动路径，自动路径加入设备签名覆盖的 `automatic=1`，按原网络权限增加[普通准确入账检查](../app/Services/CryptoWalletSweepCheckService.php)，拒绝人工核销、迟到和归属冲突。无新增平台迁移或常驻代签服务。见[部署说明](../doc/deployment.md#329-自动归集测试环境)与 [D-109](decisions.md#d-109-限时自动归集由钱包保管方逐来源开启)。
+- 钱包核心 208 项、Electron 10 项、根前端 69 项通过。包括五资产本地签名、独立进程、模拟 IPC 开关、三层暂停、广播前撤权、断网恢复、补款不重复、策略和账本篡改、双写冲突及人工接管。两工程构建、Pint、脚本语法、路由、相对链接和空白检查通过。
+- PHP 关联测试在内存 SQLite 通过 1,200 项、11,918 断言。钱包核查、回调、轮询及链上验证重点套件在内存 SQLite 与独立 MySQL 8.0.33 各通过 213 项、2,929 断言。编译后的 WalletSync 与 Laravel HTTP 内核通过临时进程管道联调五种资产，47 条请求、92 个断言，含双地址核对、迟到款拦截和账本不重复。
+- 本轮测试使用临时密钥和模拟链节点，界面、真实签名进程及 Laravel 内核分开验证。没有公开测试网广播、真实 TLS 回调或生产部署。主网转出、无人值守开机、长期容量和独立安全审计仍待后续验收。请勿回退整个签名设备或在多台设备上并用同一助记词。
+
+## 2026-12-19 SSCPay Wallet 第六阶段 Shasta 手动归集（当前工作区）
+
+- [钱包 0.6.0](sscpay-wallet-development-plan.md#第六阶段试用)增加 USDT-TRC20 测试代币手动归集。原测试备份可恢复独立的 TRX 手续费及能量账户，公开收款配置不变。新增[本地策略](../wallet/src/core/tron-policy.ts)、[签名和验签](../wallet/src/core/tron-sign.ts)、[节点适配](../wallet/src/core/tron-node.ts)、[归集流程](../wallet/src/core/tron-sweeps.ts)和[本机归档](database.md#钱包手动归集记录)。按需激活、委托已有能量、补一次 TRX 差额、转出代币、撤回委托和回收可核实余费。全程保留独立确认与费用上限，委托时预留撤回成本。没有新增钱包运行时依赖。
+- [后台凭证核查](../app/Services/CryptoWalletSweepCheckService.php)新增独立的 `crypto_wallet.tron_sweep_check`，按原绑定及订单商户核验已入账来款、创世块、合约及回执位置。钱包复查总钱包和手续费地址的用途，节点准备完成后再次核对权限。见[部署说明](../doc/deployment.md#328-shasta-测试网手动归集)和 [D-108](decisions.md#d-108-shasta-归集按保管方核算资源和补款)。沿用现有权限同步，无新增平台迁移或商户账务动作。
+- 钱包核心 171 项通过，其中 TRON 30 项。覆盖完整六步、资源与预算不足、原文重播、过期重建、同范围重新配对、失败计费、篡改档案、签名后撤权和跨归属拒绝。用独立 TronWeb 6.5.2 离线比对六种操作的交易 ID、签名字节与恢复地址。Electron 8 项通过，包含模拟 IPC 的桌面交互与独立签名进程。根前端 69 项通过，两个工程构建、Pint、部署脚本语法、设备路由和空白检查通过。
+- PHP 关联回归在内存 SQLite 通过 1,191 项、11,796 断言。重点套件在内存 SQLite 和隔离 MySQL 8.0.33 各通过 173 项、1,739 断言。编译后的 WalletSync 与 Laravel HTTP 内核经临时进程管道完成配对、同步和双地址核查联调，包括另一商户占用手续费地址、两次请求之间确认策略变化时拒绝。
+- Shasta 通过模拟节点验证，未在公开测试链广播或验证真实通知。未动用真实资金、未部署。节点需支持区块详情和资源查询，过期逐块核验在限流节点上可能超时，保留原占用。系统密钥库换机恢复、正式环境签名与并发容量仍待验证。未开放主网转出、无人值守、质押本金操作或外部能量租赁。
+
+## 2026-12-19 SSCPay Wallet 第五阶段 Sepolia 手动归集（当前工作区）
+
+- [钱包 0.5.0](sscpay-wallet-development-plan.md#第五阶段试用)增加 ETH、USDT-ERC20 测试代币手动归集，保留原备份及五个接收分支。新手续费账户不进入收款配置。[交易编排](../wallet/src/core/evm-sweeps.ts)和[本机记录](database.md#钱包手动归集记录)按订单地址锁定目标、费用及交易序号。补费、转出、回收分别由[签名进程](../wallet/src/core/evm-sign.ts)核验，归档后才广播。[节点复核](../wallet/src/core/evm-node.ts)按锁定单价和最新区块模拟，防止补费缺口变化或重复补费。独立钱包依赖 ethers 6.17.0，单独锁定 ws 8.23.3 后 npm 审计告警归零。
+- [后台归集核查](../app/Services/CryptoWalletSweepCheckService.php)沿用配对签名，增加独立权限 `crypto_wallet.evm_sweep_check`，按原保管方、渠道、实际订单商户重新核对来款、目标摘要、合约及确认策略。部署沿用现有权限同步，见[启用说明](../doc/deployment.md#327-sepolia-测试网手动归集)与 [D-107](decisions.md#d-107-sepolia-归集分步授权与补费隔离)。无新增服务器迁移、平台签名服务或商户账务动作。
+- 钱包核心 141 项、Electron 6 项、根前端 69 项通过。PHP 关联回归 SQLite 1,180 项、11,690 断言。重点套件在 SQLite 和独立 MySQL 8.0.33 各通过 201 项、2,277 断言。临时进程管道连接桌面核查与 Laravel 真实路由，三类身份 × 两种资产共 6 组、60 个请求、96 条行为断言通过。钱包与根前端构建、Pint、部署脚本语法、路由和空白检查通过。
+- 隔离 Anvil 1.7.1 测试链使用链 ID 11155111 和临时六位小数代币。[归集回归](../wallet/test/evm-sweeps.test.ts)之外，还在本机实际签名并挖块核对 ETH 转出、补费、代币转出和余费回收，覆盖跨块锁价、丢失广播响应、逐笔重启、原文重播、区块回退和合约回滚。一次联调中代币实收 100.000123，补入 1,313,256,000,000,000 wei，代币转账实际消耗 47,313,858,920,202 wei，回收 1,244,942,140,785,798 wei，回收本身另计 Gas。
+- 平台路由、模拟 IPC 的界面、真实独立签名与本地链分开验证。本地链测试使用代用平台响应、安全存储和确认按钮。未接入真实 TLS、公网测试链或真实支付通知，未动用实际资金或部署。暂不支持内部转账归集、卡单加价替换、主网转出及无人值守执行。需继续验证独立安全审计、系统密钥库恢复和共用补费账户历史记录增长带来的性能影响。
+
+## 2026-12-18 SSCPay Wallet 第四阶段 BTC 和 LTC 测试网手动归集（当前工作区）
+
+- [钱包 0.4.0](sscpay-wallet-development-plan.md#第四阶段试用)在 BTC Testnet3 和 LTC 测试网支持手动选取已入账地址、估算费用、预览、独立进程签名、广播、查链和原文重播。引入独立钱包依赖 `@scure/btc-signer` 2.5.0。[节点核查](../wallet/src/core/utxo-node.ts)对照每笔核准来款及区块证据，[本地签名](../wallet/src/core/utxo-sign.ts)限定单目标、无找零，核对输入合计、实收、费用和签名后费率。[归集流程](../wallet/src/core/manual-sweeps.ts)在广播前先加密归档并锁定输入，重启或移除设备授权后保留[本地记录](database.md#钱包手动归集记录)。
+- 按 [D-106](decisions.md#d-106-btc-和-ltc-手动归集按保管方和订单商户隔离)分别核查原保管方和实际订单商户。[核查服务](../app/Services/CryptoWalletSweepCheckService.php)复用设备签名和审计，新增权限 `crypto_wallet.sweep_check`。拒绝不同归属复用分支、待补查、证据变化或目标命中订单和预留地址。单项刷新在地址离开范围时不再返回旧缓存。平台不增加交易表，不改商户账务、支付协议或插件。[部署](../doc/deployment.md#326-btc-和-ltc-测试网手动归集)沿用既有权限同步。
+- 本地回归通过。钱包核心 106 项，Electron 4 项（含模拟 IPC 界面及独立进程实际签名），根前端 69 项。PHP 关联回归 SQLite 内存 1,166 项、11,561 断言，其中重点套件另在 SQLite 和独立 MySQL 8.0.33 各通过 187 项、2,148 断言。临时进程管道连接桌面凭证核查与真实 Laravel 路由，BTC 和 LTC 主网、测试网四组只读联调共 20 断言。使用测试向量、代用密钥存储和本地数据库。钱包与根前端构建、运行依赖审计、Pint、部署脚本语法、设备路由和空白检查通过。
+- 隔离 regtest 的 Bitcoin Core 32.1 与 Litecoin Core 0.21.5.8 均无外部对等连接。使用测试签名模块完成双输入交易入池、广播、出块、到账、区块回退与恢复。BTC 输入 3,000,000 sat，实收 2,998,220 sat，矿工费 1,780 sat。LTC 输入 3,000,000 litoshi，实收 2,996,600 litoshi，矿工费 3,400 litoshi。该项验证直接连接本地 Core，桌面、平台和 Esplora 分开测试。未在公开测试网或主网转账，未部署。真实 TLS、公开测试网全流程、系统密钥库迁移和独立安全审计仍待验收。主网、其他资产转出和自动模式保持关闭。
+
+## 2026-12-18 SSCPay Wallet 第三阶段只读同步和分商户对账（当前工作区）
+
+- [钱包 0.3.0](sscpay-wallet-development-plan.md#第三阶段试用)按原始渠道归属发放只读权限。商户自有渠道限本商户，代理与超管名下的系统渠道限原绑定账号，共享渠道按实际订单商户分开配对和撤销。后台提供[账号授权、设备配对和离线清单](../app/Filament/Support/WalletAccessAction.php)，沿用动态验证码。撤销不影响原订单和账务，无法收回离线副本。不同保管方需要独立钱包，详见 [D-104](decisions.md#d-104-钱包只读授权按原始归属和订单商户隔离)。
+- 新增[设备、审计及地址版本表](database.md#钱包只读授权与地址版本)与四条[设备路由](../routes/wallet.php)。[同步服务](../app/Services/CryptoWalletSyncService.php)分批核对历史来源并保存变化，续页固定截止序号。钱包[本地复派地址](../wallet/src/core/sync.ts)，[独立查链](../wallet/src/core/balances.ts)核对交易、输出或日志和余额。凭证经操作系统加密，地址缓存和离线文件需单独保护。部署沿用增量迁移和权限同步，见[启用条件](../doc/deployment.md#325-钱包只读同步与离线清单)。
+- [回调兼容](decisions.md#d-105-已入账订单收到新交易通知时独立核验)区分新交易待查和原入账证明丢失。待查时拦截取款，确认无关后不重开核准。人工调整和跨报价收款按最新核准和整单证据复核，再分地址展示。ETH 内部调用暂交人工复核。
+- PHP 8.3 隔离 SQLite 内存库扩大回归 1,145 项、11,280 个断言通过。最后补充核准过的异常收件场景，调整 MySQL 原生 JSON 键顺序引起的测试基准差异后，SQLite 相关四组 102 项、1,386 个断言通过。独立 MySQL 8.0.33 五组复跑 112 项、1,515 个断言通过，另验证了钱包迁移、定向回滚和重建。Pint、部署脚本语法检查、前端构建和根项目 JavaScript 69 项通过。
+- 钱包 Node 68 项、Electron 2 项通过。独立 Chrome 验证生成配对内容、选中及关闭清空。五种资产主网和测试网配置通过临时跨端联调，共 10 组、240 个断言，含跨商户隔离、101 地址分页、历史变更、单项刷新、撤权和离线导入。使用进程管道、内存凭证替身和模拟节点，未连接业务库或真实链。实际 TLS 代理、系统密钥库、跨设备、Windows 和大规模并发未验收。第三阶段不提供补费、签署链上交易或转账能力。
+
+## 2026-12-18 SSCPay Wallet 第二阶段公开配置与批量导入（当前工作区）
+
+- 桌面版 0.2.0 增加[公开配置导出](../wallet/src/core/payment-config.ts)。主网导出五项，测试网可按合约配置导出三至五项。复用本地新文件写入和锁定保护，备份格式及钱包依赖未变。见[操作步骤](sscpay-wallet-development-plan.md#第二阶段试用)。
+- 支付方式列表新增[导入入口](../app/Filament/Support/ImportWalletAction.php)。浏览器先校验文件和扩展公钥指纹。[服务端](../app/Services/CryptoWalletPackageService.php)独立核对模板、链、脚本、指纹和两个恢复地址。[事务导入](../app/Services/CryptoWalletImportService.php)重验权限、商户、合约及动态验证码，创建停用渠道并保留[绑定和审计](database.md#钱包配置导入)。重复导入不改既有设置，冲突整批回滚。已绑定渠道不能直接换配置或转交。见 [D-103](decisions.md#d-103-钱包公开配置与渠道绑定)。
+- [部署脚本](../deploy.sh)随现有迁移和权限同步补齐缺失模板，保留已有模板的名称、配置和停用状态。未自动授予商户导入权限。未更改商户接口、网关协议、已有订单、地址计数规则及账务路径。
+- macOS 钱包核心与跨端测试 32 项、Electron 桌面流程 2 项、根项目 JavaScript 测试 69 项和 Vite 构建通过。独立 Chrome 结合临时 SQLite 实测错误 JSON 和备份未上传，主网样本可预览五项、切换勾选，验证码确认后新增五个停用渠道、五条绑定和一条成功审计。
+- PHP 8.3 内存 SQLite 扩展回归 1,027 项、10,247 个断言通过。首次运行遇到 PHP 128 MiB 内存限制，重跑仅对测试命令使用 512 MiB。补充商户管理范围变更用例后，[导入](../tests/Feature/Filament/CryptoWalletImportTest.php)与[配置包校验](../tests/Feature/CryptoWalletPackageTest.php)定向 49 项、254 个断言在 SQLite 和独立 MySQL 8.0.33 上均通过。另在 MySQL 验证了迁移、回滚、重建及索引外键。未部署到业务库，未做真实资金、并发压测、跨设备及 Windows 验收。地址同步、签名及归集留待后续阶段。
+
+## 2026-12-18 SSCPay Wallet 第一阶段离线钱包（当前工作区）
+
+- 建立独立的 [wallet 工程](../wallet/package.json)，支持 24 词创建、四词抽查、可选附加口令、加密文件、恢复和五个接收分支核对。随附[首页截图](assets/sscpay-wallet-home.png)、[运行步骤](sscpay-wallet-development-plan.md#第一阶段试用)及 [D-102](decisions.md#d-102-钱包首版离线恢复与地址核对)。未变更 Laravel、根项目依赖、部署和数据库。
+- Electron 45.8.2 内置 Node 24.24.0 不支持原生 Argon2 运算。已验证同参数便携实现与 Node 26.13.1 原生实现双向兼容。依赖按[独立锁文件](../wallet/package-lock.json)安装，npm 审计未报告已知漏洞。该结果不代表已完成独立安全审计。
+- macOS Apple Silicon 下钱包核心与跨端测试 25 项、Electron 桌面流程 2 项通过。主网与测试网共 40 个地址及 10 个来源指纹与 PHP 一致，现有 PHP 单元测试 21 项、22 个断言通过。测试通过临时文件选择器和两个隔离配置目录验证，未在两台物理设备或 Windows 验收。未联网查链、签名、广播或使用真实资金。
+- 下一阶段再开发公开配置包和后台批量导入。当前加密备份只能在本地钱包打开，绝不能上传 SSCPay。
+
+## 2026-12-18 SSCPay Wallet 五种资产开发方案与标志（第一阶段开发前）
+
+- 新增 [SSCPay Wallet 开发方案](sscpay-wallet-development-plan.md)和[透明背景标志](assets/sscpay-wallet-logo.png)。细化钱包恢复、公开配置导入、授权同步、本地签名和分阶段验收。[架构](architecture.md)、[链上收款方案](blockchain-payment-plan.md#10-本地归集工具)和[归集教程草案](../doc/blockchain-local-sweep-guide.md)已互相衔接。按现有代码更正原方案中确认策略尚未接入的旧描述。
+- 实现前需验证[补费与归集回调的影响](sscpay-wallet-development-plan.md#82-回调和入账证明)，包括已入账请求收到新交易的未确认通知，以及人工处理后的订单出现已忽略收件。保留原交易失效时的复核保护。
+- 已检查文档渲染、相对链接、五套模板、九个配置字段、标志透明度和缩小显示。现有公钥派生、地址分配、配置、核验、回调、入账、复核及取款测试在 SQLite 内存库和模拟链数据下通过，共 302 项、3,417 个断言。未改程序、依赖或数据库结构。钱包尚未实现，MySQL 并发、真实钱包、节点联调及资金归集均未验收。
+
 ## 2026-12-17 付款站 PayPal JS 和 REST 禁用电子支票（当前工作区）
 
 - 网关插件 `1.20.0` 在[共用建单请求](../plugins/merchant/sscpay-gateway-aggregator/src/Gateways/PayPalRestClient.php)中强制即时付款，保留原订单金额、回跳地址、收货地址限制和幂等键。建单与查单共用[授权链接校验](../plugins/merchant/sscpay-gateway-aggregator/src/Core/PayPalPaymentRecovery.php)，兼容 `payer-action` 和 `approve`。旧订单及在途扣款继续按原流程处理，商户 API 不变。见 [D-101](decisions.md#d-101-paypal-js-和-rest-强制即时付款) 和[升级说明](../plugins/merchant/sscpay-gateway-aggregator/UPGRADE.md)。

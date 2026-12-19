@@ -218,6 +218,46 @@ class MerchantRolePermissionsTest extends TestCase
         }
     }
 
+    #[TestWith([Permissions::CRYPTO_WALLET_IMPORT, 'Import public wallet configuration', '导入钱包公开配置'])]
+    #[TestWith([Permissions::CRYPTO_WALLET_PAIR, 'Pair read-only wallet devices', '配对只读钱包设备'])]
+    #[TestWith([Permissions::CRYPTO_WALLET_EXPORT, 'Export wallet address lists', '导出钱包地址清单'])]
+    #[TestWith([Permissions::CRYPTO_WALLET_SWEEP_CHECK, 'Check BTC and LTC manual sweep evidence', '核对 BTC 和 LTC 手动归集凭证'])]
+    #[TestWith([Permissions::CRYPTO_WALLET_EVM_SWEEP_CHECK, 'Check ETH and ERC20 manual sweep evidence', '核对 ETH 和 ERC20 手动归集凭证'])]
+    #[TestWith([Permissions::CRYPTO_WALLET_TRON_SWEEP_CHECK, 'Check USDT-TRC20 manual sweep evidence', '核对 USDT-TRC20 手动归集凭证'])]
+    public function test_wallet_permissions_require_an_explicit_role_grant_and_reseeding_preserves_revocation(string $permission, string $english, string $chinese): void
+    {
+        $merchant = $this->merchant('Existing merchant');
+        $operator = User::factory()->create(['merchant_id' => $merchant->id, 'is_super_admin' => false, 'status' => true]);
+        $operator->assignRole($this->role($merchant, MerchantRoleProvisioningService::PAYMENT_CHANNEL_ADMIN_LABEL));
+        $this->assertDatabaseHas('permissions', ['name' => $permission, 'guard_name' => 'web']);
+        $this->assertTrue(auth()->user()->can($permission));
+        $this->assertTrue($operator->can(Permissions::PAYMENT_METHODS_MANAGE));
+        $this->assertFalse($operator->can($permission));
+        $this->assertFalse(Role::query()->whereHas('permissions', fn ($query) => $query->where('name', $permission))->exists());
+
+        $original = $this->templateData();
+        $selected = $original;
+        $selected['payment_channel_admin'][] = $permission;
+        app()->setLocale('en');
+        Livewire::test(MerchantRolePermissions::class)->assertSee($english);
+        app()->setLocale('zh_CN');
+        $page = Livewire::test(MerchantRolePermissions::class)->assertSee($chinese);
+        $page->fillForm($selected)->call('save')->assertHasNoFormErrors()->assertNotified();
+        $this->seed(PermissionSeeder::class);
+
+        $future = $this->merchant('Future merchant');
+        $this->assertTrue($operator->fresh()->can($permission));
+        $this->assertTrue($this->role($future, MerchantRoleProvisioningService::PAYMENT_CHANNEL_ADMIN_LABEL)->hasPermissionTo($permission));
+        $this->assertFalse($this->role($future, MerchantRoleProvisioningService::MERCHANT_ADMIN_LABEL)->hasPermissionTo($permission));
+        $this->assertFalse(app(PlatformRoleProvisioningService::class)->provisionMerchantManagerRole()->hasPermissionTo($permission));
+
+        $page->fillForm($original)->call('save')->assertHasNoFormErrors()->assertNotified();
+        $this->seed(PermissionSeeder::class);
+        $this->assertFalse($operator->fresh()->can($permission));
+        $this->assertTrue($operator->fresh()->can(Permissions::PAYMENT_METHODS_MANAGE));
+        $this->assertFalse($this->role($future, MerchantRoleProvisioningService::PAYMENT_CHANNEL_ADMIN_LABEL)->hasPermissionTo($permission));
+    }
+
     public function test_merchant_payment_confirmation_requires_an_explicit_role_template_grant(): void
     {
         $confirm = Permissions::CRYPTO_PAYMENTS_CONFIRM;

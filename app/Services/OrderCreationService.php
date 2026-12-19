@@ -27,6 +27,7 @@ use App\Models\SystemConfig;
 use App\Services\PaymentGateway\Exceptions\PaymentGatewayException;
 use App\Services\PaymentGateway\PaymentGatewayService;
 use App\Support\CryptoCheckoutGuard;
+use App\Support\CryptoNetworkPolicy;
 use App\Support\OrderTelegramSummary;
 use Brick\Math\BigDecimal;
 use Illuminate\Database\Eloquent\Builder;
@@ -573,7 +574,7 @@ class OrderCreationService
 
         if ($method->payment_type === 'crypto') {
             try {
-                if (! CryptoCheckoutGuard::enabled() || ! $method->configMap?->is_active) {
+                if (! CryptoCheckoutGuard::enabled() || ! CryptoNetworkPolicy::allowsCheckout($method, $merchant->id) || ! $method->configMap?->is_active) {
                     throw new \DomainException('Crypto checkout is disabled.');
                 }
                 $this->cryptoConfiguration->validate($method->only(['payment_type', 'config_map_id', 'config']), $method);
@@ -783,7 +784,7 @@ class OrderCreationService
             ->where('is_active', true)
             ->first();
 
-        if (! $method || ($method->payment_type === 'crypto' && ! CryptoCheckoutGuard::enabled())) {
+        if (! $method || ($method->payment_type === 'crypto' && (! CryptoCheckoutGuard::enabled() || ! CryptoNetworkPolicy::allowsCheckout($method, $merchant->id)))) {
             throw new PaymentMethodNotAvailableException($methodKey);
         }
 

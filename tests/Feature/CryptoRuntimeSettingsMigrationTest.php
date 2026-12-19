@@ -38,6 +38,38 @@ class CryptoRuntimeSettingsMigrationTest extends TestCase
         $this->assertSame('10', CryptoRuntimeSettings::get('timeout'));
     }
 
+    public function test_mainnet_switches_default_off_even_for_existing_checkout_and_preserve_operator_choices_on_redeployment(): void
+    {
+        $keys = ['mainnet_checkout_enabled', 'mainnet_sweep_enabled', 'sweep_paused'];
+        foreach (['btc', 'ltc', 'eth', 'usdt_erc20', 'usdt_trc20'] as $asset) {
+            $keys[] = 'mainnet_checkout.'.$asset;
+            $keys[] = 'mainnet_sweep.'.$asset;
+        }
+        SystemConfig::set('crypto.checkout_enabled', true);
+        foreach ($keys as $name) {
+            SystemConfig::query()->where('config_key', 'crypto.'.$name)->delete();
+            Cache::put('system_config:crypto.'.$name, 'true');
+        }
+        $migration = require database_path('migrations/2026_12_19_031705_add_crypto_mainnet_switches_to_system_configs.php');
+        $migration->up();
+        foreach ($keys as $name) {
+            $this->assertFalse(CryptoRuntimeSettings::get($name));
+            $this->assertDatabaseHas('system_configs', [
+                'config_key' => 'crypto.'.$name, 'config_value' => 'false', 'value_type' => 'boolean', 'group' => 'crypto',
+            ]);
+        }
+
+        SystemConfig::set('crypto.sweep_paused', true);
+        SystemConfig::set('crypto.mainnet_checkout.btc', true);
+        $migration->up();
+        $migration->down();
+
+        $this->assertTrue(CryptoRuntimeSettings::get('sweep_paused'));
+        $this->assertTrue(CryptoRuntimeSettings::get('mainnet_checkout.btc'));
+        $this->assertFalse(CryptoRuntimeSettings::get('mainnet_sweep.btc'));
+        $this->assertTrue(CryptoRuntimeSettings::get('checkout_enabled'));
+    }
+
     public function test_upgrade_imports_cached_legacy_config_encrypts_keys_and_preserves_false_and_snapshots(): void
     {
         $this->removeRuntimeSettings();

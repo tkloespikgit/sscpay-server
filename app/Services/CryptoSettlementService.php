@@ -43,11 +43,13 @@ final class CryptoSettlementService
             $resolution = CryptoPaymentResolution::query()->forMerchant($merchantId)
                 ->where('order_id', $order->id)->whereIn('action', ['accept', 'adjust'])->latest('id')->first();
             if ($resolution && $request->review_reason === null && $request->status !== 'review') {
-                if (app(CryptoPaymentEvidenceService::class)->capture($order)['hash'] === $resolution->evidence_hash) {
-                    return 'credited';
-                }
+                $evidence = app(CryptoPaymentEvidenceService::class);
 
-                return $this->review($order, $request, 'resolved_evidence_changed');
+                return match ($evidence->compareResolution($resolution, $evidence->capture($order))) {
+                    'unchanged' => 'credited',
+                    'pending' => 'waiting',
+                    default => $this->review($order, $request, 'resolved_evidence_changed'),
+                };
             }
             if ($request->status === 'review' || $request->review_reason !== null) {
                 CryptoCheckoutGuard::markOrderForReview($order);
@@ -86,7 +88,7 @@ final class CryptoSettlementService
                     return $this->review($order, $request, 'credited_evidence_changed');
                 }
 
-                return 'credited';
+                return $receipts->where('status', 'pending')->exists() ? 'waiting' : 'credited';
             }
             if (($order->paid_at !== null || $order->status === 'expired') && $gross === '0') {
                 return 'waiting';

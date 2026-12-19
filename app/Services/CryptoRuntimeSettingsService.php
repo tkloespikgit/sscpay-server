@@ -2,6 +2,8 @@
 
 namespace App\Services;
 
+use App\Exceptions\BalanceOperationException;
+use App\Filament\Support\FinanceSecurity;
 use App\Models\CryptoAddressMonitor;
 use App\Models\SystemConfig;
 use App\Models\User;
@@ -20,16 +22,19 @@ final class CryptoRuntimeSettingsService
     /** @param array<string, mixed> $values */
     public function save(User $actor, SystemConfig $record, #[\SensitiveParameter] array $values, string $statePath = 'data'): SystemConfig
     {
-        abort_unless(User::query()->whereKey($actor->id)->where('status', true)->where('is_super_admin', true)->exists(), 403);
+        return DB::transaction(function () use ($actor, $record, $values, $statePath): SystemConfig {
+            $admin = User::query()->whereKey($actor->id)->where('status', true)->where('is_super_admin', true)
+                ->whereNull('merchant_id')->lockForUpdate()->first();
+            abort_unless($admin, 403);
 
-        return DB::transaction(function () use ($record, $values, $statePath): SystemConfig {
-            $name = CryptoRuntimeSettings::name($record->config_key);
             if (CryptoRuntimeSettings::isSecret($record->config_key)) {
                 // Lock both environments too: an operator may have used the same API key in both.
                 SystemConfig::query()->whereIn('config_key', ['crypto.api_key', 'crypto.testnet_key',
                     'crypto.mainnet_hmac_secret', 'crypto.testnet_hmac_secret'])->orderBy('id')->lockForUpdate()->get();
             }
             $fresh = SystemConfig::query()->lockForUpdate()->findOrFail($record->id);
+            abort_unless($fresh->config_key === $record->config_key, 403);
+            $name = CryptoRuntimeSettings::name($fresh->config_key);
             $secret = $fresh->value_type === SystemConfig::TYPE_SECRET;
             $attribute = $secret ? 'secret_value' : 'config_value';
             if (! array_key_exists($attribute, $values)) {
@@ -40,6 +45,13 @@ final class CryptoRuntimeSettingsService
             $field = $statePath.'.value_'.$type;
             if ($name !== null) {
                 $this->validate($name, $value, $field);
+                if (CryptoRuntimeSettings::requiresVerification($fresh, $value === 'true')) {
+                    try {
+                        FinanceSecurity::assertVerified($admin, is_string($values['mfa_code'] ?? null) ? $values['mfa_code'] : null);
+                    } catch (BalanceOperationException $exception) {
+                        throw ValidationException::withMessages([$statePath.'.mfa_code' => $exception->getMessage()]);
+                    }
+                }
             }
             if ($secret && $fresh->secret_value !== $value) {
                 $environment = in_array($name, ['api_key', 'mainnet_hmac_secret'], true) ? 'mainnet' : 'testnet';
@@ -68,7 +80,7 @@ final class CryptoRuntimeSettingsService
     {
         $definition = CryptoRuntimeSettings::definitions()[$name];
         $rules = match (true) {
-            $definition['type'] === 'boolean' => ['required', 'in:true,false'],
+            $definition['type'] === 'boolean' => ['required', 'string', 'in:true,false'],
             str_ends_with($name, '_hmac_secret') => ['nullable', 'string', 'min:16', 'max:100', 'regex:/^[^\s\x00-\x1f]+$/D'],
             $definition['type'] === 'secret' => ['nullable', 'string', 'max:4096', 'regex:/^[^\s\x00-\x1f]+$/D'],
             str_contains($name, '_min_confirmations.') => ['nullable', 'integer', 'min:1', 'max:100000'],

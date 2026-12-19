@@ -3,6 +3,7 @@
 namespace App\Support;
 
 use App\Models\SystemConfig;
+use DomainException;
 use InvalidArgumentException;
 
 /** Database-backed runtime settings; never loads credentials from Laravel's config cache. */
@@ -12,8 +13,15 @@ final class CryptoRuntimeSettings
     public static function definitions(): array
     {
         $settings = [];
-        foreach (['checkout_enabled', 'subscriptions_enabled', 'verification_enabled', 'history_enabled', 'settlement_enabled'] as $name) {
+        foreach ([
+            'checkout_enabled', 'subscriptions_enabled', 'verification_enabled', 'history_enabled', 'settlement_enabled',
+            'mainnet_checkout_enabled', 'mainnet_sweep_enabled', 'sweep_paused',
+        ] as $name) {
             $settings[$name] = ['type' => 'boolean', 'default' => 'false'];
+        }
+        foreach (CryptoNetworkPolicy::MAINNET_ASSETS as $asset) {
+            $settings['mainnet_checkout.'.$asset] = ['type' => 'boolean', 'default' => 'false'];
+            $settings['mainnet_sweep.'.$asset] = ['type' => 'boolean', 'default' => 'false'];
         }
         foreach (['api_key', 'testnet_key', 'mainnet_hmac_secret', 'testnet_hmac_secret'] as $name) {
             $settings[$name] = ['type' => 'secret', 'default' => null];
@@ -53,6 +61,17 @@ final class CryptoRuntimeSettings
         return (self::definitions()[self::name($key) ?? '']['type'] ?? null) === 'secret';
     }
 
+    public static function requiresVerification(?SystemConfig $record, bool $enabled): bool
+    {
+        if ($record?->config_key === 'crypto.sweep_paused') {
+            return ! $enabled && $record->config_value !== 'false';
+        }
+
+        return $enabled && $record?->config_value !== 'true'
+            && (str_starts_with($record?->config_key ?? '', 'crypto.mainnet_checkout')
+                || str_starts_with($record?->config_key ?? '', 'crypto.mainnet_sweep'));
+    }
+
     public static function get(string $name, mixed $default = null): mixed
     {
         $definition = self::definitions()[$name] ?? throw new InvalidArgumentException('Unknown crypto runtime setting.');
@@ -63,6 +82,19 @@ final class CryptoRuntimeSettings
         $value = SystemConfig::get('crypto.'.$name, $default);
 
         return $definition['type'] === 'boolean' ? filter_var($value, FILTER_VALIDATE_BOOLEAN) : $value;
+    }
+
+    public static function webhookBase(): string
+    {
+        $base = self::get('webhook_base_url');
+        $parts = is_string($base) ? parse_url($base) : false;
+        if (! is_array($parts) || ($parts['scheme'] ?? null) !== 'https' || empty($parts['host'])
+            || isset($parts['user']) || isset($parts['pass']) || isset($parts['query']) || isset($parts['fragment'])
+            || ! in_array($parts['path'] ?? '', ['', '/'], true) || strlen($base) > 300) {
+            throw new DomainException('A dedicated HTTPS webhook origin must be configured.');
+        }
+
+        return $base;
     }
 
     /** Serialize subscription allocation against credential edits in the same database transaction. */

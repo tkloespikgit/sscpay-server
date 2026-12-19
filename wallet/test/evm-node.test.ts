@@ -1,0 +1,513 @@
+import assert from 'node:assert/strict';
+import { test, type TestContext } from 'node:test';
+import { Interface, Transaction, Wallet, id, toBeHex, toQuantity, zeroPadValue } from 'ethers';
+import type { EvmContext, EvmIntent, EvmStep } from '../src/core/evm.js';
+import { EthereumNode } from '../src/core/evm-node.js';
+import { activateMainnet, clearMainnet } from '../src/core/mainnet.js';
+import { contracts } from '../src/core/payment-config.js';
+
+const source = new Wallet(id('rpc fixture source'));
+const payer = new Wallet(id('rpc fixture fee payer'));
+const target = new Wallet(id('rpc fixture destination')).address;
+const contract = '0x5555555555555555555555555555555555555555';
+const abi = new Interface(['function transfer(address recipient, uint256 units)']);
+const rpcUrl = 'https://node.invalid/rpc';
+const incomingId = id('receipt');
+const native = 1_000_000_000_000_000_001n;
+const tokens = 55_000_007n;
+const hashes = (height: number) => id('block ' + height);
+const word = (value: bigint) => toBeHex(value, 32);
+type Call = { id: number; method: string; params: unknown[] };
+type Json = Record<string, unknown>;
+
+function location(height: number) {
+    return { blockHash: hashes(height), blockNumber: toQuantity(height), transactionIndex: '0x0' };
+}
+
+function event(height: number, txid: string, from: string, to: string, address = contract) {
+    const topic = (address: string) => zeroPadValue(address, 32);
+    return { ...location(height), address, transactionHash: txid, removed: false, logIndex: '0x7',
+        topics: [id('Transfer(address,address,uint256)'), topic(from), topic(to)], data: word(tokens) };
+}
+
+function fixture(t: TestContext, asset: 'ETH' | 'USDT' = 'ETH', mainnet = false) {
+    const token = asset === 'USDT';
+    const tokenAddress = mainnet ? contracts('mainnet').ethereum : contract;
+    const chainId = mainnet ? '0x1' : '0xaa36a7';
+    const position = token ? 'log:7' : 'native:0';
+    const evidence = { tx_hash: incomingId.slice(2), position, units: String(token ? tokens : native) };
+    const context: EvmContext = {
+        scope: { id: '1'.repeat(64), origin: 'https://pay.example.test', timestamp: new Date(Date.now() + 3600_000).toISOString(),
+            offline: false, binding: { ref: '2'.repeat(64), method_id: '42', owner: 'merchant:1', merchant_id: '1',
+                version: 1, network: mainnet ? 'ethereum-mainnet' : 'ethereum-sepolia', asset,
+                environment: mainnet ? 'mainnet' : 'testnet', source_fingerprint: '3'.repeat(64),
+                path: "m/44'/60'/" + ((mainnet ? 0 : 2) + Number(token)) + "'/0", script: 'eip55', contract_address: token ? tokenAddress : null } },
+        item: { ref: '4'.repeat(64), request_ref: '5'.repeat(64), index: 2, address: source.address, status: 'credited',
+            credited: true, review: false, version: 1, evidence: [evidence] },
+        proofs: [{ tx_hash: evidence.tx_hash, position, height: 10, block_hash: hashes(10) }], minimum: mainnet ? 12 : 5,
+        target, feeAddress: payer.address, contract: tokenAddress, refund: false,
+    };
+    if (mainnet) {
+        activateMainnet(context.scope, { auto: false, fund: token, delegate: false });
+        t.after(() => clearMainnet());
+    }
+    const incoming = { ...location(10), hash: incomingId, from: target, to: token ? tokenAddress : source.address,
+        value: toQuantity(token ? 0n : native), chainId };
+    const receipt = { ...incoming, transactionHash: incomingId, status: '0x1',
+        logs: token ? [event(10, incomingId, target, source.address, tokenAddress)] : [] };
+    const state = { latest: 25, confirmed: 18, wei: token ? 5n : native, tokens: token ? tokens : 0n, sourceNonce: 0,
+        spent: null as Json | null, receipt: null as Json | null, outgoingId: id('another transaction') };
+    const now = Math.floor(Date.now() / 1000);
+    function reply({ method, params: [first, second] }: Call): unknown {
+        switch (method) {
+            case 'eth_chainId': return chainId;
+            case 'eth_getBlockByNumber': {
+                const n = first === 'latest' ? state.latest : first === 'finalized' ? state.confirmed : Number(first);
+                const transactions = n === 10 ? [incomingId] : n === 18 ? [state.outgoingId] : [];
+                return { number: toQuantity(n), hash: hashes(n), timestamp: toQuantity(now - (25 - n) * 12),
+                    baseFeePerGas: '0x64', transactions };
+            }
+            case 'eth_maxPriorityFeePerGas': return '0xa';
+            case 'eth_getTransactionByHash': return first === incomingId ? incoming : state.spent;
+            case 'eth_getTransactionReceipt': return first === incomingId ? receipt : state.receipt;
+            case 'eth_getBalance': return toQuantity(first === source.address ? state.wei : native);
+            case 'eth_getTransactionCount': return toQuantity(first === source.address ? state.sourceNonce : 2);
+            case 'eth_getCode': return first === tokenAddress ? '0x6001' : '0x';
+            case 'eth_call': {
+                const { data } = first as { data: string };
+                if (data === '0x313ce567') return word(6n);
+                if (data.startsWith('0x70a08231')) return word(state.tokens);
+                if (data.startsWith('0xa9059cbb')) return mainnet ? '0x' : word(1n);
+                break;
+            }
+            case 'eth_estimateGas': return toQuantity((first as Json).data === '0x' ? 21000 : 50001);
+            case 'eth_sendRawTransaction': return state.outgoingId;
+        }
+        throw new Error('Unexpected RPC method ' + method + ' ' + String(second));
+    }
+    const calls: Call[] = [];
+    const mock = { respond: reply };
+    t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+        assert.equal(url, rpcUrl);
+        assert.equal(options.redirect, 'error');
+        assert.equal(options.credentials, 'omit');
+        assert.equal(options.method, 'POST');
+        assert.ok(options.signal);
+        const call: Call = JSON.parse(String(options.body));
+        calls.push(call);
+        const result = mock.respond(call);
+        return result instanceof Response ? result : Response.json({ jsonrpc: '2.0', id: call.id, result });
+    });
+    const controller = new AbortController();
+    const node = new EthereumNode(rpcUrl, controller.signal);
+    const posted = () => calls.filter(call => call.method === 'eth_sendRawTransaction').map(call => call.params[0]);
+    return { node, context, incoming, receipt, calls, posted, mock, reply, state, controller };
+}
+
+test('Sepolia verifies exact native wei and pins confirmed and pending account reads', async t => {
+    const { node, context, calls, posted } = fixture(t);
+    const quote = await node.inspect(context);
+    assert.deepEqual(quote, { sourceWei: String(native), sourceNonce: 0, tokenUnits: '0', feeWei: String(native), feeNonce: 2,
+        gasLimit: 21000, maxFeePerGas: '210', maxPriorityFeePerGas: '10' });
+    const balances = calls.filter(c => c.method === 'eth_getBalance' && c.params[0] === source.address);
+    assert.deepEqual(balances.map(c => c.params[1]), [
+        { blockHash: hashes(25), requireCanonical: true }, { blockHash: hashes(18), requireCanonical: true }, 'pending',
+    ]);
+    assert.deepEqual(posted(), []);
+});
+
+test('Sepolia simulates only transfer, pads gas by 20% and estimates funding of the exact shortfall', async t => {
+    const { node, context, calls, state } = fixture(t, 'USDT');
+    const quote = await node.inspect(context);
+    assert.equal(quote.gasLimit, 60002);
+    assert.equal(quote.tokenUnits, String(tokens));
+    const [token, funding] = calls.filter(c => c.method === 'eth_estimateGas');
+    assert.deepEqual(token?.params[2], { [source.address]: { balance: toQuantity(200000n * 210n) } });
+    const request = token?.params[0] as Json;
+    assert.equal(request.from, source.address);
+    assert.equal(request.to, contract);
+    assert.equal(request.data, abi.encodeFunctionData('transfer', [target, tokens]));
+    assert.equal(request.value, '0x0');
+    const simulation = calls.find(c => c.method === 'eth_call' && obj(c.params[0]).data === request.data);
+    assert.equal(obj(simulation?.params[0]).gas, toQuantity(60002));
+    assert.deepEqual(simulation?.params[2], { [source.address]: { balance: toQuantity(60002n * 210n) } });
+    assert.deepEqual(funding?.params[0], { from: payer.address, to: source.address, data: '0x',
+        value: toQuantity(60002n * 210n - 5n), maxFeePerGas: '0xd2', maxPriorityFeePerGas: '0xa' });
+    state.wei = 60_002n * 210n;
+    calls.length = 0;
+    await node.inspect(context);
+    assert.equal(calls.filter(c => c.method === 'eth_estimateGas').length, 1);
+    context.refund = true;
+    await assert.rejects(node.inspect(context), /USDT/);
+    state.tokens = 0n;
+    calls.length = 0;
+    const refund = await node.inspect(context);
+    assert.equal(refund.gasLimit, 21000);
+    assert.equal(refund.sourceWei, String(state.wei));
+    assert.equal((calls.find(c => c.method === 'eth_estimateGas')?.params[0] as Json).to, payer.address);
+});
+
+test('a later block can change the base fee, but the approved shortfall and both EIP-1559 prices stay fixed', async t => {
+    const { node, context, mock, reply, calls, state } = fixture(t, 'USDT');
+    const locked = await node.inspect(context);
+    let base = 1;
+    let estimate = 50001;
+    mock.respond = call => {
+        const [param] = call.params;
+        if (call.method === 'eth_getBlockByNumber' && (param === 'latest' || param === '0x1a')) {
+            const block = obj(reply({ ...call, params: ['0x1a', false] }));
+            return { ...block, baseFeePerGas: toQuantity(base) };
+        }
+        if (call.method === 'eth_estimateGas' && obj(param).to === contract) return toQuantity(estimate);
+        if (call.method === 'eth_maxPriorityFeePerGas') throw new Error('must not reprice');
+        return reply(call);
+    };
+    for (base of [1, 199, 200]) {
+        calls.length = 0;
+        assert.deepEqual(await node.inspect(context, locked), locked);
+        const estimates = calls.filter(c => c.method === 'eth_estimateGas').map(c => obj(c.params[0]));
+        assert.equal(estimates.length, 2);
+        assert.ok(estimates.every(tx => tx.maxFeePerGas === '0xd2' && tx.maxPriorityFeePerGas === '0xa'));
+        assert.equal(estimates[1]!.value, toQuantity(60002n * 210n - state.wei));
+        assert.ok(calls.some(c => c.method === 'eth_getTransactionCount' && c.params[0] === payer.address && c.params[1] === 'pending'));
+    }
+    base = 201;
+    await assert.rejects(node.inspect(context, locked), /基础费/);
+    base = 100;
+    estimate = 50002;
+    await assert.rejects(node.inspect(context, locked), /超出/);
+    estimate = 50000;
+    await assert.rejects(node.inspect(context, locked), /补费缺口/);
+    estimate = 50001;
+    await assert.rejects(node.inspect(context, { ...locked, feeNonce: 3 }), /手续费账户/);
+    state.wei++;
+    await assert.rejects(node.inspect(context, locked), /来源余额/);
+});
+
+test('an already funded token transfer simulates with its locked gas limit and rejects a higher estimate', async t => {
+    const { node, context, mock, reply, calls, state } = fixture(t, 'USDT');
+    state.wei = native;
+    const locked = await node.inspect(context);
+    calls.length = 0;
+    let estimate = 49000;
+    mock.respond = call => call.method === 'eth_estimateGas' ? toQuantity(estimate) : reply(call);
+    assert.deepEqual(await node.inspect(context, locked), locked);
+    const simulation = calls.find(c => c.method === 'eth_call' && obj(c.params[0]).from === source.address);
+    assert.equal(obj(simulation?.params[0]).gas, toQuantity(locked.gasLimit));
+    assert.equal(simulation?.params.length, 2);
+    estimate = 51000;
+    await assert.rejects(node.inspect(context, locked), /超出/);
+});
+
+test('Sepolia rejects other networks, offline sources, internal ETH, reused destinations and unbound tokens before RPC', async t => {
+    const { node, context, calls, controller } = fixture(t);
+    for (const change of [
+        { offline: true }, { network: 'ethereum-mainnet' }, { environment: 'mainnet' }, { internal: true },
+        { invalidContract: true }, { invalidTarget: true }, { duplicate: true }, { unapproved: true },
+    ]) {
+        const input = structuredClone(context);
+        if (change.offline) input.scope.offline = true;
+        if (change.network) input.scope.binding.network = change.network;
+        if (change.environment) input.scope.binding.environment = 'mainnet';
+        if (change.internal) input.proofs[0]!.position = input.item.evidence[0]!.position = 'trace:0.1';
+        if (change.invalidContract) input.contract = '0xdac17f958d2ee523a2206206994597c13d831ec7';
+        if (change.invalidTarget) input.target = source.address;
+        if (change.duplicate) {
+            input.item.evidence.push(input.item.evidence[0]!);
+            input.proofs.push(input.proofs[0]!);
+        }
+        if (change.unapproved) input.item.review = true;
+        await assert.rejects(node.inspect(input));
+    }
+    for (const url of ['http://node.invalid', rpcUrl + '?key=x', 'https://name@node.invalid']) {
+        await assert.rejects(new EthereumNode(url, controller.signal).inspect(context));
+    }
+    controller.abort();
+    await assert.rejects(node.inspect(context));
+    assert.deepEqual(calls, []);
+});
+
+test('Sepolia stops on an altered or nonfinal deposit, pending nonce, delegated account or unseen token balance', async t => {
+    const { node, context, mock, reply, posted } = fixture(t);
+    for (const [method, result] of [
+        ['eth_chainId', '0x1'], ['eth_chainId', new Response('bad gateway', { status: 503 })],
+        ['eth_chainId', Response.json({ id: 2, jsonrpc: '2.0', result: '0xaa36a7' })],
+        ['eth_chainId', Response.json({ id: 1, jsonrpc: '2.0', result: '0xaa36a7', error: {} })],
+        ['eth_maxPriorityFeePerGas', '0x0'], ['eth_estimateGas', '0x5209'],
+    ]) {
+        mock.respond = call => call.method === method ? result : reply(call);
+        await assert.rejects(node.inspect(context));
+    }
+    for (const [method, field, value] of [
+        ['eth_getTransactionReceipt', 'blockHash', id('new block')], ['eth_getTransactionReceipt', 'status', '0x0'],
+        ['eth_getTransactionByHash', 'value', '0x1'], ['eth_getTransactionByHash', 'to', target],
+        ['eth_getBlockByNumber', 'timestamp', '0x1'], ['eth_getBlockByNumber', 'transactions', []],
+    ] as const) {
+        mock.respond = call => call.method === method ? { ...obj(reply(call)), [field]: value } : reply(call);
+        await assert.rejects(node.inspect(context), field);
+    }
+    for (const owner of [target, payer.address, source.address]) {
+        mock.respond = call => call.method === 'eth_getCode' && call.params[0] === owner && call.params[1] === 'pending'
+            ? '0xef0100' + '12'.repeat(20) : reply(call);
+        await assert.rejects(node.inspect(context), /普通地址/);
+    }
+    for (const method of ['eth_getTransactionCount', 'eth_getBalance']) {
+        mock.respond = call => call.method === method && call.params[1] === 'pending' ? '0x1' : reply(call);
+        await assert.rejects(node.inspect(context), /未最终确认/);
+    }
+    mock.respond = call => call.method === 'eth_call' && call.params[1] === 'pending' ? word(6n) : reply(call);
+    await assert.rejects(node.inspect(context), /USDT/);
+    mock.respond = call => call.method === 'eth_getBlockByNumber' && call.params[0] === '0x19'
+        ? { ...obj(reply(call)), hash: hashes(26) } : reply(call);
+    await assert.rejects(node.inspect(context), /区块已变化/);
+    mock.respond = reply;
+    await assert.rejects(node.inspect({ ...context, minimum: 17 }), /确认数/);
+    assert.deepEqual(posted(), []);
+});
+
+function obj(value: unknown): Json {
+    assert.ok(value && typeof value === 'object');
+    return value as Json;
+}
+
+test('Sepolia refuses token funding if evidence, precision, simulation, balance override or estimate cannot be verified', async t => {
+    const { node, context, mock, reply, posted, receipt } = fixture(t, 'USDT');
+    await assert.rejects(node.inspect({ ...context, contract: target }));
+    const log = receipt.logs[0]!;
+    for (const altered of [{ removed: true }, { address: target }, { logIndex: '0x6' }, { data: word(tokens - 1n) },
+        { topics: [log.topics[0]!, log.topics[1]!, log.topics[1]!] }]) {
+        receipt.logs[0] = { ...log, ...altered };
+        await assert.rejects(node.inspect(context));
+    }
+    receipt.logs[0] = log;
+    for (const failure of ['decimals', 'transfer', 'empty', 'unsupported', 'gas', 'pending', 'balance', 'code']) {
+        mock.respond = call => {
+            const { method, params: [tx, tag] } = call;
+            if (method === 'eth_call') {
+                const data = String(obj(tx).data);
+                if (data === '0x313ce567' && failure === 'decimals') return word(18n);
+                if (data.startsWith('0xa9059cbb') && failure === 'transfer') return word(0n);
+                if (data.startsWith('0xa9059cbb') && failure === 'empty') return '0x';
+            }
+            if (method === 'eth_estimateGas' && failure === 'unsupported') throw new Error('secret');
+            if (method === 'eth_estimateGas' && failure === 'gas') return toQuantity(180000);
+            if (method === 'eth_getTransactionCount' && tx === payer.address && tag === 'pending' && failure === 'pending') return '0x4';
+            if (method === 'eth_getBalance' && tx === payer.address && failure === 'balance') return '0x0';
+            if (method === 'eth_getCode' && tx === contract && failure === 'code') return '0x';
+            return reply(call);
+        };
+        await assert.rejects(node.inspect(context), { message: /^(?!.*secret)/ }, failure);
+    }
+    assert.deepEqual(posted(), []);
+});
+
+async function signedFixture(t: TestContext, step: EvmStep, mainnet = false) {
+    const data = fixture(t, step === 'eth' ? 'ETH' : 'USDT', mainnet);
+    const { context, state, node } = data;
+    const token = step === 'token';
+    const fund = step === 'fund';
+    if (token || step === 'refund') state.wei = 50_000_000n;
+    if (step === 'refund') {
+        context.refund = true;
+        state.tokens = 0n;
+        state.sourceNonce = 1;
+    }
+    const snapshot = await node.inspect(context);
+    const { maxFeePerGas, maxPriorityFeePerGas } = snapshot;
+    const gasLimit = fund ? 21000 : snapshot.gasLimit;
+    const signer = fund ? payer : source;
+    const nonce = fund ? snapshot.feeNonce : snapshot.sourceNonce;
+    const units = token ? tokens : fund ? 60002n * 210n - state.wei : state.wei - 21000n * 210n;
+    const to = token ? context.contract! : fund ? source.address : step === 'refund' ? payer.address : target;
+    const intent: EvmIntent = { ...context, step, snapshot, from: signer.address, units: String(units), gasLimit, nonce,
+        maxFeePerGas, maxPriorityFeePerGas, maxCost: '90000000', maxFunding: '50000000',
+        funded: step === 'refund' ? '50000000' : '0', spent: step === 'refund' ? '7000000' : '0' };
+    const unsigned = { chainId: mainnet ? 1 : 11155111, type: 2, nonce, gasLimit, to, value: token ? 0n : units,
+        maxFeePerGas, maxPriorityFeePerGas, data: token ? abi.encodeFunctionData('transfer', [target, units]) : '0x' };
+    const raw = await signer.signTransaction(unsigned);
+    const tx = Transaction.from(raw);
+    const txid = tx.hash!;
+    const signed = { raw, txid };
+    const signature = tx.signature!;
+    state.outgoingId = txid;
+    const from = signer.address;
+    const observed = { ...location(18), from, to, hash: txid, chainId: toQuantity(unsigned.chainId), type: '0x2',
+        input: tx.data, value: toQuantity(unsigned.value), nonce: toQuantity(nonce), gas: toQuantity(gasLimit),
+        maxFeePerGas: '0xd2', maxPriorityFeePerGas: '0xa', accessList: [], gasPrice: '0x6e',
+        r: toQuantity(signature.r), s: toQuantity(signature.s), v: toQuantity(signature.yParity) };
+    const mined = { ...location(18), transactionHash: txid, from, to, type: '0x2', contractAddress: null,
+        gasUsed: toQuantity(token ? 43000 : 21000), effectiveGasPrice: '0x6e', status: '0x1',
+        logs: token ? [event(18, txid, from, target, context.contract!)] : [] };
+    const status = () => node.status(intent, signed);
+    return { ...data, signed, intent, status, observed, mined };
+}
+
+for (const step of ['eth', 'fund', 'token', 'refund'] as const) {
+    test('Sepolia ' + step + ' broadcasts exact bytes and verifies the mined fee, depth and finality', async t => {
+        const { node, signed, state, status, posted, observed, mined, intent } = await signedFixture(t, step);
+        assert.deepEqual(await status(), { state: 'unknown' });
+        await node.broadcast(signed, Date.now() + 60_000);
+        assert.deepEqual(posted(), [signed.raw]);
+        state.spent = { ...observed, blockHash: null, blockNumber: null, transactionIndex: null };
+        assert.deepEqual(await status(), { state: 'pending' });
+        state.spent = observed;
+        await assert.rejects(status(), /回执/);
+        state.receipt = mined;
+        const final = { height: 18, confirmations: 8, blockHash: hashes(18), fee: step === 'token' ? '4730000' : '2310000' };
+        state.confirmed = 17;
+        assert.deepEqual(await status(), { state: 'pending', ...final });
+        state.confirmed = 18;
+        intent.minimum = 9;
+        assert.deepEqual(await status(), { state: 'pending', ...final });
+        intent.minimum = 8;
+        assert.deepEqual(await status(), { state: 'confirmed', ...final });
+        assert.deepEqual(posted(), [signed.raw]);
+    });
+}
+
+test('a reverted token transfer records the actual fee, and false successes are conflicts', async t => {
+    const { state, observed, mined, status } = await signedFixture(t, 'token');
+    state.spent = observed;
+    state.receipt = { ...mined, status: '0x0', logs: [] };
+    assert.deepEqual(await status(), { state: 'failed', height: 18, confirmations: 8, blockHash: hashes(18), fee: '4730000' });
+    const log = mined.logs[0]!;
+    for (const logs of [[], [log, { ...log, logIndex: '0x8' }], [{ ...log, address: payer.address }],
+        [{ ...log, data: word(tokens + 1n) }], [{ ...log, removed: true }], [event(18, observed.hash, payer.address, target)],
+        [event(18, observed.hash, source.address, payer.address)]]) {
+        state.receipt = { ...mined, logs };
+        assert.equal((await status()).state, 'conflict');
+    }
+});
+
+test('Sepolia detects a changed signature, intent, gas charge or canonical block without resubmission', async t => {
+    const { state, observed, mined, status, intent, posted, mock, reply } = await signedFixture(t, 'token');
+    state.receipt = mined;
+    for (const change of [{ value: '0x1' }, { to: payer.address }, { nonce: '0x1' }, { input: '0x' }, { gas: '0x5208' },
+        { chainId: '0x1' }, { r: '0x1' }, { maxFeePerGas: '0xd3' }, { hash: id('other tx') }]) {
+        state.spent = { ...observed, ...change };
+        assert.equal((await status()).state, 'conflict');
+    }
+    state.spent = observed;
+    for (const change of [{ effectiveGasPrice: '0x6d' }, { gasUsed: '0xffffff' }, { blockHash: id('orphaned') }]) {
+        state.receipt = { ...mined, ...change };
+        assert.equal((await status()).state, 'conflict');
+    }
+    state.receipt = mined;
+    mock.respond = call => call.method === 'eth_getBlockByNumber' && call.params[0] === '0x12'
+        ? { ...obj(reply(call)), transactions: [id('reorg')] } : reply(call);
+    assert.equal((await status()).state, 'conflict');
+    intent.target = new Wallet(id('unapproved')).address;
+    await assert.rejects(status());
+    assert.deepEqual(posted(), []);
+});
+
+test('Sepolia only allows unknown when both lookups confirm absence and both nonces are unchanged', async t => {
+    const { node, signed, status, posted, mock, reply, state, mined } = await signedFixture(t, 'eth');
+    state.receipt = mined;
+    await assert.rejects(status());
+    state.receipt = null;
+    mock.respond = call => call.method === 'eth_getTransactionByHash' ? new Response('', { status: 404 }) : reply(call);
+    await assert.rejects(status());
+    for (const pending of [true, false]) {
+        mock.respond = call => call.method === 'eth_getTransactionCount' && (call.params[1] === 'pending') === pending
+            ? '0x1' : reply(call);
+        assert.deepEqual(await status(), { state: 'conflict' });
+        await assert.rejects(node.broadcast(signed, Date.now() + 60_000));
+    }
+    assert.deepEqual(posted(), []);
+});
+
+test('Sepolia checks expiry immediately before submitting and never retries a lost or altered reply', async t => {
+    const { node, signed, mock, reply, posted } = await signedFixture(t, 'eth');
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const expires = now + 1000;
+    await assert.rejects(node.broadcast(signed, expires, async () => { throw new Error('authorization revoked'); }));
+    assert.deepEqual(posted(), []);
+    await assert.rejects(node.broadcast({ ...signed, txid: id('altered') }, expires));
+    mock.respond = call => call.method === 'eth_chainId' ? '0x1' : reply(call);
+    await assert.rejects(node.broadcast(signed, expires));
+    mock.respond = call => {
+        if (call.method === 'eth_getTransactionCount' && call.params[1] === 'pending') now = expires;
+        return reply(call);
+    };
+    await assert.rejects(node.broadcast(signed, expires));
+    assert.deepEqual(posted(), []);
+    mock.respond = call => call.method === 'eth_sendRawTransaction' ? id('wrong hash') : reply(call);
+    await assert.rejects(node.broadcast(signed, now + 1000), /广播结果/);
+    assert.deepEqual(posted(), [signed.raw]);
+    mock.respond = call => {
+        if (call.method === 'eth_sendRawTransaction') throw new Error('sensitive error');
+        return reply(call);
+    };
+    await assert.rejects(node.broadcast(signed, now + 1000), /广播结果/);
+    assert.deepEqual(posted(), [signed.raw, signed.raw]);
+});
+
+test('Sepolia broadcasts only the bytes validated before asynchronous checks', async t => {
+    const { node, signed, posted } = await signedFixture(t, 'eth');
+    const expected = signed.raw;
+    const sending = node.broadcast(signed, Date.now() + 60_000);
+    signed.raw = '0xdeadbeef';
+    signed.txid = id('tampered transaction');
+    await sending;
+    assert.deepEqual(posted(), [expected]);
+});
+
+test('mainnet ETH requires a matching chain, the official USDT balance check and twelve confirmations', async t => {
+    const { node, context, mock, reply, state, calls, incoming } = fixture(t, 'ETH', true);
+    await assert.rejects(node.inspect({ ...context, contract: null }));
+    await assert.rejects(node.inspect({ ...context, minimum: 11 }));
+    assert.equal(calls.length, 0);
+    mock.respond = call => call.method === 'eth_chainId' ? '0xaa36a7' : reply(call);
+    await assert.rejects(node.inspect(context), /网络/);
+    mock.respond = reply;
+    incoming.chainId = '0xaa36a7';
+    await assert.rejects(node.inspect(context));
+    incoming.chainId = '0x1';
+    state.tokens = 1n;
+    await assert.rejects(node.inspect(context), /USDT/);
+    state.tokens = 0n;
+    assert.equal((await node.inspect(context)).sourceWei, String(native));
+});
+
+test('only official mainnet USDT permits an empty transfer response and top-up needs its own authorization', async t => {
+    const { node, context, mock, reply, posted, state } = fixture(t, 'USDT', true);
+    assert.equal((await node.inspect(context)).gasLimit, 60002);
+    await assert.rejects(node.inspect({ ...context, contract }));
+    mock.respond = call => call.method === 'eth_call' && String(obj(call.params[0]).data).startsWith('0xa9059cbb')
+        ? word(0n) : reply(call);
+    await assert.rejects(node.inspect(context), /模拟/);
+    mock.respond = reply;
+    activateMainnet(context.scope, { auto: false, fund: false, delegate: false });
+    await assert.rejects(node.inspect(context), /授权/);
+    state.wei = native;
+    assert.equal((await node.inspect(context)).tokenUnits, String(tokens));
+    assert.deepEqual(posted(), []);
+});
+
+for (const step of ['eth', 'fund', 'token', 'refund'] as const) {
+    test('mainnet ' + step + ' binds broadcast to an authorized intent, then reconciles read-only after revocation', async t => {
+        const { node, signed, state, status, posted, observed, mined, intent } = await signedFixture(t, step, true);
+        const expires = Date.now() + 60_000;
+        const approved = async () => {};
+        await assert.rejects(node.broadcast(signed, expires));
+        await assert.rejects(node.broadcast(signed, expires, approved, { ...intent, units: '1' }));
+        await assert.rejects(node.broadcast(signed, expires, async () => clearMainnet(), intent));
+        await assert.rejects(node.broadcast(signed, expires, approved, intent));
+        assert.deepEqual(posted(), []);
+        activateMainnet(intent.scope, { auto: false, fund: step === 'fund', delegate: false });
+        await node.broadcast(signed, expires, approved, intent);
+        clearMainnet();
+        state.spent = observed;
+        state.receipt = mined;
+        assert.equal((await status()).state, 'pending');
+        state.latest = 29;
+        assert.equal((await status()).state, 'confirmed');
+        if (step === 'token') {
+            mined.logs[0]!.address = contract;
+            assert.equal((await status()).state, 'conflict');
+        }
+        assert.deepEqual(posted(), [signed.raw]);
+    });
+}

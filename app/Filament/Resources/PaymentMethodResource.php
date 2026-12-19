@@ -5,6 +5,7 @@ namespace App\Filament\Resources;
 use App\Filament\Resources\PaymentMethodResource\Pages;
 use App\Filament\Resources\PaymentMethodResource\RelationManagers\PurchaseOrdersRelationManager;
 use App\Filament\Support\GeneratePurchaseOrderAction;
+use App\Filament\Support\WalletAccessAction;
 use App\Jobs\SyncSiteProductsJob;
 use App\Models\Merchant;
 use App\Models\MerchantPaymentSetting;
@@ -306,12 +307,14 @@ class PaymentMethodResource extends Resource
                     ->schema([
                         Select::make('config_map_id')
                             ->label(__('admin.payment_method.fields.config_map'))
+                            ->disabled(fn (?PaymentMethod $record): bool => (bool) $record?->hasWalletBinding())
                             ->options(fn (Get $get) => PaymentMethodConfigMap::query()->where('is_active', true)
                                 ->where('payment_type', $get('payment_type') ?? 'fiat')->pluck('name', 'id'))
                             ->required(fn (Get $get): bool => $get('payment_type') === 'crypto')
                             ->searchable()
                             ->live()
-                            ->helperText(__('admin.payment_method.help.config_map'))
+                            ->helperText(fn (?PaymentMethod $record): string => $record?->hasWalletBinding()
+                                ? __('wallet_import.immutable') : __('admin.payment_method.help.config_map'))
                             // 换了模板之后，上一个模板残留的 config.* 值没有意义，清掉避免脏数据。
                             ->afterStateUpdated(function (Set $set, Get $get): void {
                                 $map = PaymentMethodConfigMap::find($get('config_map_id'));
@@ -363,7 +366,7 @@ class PaymentMethodResource extends Resource
                                         ->default($field['default'] ?? null)->required((bool) ($field['required'] ?? false));
                                 })
                                 ->all();
-                        }),
+                        })->disabled(fn (?PaymentMethod $record): bool => (bool) $record?->hasWalletBinding()),
                     ]),
 
                 Section::make(__('admin.payment_method.sections.risk_control'))
@@ -477,7 +480,7 @@ class PaymentMethodResource extends Resource
                 $actor = auth()->user();
 
                 return $actor instanceof User && $actor->is_super_admin && $actor->status
-                    && $record?->isSystemLevel() && ! $record->trashed();
+                    && $record?->isSystemLevel() && ! $record->trashed() && ! $record->hasWalletBinding();
             })
             ->modalDescription(fn (PaymentMethod $record): string => __('admin.payment_method.actions.change_owner_desc', [
                 'owner' => $record->owner?->name ?? __('admin.payment_method.authorization.unowned'),
@@ -551,6 +554,9 @@ class PaymentMethodResource extends Resource
             ])
             ->modifyQueryUsing(function (Builder $query, Pages\ListPaymentMethods $livewire): Builder {
                 $query->with('owner');
+                $query->addSelect(['wallet_binding_id' => DB::getSchemaBuilder()->hasTable('crypto_wallet_devices')
+                    ? DB::table('crypto_wallet_bindings')->select('id')->whereColumn('payment_method_id', 'payment_methods.id')->limit(1)
+                    : DB::query()->selectRaw('null')]);
                 $actor = auth()->user();
 
                 if ($actor instanceof User && $actor->isMerchantManager()) {
@@ -709,6 +715,7 @@ class PaymentMethodResource extends Resource
                     ->visible(fn (): bool => static::viewerIsSuperAdmin()),
             ])
             ->recordActions([
+                WalletAccessAction::make(),
                 static::syncProductsAction(),
                 static::duplicateAction(),
                 EditAction::make()->visible(fn (PaymentMethod $record): bool => ! $record->trashed() && static::canManageRecord($record)),
@@ -979,7 +986,7 @@ class PaymentMethodResource extends Resource
                 // 是列表页 withCount/withExists('siteProducts') 附加的聚合别名，都不是真实
                 // 表字段，不能出现在 INSERT 里，replicate 默认会把它们复制过来，必须显式排除。
                 $copy = $record->replicate([
-                    'method_code_uniq', 'assigned_merchants_count', 'site_products_count', 'site_products_exists',
+                    'method_code_uniq', 'assigned_merchants_count', 'site_products_count', 'site_products_exists', 'wallet_binding_id',
                     'sender_email', 'sender_name', 'mail_driver', 'mail_credentials', 'payment_link_mail_template',
                     'consecutive_failed_times',
                 ]);
@@ -1032,6 +1039,7 @@ class PaymentMethodResource extends Resource
     {
         return [
             'index' => Pages\ListPaymentMethods::route('/'),
+            'wallet-tutorial' => Pages\WalletTutorial::route('/wallet-tutorial'),
             'create' => Pages\CreatePaymentMethod::route('/create'),
             'edit' => Pages\EditPaymentMethod::route('/{record}/edit'),
         ];
@@ -1083,6 +1091,10 @@ class PaymentMethodResource extends Resource
 
         if ($record !== null) {
             $data['merchant_id'] = $record->merchant_id;
+            if ($record->hasWalletBinding()) {
+                $data['config_map_id'] = $record->config_map_id;
+                $data['config'] = $record->config;
+            }
         }
 
         if ($actor instanceof User && ! $actor->isPlatformStaff()) {

@@ -27,6 +27,12 @@ class AppServiceProvider extends ServiceProvider
     {
         TableToolbar::register();
 
+        RateLimiter::for('wallet-pair', fn (Request $request) => Limit::perMinute(10)->by('wallet-pair:'.$request->ip()));
+        RateLimiter::for('wallet-read', fn (Request $request) => [
+            Limit::perMinute(240)->by('wallet-ip:'.$request->ip()),
+            Limit::perMinute(60)->by('wallet-token:'.hash('sha256', (string) $request->bearerToken())),
+        ]);
+
         foreach (['show' => 60, 'status' => 60, 'quote' => 20, 'pay' => 10] as $action => $limit) {
             RateLimiter::for('combined-payment-'.$action, fn (Request $request) => Limit::perMinute($limit)->by($request->ip()));
         }

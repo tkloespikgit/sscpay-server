@@ -10,6 +10,7 @@ use App\Models\Merchant;
 use App\Models\Order;
 use App\Models\PaymentMethod;
 use App\Support\CryptoAssetRegistry;
+use App\Support\CryptoNetworkPolicy;
 use App\Support\CryptoPublicKey;
 use DomainException;
 use Illuminate\Support\Facades\Cache;
@@ -67,7 +68,7 @@ final class CryptoAddressAllocationService
             $order = Order::query()->withoutGlobalScopes()->where('merchant_id', $merchantId)->lockForUpdate()->findOrFail($orderId);
             $method = PaymentMethod::query()->forMerchant($merchantId)->where('is_active', true)->lockForUpdate()->findOrFail($methodId);
             if ($order->payment_type !== 'crypto' || $order->status !== 'pending' || $order->paid_at !== null
-                || (int) $order->payment_method_id !== $methodId || $method->payment_type !== 'crypto' || ! $method->configMap?->is_active
+                || (int) $order->payment_method_id !== $methodId || $method->payment_type !== 'crypto' || ! $method->configMap?->is_active || ! CryptoNetworkPolicy::allowsCheckout($method, $merchantId)
                 || CryptoLedgerEntry::query()->forMerchant($merchantId)->where('order_id', $orderId)->exists()) {
                 throw new DomainException('Order is not eligible for address allocation.');
             }

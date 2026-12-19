@@ -1,0 +1,266 @@
+@reference "tailwindcss";
+
+/* Isolate the illustrated guide from the panel theme and the embedded download modal. */
+.wt {
+    --paper: oklch(100% 0 0);
+    --ink: oklch(22% .033 260);
+    --muted: oklch(44% .033 257);
+    --line: oklch(91% .012 254);
+    --tint: oklch(97.5% .006 255);
+    --accent: var(--action);
+    --soft: oklch(96% .021 258);
+    --action: oklch(48% .209 263);
+    --pin: oklch(53% 0.21 26);
+    container-type: inline-size;
+    color: var(--ink);
+    scroll-margin-top: 5rem;
+    overflow-wrap: anywhere;
+    font-size: .9rem;
+    line-height: 1.65;
+}
+.dark .wt {
+    --paper: oklch(22% .017 262);
+    --ink: oklch(98% .002 262);
+    --muted: oklch(85% .012 261);
+    --line: oklch(36% .023 263);
+    --tint: oklch(18% .014 262);
+    --accent: oklch(81% .097 257);
+    --soft: color-mix(in oklch, oklch(62% .214 260) 14%, var(--paper));
+}
+.wt button, .wt summary, .wt select { cursor: pointer; }
+.wt :is(button, select, summary):focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.wt .fi-icon { width: 1.15rem; height: 1.15rem; flex: none; }
+.wt-notice, .wt-label, .wt-caption, .wt-tools, .wt-select, .wt-paging, .wt-bar, .wt-tip,
+.wt :is(.wt-paging, .wt-bar, .wt-chapters) button {
+    @apply flex items-center gap-2;
+}
+.wt-notice {
+    color: var(--muted);
+    margin-bottom: 1.1rem;
+}
+.wt-notice strong { color: var(--ink); margin-inline-end: .5rem; }
+.wt-notice .fi-icon { color: var(--accent); }
+.wt-assets {
+    @apply mb-4 grid items-center gap-y-3 rounded-xl px-4 py-3 text-sm;
+    grid-template-columns: 1fr auto;
+    border: 1px solid var(--line);
+    background: var(--paper);
+}
+.wt-options, .wt-fee, .wt-fee button, .wt-toggle { @apply flex flex-wrap items-center gap-2; }
+.wt-options strong { margin-inline-end: .35rem; }
+.wt-options button {
+    @apply rounded-lg px-3 py-2 font-semibold;
+    background: var(--tint);
+    color: var(--muted);
+}
+.wt-options button:hover { color: var(--accent); }
+.wt-options button[aria-pressed="true"] { color: white; background: var(--action); }
+.wt-fee {
+    @apply col-span-full justify-between pt-3;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    line-height: 1.6;
+}
+.wt-fee p { flex: 1 1 24rem; }
+.wt-fee strong { color: var(--ink); }
+.wt-fee button, .wt-toggle { color: var(--accent); font-weight: 600; }
+.wt-fee button:hover, .wt-toggle:hover { text-decoration: underline; }
+.wt-toggle[aria-expanded="true"] .fi-icon { transform: rotate(180deg); }
+.wt-compare { grid-column: 1 / -1; }
+.wt-compare table { width: 100%; line-height: 1.55; }
+.wt-compare :is(td, th) {
+    padding: .65rem;
+    border-top: 1px solid var(--line);
+    text-align: start;
+    vertical-align: top;
+}
+.wt-compare th { font-weight: 600; }
+.wt-compare td { color: var(--muted); }
+.wt-compare small { display: block; color: var(--muted); font-weight: 400; }
+.wt-compare tbody th { min-width: 9rem; }
+.wt-compare .wt-active { background: var(--soft); color: var(--accent); }
+.wt-chapters {
+    @apply mb-4 grid grid-cols-5 gap-2;
+}
+.wt-chapters button {
+    @apply justify-center rounded-xl px-2 py-3 font-semibold;
+    background: var(--paper);
+    color: var(--muted);
+    border: 1px solid var(--line);
+}
+.wt-chapters button:hover, .wt-chapters button[aria-current] {
+    color: var(--accent);
+    background: var(--soft);
+    border-color: color-mix(in oklch, var(--accent) 42%, var(--line));
+}
+.wt-chapters button span, .wt-mark b, .wt-instructions li > b {
+    @apply inline-grid shrink-0 place-items-center rounded-full text-xs font-bold;
+    width: 1.5rem;
+    height: 1.5rem;
+}
+.wt-chapters button span { background: var(--tint); border: 1px solid var(--line); }
+.wt-chapters button[aria-current] span { background: var(--action); border-color: transparent; color: white; }
+
+.wt-reader {
+    @apply overflow-hidden rounded-2xl shadow-sm;
+    scroll-margin-top: 5rem;
+    background: var(--paper);
+    border: 1px solid var(--line);
+}
+.wt-tools {
+    @apply flex-wrap justify-between px-5 py-3;
+}
+.wt-select { position: relative; min-width: 0; max-width: 100%; color: var(--accent); }
+.wt-select .fi-icon { pointer-events: none; position: absolute; inset-inline-start: .5rem; }
+.wt-select .fi-icon:last-child { inset-inline: auto .5rem; }
+.wt-select select {
+    @apply truncate rounded-lg px-8 py-2 text-sm font-semibold;
+    background: var(--paper);
+    appearance: none;
+    border: 1px solid var(--line);
+    color: var(--ink);
+    max-width: 100%;
+}
+.wt-paging button, .wt-bar button {
+    @apply justify-center rounded-lg px-3 py-2 text-sm font-semibold;
+    border: 1px solid var(--line);
+    background: var(--paper);
+    color: var(--ink);
+}
+.wt-paging button:last-child { background: var(--action); color: white; border-color: transparent; }
+.wt-paging button:disabled { opacity: .45; cursor: default; }
+.wt-paging button:enabled:hover, .wt-bar button:hover { border-color: var(--accent); }
+.wt-paging output { min-width: 4.2rem; text-align: center; font-variant-numeric: tabular-nums; color: var(--muted); }
+.wt-paging output b { color: var(--ink); }
+.wt-progress { height: 3px; background: var(--line); }
+.wt-progress span { display: block; height: 100%; background: oklch(55% .216 263); }
+
+.wt-step { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(20rem, 1fr); }
+.wt-visual {
+    @apply flex min-w-0 flex-col gap-4 p-5;
+    background: var(--tint);
+    border-inline-end: 1px solid var(--line);
+}
+.wt-label { font-size: .8rem; color: var(--muted); }
+.wt-label strong {
+    @apply shrink-0 rounded-md px-2 py-1;
+    background: var(--soft);
+    color: var(--accent);
+}
+.wt-enlarge {
+    @apply flex w-full grow flex-col items-center justify-center gap-4 rounded-lg;
+}
+.wt-shot {
+    position: relative;
+    display: block;
+    width: 100%;
+    background: white;
+    border-radius: .55rem;
+    box-shadow: 0 0 0 1px var(--line), 0 7px 22px oklch(25% .045 260 / .09);
+    container-type: inline-size;
+}
+.wt button.wt-enlarge { cursor: zoom-in; }
+.wt-enlarge .wt-shot { max-width: calc(var(--ratio) * 33rem); }
+.wt-shot img { display: block; width: 100%; height: auto; border-radius: inherit; }
+.wt-mark {
+    position: absolute;
+    border-radius: .35rem;
+    outline: max(1.5px, .25cqw) solid var(--pin);
+    box-shadow: 0 0 0 max(2.5px, .38cqw) white;
+    pointer-events: none;
+}
+.wt-mark b, .wt-instructions li > b {
+    background: var(--pin);
+    color: white;
+}
+.wt-mark b {
+    position: absolute;
+    left: 0;
+    top: 50%;
+    transform: translate(-77%, -50%);
+    box-shadow: 0 0 0 2px white, 0 2px 6px oklch(20% .08 20 / .22);
+    width: clamp(15px, 3.6cqw, 30px);
+    height: clamp(15px, 3.6cqw, 30px);
+    font-size: clamp(10px, 2cqw, 16px);
+}
+.wt-mark[data-pin="right"] b { left: 100%; transform: translate(-22%, -50%); }
+.wt-mark[data-pin="top"] b { left: 50%; top: 0; transform: translate(-50%, -80%); }
+.wt-caption { font-size: .85rem; color: var(--accent); font-weight: 550; }
+.wt-enlarge:hover .wt-caption { text-decoration: underline; }
+.wt-instructions { padding: clamp(1rem, 2.4cqw, 2rem); }
+.wt-instructions h2 { @apply text-xl leading-snug font-bold tracking-tight; }
+.wt-instructions ol { @apply my-5 grid list-none gap-4 p-0; }
+.wt-instructions li { @apply flex items-start gap-3; }
+.wt-instructions p, .wt-context p { color: var(--muted); margin-top: .25rem; }
+.wt-instructions .wt-tip {
+    @apply items-start rounded-xl p-3 text-sm;
+    background: var(--soft);
+    color: var(--accent);
+}
+.wt-tip p { color: inherit; margin: 0; }
+.wt-install { margin-top: 1rem; font-size: .875rem; }
+.wt-install summary { font-weight: 600; color: var(--accent); }
+.wt-install p { margin-top: .75rem; }
+.wt-continue {
+    @apply mt-5 flex w-full items-center justify-end gap-2 pt-4 text-end text-sm font-semibold;
+    border-top: 1px solid var(--line);
+    color: var(--accent);
+}
+.wt-continue:hover { text-decoration: underline; }
+.wt-skip {
+    @apply mt-4 flex items-center gap-1 text-start text-sm font-semibold;
+    color: var(--accent);
+}
+.wt-skip:hover { text-decoration: underline; }
+.wt-context {
+    @apply mt-5 grid gap-4 text-sm leading-relaxed;
+    grid-template-columns: 1.7fr 1fr;
+    color: var(--muted);
+}
+.wt-context :is(strong, summary) { color: var(--ink); font-weight: 600; }
+
+body:has(.wt-viewer[open]) { overflow: hidden; }
+.wt-viewer {
+    @apply m-auto overflow-hidden rounded-xl shadow-2xl;
+    background: var(--paper);
+    color: var(--ink);
+    width: min(96vw, 92rem);
+    max-width: none;
+    max-height: 95dvh;
+}
+.wt-viewer::backdrop { background: oklch(15% .02 260 / .78); }
+.wt-bar { padding: .65rem 1rem; justify-content: space-between; }
+.wt-canvas { padding: 1rem; background: var(--tint); max-height: calc(95dvh - 4.25rem); overflow: auto; }
+.wt-canvas > div { display: grid; justify-items: center; }
+.wt-canvas .wt-shot { max-width: calc(var(--ratio) * (95dvh - 6.5rem)); }
+.wt-canvas .wt-actual { display: block; }
+.wt-actual .wt-shot { width: var(--natural-width); max-width: none; margin: auto; }
+
+@container (width < 54rem) {
+    .wt-assets { grid-template-columns: minmax(0, 1fr); }
+    .wt-step, .wt-context { grid-template-columns: minmax(0, 1fr); }
+    .wt-visual { border-inline-end: none; border-bottom: 1px solid var(--line); }
+    .wt-chapters button { font-size: .8rem; flex-direction: column; gap: .3rem; padding: .5rem .2rem; }
+}
+@container (width < 39rem) {
+    .wt-assets { padding: .75rem; gap: .625rem; font-size: .8rem; }
+    .wt-options { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: .35rem; }
+    .wt-options strong { grid-column: 1 / -1; }
+    .wt-options button { grid-column: span 2; padding: .5rem .25rem; }
+    .wt-options button:nth-of-type(-n+2) { grid-column: span 3; }
+    .wt-compare thead { @apply sr-only; }
+    .wt-compare :is(tbody, tr, th, td) { display: block; }
+    .wt-compare tr { border-top: 1px solid var(--line); padding: .5rem; }
+    .wt-compare :is(td, th) { padding: .15rem; border: none; }
+    .wt-compare small { display: inline; margin-inline-start: .5rem; }
+    .wt-tools, .wt-visual { padding: .875rem; }
+    .wt-tools { display: grid; grid-template-columns: minmax(0, 1fr); }
+    .wt-select select { width: 100%; }
+    .wt-paging { justify-content: space-between; gap: .25rem; }
+    .wt-paging button { padding-inline: .5rem; }
+    .wt-label, .wt-caption { font-size: .75rem; }
+    .wt-chapters { gap: .25rem; }
+    .wt-chapters button { font-size: .73rem; line-height: 1.2; word-break: normal; }
+    .wt-notice { font-size: .8rem; align-items: start; }
+    .wt-instructions li { gap: .6rem; }
+}

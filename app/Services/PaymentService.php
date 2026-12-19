@@ -7,6 +7,7 @@ use App\Models\Order;
 use App\Models\PaymentGroup;
 use App\Models\PaymentMethod;
 use App\Support\CryptoCheckoutGuard;
+use App\Support\CryptoNetworkPolicy;
 use App\Support\TelegramNotificationKind;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
@@ -54,6 +55,7 @@ class PaymentService
             ->whereIn('payment_methods.payment_type', CryptoCheckoutGuard::enabled() ? ['fiat', 'crypto'] : ['fiat'])
             ->whereNotIn('payment_methods.id', $excludedMethodIds)
             ->get();
+        $candidates = CryptoNetworkPolicy::eligible($candidates, (int) $group->merchant_id);
 
         // 批量读取当天成交额用于排序，额度校验单独使用锁定读。
         [$dayStart, $dayEnd] = $this->dayRange();
@@ -105,7 +107,9 @@ class PaymentService
         $eligibleIds = $group->activePaymentMethods()
             ->forMerchant((int) $group->merchant_id)
             ->whereIn('payment_methods.payment_type', CryptoCheckoutGuard::enabled() ? ['fiat', 'crypto'] : ['fiat'])
-            ->pluck('payment_methods.id')
+            ->get()
+            ->pipe(fn ($methods) => CryptoNetworkPolicy::eligible($methods, (int) $group->merchant_id))
+            ->pluck('id')
             ->all();
 
         $ranked = $methods

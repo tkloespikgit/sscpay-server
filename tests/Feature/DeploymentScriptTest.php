@@ -2,6 +2,8 @@
 
 namespace Tests\Feature;
 
+use Illuminate\Console\Scheduling\Event as ScheduledEvent;
+use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -43,7 +45,8 @@ class DeploymentScriptTest extends TestCase
         $this->assertBefore('--working-dir=plugins/merchant/sscpay-gateway-aggregator', 'plugins:sync --dry-run', $trace);
         $this->assertBefore('plugins:sync --dry-run', 'migrate --force', $trace);
         $this->assertBefore('migrate --force', 'db:seed --class=PermissionSeeder --force --no-interaction', $trace);
-        $this->assertBefore('db:seed --class=PermissionSeeder --force --no-interaction', 'queue:restart', $trace);
+        $this->assertBefore('db:seed --class=PermissionSeeder --force --no-interaction', 'db:seed --class=CryptoPaymentTemplatesSeeder --force --no-interaction', $trace);
+        $this->assertBefore('db:seed --class=CryptoPaymentTemplatesSeeder --force --no-interaction', 'crypto:check-addresses --initialize --no-interaction', $trace);
         $this->assertBefore('migrate --force', 'plugins:sync --no-interaction', $trace);
         $this->assertBefore('migrate --force', 'crypto:check-addresses --initialize --no-interaction', $trace);
         $this->assertBefore('crypto:check-addresses --initialize --no-interaction', 'queue:restart', $trace);
@@ -51,6 +54,9 @@ class DeploymentScriptTest extends TestCase
         $this->assertBefore('route:cache', 'telegram:register-webhook --if-configured --no-interaction', $trace);
         $this->assertBefore('telegram:register-webhook --if-configured --no-interaction', 'artisan up', $trace);
         $this->assertBefore('queue:restart', 'artisan up', $trace);
+        $this->assertBefore('artisan up', 'wallet:sync --dry-run --no-interaction', $trace);
+        $this->assertBefore('wallet:sync --dry-run --no-interaction', 'wallet:sync --no-interaction', $trace);
+        $this->assertBefore('wallet:sync --no-interaction', 'wallet:preflight --deployed --verify-archives --no-interaction', $trace);
         $this->assertFileDoesNotExist($this->directory.'/storage/framework/down');
         $this->assertStringContainsString('部署完成', $process->getOutput());
     }
@@ -65,6 +71,70 @@ class DeploymentScriptTest extends TestCase
         $trace = File::get($this->directory.'/trace');
         $this->assertStringNotContainsString('git pull', $trace);
         $this->assertStringContainsString('plugins:sync --no-interaction', $trace);
+        $this->assertStringContainsString('wallet:sync --no-interaction', $trace);
+    }
+
+    public function test_wallet_preflight_failure_skips_publication_and_leaves_the_site_online(): void
+    {
+        $this->prepareDeployment();
+
+        $process = $this->deploy([], ['DEPLOY_TEST_FAILURE' => 'php artisan wallet:sync --dry-run --no-interaction']);
+
+        $this->assertSame(0, $process->getExitCode());
+        $this->assertStringContainsString('预检钱包正式版失败', $process->getErrorOutput());
+        $this->assertStringNotContainsString('wallet:sync --no-interaction', File::get($this->directory.'/trace'));
+        $this->assertFileDoesNotExist($this->directory.'/storage/framework/down');
+    }
+
+    public function test_wallet_publication_failure_warns_without_failing_the_payment_deployment(): void
+    {
+        $this->prepareDeployment();
+
+        $process = $this->deploy([], ['DEPLOY_TEST_FAILURE' => 'php artisan wallet:sync --no-interaction']);
+
+        $this->assertSame(0, $process->getExitCode());
+        $this->assertStringContainsString('同步钱包正式版失败', $process->getErrorOutput());
+        $this->assertStringContainsString('部署完成', $process->getOutput());
+        $this->assertFileDoesNotExist($this->directory.'/storage/framework/down');
+    }
+
+    public function test_mainnet_preflight_warning_preserves_the_running_payment_site(): void
+    {
+        $this->prepareDeployment();
+        $process = $this->deploy([], ['DEPLOY_TEST_FAILURE' => 'php artisan wallet:preflight --deployed --verify-archives --no-interaction']);
+
+        $this->assertSame(0, $process->getExitCode());
+        $this->assertStringContainsString('钱包主网预检未通过', $process->getErrorOutput());
+        $this->assertStringContainsString('部署完成', $process->getOutput());
+        $this->assertFileDoesNotExist($this->directory.'/storage/framework/down');
+    }
+
+    public function test_wallet_sync_does_not_start_if_reopening_the_site_fails(): void
+    {
+        $this->prepareDeployment();
+
+        $process = $this->deploy([], ['DEPLOY_TEST_FAILURE' => 'php artisan up --no-interaction']);
+
+        $this->assertSame(23, $process->getExitCode());
+        $this->assertStringNotContainsString('wallet:sync', File::get($this->directory.'/trace'));
+        $this->assertFileExists($this->directory.'/storage/framework/down');
+    }
+
+    public function test_each_configured_node_retries_wallet_publication_in_the_background_every_ten_minutes(): void
+    {
+        $event = collect(app(Schedule::class)->events())
+            ->sole(fn (ScheduledEvent $event): bool => str_contains($event->command ?? '', 'wallet:sync'));
+
+        $this->assertSame('*/10 * * * *', $event->expression);
+        $this->assertTrue($event->runInBackground);
+        $this->assertFalse($event->onOneServer);
+        $this->assertFalse($event->evenInMaintenanceMode);
+        $this->assertTrue($event->withoutOverlapping);
+        $this->assertStringContainsString(hash('sha256', (string) gethostname()), $event->mutexName());
+        config(['wallet-release.public_key' => ' ']);
+        $this->assertFalse($event->filtersPass($this->app));
+        config(['wallet-release.public_key' => 'configured']);
+        $this->assertTrue($event->filtersPass($this->app));
     }
 
     public static function failures(): array
@@ -76,6 +146,7 @@ class DeploymentScriptTest extends TestCase
             'plugin preflight' => ['php artisan plugins:sync --dry-run --no-interaction', false],
             'migration' => ['php artisan migrate --force --no-interaction', true],
             'permission catalog synchronization' => ['php artisan db:seed --class=PermissionSeeder --force --no-interaction', true],
+            'crypto payment templates' => ['php artisan db:seed --class=CryptoPaymentTemplatesSeeder --force --no-interaction', true],
             'crypto address check initialization' => ['php artisan crypto:check-addresses --initialize --no-interaction', true],
             'Telegram webhook registration' => ['php artisan telegram:register-webhook --if-configured --no-interaction', true],
             'plugin upload' => ['php artisan plugins:sync --no-interaction', true],
@@ -93,6 +164,7 @@ class DeploymentScriptTest extends TestCase
         $this->assertSame(23, $process->getExitCode(), $process->getErrorOutput());
         $trace = File::get($this->directory.'/trace');
         $this->assertStringNotContainsString('php artisan up', $trace);
+        $this->assertStringNotContainsString('wallet:sync', $trace);
         $this->assertSame($migrationStarted, str_contains($trace, 'migrate --force'));
         $this->assertFileExists($this->directory.'/storage/framework/down');
         $this->assertStringContainsString('站点保持维护模式', $process->getErrorOutput());

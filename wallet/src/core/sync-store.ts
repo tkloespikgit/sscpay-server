@@ -1,0 +1,293 @@
+import { DatabaseSync } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
+import type { AddressPage, Scope } from '../contracts.js';
+import type { BalanceObservation } from './balances.js';
+import { fields, hash, ref, timestamp, trustedOrigin, valid, verifyBinding, verifyItem, type Binding, type Item } from './sync-protocol.js';
+import { InputError, type PublicWallet } from './wallet.js';
+import { custodian, SweepJournal } from './sweep-journal.js';
+import { clearMainnet } from './mainnet.js';
+import { EvmJournal } from './evm-journal.js';
+import { TronJournal } from './tron-journal.js';
+import { AutoJournal } from './auto-journal.js';
+
+export function scopeId(wallet: PublicWallet, origin: string, b: Binding, offline: boolean): string {
+    return hash(JSON.stringify([wallet.summary.id, origin, offline, b.environment, b.owner, b.merchant_id, b.method_id,
+        b.ref, b.version, b.network, b.asset, b.source_fingerprint, b.path, b.script, b.contract_address]));
+}
+
+function checkScope(wallet: PublicWallet, scope: Scope): void {
+    valid(scope.id === scopeId(wallet, scope.origin, scope.binding, scope.offline));
+}
+
+const pageSize = 20;
+const freshFor = 15 * 60_000;
+
+/** Credentials and signed transactions are sealed separately from public reconciliation data. */
+export class SyncStore {
+    private db: DatabaseSync;
+    readonly journal: SweepJournal;
+    readonly evm: EvmJournal;
+    readonly tron: TronJournal;
+    readonly auto: AutoJournal;
+
+    constructor(path: string) {
+        this.db = new DatabaseSync(path);
+        this.db.exec(`
+            PRAGMA foreign_keys = ON;
+            PRAGMA secure_delete = ON;
+            CREATE TABLE IF NOT EXISTS mainnet_devices (
+                wallet TEXT PRIMARY KEY, owner TEXT NOT NULL, sealed BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS scopes (
+                id TEXT PRIMARY KEY, wallet TEXT NOT NULL, scope TEXT NOT NULL, sealed BLOB,
+                cursor TEXT, more INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS addresses (
+                scope TEXT NOT NULL REFERENCES scopes(id) ON DELETE CASCADE,
+                ref TEXT NOT NULL, idx INTEGER NOT NULL, item TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 1,
+                priority INTEGER NOT NULL, attempted INTEGER NOT NULL DEFAULT 0,
+                balance TEXT, observed TEXT, stale INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(scope, ref), UNIQUE(scope, idx)
+            );
+            CREATE INDEX IF NOT EXISTS history ON addresses(scope, seen, attempted, idx);
+            CREATE INDEX IF NOT EXISTS address_lookup ON addresses(json_extract(item,'$.address'));
+            CREATE INDEX IF NOT EXISTS address_observations ON addresses(scope, seen, observed);
+            CREATE INDEX IF NOT EXISTS address_priority ON addresses(scope, seen, priority DESC, attempted, idx);
+            CREATE INDEX IF NOT EXISTS address_reviews ON addresses(scope)
+                WHERE seen=1 AND json_type(item,'$.review') IS NOT 'false';
+            CREATE INDEX IF NOT EXISTS address_credits ON addresses(scope, idx)
+                WHERE seen=1 AND json_extract(item,'$.credited')=1;
+        `);
+        this.journal = new SweepJournal(this.db);
+        this.evm = new EvmJournal(this.db);
+        this.tron = new TronJournal(this.db);
+        this.auto = new AutoJournal(this.db);
+    }
+
+    close(): void { this.db.close(); }
+
+    selected(wallet: PublicWallet, scope: Scope, refs: string[]): Item[] {
+        const { scope: current, sealed, cursor, more } = this.load(wallet, scope.id);
+        valid(sealed && !scope.offline && isDeepStrictEqual(scope, current));
+        if (!cursor || more) throw new InputError('请先完成本轮在线地址同步。');
+        const find = this.db.prepare('SELECT ref,idx,item FROM addresses WHERE scope=? AND ref=? AND seen=1');
+        return refs.map(reference => {
+            const entry = find.get(scope.id, reference);
+            valid(entry);
+            return this.item(wallet, scope, entry);
+        });
+    }
+
+    isOrderAddress(target: string): boolean {
+        return !!this.db.prepare("SELECT 1 FROM addresses WHERE json_extract(item,'$.address')=? LIMIT 1").get(target);
+    }
+
+    *automaticReceipts(wallet: PublicWallet, scope: Scope): Generator<Item> {
+        this.selected(wallet, scope, []);
+        // An exception anywhere in this source blocks even the first candidate, including on a signed receipt.
+        if (this.db.prepare(`SELECT 1 FROM addresses INDEXED BY address_reviews WHERE scope=? AND seen=1
+            AND json_type(item,'$.review') IS NOT 'false' LIMIT 1`).get(scope.id)) {
+            throw new InputError('当前来源有待复核的订单，请先处理异常款。');
+        }
+        // Exclude durable reservations before HD derivation. Every remaining candidate is still rederived.
+        const { network } = scope.binding;
+        const accountTable = network.startsWith('ethereum-') ? 'evm_jobs' : network.startsWith('tron-') ? 'tron_jobs' : null;
+        // Keep the receipt's short evidence list outside the input lookup, never scan the chain per address.
+        const reserved = accountTable
+            ? `SELECT 1 FROM ${accountTable} j WHERE j.wallet=? AND j.scope=a.scope AND j.receipt=a.ref`
+            : `SELECT 1 FROM json_each(a.item,'$.evidence') e
+                CROSS JOIN sweep_inputs i ON i.network=? AND i.txid=json_extract(e.value,'$.tx_hash')
+                    AND 'vout:' || i.vout=json_extract(e.value,'$.position')
+                JOIN sweep_jobs j ON j.id=i.job WHERE j.wallet=? AND j.scope=a.scope`;
+        const rows = this.db.prepare(`SELECT ref,idx,item FROM addresses a
+            WHERE scope=? AND seen=1 AND json_extract(item,'$.credited')=1
+            AND NOT EXISTS (${reserved}) ORDER BY idx`)
+            .iterate(scope.id, ...(accountTable ? [] : [network]), wallet.summary.id);
+        for (const row of rows) {
+            const item = this.item(wallet, scope, row);
+            valid(!item.review && item.credited);
+            if (item.status === 'credited' && item.evidence.length) yield item;
+        }
+    }
+
+    private transaction(operation: () => void): void {
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+            operation();
+            this.db.exec('COMMIT');
+        } catch (error) {
+            this.db.exec('ROLLBACK');
+            throw error;
+        }
+    }
+
+    private decode(wallet: PublicWallet, row: Record<string, unknown>): Scope {
+        const data: Scope = JSON.parse(String(row.scope));
+        timestamp(data.timestamp);
+        const binding = verifyBinding(wallet, data.binding);
+        const id = scopeId(wallet, trustedOrigin(data.origin), binding, data.offline);
+        valid(id === row.id && id === data.id && typeof data.offline === 'boolean');
+        return { id, binding, origin: data.origin, offline: data.offline, timestamp: data.timestamp };
+    }
+
+    sources(wallet: PublicWallet): Scope[] {
+        const rows = this.db.prepare('SELECT id,scope FROM scopes WHERE wallet=? ORDER BY rowid DESC').all(wallet.summary.id);
+        return rows.map(row => this.decode(wallet, row));
+    }
+
+    load(wallet: PublicWallet, id: string) {
+        ref(id);
+        const row = this.db.prepare('SELECT * FROM scopes WHERE wallet=? AND id=?').get(wallet.summary.id, id);
+        valid(row);
+        const scope = this.decode(wallet, row);
+        valid(scope.offline ? row.sealed === null : row.sealed instanceof Uint8Array);
+        const cursor = typeof row.cursor === 'string' && /^[a-f0-9]{64}$/.test(row.cursor) ? row.cursor : null;
+        return { scope, sealed: row.sealed ? Buffer.from(row.sealed as Uint8Array) : null, cursor, more: row.more !== 0 };
+    }
+
+    remove(wallet: PublicWallet, id: string): void {
+        ref(id);
+        clearMainnet(id);
+        this.db.prepare('DELETE FROM scopes WHERE wallet=? AND id=?').run(wallet.summary.id, id);
+    }
+
+    // The custody pin survives deletion or expiry of individual server tokens.
+    mainnetDevice(wallet: PublicWallet, scope: Scope): Buffer | null {
+        valid(!scope.offline && wallet.summary.environment === 'mainnet' && scope.binding.environment === 'mainnet');
+        const row = this.db.prepare('SELECT owner,sealed FROM mainnet_devices WHERE wallet=?').get(wallet.summary.id);
+        const owner = custodian(scope);
+        if ((row && row.owner !== owner) || this.sources(wallet).some(source => !source.offline && custodian(source) !== owner)) {
+            throw new InputError('主网钱包已绑定其他站点或保管方。每个保管方必须使用独立钱包和助记词。');
+        }
+        if (!row) return null;
+        valid(row.sealed instanceof Uint8Array && row.sealed.length > 0);
+        return Buffer.from(row.sealed);
+    }
+
+    register(wallet: PublicWallet, scope: Scope, sealed: Buffer | null, items: Item[], device?: Buffer): void {
+        checkScope(wallet, scope);
+        valid(scope.offline === (sealed === null));
+        clearMainnet(scope.id);
+        this.transaction(() => {
+            if (!scope.offline && wallet.summary.environment === 'mainnet') {
+                const existing = this.mainnetDevice(wallet, scope);
+                if (existing) valid(!device || existing.equals(device));
+                else if (device) this.db.prepare('INSERT INTO mainnet_devices(wallet,owner,sealed) VALUES (?,?,?)')
+                    .run(wallet.summary.id, custodian(scope), device);
+            }
+            const old = this.db.prepare('SELECT scope FROM scopes WHERE id=?').get(scope.id);
+            if (old && scope.offline) valid(Date.parse(JSON.parse(String(old.scope)).timestamp) <= Date.parse(scope.timestamp));
+            this.db.prepare(`INSERT INTO scopes(id,wallet,scope,sealed) VALUES (?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,sealed=excluded.sealed,cursor=NULL,more=0`)
+                .run(scope.id, wallet.summary.id, JSON.stringify(scope), sealed);
+            if (scope.offline) this.apply(scope.id, items, true);
+            else this.db.prepare('UPDATE addresses SET seen=0 WHERE scope=?').run(scope.id);
+        });
+    }
+
+    private apply(id: string, items: Item[], reset: boolean): void {
+        if (reset) this.db.prepare('UPDATE addresses SET seen=0 WHERE scope=?').run(id);
+        const prior = this.db.prepare('SELECT item FROM addresses WHERE scope=? AND ref=?');
+        const seen = this.db.prepare('UPDATE addresses SET seen=1 WHERE scope=? AND ref=?');
+        const save = this.db.prepare(`INSERT INTO addresses(scope,ref,idx,item,priority) VALUES (?,?,?,?,?)
+            ON CONFLICT(scope,ref) DO UPDATE SET item=excluded.item,seen=1,
+            priority=MAX(priority,excluded.priority),stale=MAX(stale,item<>excluded.item)`);
+        const refs = new Set<string>();
+        for (const item of items) {
+            valid(!refs.has(item.ref));
+            refs.add(item.ref);
+            const row = prior.get(id, item.ref);
+            const old: Item | undefined = row ? JSON.parse(String(row.item)) : undefined;
+            if (old) {
+                valid(old.request_ref === item.request_ref && old.index === item.index && old.address === item.address);
+                // A single-address refresh can be newer than a page frozen at the previous cutoff.
+                if (item.version < old.version) {
+                    seen.run(id, item.ref);
+                    continue;
+                }
+                if (item.version === old.version) valid(isDeepStrictEqual(old, item));
+            }
+            const priority = old?.version !== item.version && (item.credited || item.review || item.evidence.length > 0);
+            save.run(id, item.ref, item.index, JSON.stringify(item), Number(priority));
+        }
+    }
+
+    commit(id: string, items: Item[], page?: { cursor: string; more: boolean; reset: boolean }): void {
+        this.transaction(() => {
+            this.apply(id, items, page?.reset ?? false);
+            if (page) this.db.prepare('UPDATE scopes SET cursor=?, more=? WHERE id=?').run(page.cursor, Number(page.more), id);
+        });
+    }
+
+    private item(wallet: PublicWallet, scope: Scope, row: Record<string, unknown>): Item {
+        const item = verifyItem(wallet, scope.binding, JSON.parse(String(row.item)));
+        valid(item.ref === row.ref && item.index === row.idx);
+        return item;
+    }
+
+    private observation(value: unknown, address: string): BalanceObservation {
+        fields(value, ['address', 'units', 'height', 'blockHash', 'observedAt']);
+        timestamp(value.observedAt);
+        valid(value.address === address && typeof value.units === 'string' && /^(0|[1-9]\d{0,77})$/.test(value.units) &&
+            typeof value.height === 'number' && Number.isSafeInteger(value.height) && value.height > 0 &&
+            typeof value.blockHash === 'string' && /^[0-9a-fA-F]{64}$/.test(value.blockHash));
+        return value as unknown as BalanceObservation;
+    }
+
+    page(wallet: PublicWallet, scope: Scope, page: number): AddressPage {
+        checkScope(wallet, scope);
+        const more = this.db.prepare('SELECT more FROM scopes WHERE id=?').get(scope.id);
+        const totals = this.db.prepare(`SELECT COUNT(*) AS total, COUNT(observed) AS checked, MIN(observed) AS oldest
+            FROM addresses WHERE scope=? AND seen=1`).get(scope.id)!;
+        const now = Date.now();
+        const recent = this.db.prepare(`SELECT balance, observed, json_extract(item, '$.address') AS address
+            FROM addresses WHERE scope=? AND seen=1 AND stale=0 AND observed BETWEEN ? AND ?`)
+            .iterate(scope.id, new Date(now - freshFor).toISOString(), new Date(now).toISOString());
+        let subtotal = 0n;
+        let fresh = 0;
+        for (const entry of recent) {
+            const balance = this.observation(JSON.parse(String(entry.balance)), String(entry.address));
+            valid(balance.observedAt === entry.observed);
+            subtotal += BigInt(balance.units);
+            fresh++;
+        }
+        const rows = this.db.prepare(`SELECT * FROM addresses WHERE scope=? AND seen=1 ORDER BY idx LIMIT ? OFFSET ?`)
+            .all(scope.id, pageSize, page * pageSize).map(row => {
+                const item = this.item(wallet, scope, row);
+                const balance = row.balance ? this.observation(JSON.parse(String(row.balance)), item.address) : null;
+                const age = balance ? now - Date.parse(balance.observedAt) : 0;
+                const { network } = scope.binding;
+                const reserved = network.startsWith('ethereum-') ? this.evm.occupied(wallet.summary.id, scope, item.ref)
+                    : network.startsWith('tron-') ? this.tron.occupied(wallet.summary.id, scope, item.ref)
+                    : this.journal.hasSignedInput(wallet.summary.id, scope, item);
+                return { item, balance, stale: Boolean(row.stale) || age < 0 || age > freshFor, reserved };
+            });
+        return { scope, page, next: !!more?.more, total: Number(totals.total), checked: Number(totals.checked), fresh, subtotal: subtotal.toString(),
+            oldest: totals.oldest as string | null, rows };
+    }
+
+    // Reserve one place for the oldest address even when new receipts keep arriving.
+    candidates(wallet: PublicWallet, scope: Scope): Item[] {
+        checkScope(wallet, scope);
+        const rows = this.db.prepare(`SELECT ref,idx,item FROM addresses WHERE scope=? AND seen=1
+            ORDER BY priority DESC,attempted,idx LIMIT 5`).all(scope.id);
+        const oldest = this.db.prepare(`SELECT ref,idx,item FROM addresses WHERE scope=? AND seen=1
+            ORDER BY attempted,idx LIMIT 1`).get(scope.id);
+        if (oldest && !rows.some(row => row.ref === oldest.ref)) rows.splice(4, 1, oldest);
+        return rows.map(row => this.item(wallet, scope, row));
+    }
+
+    observe(scope: Scope, items: Item[], observations: BalanceObservation[]): void {
+        this.transaction(() => {
+            const save = this.db.prepare(`UPDATE addresses SET priority=0,attempted=?,stale=?,
+                balance=COALESCE(?,balance),observed=COALESCE(?,observed) WHERE scope=? AND ref=?`);
+            const attempted = Date.now();
+            for (const item of items) {
+                const balance = observations.find(b => b.address === item.address);
+                if (balance) this.observation(balance, item.address);
+                save.run(attempted, Number(!balance), balance ? JSON.stringify(balance) : null,
+                    balance?.observedAt ?? null, scope.id, item.ref);
+            }
+        });
+    }
+}

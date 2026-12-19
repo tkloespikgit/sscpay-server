@@ -6,6 +6,7 @@ use App\Exceptions\BalanceOperationException;
 use App\Models\CryptoChainEvent;
 use App\Models\CryptoLedgerEntry;
 use App\Models\CryptoPaymentRequest;
+use App\Models\CryptoPaymentResolution;
 use App\Models\CryptoWebhookReceipt;
 use App\Models\Order;
 use App\Support\CryptoAmount;
@@ -110,6 +111,69 @@ final class CryptoPaymentEvidenceService
             throw new BalanceOperationException(__('crypto.review.errors.'.$issue));
         }
 
+        return ['hash' => $this->economicHashV1($snapshot), 'snapshot' => $snapshot,
+            'gross' => $gross, 'confirmed_gross' => $confirmedGross, 'request' => $root, 'last_event' => $last,
+            'healthy' => $issue === null, 'issue' => $issue];
+    }
+
+    /**
+     * Compare the current capture to the immutable resolution. Only receipts added
+     * after reconciliation may be set aside. All original rows and chain events
+     * still participate in the historical hash, even while a new receipt waits.
+     *
+     * @param  array{hash: string, snapshot: array, request: CryptoPaymentRequest}  $evidence
+     * @return 'unchanged'|'pending'|'changed'
+     */
+    public function compareResolution(CryptoPaymentResolution $resolution, array $evidence): string
+    {
+        if ((int) $resolution->merchant_id !== (int) $evidence['request']->merchant_id
+            || (int) $resolution->order_id !== (int) $evidence['request']->order_id) {
+            return 'changed';
+        }
+        if (hash_equals($resolution->evidence_hash, $evidence['hash'])) {
+            return 'unchanged';
+        }
+
+        $previous = array_column($resolution->evidence_snapshot, 'receipts', 'request_id');
+        $current = $evidence['snapshot'];
+        $ignoredIds = [];
+        $pending = false;
+        foreach ($current as $index => $item) {
+            $original = $previous[$item['request_id']] ?? null;
+            if (! is_array($original)) {
+                return 'changed';
+            }
+            $originalIds = array_fill_keys(array_column($original, 0), true);
+            $eventHashes = array_fill_keys(array_column($item['events'], 1), true);
+            foreach ($item['receipts'] as $key => [$id, $hash, $status, $error]) {
+                if (isset($originalIds[$id])) {
+                    continue;
+                }
+                if ($status === 'pending' && in_array($error, [null, 'verification_failed'], true)) {
+                    $pending = true;
+                    unset($current[$index]['receipts'][$key]);
+                } elseif ($status === 'ignored' && $error === null && ! isset($eventHashes[$hash])) {
+                    $ignoredIds[] = $id;
+                    unset($current[$index]['receipts'][$key]);
+                }
+            }
+        }
+        if (! hash_equals($resolution->evidence_hash, $this->economicHashV1($current))) {
+            return 'changed';
+        }
+        if ($ignoredIds !== [] && CryptoWebhookReceipt::query()->forMerchant($resolution->merchant_id)
+            ->whereIntegerInRaw('id', $ignoredIds)->where('status', 'ignored')->whereNull('last_error_code')
+            ->whereNotNull('processed_at')->whereNotNull('last_checked_at')->where('verification_attempts', '>', 0)
+            ->whereNull('next_attempt_at')->count() !== count($ignoredIds)) {
+            return 'changed';
+        }
+
+        return $pending ? 'pending' : 'unchanged';
+    }
+
+    /** Version 1 must remain byte-compatible with previously accepted evidence and open review forms. */
+    private function economicHashV1(array $snapshot): string
+    {
         $economic = array_map(function (array $item): array {
             $receipts = array_unique(array_map(fn (array $r): string => json_encode(array_slice($r, 1), JSON_THROW_ON_ERROR), $item['receipts']));
             sort($receipts);
@@ -118,8 +182,6 @@ final class CryptoPaymentEvidenceService
             return $item;
         }, $snapshot);
 
-        return ['hash' => hash('sha256', json_encode($economic, JSON_THROW_ON_ERROR)), 'snapshot' => $snapshot,
-            'gross' => $gross, 'confirmed_gross' => $confirmedGross, 'request' => $root, 'last_event' => $last,
-            'healthy' => $issue === null, 'issue' => $issue];
+        return hash('sha256', json_encode($economic, JSON_THROW_ON_ERROR));
     }
 }

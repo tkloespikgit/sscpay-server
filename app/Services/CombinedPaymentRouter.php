@@ -9,6 +9,7 @@ use App\Models\Merchant;
 use App\Models\PaymentGroup;
 use App\Models\PaymentMethod;
 use App\Support\CryptoCheckoutGuard;
+use App\Support\CryptoNetworkPolicy;
 use Illuminate\Support\Collection;
 use Random\Randomizer;
 
@@ -185,9 +186,9 @@ class CombinedPaymentRouter
 
     private function methods(PaymentGroup $group): Collection
     {
-        return $group->activePaymentMethods()->forMerchant((int) $group->merchant_id)
+        return CryptoNetworkPolicy::eligible($group->activePaymentMethods()->forMerchant((int) $group->merchant_id)
             ->whereIn('payment_methods.payment_type', CryptoCheckoutGuard::enabled() ? ['fiat', 'crypto'] : ['fiat'])
-            ->get();
+            ->get(), (int) $group->merchant_id);
     }
 
     /** @return array{payment_method_id: int, payment_method: string, amount: string, converted_amount: string} */

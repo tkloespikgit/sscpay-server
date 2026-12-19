@@ -19,11 +19,14 @@ use App\Models\User;
 use App\Services\BalanceService;
 use App\Services\CombinedReceiptReconciliationService;
 use App\Services\CombinedReceiptService;
+use App\Services\CryptoWalletAccessService;
+use App\Services\CryptoWalletImportService;
 use App\Services\GatewayPayerReceiptService;
 use App\Services\GatewayRefundService;
 use App\Services\OrderDisputeService;
 use App\Support\Permissions;
 use Closure;
+use Database\Seeders\CryptoPaymentTemplatesSeeder;
 use Filament\Auth\MultiFactor\App\AppAuthentication;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -31,6 +34,7 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use PHPUnit\Framework\Attributes\TestWith;
 use RuntimeException;
 use Tests\Concerns\CreatesCombinedPayments;
@@ -69,6 +73,99 @@ class MySqlSettlementConcurrencyTest extends TestCase
         Http::preventStrayRequests();
         Event::fake([OrderStatusChanged::class]);
         Queue::fake();
+    }
+
+    public function test_concurrent_mainnet_wallet_imports_lock_all_five_bindings_to_a_single_merchant(): void
+    {
+        $this->createMerchantAndApplication();
+        $this->seed(CryptoPaymentTemplatesSeeder::class);
+        $other = Merchant::create(['name' => 'Other merchant', 'status' => true]);
+        $operations = [];
+        foreach ([$this->merchant, $this->merchant, $other, $other] as $merchant) {
+            $operator = $this->walletOperator($merchant);
+            $operations[] = function () use ($operator): array {
+                try {
+                    return $this->importWallet($operator);
+                } catch (ValidationException $exception) {
+                    if (isset($exception->errors()['selected'])) {
+                        return [];
+                    }
+                    throw $exception;
+                }
+            };
+        }
+
+        $results = array_column($this->concurrently($operations), 'result');
+
+        $this->assertCount(4, $results);
+        $this->assertSame(array_column($results[0], 'payment_method_id'), array_column($results[1], 'payment_method_id'));
+        $this->assertSame(array_column($results[2], 'payment_method_id'), array_column($results[3], 'payment_method_id'));
+        $this->assertSame(['created' => 5, 'existing' => 5], collect($results)->collapse()->countBy('status')->sortKeys()->all());
+        $this->assertDatabaseCount('crypto_wallet_bindings', 5);
+        $this->assertDatabaseCount('payment_methods', 5);
+        $this->assertSame(2, DB::table('crypto_wallet_imports')->where('result', 'rejected')->count());
+        $winner = $results[0] ? $this->merchant : $other;
+        $this->assertSame(5, DB::table('crypto_wallet_bindings as b')
+            ->join('payment_methods as m', 'm.id', '=', 'b.payment_method_id')
+            ->where('ownership_scope', 'merchant:'.$winner->id)->where('m.merchant_id', $winner->id)
+            ->where('m.is_active', false)->count());
+    }
+
+    public function test_concurrent_device_pairing_redeems_a_wallet_code_only_once(): void
+    {
+        $this->createMerchantAndApplication();
+        $this->seed(CryptoPaymentTemplatesSeeder::class);
+        $origin = 'https://wallet.example.test';
+        config(['app.url' => $origin]);
+        $methods = $this->importWallet($this->walletOperator($this->merchant));
+        $method = PaymentMethod::findOrFail($methods[0]['payment_method_id']);
+        $actor = $this->walletOperator($this->merchant);
+        $issued = app(CryptoWalletAccessService::class)->pair($actor, $method, $this->merchant->id,
+            app(AppAuthentication::class)->getCurrentCode($actor, $actor->getAppAuthenticationSecret()));
+        $code = json_decode($issued, true, flags: JSON_THROW_ON_ERROR)['code'];
+        $exchange = function () use ($code, $origin): int {
+            $key = sodium_crypto_sign_keypair();
+            $path = '/wallet/v1/pair';
+            $body = json_encode(['code' => $code, 'public_key' => base64_encode(sodium_crypto_sign_publickey($key))],
+                JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+            $time = (string) now()->timestamp;
+            $nonce = bin2hex(random_bytes(16));
+            $data = implode("\n", ['POST', $origin, $path, $time, $nonce, hash('sha256', $body), hash('sha256', '')]);
+
+            return $this->call('POST', $origin.$path, [], [], [], [
+                'HTTP_ACCEPT' => 'application/json', 'CONTENT_TYPE' => 'application/json',
+                'HTTP_X_WALLET_TIME' => $time, 'HTTP_X_WALLET_NONCE' => $nonce,
+                'HTTP_X_WALLET_SIGNATURE' => base64_encode(sodium_crypto_sign_detached($data, sodium_crypto_sign_secretkey($key))),
+            ], $body)->getStatusCode();
+        };
+
+        $results = $this->concurrently([$exchange, $exchange, $exchange]);
+
+        $this->assertEqualsCanonicalizing([200, 401, 401], array_column($results, 'result'));
+        $this->assertDatabaseCount('crypto_wallet_devices', 1);
+        $this->assertDatabaseHas('crypto_wallet_devices', ['code_hash' => null, 'revoked_at' => null, 'actor_id' => $actor->id]);
+        $this->assertSame(1, DB::table('crypto_wallet_access_logs')->where('operation', 'pair')->count());
+    }
+
+    private function walletOperator(Merchant $merchant): User
+    {
+        $actor = User::factory()->create(['merchant_id' => $merchant->id, 'is_super_admin' => false, 'status' => true]);
+        $actor->givePermissionTo(Permissions::PAYMENT_METHODS_MANAGE, Permissions::CRYPTO_WALLET_IMPORT, Permissions::CRYPTO_WALLET_PAIR);
+        $actor->saveAppAuthenticationSecret(app(AppAuthentication::class)->generateSecret());
+
+        return $actor;
+    }
+
+    /** @return list<array<string,string|int>> */
+    private function importWallet(User $actor): array
+    {
+        $imports = app(CryptoWalletImportService::class);
+        $preview = $imports->preview($actor, file_get_contents(base_path('wallet/test/fixtures/mainnet.json')));
+
+        return $imports->import($actor, $preview, [
+            'merchant_id' => $actor->merchant_id, 'prefix' => 'Test', 'selected' => array_keys($preview['templates']),
+            'mfa_code' => app(AppAuthentication::class)->getCurrentCode($actor, $actor->getAppAuthenticationSecret()),
+        ]);
     }
 
     public function test_concurrent_credit_for_one_order_creates_one_credit_and_one_settlement(): void

@@ -46,7 +46,7 @@ class SystemConfigForm
     /**
      * JSON 列表中的数字文本恢复为数值，只写入当前配置的值。
      *
-     * @return array{config_value?: string, secret_value?: ?string}
+     * @return array{config_value?: string, secret_value?: ?string, mfa_code?: ?string}
      */
     public static function save(#[\SensitiveParameter] array $data, SystemConfig $record, string $statePath = 'data'): array
     {
@@ -76,6 +76,7 @@ class SystemConfigForm
         }
 
         return [
+            ...Arr::only($data, ['mfa_code']),
             'config_value' => $record->config_key === OrderStatusColor::CONFIG_KEY
                 ? static::validatedOrderStatusColors($data['value_json_object'] ?? null, $statePath)
                 : match ($type) {

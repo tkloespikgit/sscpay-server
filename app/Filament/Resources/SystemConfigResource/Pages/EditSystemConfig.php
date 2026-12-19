@@ -28,6 +28,7 @@ class EditSystemConfig extends EditRecord
     protected function afterSave(): void
     {
         $this->data['value_secret'] = null;
+        $this->data['mfa_code'] = null;
         $this->data['clear_secret'] = false;
     }
 

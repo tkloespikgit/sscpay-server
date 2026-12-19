@@ -1,0 +1,45 @@
+{
+  "name": "sscpay-wallet",
+  "productName": "SSCPay Wallet",
+  "version": "0.9.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/src/main.js",
+  "engines": {
+    "node": ">=24.7.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "npm run build && electron .",
+    "test": "npm run build && node --test dist/test/*.test.js test/*.test.mjs",
+    "test:desktop": "npm run build && node --test --test-concurrency=1 dist/test/*.e2e.js",
+    "package:mac": "node scripts/package.mjs darwin-arm64",
+    "package:linux": "node scripts/package.mjs linux-x64",
+    "package:win": "node scripts/package.mjs win32-x64",
+    "certificate:win": "bash scripts/create-windows-certificate.sh",
+    "test:windows-sign": "node --test test/windows-signing.e2e.mjs",
+    "test:windows": "npm run build && node --test test/windows-package.e2e.mjs",
+    "test:package": "npm run build && node --test test/packaged.e2e.mjs",
+    "verify:release": "node scripts/verify-release.mjs"
+  },
+  "dependencies": {
+    "@noble/curves": "2.5.0",
+    "@noble/hashes": "2.5.0",
+    "@scure/base": "2.5.1",
+    "@scure/bip32": "2.5.0",
+    "@scure/bip39": "2.5.0",
+    "@scure/btc-signer": "2.5.0",
+    "ethers": "6.17.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "electron": "45.8.2",
+    "playwright-core": "^1.56.1",
+    "typescript": "7.1.2"
+  },
+  "overrides": {
+    "ethers": {
+      "ws": "8.23.3"
+    }
+  }
+}

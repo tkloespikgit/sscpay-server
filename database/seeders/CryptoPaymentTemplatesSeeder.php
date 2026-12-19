@@ -16,6 +16,12 @@ class CryptoPaymentTemplatesSeeder extends Seeder
             ['USDT ERC20', 'ethereum', 'USDT', 'ethereum-sepolia'],
             ['USDT TRC20', 'tron', 'USDT', 'tron-shasta'],
         ] as [$name, $family, $asset, $testnet]) {
+            $tag = 'crypto_'.$family.'_'.strtolower($asset);
+            // 模板允许改名，按标签保留已有配置和停用状态，避免部署时再建一个启用的副本。
+            if (PaymentMethodConfigMap::query()->where('payment_config_tag', $tag)->exists()) {
+                continue;
+            }
+
             $fields = [
                 $this->field('config_version', ['1' => '1'], '1'),
                 $this->field('network', [$family.'-mainnet' => $family.'-mainnet', $testnet => $testnet], $family.'-mainnet'),
@@ -30,7 +36,7 @@ class CryptoPaymentTemplatesSeeder extends Seeder
                 $fields[] = $this->field('contract_address');
             }
             PaymentMethodConfigMap::query()->firstOrCreate(['name' => 'Crypto / '.$name], [
-                'payment_type' => 'crypto', 'payment_config_tag' => 'crypto_'.$family.'_'.strtolower($asset),
+                'payment_type' => 'crypto', 'payment_config_tag' => $tag,
                 'is_active' => true, 'fields' => $fields,
             ]);
         }

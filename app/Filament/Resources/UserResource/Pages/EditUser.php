@@ -74,6 +74,7 @@ class EditUser extends EditRecord
             $roles = Role::query()->whereIn('id', $roleIds)->get();
             $record->syncRoles($roles);
         }
+        app(PlatformRoleProvisioningService::class)->invalidateWalletAccessAfterEdit($record);
 
         return $record;
     }

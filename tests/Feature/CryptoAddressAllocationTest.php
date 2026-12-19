@@ -10,19 +10,23 @@ use App\Models\PaymentMethodConfigMap;
 use App\Models\SystemConfig;
 use App\Services\CryptoAddressAllocationService;
 use App\Services\CryptoPaymentRequestService;
+use App\Support\CryptoNetworkPolicy;
 use App\Support\CryptoPublicKey;
 use Database\Factories\CryptoPublicAccountFactory;
 use Database\Seeders\CryptoPaymentTemplatesSeeder;
 use DomainException;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Tests\Concerns\ApprovesWalletRollout;
 use Tests\Concerns\CreatesTestOrders;
 use Tests\TestCase;
 
 class CryptoAddressAllocationTest extends TestCase
 {
+    use ApprovesWalletRollout;
     use CreatesTestOrders;
     use RefreshDatabase;
 
@@ -39,6 +43,8 @@ class CryptoAddressAllocationTest extends TestCase
         }
         [$order, $method] = $this->arrangeOrder($template, $config);
 
+        $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method));
+        $this->enableMainnet($method);
         $allocation = app(CryptoAddressAllocationService::class)->allocate($order->merchant_id, $order->id, $method->id, 'mainnet-template-allocation');
 
         $this->assertSame($assetKey, $allocation->network.':'.$allocation->asset);
@@ -46,6 +52,33 @@ class CryptoAddressAllocationTest extends TestCase
         $this->assertSame(2, $allocation->derivation_index);
         $this->assertSame($addresses[2], $allocation->address);
         Http::assertNothingSent();
+    }
+
+    public function test_disabling_mainnet_or_invalidating_custody_stops_new_reservations_without_affecting_sweep_permissions(): void
+    {
+        [$order, $method] = $this->arrangeOrder('Ethereum', ['extended_public_key' => CryptoPublicAccountFactory::EXAMPLE_XPUB,
+            'recovery_address_0' => CryptoPublicAccountFactory::ETH_ADDRESSES[0], 'recovery_address_1' => CryptoPublicAccountFactory::ETH_ADDRESSES[1]]);
+        $this->enableMainnet($method);
+        $this->assertFalse(CryptoNetworkPolicy::allowsSweep('ethereum-mainnet', 'ETH', false));
+        config(['crypto-mainnet.checkout' => ['usdt_erc20']]);
+        $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method));
+        config(['crypto-mainnet.checkout' => ['eth']]);
+        foreach (['crypto.evm_min_confirmations.ethereum-mainnet' => '11', 'crypto.mainnet_checkout_enabled' => false,
+            'crypto.mainnet_checkout.eth' => false] as $key => $value) {
+            $previous = SystemConfig::get($key);
+            SystemConfig::set($key, $value);
+            $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method));
+            SystemConfig::set($key, $previous);
+            $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method));
+        }
+        DB::table('crypto_wallet_bindings')->where('payment_method_id', $method->id)->update(['ownership_scope' => 'user:1']);
+        $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method));
+        $this->expectException(DomainException::class);
+        try {
+            app(CryptoAddressAllocationService::class)->allocate($order->merchant_id, $order->id, $method->id, 'mainnet-foreign-ownership');
+        } finally {
+            $this->assertDatabaseCount('crypto_address_allocations', 0);
+        }
     }
 
     /** @return array<string, array{0: string, 1: string, 2: list<string>, 3?: string}> */
@@ -187,6 +220,7 @@ class CryptoAddressAllocationTest extends TestCase
         [$order, $method] = $this->arrangeOrder($template, ['extended_public_key' => CryptoPublicAccountFactory::EXAMPLE_XPUB,
             'recovery_address_0' => $addresses[0], 'recovery_address_1' => $addresses[1], 'contract_address' => $contract]);
         $service = app(CryptoAddressAllocationService::class);
+        $this->enableMainnet($method);
         $key = 'tron-frozen-anchor';
         $hash = str_repeat('a', 64);
         try {

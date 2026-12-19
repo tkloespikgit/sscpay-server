@@ -22,6 +22,18 @@ final class Permissions
 
     public const PAYMENT_METHODS_MANAGE = 'payment_methods.manage';
 
+    public const CRYPTO_WALLET_IMPORT = 'crypto_wallet.import';
+
+    public const CRYPTO_WALLET_PAIR = 'crypto_wallet.pair';
+
+    public const CRYPTO_WALLET_EXPORT = 'crypto_wallet.export';
+
+    public const CRYPTO_WALLET_SWEEP_CHECK = 'crypto_wallet.sweep_check';
+
+    public const CRYPTO_WALLET_EVM_SWEEP_CHECK = 'crypto_wallet.evm_sweep_check';
+
+    public const CRYPTO_WALLET_TRON_SWEEP_CHECK = 'crypto_wallet.tron_sweep_check';
+
     public const PAYMENT_GROUPS_MANAGE = 'payment_groups.manage';
 
     public const REPLACE_KEYWORDS_VIEW = 'replace_keywords.view';
@@ -113,6 +125,19 @@ final class Permissions
      */
     public const CUSTOMER_SERVICE_ORDERS_VIEW = 'customer_service_orders.view';
 
+    /** @return list<string> */
+    public static function wallet(): array
+    {
+        return [
+            self::CRYPTO_WALLET_IMPORT,
+            self::CRYPTO_WALLET_PAIR,
+            self::CRYPTO_WALLET_EXPORT,
+            self::CRYPTO_WALLET_SWEEP_CHECK,
+            self::CRYPTO_WALLET_EVM_SWEEP_CHECK,
+            self::CRYPTO_WALLET_TRON_SWEEP_CHECK,
+        ];
+    }
+
     public static function platformOnly(): array
     {
         return [
@@ -126,6 +151,7 @@ final class Permissions
         return [
             self::APPLICATIONS_MANAGE,
             self::PAYMENT_METHODS_MANAGE,
+            ...self::wallet(),
             self::PAYMENT_GROUPS_MANAGE,
             self::REPLACE_KEYWORDS_VIEW,
             self::REPLACE_KEYWORDS_MANAGE,
@@ -174,11 +200,14 @@ final class Permissions
     }
 
     /**
-     * 平台级"商户级管理员"可管理名下商户。组合订单尾款确认仅授权商户角色和超级管理员。
+     * 平台级"商户级管理员"可管理名下商户。共享角色不自动获得钱包权限或组合订单尾款确认权限。
      * 不含 SYSTEM_CONFIGS_MANAGE —— 系统配置是纯平台基础设施，只有真正的超级管理员能碰。
      */
     public static function platformMerchantManager(): array
     {
-        return array_merge(array_diff(self::merchantScoped(), [self::COMBINED_ORDERS_CONFIRM]), [self::MERCHANTS_MANAGE]);
+        return array_merge(array_diff(self::merchantScoped(), [
+            self::COMBINED_ORDERS_CONFIRM,
+            ...self::wallet(),
+        ]), [self::MERCHANTS_MANAGE]);
     }
 }

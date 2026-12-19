@@ -10,6 +10,7 @@ use App\Models\Order;
 use App\Models\PaymentMethod;
 use App\Support\CryptoCheckoutFailure;
 use App\Support\CryptoCheckoutGuard;
+use App\Support\CryptoNetworkPolicy;
 use App\Support\CryptoVerificationPolicy;
 use Carbon\CarbonInterface;
 use DomainException;
@@ -37,6 +38,9 @@ final class CryptoCheckoutService
             throw new DomainException('Crypto checkout is unavailable.');
         }
         $method = PaymentMethod::query()->forMerchant($order->merchant_id)->findOrFail($order->payment_method_id);
+        if (! CryptoNetworkPolicy::allowsCheckout($method, $order->merchant_id)) {
+            throw new DomainException('Crypto checkout is unavailable.');
+        }
         $this->configuration->validate($method->only(['payment_type', 'config_map_id', 'config']), $method);
         $fees = $method->configurationForMerchant($order->merchant);
         CryptoCheckout::query()->forMerchant($order->merchant_id)->firstOrCreate(['order_id' => $order->id], [
@@ -288,6 +292,9 @@ final class CryptoCheckoutService
             ->where('replaces_request_id', $predecessorId)->first();
         if (! $request) {
             $method = PaymentMethod::query()->forMerchant($order->merchant_id)->findOrFail($order->payment_method_id);
+            if (! CryptoNetworkPolicy::allowsCheckout($method, $order->merchant_id)) {
+                throw new DomainException('Crypto checkout is unavailable.');
+            }
             $config = $this->configuration->validate($method->only(['payment_type', 'config_map_id', 'config']), $method)['config'];
             $policy = CryptoVerificationPolicy::snapshot($config['network']);
             $this->blocks->assertNetwork($config['network'], $policy['genesis_hash'] ?? null);
