@@ -1053,7 +1053,7 @@ HMAC 按实际 API Key 同步。共享缓存记录同步成功的密钥版本摘
 
 ## D-111 钱包随部署自动发布
 
-2026-12-19 在当前工作区采用。平台范围已由 [D-112](#d-112-windows-钱包签名与三平台发布) 扩展，Apple 凭据和公证要求已由 [D-114](#d-114-macos-自有签名与三平台直发) 替代。钱包归档不进 Git，构建与 macOS 公证可能晚于网站部署。分离构建、签名和下载发布，让网站及时恢复，避免手工上传、半成品或回退旧代码造成的版本覆盖。
+2026-12-19 在当前工作区采用。发布渠道和 OSS 上传方式已由 [D-117](#d-117-钱包分渠道构建与部署补建) 更新。平台范围已由 [D-112](#d-112-windows-钱包签名与三平台发布) 扩展，Apple 凭据和公证要求已由 [D-114](#d-114-macos-自有签名与三平台直发) 替代。钱包归档不进 Git，构建与 macOS 公证可能晚于网站部署。分离构建、签名和下载发布，让网站及时恢复，避免手工上传、半成品或回退旧代码造成的版本覆盖。
 
 - 以 [wallet/package.json](../wallet/package.json) 为版本来源。受保护的 [GitHub 工作流](../.github/workflows/wallet-release.yml)只处理高于 0.8.0 的递增正式版本。Apple 凭据、Ed25519 发布私钥和 OSS 写权限由受控环境持有，支付服务器验签只用公钥。
 - [部署脚本](../deploy.sh)恢复站点后调用 [wallet:sync](../app/Console/Commands/SyncWalletRelease.php)。[调度器](../routes/console.php)补查迟到的签名包。[同步服务](../app/Services/WalletReleaseService.php)用独占锁、[签名清单校验](../app/Support/WalletReleaseManifest.php)、双平台摘要和同卷重命名保证整版切换。失败保留旧版，不进行同版改写或自动降级。
@@ -1099,3 +1099,12 @@ HMAC 按实际 API Key 同步。共享缓存记录同步成功的密钥版本摘
 - [API](../app/Http/Requests/Api/CreateOrderRequest.php)先按原始请求验签，随后优先读取非空 `zip`，缺省时兼容 `postal_code`。美加地址必须提供邮编与州省或地区代码，详见[字段格式](../doc/api.md#美加收货地址校验)。
 - [共用规则](../app/Support/ShippingAddress.php)保留完整 ZIP+4。按用户要求分别检查邮编格式和州省代码，不核对邮编与省州的对应关系，不按邮编改写州省。
 - [下单服务](../app/Services/OrderCreationService.php)校验待保存或补建时实际使用的地址。首次校验失败可修正后原号再次提交。旧单及支付站可能已使用旧快照，重试禁止用新请求覆盖原地址。校验失败不请求支付站，不改变渠道连续失败次数。
+
+## D-117 钱包分渠道构建与部署补建
+
+2026-12-20 在当前工作区采用，扩展 [D-111](#d-111-钱包随部署自动发布) 的版本规则，并替代由 GitHub 工作流写入 OSS 的做法。原先只有正式分支递增版本才会构建，测试站部署不会得到对应的安装包。两个渠道需要独立的发布身份，测试版不得用于主网。
+
+- [构建流程](../.github/workflows/wallet-release.yml)对 `dev` 使用基础版本与 `wallet/` 的 Git 目录树标识，对 `main` 保留递增正式版本。[初始化工具](../wallet/scripts/init-signing.mjs)分别生成两套签名材料，私钥由各自的 GitHub 环境保管。Windows、macOS、Linux 使用渠道独立的安装及数据位置。
+- 复用站点已有的 OSS 账号，避免向 CI 提供业务存储凭据。GitHub Actions 保留签名制品 90 天，服务器使用仓库 Actions 读取权限[拉取](../app/Services/WalletArtifactDownload.php)，独立验签后[写入 OSS](../app/Services/WalletArtifactPublisher.php)。两个渠道分别使用桶根的 `sscpay-wallet/dev` 和 `sscpay-wallet/main`，不改变业务 `OSS_PREFIX`。共享账号时，分目录不能限制账号对另一目录的访问。
+- [部署脚本](../deploy.sh)固定分支、提交及源码目录树。[同步服务](../app/Services/WalletReleaseService.php)要求渠道、站点环境、签名、平台与文件匹配。开发版以最后一次完整验签的版本为准，正式版禁止自动降级。测试站和[测试客户端](../wallet/src/core/session.ts)同时限制主网操作，保留原有商户、代理、系统保管方的授权边界。
+- [补建](../app/Services/WalletBuildRequest.php)仅在站点配置具备 Actions 写权限的补建令牌后启用，读取令牌留空时可复用该令牌拉取制品。无令牌仍可发布 OSS 中已有的已签名制品。实际同步发现缺包时按部署提交请求工作流，预检和商户访问均不触发构建。[部署说明](../doc/deployment.md#3211-钱包自动发布)列出凭据权限和重试条件。

@@ -7,9 +7,13 @@ import { join } from 'node:path';
 import { archiveName, manifest, releaseName, sha256 } from '../scripts/verify-release.mjs';
 import { releaseUi } from '../scripts/release-ci.mjs';
 
-const { version, productName } = JSON.parse(readFileSync('package.json'));
+const { version } = JSON.parse(readFileSync('package.json'));
 const host = process.platform + '-' + process.arch;
 const stable = process.env.WALLET_RELEASE_TEST === '1';
+const channel = stable ? process.env.WALLET_RELEASE_CHANNEL ?? 'main' : 'candidate';
+const dev = channel === 'dev';
+const productName = dev ? 'SSCPay Wallet Dev' : 'SSCPay Wallet';
+const packageName = dev ? 'sscpay-wallet-dev' : 'sscpay-wallet';
 
 // Local builds only. Never extract or run third-party downloads with this test.
 for (const platform of new Set([host, 'linux-x64'])) {
@@ -26,8 +30,8 @@ async function inspect(t, platform) {
     assert.deepEqual(await manifest(archive, version), readFileSync(archive + '.json'));
     if (mac) execFileSync('ditto', ['-x', '-k', archive, tmp]);
     else execFileSync('tar', ['-xzf', archive, '-C', tmp]);
-    const folder = join(tmp, mac ? productName + '.app' : 'sscpay-wallet');
-    const binary = join(folder, mac ? 'Contents/MacOS/' + productName : 'sscpay-wallet');
+    const folder = join(tmp, mac ? productName + '.app' : packageName);
+    const binary = join(folder, mac ? 'Contents/MacOS/' + productName : packageName);
     const resources = join(folder, mac ? 'Contents/Resources' : 'resources');
     const app = join(resources, 'app');
     assert.ok(statSync(binary).mode & 0o100);
@@ -35,14 +39,18 @@ async function inspect(t, platform) {
     assert.equal(existsSync(join(resources, 'app.asar')), false);
     assert.deepEqual(readdirSync(app).sort(), ['components.json', 'dist', 'node_modules', 'package.json', 'ui']);
     assert.deepEqual(readdirSync(join(app, 'dist')), ['src']);
-    assert.equal(JSON.parse(readFileSync(join(app, 'package.json'))).version, version);
-    assert.equal(JSON.parse(readFileSync(join(app, 'package.json'))).mainnetEligible, stable);
+    const pkg = JSON.parse(readFileSync(join(app, 'package.json')));
+    assert.equal(pkg.version, version);
+    assert.equal(pkg.productName, productName);
+    assert.equal(pkg.name, packageName);
+    assert.equal(pkg.releaseChannel, channel);
+    assert.equal(pkg.mainnetEligible, channel === 'main');
     const sources = readdirSync('src', { recursive: true })
         .filter(file => file.endsWith('.ts') || file.endsWith('.cts'))
         .map(file => join('dist/src', file.replace(/ts$/, 'js')));
     for (const path of [...sources, 'ui/index.html', 'ui/logo.png', 'ui/styles.css']) {
         if (path === 'ui/index.html' || path === 'dist/src/renderer.js') {
-            assert.equal(readFileSync(join(app, path), 'utf8'), releaseUi(path, readFileSync(path, 'utf8'), version, stable));
+            assert.equal(readFileSync(join(app, path), 'utf8'), releaseUi(path, readFileSync(path, 'utf8'), version, stable, dev ? 'dev' : 'main'));
         } else {
             assert.equal(await sha256(join(app, path)), await sha256(path), path);
         }
@@ -54,7 +62,8 @@ async function inspect(t, platform) {
         execFileSync('codesign', ['--verify', '--deep', '--strict', folder]);
         const info = join(folder, 'Contents/Info.plist');
         const field = key => execFileSync('plutil', ['-extract', key, 'raw', '-o', '-', info], { encoding: 'utf8' }).trim();
-        assert.equal(field('CFBundleIdentifier'), 'com.sscpay.wallet');
+        assert.equal(field('CFBundleIdentifier'), dev ? 'com.sscpay.wallet.dev' : 'com.sscpay.wallet');
+        assert.equal(field('CFBundleDisplayName'), productName);
         assert.equal(field('CFBundleShortVersionString'), version);
         assert.equal(field('LSMinimumSystemVersion'), '13.0');
         const frameworks = join(folder, 'Contents/Frameworks');
@@ -75,9 +84,11 @@ async function inspect(t, platform) {
             }
         }
     } else {
-        const service = readFileSync(join(folder, 'sscpay-wallet.service'), 'utf8');
-        assert.equal(service, readFileSync('scripts/sscpay-wallet.service', 'utf8'));
-        assert.ok(service.includes('ExecStart=%h/.local/opt/sscpay-wallet/sscpay-wallet\n'));
+        const service = readFileSync(join(folder, packageName + '.service'), 'utf8');
+        assert.equal(service, readFileSync('scripts/sscpay-wallet.service', 'utf8')
+            .replaceAll('sscpay-wallet', packageName).replace('SSCPay Wallet', productName));
+        assert.ok(service.includes('WorkingDirectory=%h/.local/opt/' + packageName + '\n'));
+        assert.ok(service.includes('ExecStart=%h/.local/opt/' + packageName + '/' + packageName + '\n'));
         assert.ok(!service.includes('--no-sandbox') && service.includes('NoNewPrivileges=yes'));
         assert.equal(statSync(join(folder, 'chrome-sandbox')).mode & 0o6000, 0);
     }

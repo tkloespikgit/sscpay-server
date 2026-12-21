@@ -38,10 +38,14 @@ const contentPolicy = [
     "connect-src 'none'", "frame-ancestors 'none'", "form-action 'none'", "base-uri 'none'",
 ].join('; ');
 
-app.setName('SSCPay Wallet');
+// The packaged metadata, never an environment variable or renderer state, identifies a dev build.
+const installed = app.isPackaged ? JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')) : null;
+const dev = installed?.releaseChannel === 'dev';
+const productName = dev ? 'SSCPay Wallet Dev' : 'SSCPay Wallet';
+app.setName(productName);
 const selfTest = app.commandLine.hasSwitch('self-test');
-const mainnetEligible = app.isPackaged && !selfTest && process.env.SSCPAY_WALLET_MAINNET === '1' &&
-    JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')).mainnetEligible === true;
+const mainnetEligible = installed?.releaseChannel === 'main' && installed.mainnetEligible === true &&
+    installed.name === 'sscpay-wallet' && !selfTest && process.env.SSCPAY_WALLET_MAINNET === '1';
 const windows = app.isPackaged && process.platform === 'win32';
 const unsafeLaunch = app.isPackaged && (['no-sandbox', 'disable-web-security', 'user-data-dir',
     'remote-debugging-port', 'remote-debugging-pipe', 'inspect', 'inspect-brk', 'ignore-certificate-errors']
@@ -55,12 +59,12 @@ if (!unsafeLaunch && selfTest) {
     app.once('quit', () => rmSync(profile, { recursive: true, force: true, maxRetries: 3 }));
 } else if (!unsafeLaunch && windows) {
     try {
-        const profile = createWindowsProfile(app.getPath('home'), process.env.LOCALAPPDATA);
+        const profile = createWindowsProfile(app.getPath('home'), process.env.LOCALAPPDATA, dev);
         app.setPath('userData', profile);
         app.setPath('sessionData', profile);
-        app.setAppUserModelId('com.sscpay.wallet');
+        app.setAppUserModelId(dev ? 'com.sscpay.wallet.dev' : 'com.sscpay.wallet');
     } catch {
-        dialog.showErrorBox('SSCPay Wallet', '无法使用本机用户数据目录，请检查 Windows 本地账户、目录权限与重定向设置。');
+        dialog.showErrorBox(productName, '无法使用本机用户数据目录，请检查 Windows 本地账户、目录权限与重定向设置。');
         app.exit(1);
     }
 }
@@ -81,7 +85,7 @@ function signIsolated(request: ChainRequest | AutoGrantRequest | AutoSignRequest
         throw new InputError(unavailable);
     }
     const child = utilityProcess.fork(fileURLToPath(new URL('./sign-process.cjs', import.meta.url)), [], {
-        stdio: 'ignore', serviceName: 'SSCPay Wallet · 本次签名', env: {}, execArgv: [],
+        stdio: 'ignore', serviceName: productName + ' · 本次签名', env: {}, execArgv: [],
     });
     return new Promise<ChainSigned | AutoGrant>((resolve, reject) => {
         let done = false;
@@ -106,6 +110,7 @@ function signIsolated(request: ChainRequest | AutoGrantRequest | AutoSignRequest
             if (done) return;
             try {
                 const scope = 'policy' in request ? request.policy.scope : 'intent' in request ? request.intent.scope : request.scope;
+                if (scope.binding.environment === 'mainnet' && !mainnetEligible) return abort();
                 assertScopeAllowed(scope, 'policy' in request ? 'auto' : 'sweep');
                 child.postMessage({ request, grant: mainnetEligible ? mainnetGrant(scope) : null });
             } catch { abort(); }
@@ -160,7 +165,7 @@ function createSync(window: BrowserWindow, checkSession: () => void) {
         const b = plan.scope.binding;
         const unit = b.asset === 'BTC' ? 'sat' : 'litoshi';
         const { response } = await dialog.showMessageBox(window, {
-            type: 'warning', title: 'SSCPay Wallet · ' + b.network,
+            type: 'warning', title: productName + ' · ' + b.network,
             message: (b.environment === 'mainnet' ? '主网真实资金 · ' : '测试网 · ') +
                 (replay ? '确认重播原交易？' : '确认签名并广播这笔交易？'),
             detail: [
@@ -182,7 +187,7 @@ function createSync(window: BrowserWindow, checkSession: () => void) {
         const transfer = { eth: '归集 ETH', fund: '补充 ETH', token: '转出 USDT', refund: '回收剩余 ETH' }[plan.step];
         const recipient = plan.step === 'fund' ? plan.source : plan.step === 'refund' ? plan.feeAddress : plan.target;
         const { response } = await dialog.showMessageBox(window, {
-            type: 'warning', title: 'SSCPay Wallet · ' + (b.environment === 'mainnet' ? 'Ethereum 主网真实资金' : 'Sepolia 测试网'),
+            type: 'warning', title: productName + ' · ' + (b.environment === 'mainnet' ? 'Ethereum 主网真实资金' : 'Sepolia 测试网'),
             message: (plan.replay ? '重播原交易 · ' : '签名并广播 · ') + transfer,
             detail: [
                 plan.scope.origin, '保管方 ' + b.owner + '  ·  渠道 #' + b.method_id + '  ·  订单商户 #' + b.merchant_id,
@@ -204,7 +209,7 @@ function createSync(window: BrowserWindow, checkSession: () => void) {
             reclaim: '撤回能量委托', refund: '回收剩余 TRX' }[plan.step];
         const decimal = (units: string) => (BigInt(units) / 1000000n) + '.' + units.padStart(6, '0').slice(-6);
         const { response } = await dialog.showMessageBox(window, {
-            type: 'warning', title: 'SSCPay Wallet · ' + (b.environment === 'mainnet' ? 'TRON 主网真实资金' : 'Shasta 测试网'),
+            type: 'warning', title: productName + ' · ' + (b.environment === 'mainnet' ? 'TRON 主网真实资金' : 'Shasta 测试网'),
             message: (plan.replay ? '重播原交易 · ' : '签名并广播 · ') + operation,
             detail: [
                 plan.scope.origin, '保管方 ' + b.owner + '  ·  渠道 #' + b.method_id + '  ·  订单商户 #' + b.merchant_id,
@@ -227,7 +232,7 @@ function createSync(window: BrowserWindow, checkSession: () => void) {
     const auto = new AutoRunner(store, secrets, sync, {
         async approve(trial) {
             const { response } = await dialog.showMessageBox(window, {
-                type: 'warning', title: 'SSCPay Wallet · 限时授权', message: trial.policy.scope.binding.environment === 'mainnet'
+                type: 'warning', title: productName + ' · 限时授权', message: trial.policy.scope.binding.environment === 'mainnet'
                     ? '允许这个来源在主网自动签名并转出真实资金？' : '允许这个来源在测试网自动签名和广播？',
                 detail: approvalDetails(trial), buttons: ['取消', '开启自动归集'], defaultId: 0, cancelId: 0,
             });
@@ -245,7 +250,7 @@ function createSync(window: BrowserWindow, checkSession: () => void) {
         },
         alert(message) {
             try {
-                if (Notification.isSupported()) new Notification({ title: 'SSCPay Wallet · 自动归集', body: message }).show();
+                if (Notification.isSupported()) new Notification({ title: productName + ' · 自动归集', body: message }).show();
             } catch { /* The local audit record is available even if the OS blocks notifications. */ }
         },
     });
@@ -272,7 +277,7 @@ function createWindow(): void {
     });
 
     const window = new BrowserWindow({
-        title: 'SSCPay Wallet', icon, width: 1100, height: 800, minWidth: 820, minHeight: 650,
+        title: productName, icon, width: 1100, height: 800, minWidth: 820, minHeight: 650,
         show: false, backgroundColor: '#f6f8fc',
         webPreferences: {
             session: isolated, contextIsolation: true, sandbox: true, webSecurity: true,
@@ -292,6 +297,12 @@ function createWindow(): void {
             if (!app.isPackaged || contents.getURL() !== home || !await contents.executeJavaScript(`
                 !!document.querySelector('#new') && !document.querySelector('#networks').hidden &&
                 typeof window.wallet?.request === 'function' && !('process' in window) && !('require' in window)
+            `)) return app.exit(1);
+            if (dev && !await contents.executeJavaScript(`
+                document.querySelector('#new').click();
+                document.title === 'SSCPay Wallet Dev' &&
+                document.querySelector('input[name=env][value=mainnet]').disabled &&
+                document.querySelector('input[name=env][value=testnet]').checked
             `)) return app.exit(1);
             if (windows) {
                 if (!await safeStorage.isAsyncEncryptionAvailable()) return app.exit(1);
@@ -336,6 +347,7 @@ function createWindow(): void {
         return response === 1;
     };
     const wallet = new WalletSession({
+        testnetOnly: dev,
         ...(mainnetEligible ? { approveMainnet } : {}),
         async open() {
             const result = await dialog.showOpenDialog(window, {
@@ -436,7 +448,7 @@ if (unsafeLaunch && windows) {
 
 function launch(): void {
     Menu.setApplicationMenu(process.platform === 'darwin' ? Menu.buildFromTemplate([
-        { label: 'SSCPay Wallet', submenu: [{ role: 'quit' }] },
+        { label: productName, submenu: [{ role: 'quit' }] },
         { label: '编辑', submenu: [{ role: 'selectAll' }, { role: 'paste' }] },
     ]) : null);
     createWindow();

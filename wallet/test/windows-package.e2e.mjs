@@ -10,6 +10,9 @@ import { releaseUi } from '../scripts/release-ci.mjs';
 
 const { version, productName, devDependencies } = JSON.parse(readFileSync('package.json'));
 const stable = process.env.WALLET_RELEASE_TEST === '1';
+const channel = stable ? process.env.WALLET_RELEASE_CHANNEL ?? 'main' : 'candidate';
+const dev = channel === 'dev';
+const product = dev ? 'SSCPay Wallet Dev' : productName;
 const file = stable ? join('release/stable', releaseName('win32-x64', version))
     : join('release', archiveName('win32-x64', version));
 
@@ -31,7 +34,7 @@ test('NSIS contains the correct Windows x64 wallet, hardened runtime and indepen
     assert.match(info, /SubType = NSIS-3 Unicode/);
     execFileSync('7zz', ['x', '-y', '-o' + tmp, file]);
     const installer = pe(file);
-    assert.ok(installer.bytes.includes(Buffer.from(productName + '\0', 'utf16le')));
+    assert.ok(installer.bytes.includes(Buffer.from(product + '\0', 'utf16le')));
     assert.ok(installer.bytes.includes(Buffer.from(version + '\0', 'utf16le')));
     pe(join(tmp, 'Uninstall.exe'));
     const { machine, bytes } = pe(join(tmp, productName + '.exe'));
@@ -45,8 +48,10 @@ test('NSIS contains the correct Windows x64 wallet, hardened runtime and indepen
     const app = join(tmp, 'resources/app');
     assert.deepEqual(readdirSync(app).sort(), ['components.json', 'dist', 'node_modules', 'package.json', 'ui']);
     const pkg = JSON.parse(readFileSync(join(app, 'package.json')));
-    assert.equal(pkg.name, 'sscpay-wallet');
-    assert.equal(pkg.mainnetEligible, stable);
+    assert.equal(pkg.name, dev ? 'sscpay-wallet-dev' : 'sscpay-wallet');
+    assert.equal(pkg.productName, product);
+    assert.equal(pkg.releaseChannel, channel);
+    assert.equal(pkg.mainnetEligible, channel === 'main');
     assert.equal(pkg.version, version);
     const components = JSON.parse(readFileSync(join(app, 'components.json')));
     assert.equal(components.zip, 'electron-v' + devDependencies.electron + '-win32-x64.zip');
@@ -55,7 +60,7 @@ test('NSIS contains the correct Windows x64 wallet, hardened runtime and indepen
         .map(path => join('dist/src', path.replace(/ts$/, 'js')));
     for (const path of [...sources, 'ui/index.html', 'ui/styles.css', 'ui/logo.png']) {
         if (path === 'ui/index.html' || path === 'dist/src/renderer.js') {
-            assert.equal(readFileSync(join(app, path), 'utf8'), releaseUi(path, readFileSync(path, 'utf8'), version, stable));
+            assert.equal(readFileSync(join(app, path), 'utf8'), releaseUi(path, readFileSync(path, 'utf8'), version, stable, dev ? 'dev' : 'main'));
         } else {
             assert.equal(await sha256(join(app, path)), await sha256(path), path);
         }

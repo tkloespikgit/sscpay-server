@@ -54,6 +54,11 @@ class WalletPreflight extends Command
 
                 return self::SUCCESS;
             }
+            if ($env === 'mainnet' && WalletReleaseService::activeChannel() !== 'main') {
+                $this->error('当前钱包发布渠道禁止主网收款和归集。');
+
+                return self::FAILURE;
+            }
             if ($deployed && (array_diff($requested, $assets) || array_diff($auto, $sweep))) {
                 $this->error('主网资产名单无效，自动归集还需同资产的归集许可。');
 

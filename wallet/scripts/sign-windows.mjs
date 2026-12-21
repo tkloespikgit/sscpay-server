@@ -4,6 +4,7 @@ import { appendFileSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSyn
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { releaseName, sha256 } from './verify-release.mjs';
+import { releaseChannel } from './release-ci.mjs';
 
 function run(command, args) {
     // Neither the PFX nor its password belongs in arguments, logs or child environments.
@@ -64,14 +65,14 @@ export function signWindows(files, pfx, password, fingerprint) {
 }
 
 if (import.meta.main) {
-    const { GITHUB_ACTIONS, GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_REF_PROTECTED, GITHUB_OUTPUT,
+    const { GITHUB_OUTPUT,
         WALLET_WINDOWS_PFX, WALLET_WINDOWS_PFX_PASSWORD, WALLET_WINDOWS_CERT_SHA256, VERSION, PHASE } = process.env;
     delete process.env.WALLET_WINDOWS_PFX;
     delete process.env.WALLET_WINDOWS_PFX_PASSWORD;
     try {
         const pkg = JSON.parse(readFileSync('package.json'));
-        if (GITHUB_ACTIONS !== 'true' || GITHUB_EVENT_NAME !== 'push' || GITHUB_REF !== 'refs/heads/main' ||
-            GITHUB_REF_PROTECTED !== 'true' || VERSION !== pkg.version || pkg.name !== 'sscpay-wallet' ||
+        releaseChannel();
+        if (VERSION !== pkg.version || pkg.name !== 'sscpay-wallet' ||
             !['payload', 'installer'].includes(PHASE)) throw Error();
         const installer = join('release/stable', releaseName('win32-x64', VERSION));
         const files = PHASE === 'payload'

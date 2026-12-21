@@ -14,6 +14,14 @@ return [
     |
     */
 
+    'wallet_build' => [
+        'repository' => env('WALLET_BUILD_REPOSITORY', 'tkloespikgit/sscpay-server'),
+        'artifact_token' => env('WALLET_ARTIFACT_TOKEN'),
+        'token' => env('WALLET_BUILD_TOKEN'),
+        'commit' => env('WALLET_RELEASE_COMMIT'),
+        'branch' => env('WALLET_RELEASE_BRANCH'),
+    ],
+
     'postmark' => [
         'key' => env('POSTMARK_API_KEY'),
     ],

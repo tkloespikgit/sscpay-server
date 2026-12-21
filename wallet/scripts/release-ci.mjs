@@ -1,18 +1,35 @@
 import { execFileSync } from 'node:child_process';
 import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { manifest, platforms, releaseName, versionNumber } from './verify-release.mjs';
 
+export function releaseChannel(env = process.env) {
+    const channel = env.WALLET_RELEASE_CHANNEL;
+    if (!['main', 'dev'].includes(channel) || env.GITHUB_ACTIONS !== 'true' ||
+        !['push', 'workflow_dispatch'].includes(env.GITHUB_EVENT_NAME) ||
+        env.GITHUB_REF !== 'refs/heads/' + channel || env.GITHUB_REF_PROTECTED !== 'true') {
+        throw Error('发布渠道与受保护分支不一致');
+    }
+    return channel;
+}
+
 // Stamp the disposable staging tree only. The development UI always identifies itself as a candidate.
-export function releaseUi(path, text, version, stable) {
+export function releaseUi(path, text, version, stable, channel = 'main') {
     versionNumber(version);
+    if (!['main', 'dev'].includes(channel)) throw Error('无效发布渠道');
     if (path === 'ui/index.html') {
         if (!/v\d+\.\d+\.\d+<\/span>/.test(text)) throw Error('找不到钱包版本标识');
         text = text.replace(/v\d+\.\d+\.\d+<\/span>/, 'v' + version + '</span>');
+        if (stable && channel === 'dev') {
+            if (!text.includes('<html lang="zh-CN">') || !text.includes('<title>SSCPay Wallet</title>')) throw Error('缺少测试版标识');
+            text = text.replace('<html lang="zh-CN">', '<html lang="zh-CN" data-channel="dev">')
+                .replace('<title>SSCPay Wallet</title>', '<title>SSCPay Wallet Dev</title>');
+        }
     }
     if (!text.includes('验收候选版')) throw Error('找不到钱包发布标识');
-    return stable ? text.replaceAll('验收候选版', '正式发布版 · 主网默认只读') : text;
+    if (!stable) return text;
+    return text.replaceAll('验收候选版', channel === 'dev' ? '测试发布版 · 禁止主网转出' : '正式发布版 · 主网默认只读');
 }
 
 export function isUpgrade(version, previous) {
@@ -20,18 +37,37 @@ export function isUpgrade(version, previous) {
         (previous === null || versionNumber(version) > versionNumber(previous));
 }
 
-function checkVersion(version, base) {
-    if (!/^[a-f0-9]{40}$/.test(base) || /^0+$/.test(base)) throw Error('无法确认推送前版本');
-    const git = (...args) => execFileSync('git', args, { encoding: 'utf8' });
-    const previous = git('ls-tree', '--name-only', base, '--', 'package.json')
-        ? JSON.parse(git('show', base + ':wallet/package.json')).version : null;
-    if (!isUpgrade(version, previous)) {
-        console.log('未提升正式版本，跳过构建。');
+const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
+const validHash = hash => typeof hash === 'string' && /^[a-f0-9]{40}$/.test(hash) && !/^0+$/.test(hash);
+
+export function buildVersion(version, channel, tree) {
+    if (!isUpgrade(version, null) || version.split('.').some(n => Number(n) > 65535)) throw Error('无效安装版本');
+    if (channel === 'main') return version;
+    if (channel !== 'dev' || !validHash(tree)) throw Error('无效测试版本');
+    return version + '-dev.' + tree;
+}
+
+function checkVersion(version, release, channel, env) {
+    if (env.GITHUB_EVENT_NAME === 'workflow_dispatch') {
+        if (!validHash(env.EXPECTED_COMMIT) || env.EXPECTED_COMMIT !== env.GITHUB_SHA ||
+            env.EXPECTED_RELEASE !== release) throw Error('补建版本与部署不一致');
+    } else if (channel === 'main') {
+        const base = env.PUSH_BASE;
+        if (!validHash(base)) throw Error('无法确认推送前版本');
+        const previous = git('ls-tree', '--name-only', base, '--', 'package.json')
+            ? JSON.parse(git('show', base + ':wallet/package.json')).version : null;
+        if (!isUpgrade(version, previous)) {
+            console.log('未提升正式版本，跳过构建。');
+            return;
+        }
+    } else if (validHash(env.PUSH_BASE) && git('ls-tree', '--name-only', env.PUSH_BASE, '--', '.') &&
+        git('rev-parse', env.PUSH_BASE + ':wallet') === git('rev-parse', 'HEAD:wallet')) {
+        console.log('钱包源码未变化，跳过重复测试包。');
         return;
     }
     const lock = JSON.parse(readFileSync('package-lock.json'));
     if (version !== lock.version || version !== lock.packages[''].version) throw Error('锁文件版本未同步');
-    appendFileSync(process.env.GITHUB_OUTPUT, 'version=' + version + '\n');
+    appendFileSync(env.GITHUB_OUTPUT, 'version=' + version + '\nrelease=' + release + '\n');
 }
 
 // No release key is present when the application, dependencies or packaging tests execute.
@@ -39,6 +75,21 @@ export async function prepareManifests(dir, version, targets = platforms) {
     for (const target of targets) {
         const path = join(dir, releaseName(target, version));
         writeFileSync(path + '.json', await manifest(path, version), { flag: 'wx' });
+    }
+}
+
+// Native installers require a numeric version. Bind the tested bytes to the dev tree before signing.
+export async function finalizeTestedFiles(dir, version, release, targets) {
+    if (version === release) return;
+    if (release !== buildVersion(version, 'dev', release.slice(-40))) throw Error('测试版本不匹配');
+    for (const target of targets) {
+        const path = join(dir, releaseName(target, version));
+        const final = join(dir, releaseName(target, release));
+        if (existsSync(final) || existsSync(final + '.json') || existsSync(path + '.sig') ||
+            !readFileSync(path + '.json').equals(await manifest(path, version))) throw Error('测试包已变化');
+        renameSync(path, final);
+        unlinkSync(path + '.json');
+        await prepareManifests(dir, release, [target]);
     }
 }
 
@@ -69,20 +120,27 @@ export async function sealRelease(dir, version, encodedKey, expectedPublicKey) {
 if (import.meta.main) {
     try {
         const env = process.env;
-        if (env.GITHUB_ACTIONS !== 'true' || env.GITHUB_EVENT_NAME !== 'push' ||
-            env.GITHUB_REF !== 'refs/heads/main' || env.GITHUB_REF_PROTECTED !== 'true') throw Error();
-        const { version } = JSON.parse(readFileSync('package.json'));
+        const signingKey = env.WALLET_RELEASE_SIGNING_KEY;
+        delete env.WALLET_RELEASE_SIGNING_KEY;
+        const channel = releaseChannel(env);
+        if (!validHash(env.GITHUB_SHA) || git('rev-parse', 'HEAD') !== env.GITHUB_SHA) throw Error();
+        const { version, name } = JSON.parse(readFileSync('package.json'));
+        if (name !== 'sscpay-wallet') throw Error();
+        const release = buildVersion(version, channel, git('rev-parse', 'HEAD:wallet'));
         const dir = 'release/stable';
         switch (process.argv[2]) {
-            case 'check': checkVersion(version, env.PUSH_BASE); break;
-            case 'manifest': await prepareManifests(dir, version); break;
+            case 'check': checkVersion(version, release, channel, env); break;
             case 'manifest-unix': await prepareManifests(dir, version, ['darwin-arm64', 'linux-x64']); break;
-            case 'manifest-windows': await prepareManifests(dir, version, ['win32-x64']); break;
-            case 'seal': await sealRelease(dir, version, env.WALLET_RELEASE_SIGNING_KEY, env.WALLET_RELEASE_PUBLIC_KEY); break;
+            case 'tested-unix': await finalizeTestedFiles(dir, version, release, ['darwin-arm64', 'linux-x64']); break;
+            case 'manifest-windows':
+                await prepareManifests(dir, version, ['win32-x64']);
+                await finalizeTestedFiles(dir, version, release, ['win32-x64']);
+                break;
+            case 'seal': await sealRelease(dir, release, signingKey, env.WALLET_RELEASE_PUBLIC_KEY); break;
             default: throw Error();
         }
     } catch {
-        console.error('正式版检查失败，已停止。请核对受保护分支、版本、三份构建清单及独立签名配置。');
+        console.error('发布检查失败，已停止。请核对受保护分支、源码版本、构建清单及独立签名配置。');
         process.exitCode = 1;
     }
 }

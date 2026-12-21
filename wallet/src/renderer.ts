@@ -11,6 +11,7 @@ declare global {
 
 const node = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const view = node('view');
+const testnetOnly = document.documentElement.dataset.channel === 'dev';
 const banner = node('notice');
 const lockButton = node<HTMLButtonElement>('lock');
 const value = (id: string) => node<HTMLInputElement>(id).value;
@@ -26,7 +27,8 @@ const mainnetAccess = new Map<string, MainnetPermissions & { expires: number }>(
 function mainnetLabel(): void {
     for (const [id, p] of mainnetAccess) if (p.expires <= Date.now()) mainnetAccess.delete(id);
     const state = node('mainnetState');
-    state.textContent = mainnetAccess.size ? '主网已授权 · ' + mainnetAccess.size + ' 个来源' : '主网只读';
+    state.textContent = testnetOnly ? '测试发布版 · 仅测试网' :
+        mainnetAccess.size ? '主网已授权 · ' + mainnetAccess.size + ' 个来源' : '主网只读';
     state.classList.toggle('live', mainnetAccess.size > 0);
 }
 
@@ -167,7 +169,7 @@ function home(): void {
         </div>
         <div class="actions">
             <h1 tabindex="-1">本地钱包</h1>
-            <p>首次使用请创建钱包，已有钱包可从备份恢复。</p>
+            <p>${testnetOnly ? '仅供测试，请勿使用正式钱包的助记词或备份。' : '首次使用请创建钱包，已有钱包可从备份恢复。'}</p>
             <button id="new" class="choice main-choice"><i>` + glyph('plus') + `</i><span>创建新钱包<small>生成 24 个英文助记词并加密备份</small></span>` + glyph('next') + `</button>
             <button id="open" class="choice"><i>` + glyph('folder') + `</i><span>打开加密备份<small>从本地 .backup 文件恢复</small></span>` + glyph('next') + `</button>
             <button id="recover" class="choice"><i>` + glyph('key') + `</i><span>用助记词恢复<small>使用本工具的 24 词和原派生方案</small></span>` + glyph('next') + `</button>
@@ -186,7 +188,8 @@ function networkStatus(): void {
         <div class="sheet-top"><button type="button" class="link" id="home">` + glyph('prev') + `钱包首页</button>
             <small>验收候选版</small></div>
         <h1 tabindex="-1">网络与验收状态</h1>
-        <p>主网交易默认关闭。验收包仅供联调，请勿使用正式资金。正式包需平台放行和本机逐来源授权。</p>
+        <p>${testnetOnly ? '测试发布版只支持以下测试网络。请勿使用正式资金或正式钱包。' :
+            '主网交易默认关闭。验收包仅供联调，请勿使用正式资金。正式包需平台放行和本机逐来源授权。'}</p>
         <table>
             <thead><tr><th>资产</th><th>可测试网络</th><th>归集与费用</th><th>主网默认</th></tr></thead>
             <tbody>
@@ -224,12 +227,13 @@ function passphrase(confirm: boolean): string {
 
 function setup(recover: boolean): void {
     sheet(recover ? '用助记词恢复' : '创建新钱包',
-        recover ? '仅适用于 SSCPay Wallet 的英文 24 词钱包。必须选择原来的网络，并填写原附加口令（如有）。'
+        testnetOnly ? '仅限测试网络，严禁输入正式钱包的助记词或附加口令。'
+            : recover ? '仅适用于 SSCPay Wallet 的英文 24 词钱包。必须选择原来的网络，并填写原附加口令（如有）。'
             : '一次生成五个接收分支。测试钱包和正式钱包应使用不同的助记词。',
         `<label>钱包名称<input id="name" required maxlength="48" placeholder="例如　工作室收款" autocomplete="off"></label>
         <fieldset><legend>钱包网络</legend>
         <div class="radio"><label><input type="radio" name="env" value="testnet" checked>测试网络</label>
-        <label><input type="radio" name="env" value="mainnet">正式网络</label></div>
+        <label><input type="radio" name="env" value="mainnet"${testnetOnly ? ' disabled' : ''}>正式网络</label></div>
         <p id="envHint">测试地址仅用于联调，不能接收正式资产。</p></fieldset>` +
         (recover ? `<label>助记词<textarea id="phrase" class="masked" rows="3" maxlength="1024" required placeholder="按原顺序输入，用空格分隔"></textarea></label>
         <button type="button" id="showPhrase" class="link">显示助记词</button>
@@ -352,7 +356,8 @@ function save(summary: Summary, recovered: boolean): void {
 }
 
 function openBackup(): void {
-    sheet('打开加密备份', '输入保存文件时设置的备份密码，再选择本地 .backup 文件。若原钱包启用了附加口令，也请在下方填写。',
+    sheet('打开加密备份', testnetOnly ? '只可打开测试网络的 .backup 文件。请勿输入正式钱包密码。' :
+        '输入保存文件时设置的备份密码，再选择本地 .backup 文件。若原钱包启用了附加口令，也请在下方填写。',
         passwordField('password', '备份密码') + passphrase(false), '选择备份并打开');
     form(async () => {
         const result = await send({ kind: 'open', password: value('password'), passphrase: value('passphrase') });

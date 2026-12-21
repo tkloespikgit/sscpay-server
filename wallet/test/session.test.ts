@@ -14,6 +14,28 @@ const password = 'example test password';
 const phrase = 'abandon '.repeat(23) + 'art';
 const picker: FilePicker = { open: async () => undefined, save: async () => undefined, saveConfig: async () => undefined };
 
+test('dev sessions reject mainnet creation, recovery and backup access before exposing any addresses', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'sscpay-dev-session-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const path = join(dir, 'wallet.backup');
+    const files = { ...picker, open: async () => path, save: async () => path };
+    const mainnet = { ...setup, environment: 'mainnet' } as const;
+    const recover = { kind: 'recover', setup: mainnet, phrase, expectedId: '' } as const;
+    const source = new WalletSession(files);
+    assert.equal((await source.request(recover)).kind, 'draft');
+    assert.equal((await source.request({ kind: 'save', password })).kind, 'opened');
+    source.lock();
+
+    const dev = new WalletSession({ ...files, testnetOnly: true });
+    for (const action of [{ kind: 'create', setup: mainnet }, recover,
+        { kind: 'open', password, passphrase: mainnet.passphrase }] as const) {
+        const result = await dev.request(action);
+        assert.ok(result.kind === 'error' && result.message.includes('仅支持测试网络'));
+        assert.equal(dev.unlocked, false);
+    }
+    assert.equal((await dev.request({ ...recover, setup })).kind, 'draft');
+});
+
 test('create, verify, save, lock and restore in a fresh session with high-index checks', async t => {
     const dir = await mkdtemp(join(tmpdir(), 'sscpay-session-'));
     t.after(() => rm(dir, { recursive: true, force: true }));

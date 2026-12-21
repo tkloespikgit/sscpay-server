@@ -29,9 +29,12 @@ permissions:
 
 jobs:
   sign:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected && vars.WALLET_RELEASE_ENABLED == 'true'
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref_protected &&
+      ((github.ref == 'refs/heads/main' && vars.WALLET_RELEASE_ENABLED == 'true') ||
+       (github.ref == 'refs/heads/dev' && vars.WALLET_DEV_RELEASE_ENABLED == 'true'))
     runs-on: ubuntu-24.04
-    environment: wallet-windows
+    environment: ${{ github.ref_name == 'dev' && 'wallet-dev-windows' || 'wallet-windows' }}
     timeout-minutes: 20
     defaults:
       run:
@@ -39,6 +42,7 @@ jobs:
         working-directory: wallet
     env:
       VERSION: ${{ inputs.version }}
+      WALLET_RELEASE_CHANNEL: ${{ github.ref_name }}
       PHASE: ${{ inputs.phase }}
     outputs:
       artifact: ${{ steps.check.outputs.artifact }}
@@ -81,7 +85,7 @@ jobs:
         env:
           WALLET_WINDOWS_PFX: ${{ secrets.WALLET_WINDOWS_PFX }}
           WALLET_WINDOWS_PFX_PASSWORD: ${{ secrets.WALLET_WINDOWS_PFX_PASSWORD }}
-          WALLET_WINDOWS_CERT_SHA256: ${{ vars.WALLET_WINDOWS_CERT_SHA256 }}
+          WALLET_WINDOWS_CERT_SHA256: ${{ vars[github.ref_name == 'dev' && 'WALLET_DEV_WINDOWS_CERT_SHA256' || 'WALLET_WINDOWS_CERT_SHA256'] }}
         run: node scripts/sign-windows.mjs
       - id: check
         run: |

@@ -434,13 +434,13 @@ php artisan queue:restart --no-interaction
 
 ### 3.2.10 钱包候选包与回退
 
-**0.9.0 的本地候选包仅供验收，五种资产主网转出关闭。** 中英文「支付方式 → 归集指南」和静态界面图随网站部署。正式包走[自动发布](#3211-钱包自动发布)。本节的候选包构建用于独立验收，日常网站部署无需安装 Electron 或手工打包。
+**0.9.1 的本地候选包仅供验收，五种资产主网转出关闭。** 中英文「支付方式 → 归集指南」和静态界面图随网站部署。正式包走[自动发布](#3211-钱包自动发布)。本节的候选包构建用于独立验收，日常网站部署无需安装 Electron 或手工打包。
 
 **构建与核对**
 
 1. 在独立可信构建机核查锁文件和版本，按[钱包启动说明](../docs/sscpay-wallet-development-plan.md#第一阶段试用)安装独立依赖。用 Node.js 24.7 以上版本。在 `wallet/` 运行 `npm audit`、`npm test` 和 `npm run test:desktop`。桌面回归需要图形会话。另用 `node --test dist/test/capacity.acceptance.js` 执行容量测试。预留数 GB 临时空间。
 2. 在 macOS Apple Silicon 构建机执行 `npm run package:mac`、`npm run package:linux` 和 `npm run package:win`。需有 macOS 开发工具、npm 离线缓存及准确版本的 Electron 包。Windows 交叉构建另用 NSIS 3 与 7-Zip（`brew install makensis sevenzip`），不会安装到支付服务器。若缺失，从 [Electron 官方发布页](https://github.com/electron/electron/releases)取得与锁文件一致的 `electron-v45.8.2-darwin-arm64.zip`、`electron-v45.8.2-linux-x64.zip` 和 `electron-v45.8.2-win32-x64.zip` 放入 `wallet/release/cache/`。[打包程序](../wallet/scripts/package.mjs)比对锁定版本和 SHA-256，重新编译、从缓存安装运行依赖，归档中包含 `components.json`。仅在可信构建机对自行生成的包运行 `npm run test:package` 和 `npm run test:windows`。后者静态解包核对，原生安装测试由隔离的 Windows 任务执行。检查所有编译模块、界面、服务文件和权限，并在匹配的系统上隔离启动。跨平台检查不会启动另一系统的包。
-3. 当前产物为 `release/SSCPay-Wallet-0.9.0-darwin-arm64-candidate.zip`、`release/SSCPay-Wallet-0.9.0-linux-x64-candidate.tar.gz` 和 `release/SSCPay-Wallet-0.9.0-win32-x64-candidate.exe`。macOS 候选包与正式包使用同一套 [Ad Hoc 签名与解包自检](#macos-自有签名与安装)。候选包不能作为正式版分发。
+3. 当前产物为 `release/SSCPay-Wallet-0.9.1-darwin-arm64-candidate.zip`、`release/SSCPay-Wallet-0.9.1-linux-x64-candidate.tar.gz` 和 `release/SSCPay-Wallet-0.9.1-win32-x64-candidate.exe`。macOS 候选包与正式包使用同一套 [Ad Hoc 签名与解包自检](#macos-自有签名与安装)。候选包不能作为正式版分发。
 4. 如需进行候选包验签演练，在隔离环境使用独立测试密钥对 `<安装包>.json` 原始字节做 Ed25519 签名，保存为 `<安装包>.sig` 的 64 字节二进制。也可在三份候选包完成上述检查后，在已安装 `osslsigncode` 的构建机执行 `WALLET_EXPORT_TEST=all npm run test:windows-sign`。脚本使用临时证书重签 Windows 包，再用同一对临时 Ed25519 密钥签署并复核三份候选清单。输出到 `release/self-signed-test-*/`，仅保留测试包、清单、签名和公钥材料。即使签名有效，服务器也拒绝发布候选清单。
 5. 操作者从独立可信渠道获取校验工具、预期版本和发布公钥，核实公钥指纹。在受保护的本机目录保留安装包及同名 `.json` 和 `.sig`。从可信版本的 `wallet/` 工作区运行下列命令。`ARCHIVE` 为原始归档路径，`TRUSTED_PUBLIC_KEY` 为 Ed25519 SPKI PEM 公钥路径，`EXPECTED_VERSION` 为独立确认的版本号，不带 `v`。确认输出为正式包且平台与设备匹配后才解包。禁止使用下载包自带的验证程序建立信任。
 
@@ -474,20 +474,58 @@ systemctl --user status sscpay-wallet.service
 
 ### 3.2.11 钱包自动发布
 
-正常发版只需开发者提高 [wallet/package.json](../wallet/package.json) 的版本、同步锁文件并合并到受保护的 `main`。例如在 `wallet/` 执行 `npm version patch --no-git-tag-version --ignore-scripts`，一起提交 `package.json` 和 `package-lock.json`。版本用三段十进制整数，每段不超过 65535，须高于 `0.8.0` 及上一正式版。无需打标签、后台上传或人工点发布。普通网站改动不触发钱包重打包。首次合并钱包前需完成下列配置。若合并时未启用工作流，启用后需再次递增版本才会触发。
+[GitHub Actions](../.github/workflows/wallet-release.yml)按分支打包、签名并保存三平台制品。服务器从 Actions 拉取对应版本，独立验签后写入站点已有的 OSS，再发布到后台下载页。**GitHub 无需配置 OSS，服务器无需新增 RAM 账号。** 普通网站改动不触发打包。
 
-**首次启用**
+| 分支 | 构建条件与版本 | GitHub 环境（仅允许同名分支） | 站点 |
+|---|---|---|---|
+| `dev` | `wallet/` 内容变化即构建，版本为 `0.9.1-dev.<40 位 wallet 目录树 ID>`。网站单独变动时复用同一版 | `wallet-dev-windows`、`wallet-dev-publish` | 测试站设 `APP_ENV=staging`。也支持 `local`、`testing`。独立应用 SSCPay Wallet Dev，只能使用测试网 |
+| `main` | 提升 [package.json](../wallet/package.json) 的三段数字版本并同步锁文件后构建，如 `0.9.1` | `wallet-windows`、`wallet-publish` | 正式站设 `APP_ENV=production`。保留正式包防降级和独立主网准入 |
 
-1. 在仓库保护 `main`，限制直接推送和绕过审查，重点审查工作流、依赖、签名和上传脚本。按 [GitHub 环境说明](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) 创建 `wallet-windows` 与 `wallet-publish`，仅允许受保护的 `main` 分支部署。将审核放在合并前，环境若要求人工批准就会等待审批。限制工作流运行和制品读取权限。
-2. 准备独立的 Ed25519 软件发布密钥对，离线备份。将公钥原始 32 字节的标准 Base64（保留补位）设为仓库变量及服务器的 `WALLET_RELEASE_PUBLIC_KEY`。另通过独立可信渠道向下载方提供同一公钥的 SPKI PEM、指纹和预期版本。发布密钥与钱包资金密钥、设备密钥、`APP_KEY` 分开，禁止把助记词、钱包备份或签名私钥传给支付服务器。
-3. 准备禁止公共访问、从未启用版本控制的私有 OSS 桶。已开启或暂停版本控制的桶无法保证[禁止同名覆盖](https://help.aliyun.com/zh/oss/developer-reference/putobject)。不要更改现有备份桶的保护策略，可单独建桶。CI 有[读取桶版本状态](https://help.aliyun.com/zh/oss/developer-reference/getbucketversioning)的权限，读写权限限于指定前缀下的 `wallet-incoming/*`，需 `GetObject`、`PutObject`，允许写入私有 [Object ACL](https://help.aliyun.com/zh/oss/developer-reference/acl-1/)。无需删除权限。服务器读账号只需读取该前缀。
+正式发版可在 `wallet/` 执行 `npm version patch --no-git-tag-version --ignore-scripts` 并一起提交两个版本文件。各段不超过 65535，正式版本须高于 0.8.0 及上一正式版。切勿用相同版本号替换已发布包。开发版另有独立安装和数据目录，不要导入正式助记词、凭证或备份。
 
-| 配置位置 | 配置内容 |
+**服务器配置**
+
+已配置本项目签名和站点 OSS 的测试站、正式站，通常只需各自在服务器的 [`.env`](../.env.example) 添加 **`WALLET_ARTIFACT_TOKEN`**，然后按下方步骤重新部署。PHP CLI 需要 `sodium` 和 `zip` 扩展。
+
+使用一枚长期只读令牌时，打开 [GitHub 创建页面](https://github.com/settings/personal-access-tokens/new?name=SSCPay+Wallet+Artifacts&target_name=tkloespikgit&expires_in=none&actions=read)，确认 Resource owner 是 `tkloespikgit`，Repository access 选 **Only select repositories** 并仅勾选 `sscpay-server`。核对 **Actions → Read-only** 和默认的 Metadata 读取权限。账号策略允许时，Expiration 可设为 **No expiration**。复制生成结果到两台服务器的 `WALLET_ARTIFACT_TOKEN`，不要写进 GitHub Actions、仓库或示例文件。两站共用时，撤销后需同时更新。即便不设到期日，[GitHub 也会移除一年未使用的个人令牌](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)。
+
+| 服务器设置 | 用途 |
 |---|---|
-| `wallet-windows` 环境 Secrets | `WALLET_WINDOWS_PFX`（加密的 `windows.pfx` 转单行 Base64）、`WALLET_WINDOWS_PFX_PASSWORD`（PFX 密码） |
-| `wallet-publish` 环境 Secrets | `WALLET_RELEASE_SIGNING_KEY`（Ed25519 私钥 PKCS#8 DER 转 Base64）、`WALLET_OSS_ACCESS_KEY_ID`、`WALLET_OSS_ACCESS_KEY_SECRET`（CI 发布账号） |
-| 仓库 Variables | `WALLET_WINDOWS_CERT_SHA256`（自签证书 DER 的 64 位十六进制 SHA-256，无冒号，独立于 Secrets）、`WALLET_RELEASE_PUBLIC_KEY`、`WALLET_OSS_BUCKET`、`WALLET_OSS_REGION`（如 `cn-hangzhou`）、`WALLET_OSS_PREFIX`（可空）。全部就绪后设 `WALLET_RELEASE_ENABLED=true` |
-| 服务器 [.env](../.env.example) | 启用 PHP sodium，设 `WALLET_RELEASE_DISK=oss`、`WALLET_RELEASE_PUBLIC_KEY`。独立桶使用与 CI 相同的桶、地域、前缀变量及单独的只读 `WALLET_OSS_ACCESS_KEY_ID`、`WALLET_OSS_ACCESS_KEY_SECRET`。省略 `WALLET_OSS_BUCKET` 时沿用站点 `OSS_*`，需 `OSS_SSL=true` 且桶及前缀匹配。部署时重建配置缓存 |
+| `WALLET_ARTIFACT_TOKEN` | 在 GitHub 个人 Settings → Developer settings → Personal access tokens → [Fine-grained tokens](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#creating-a-fine-grained-personal-access-token) 创建令牌。只选目标仓库，Repository permissions → [Actions 设为 Read-only](https://docs.github.com/en/rest/actions/artifacts#download-an-artifact)。令牌仅存于服务器，注意有效期 |
+| `WALLET_BUILD_REPOSITORY` | 默认 `tkloespikgit/sscpay-server`，仅在更换仓库时填写 `owner/repo` |
+| `WALLET_BUILD_TOKEN` | 可选。仅在需要缺包自动补建时授予该仓库的 [Actions 读写权限](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)。若已配置此令牌，`WALLET_ARTIFACT_TOKEN` 可留空，读取时会沿用它。两者均无时仍可发布 OSS 中已有的完整签名包，无法从 GitHub 拉取新包 |
+| `OSS_BUCKET`、`OSS_ENDPOINT`、`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET` | 复用[站点连接](../config/filesystems.php)。使用阿里云官方 HTTPS 地域接入点，如 `oss-cn-hangzhou.aliyuncs.com`，可用同地域内网接入点。保留业务 `OSS_PREFIX` 原值，钱包从桶根单独分目录 |
+
+- 确认现有账号可执行 [GetBucketAcl](https://help.aliyun.com/zh/oss/developer-reference/getbucketacl)、[GetBucketVersioning](https://help.aliyun.com/zh/oss/developer-reference/getbucketversioning)，并在钱包目录执行 `GetObject` 和带私有 ACL 的 [PutObject](https://help.aliyun.com/zh/oss/developer-reference/putobject)。上传要求桶为私有且从未开启版本控制，已开启或暂停时同名禁止覆盖失效。不要为发布修改业务桶的保护策略。共享账号时目录只区分用途，不提供账号级权限隔离。
+- [部署脚本](../deploy.sh)识别 `dev` 或 `main` 分支且已设置 `OSS_BUCKET` 时，[发布配置](../config/wallet-release.php)默认选择 `oss` 和本项目对应渠道的公钥。若使用自己的签名，在两台服务器分别将 `WALLET_RELEASE_PUBLIC_KEY` 设为各自公钥。**显式填写空值会停用发布和下载**。旧的 `WALLET_RELEASE_DISK=local` 会覆盖自动选择。
+- 迁移到站点 OSS 时移除旧的 `WALLET_OSS_*`，勿与上述设置混填。完整的专属 `WALLET_OSS_*` 仅兼容旧版读取，沿用原来的磁盘、公钥和外部投递方式，不会自动从 GitHub 拉取。站点只保留验签公钥，签名私钥和 PFX 禁止放在服务器。
+
+**GitHub 签名配置（仅首次）**
+
+已有两套签名材料时跳过生成步骤，保留原密钥。首次初始化在受控 Mac 或 Linux 电脑准备 Node.js 24.7+ 和 OpenSSL 3+，从项目根目录执行[初始化工具](../wallet/scripts/init-signing.mjs)。目标是所有 Git 仓库以外的新目录，父目录须归本人且其他用户不可写。若 Mac 默认使用 LibreSSL，可先执行 `export PATH="$(brew --prefix openssl@3)/bin:$PATH"`。
+
+```bash
+cd wallet
+npm run signing:init -- "$HOME/SSCPay-Signing"
+```
+
+1. 工具离线生成 `dev/` 与 `main/` 两套独立 Ed25519 密钥、自签 Windows 证书、随机密码和配置模板。**目录含明文私钥材料与密码，禁止提交或整体上传。** 加密离线备份，分开保管 PFX 与密码。通过独立渠道交付各自的 `release-public.pem`、`release-public.sha256`、`windows/windows.sha256` 和预期版本。
+2. 保护 `dev` 和 `main`，审查工作流、依赖和签名脚本。按 [GitHub 环境说明](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) 创建上表四个环境，逐个限定可部署分支，不允许标签及另一分支使用。环境若要求人工批准，构建会等待审批。
+3. 分渠道配置下表。模板里的 `RELEASE_ENABLED` 默认关闭，核实后再开启对应仓库开关。
+
+| 生成文件（相对于渠道目录） | 填写位置和内容 |
+|---|---|
+| `github-variables.env` | 仓库 Settings → Secrets and variables → Actions → Variables，逐项使用文件中的完整变量名。开发设置 `WALLET_DEV_RELEASE_PUBLIC_KEY`、`WALLET_DEV_WINDOWS_CERT_SHA256`、`WALLET_DEV_RELEASE_ENABLED=true`，正式设置 `WALLET_RELEASE_PUBLIC_KEY`、`WALLET_WINDOWS_CERT_SHA256`、`WALLET_RELEASE_ENABLED=true` |
+| `github-secrets/<对应 windows 环境>/` | 在**对应环境**的 Secrets 录入同名文件的内容 `WALLET_WINDOWS_PFX` 和 `WALLET_WINDOWS_PFX_PASSWORD` |
+| `github-secrets/<对应 publish 环境>/` | 在对应环境的 Secrets 录入同名文件 `WALLET_RELEASE_SIGNING_KEY`。两个渠道的环境 Secret 名相同，值须分开 |
+| `server.env.example` | 按上方服务器说明合并本渠道设置。旧模板中的 OSS 参数和 `oss.env.example` 不再使用 |
+
+**缺包自动补建（可选）**
+
+仅在可信服务器设置 `WALLET_BUILD_TOKEN`，该权限可操作本仓库其他工作流。仓库[默认分支必须包含支持手动触发的工作流](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onworkflow_dispatch)。
+
+- [补建服务](../app/Services/WalletBuildRequest.php)只在实际同步缺签名时请求构建，按仓库、渠道、提交和版本检查运行记录并用共享缓存去重。已有排队、运行或已发布记录时不重复构建。若发布中断，先检查 GitHub Actions 并重试原任务。已发请求按运行编号核对，远端分支已向前移动时先部署对应分支最新提交。
+- 手工恢复可在 Actions 选择 `Publish SSCPay Wallet` 对应分支，输入 `expected_commit`（`git rev-parse HEAD`）及 `expected_release`（同步命令显示的完整版本，开发版后缀取 `git rev-parse HEAD:wallet`）。提交、渠道或版本有一项不一致即停止。不要重复构建已经写入过的同版文件。
 
 #### macOS 自有签名与安装
 
@@ -502,7 +540,9 @@ Mac 构建使用 Apple Silicon 运行器和系统自带的 `codesign`。无需 A
 
 Windows 版由 SSCPay 后台直接分发，使用自有代码签名证书及独立的 Ed25519 清单签名。无需申请 Azure 签名账户或向商店提交应用。**自签证书不具备 Windows 默认公信力**，可能出现未知发布者、不受信任或阻止安装。请阅读[微软对各签名方式的说明](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options)。若商户设备要求公信签名，该方式无法满足其安装策略。
 
-**首次配置或到期换证**
+**单独换发 Windows 证书**
+
+首次使用上方双环境初始化即可。下列命令以正式渠道为例，开发渠道需在生成命令末尾加 `dev`，更新 `wallet-dev-windows` 环境及 `WALLET_DEV_WINDOWS_CERT_SHA256`。
 
 1. 在受控 Mac 或 Linux 电脑上准备 OpenSSL 3 或更高版本。在 `wallet/` 运行下方命令。指定仓库外不存在的目录，输入 16 到 128 个字符的独立密码。不要在聊天、命令行参数、日志或支付服务器保存密码和 PFX。
 
@@ -522,17 +562,21 @@ openssl base64 -A -in "$HOME/SSCPay-Windows-Signing/windows.pfx" | gh secret set
 
 **发版与验收**
 
-- [签名任务](../.github/workflows/wallet-windows-sign.yml)仅在受保护的主分支和环境使用 PFX。[签名脚本](../wallet/scripts/sign-windows.mjs)通过 [osslsigncode](https://github.com/mtrojnar/osslsigncode) 先签署并验签 x64 主程序和卸载程序，再通过 [NSIS](../wallet/scripts/windows.nsi) 组装，最后签署并验签安装器。指纹、有效期、用途、签名或密码不符时停止，不自动降为无签名构建。
+- [签名任务](../.github/workflows/wallet-windows-sign.yml)仅在受保护的对应分支和环境使用 PFX。[签名脚本](../wallet/scripts/sign-windows.mjs)通过 [osslsigncode](https://github.com/mtrojnar/osslsigncode) 先签署并验签 x64 主程序和卸载程序，再通过 [NSIS](../wallet/scripts/windows.nsi) 组装，最后签署并验签安装器。指纹、有效期、用途、签名或密码不符时停止，不自动降为无签名构建。
 - [Windows 回归](../wallet/scripts/test-windows.ps1)在独立的无签名权限环境核对三个文件与上游已验签的 SHA-256、内嵌证书指纹及签名，验证安装、重装、拒绝降级、开始菜单、系统加密、隔离启动、异常参数、卸载和用户文件保留。测试不修改系统信任。正式安装器的最终字节由 Ed25519 清单绑定。
 - 本地在构建候选包后安装 `osslsigncode` 并执行 `npm run test:windows-sign`。该测试临时生成独立的两套验收密钥，将签过的主程序及卸载器重新打包、签署安装器、解包核对并验证篡改拒绝。测试密钥不用于正式分发。
 - 商户在「支付方式 → 归集指南」下载同版 EXE、JSON 与 SIG。从独立的可信渠道获取 Ed25519 公钥、预期版本、安装包 SHA-256 和 Windows 证书 DER SHA-256，执行[清单验签](#3210-钱包候选包与回退)并按下载页的 PowerShell 提示比对两项摘要。无证书、验签失败、资料不全、系统阻止时停止安装并联系平台。不要关闭安全防护、绕过系统拦截或将自签证书导入受信任根。
 
 #### 部署和下载
 
-- [发布工作流](../.github/workflows/wallet-release.yml)检查推送前后的版本及锁文件，执行回归并构建三个平台。macOS 完成 [Ad Hoc 签名](../wallet/scripts/sign-mac.sh)及解包启动测试，Linux 核对归档内容及用户服务，Windows 完成两轮 [Authenticode 签名](../.github/workflows/wallet-windows-sign.yml)及安装测试。各平台通过后才用[独立发布密钥](../wallet/scripts/release-ci.mjs)签署三份清单。[上传程序](../wallet/scripts/stage-oss.php)先校验三个包，再将归档和清单写入私有桶、回读，最后上传签名。同名不同内容会失败。中断时可在制品保留期内重跑原工作流的失败发布任务，避免重新构建同版文件。
-- [部署脚本](../deploy.sh)在恢复站点后运行 `php artisan wallet:sync --dry-run` 与 `php artisan wallet:sync`。含 `--no-pull` 的正常部署同样检查，`--check` 仅检查部署条件。未配公钥或仍是 0.8.0 时跳过。预检只核对签名、元数据和大小，正式同步时校验安装包 SHA-256。已发布相同版本时只复核本地文件，回退网站不会降级钱包。
-- [同步服务](../app/Services/WalletReleaseService.php)只读 `wallet-incoming/<版本>/` 下的 `SSCPay-Wallet-<版本>-darwin-arm64.zip`、`SSCPay-Wallet-<版本>-linux-x64.tar.gz`、`SSCPay-Wallet-<版本>-win32-x64.exe` 及各自的 `.json`、`.sig`。签名覆盖原始正式清单，使用 64 字节二进制。默认 `WALLET_RELEASE_DISK=local` 供外部流水线直接投递到 `storage/app/private/wallet-incoming/<版本>/`，不会从 Git 或本地候选包目录取包。
-- 三个平台共九个文件同时通过才会在 `storage/app/private/wallet-releases/` 内原子切换。新的本地版本目录含自动生成的 `platforms.json`，应随目录完整保留。已有双平台本地版本在下一个三平台版本发布前继续可用，不允许同版补包。维护中、版本变化、缺包、验签失败或 OSS 故障都保留原下载版。检查部署输出、工作流和应用告警。已配置公钥时，[调度器](../routes/console.php)每十分钟重试，须保持每分钟运行 `schedule:run`。若构建失败或根本未触发，定时同步不会代替构建。
+- [发布工作流](../.github/workflows/wallet-release.yml)检查版本和锁文件。macOS 完成 [Ad Hoc 签名](../wallet/scripts/sign-mac.sh)及解包启动测试，Linux 核对归档内容及用户服务，Windows 完成两轮 [Authenticode 签名](../.github/workflows/wallet-windows-sign.yml)及安装测试。全部通过后才用[独立发布密钥](../wallet/scripts/release-ci.mjs)签署三份清单，两条分支的完整签名制品均设置[保留 90 天](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)。确认仓库允许该期限，及时同步到 OSS。
+- 首次升级先检出含新版脚本的 `dev` 或 `main` 本地分支，再执行 `bash deploy.sh --no-pull`。后续常规部署使用 `bash deploy.sh`。避免分离头指针（detached HEAD）。[脚本](../deploy.sh)在缓存配置前自动记录分支、提交和 `wallet/` 目录树，显式渠道须与分支一致。不要手填这三个 Git 元数据，单独重建配置缓存会丢失脚本注入值，应重新运行部署脚本。`--check` 只检查部署条件。
+- 恢复访问后自动执行 `php artisan wallet:sync --dry-run --no-interaction` 和 `php artisan wallet:sync --no-interaction`。公钥为空或仍为 0.8.0 时跳过。预检仅核对签名、元数据与大小，不拉包、上传或申请补建。确保每分钟运行 `schedule:run`，[调度器](../routes/console.php)每十分钟复查迟到的安装包。
+- 实际同步优先使用 OSS 中的签名包。缺包时，[下载服务](../app/Services/WalletArtifactDownload.php)只从本仓库对应分支成功的发布工作流拉取 `sscpay-wallet-signed-<完整版本>`。[上传服务](../app/Services/WalletArtifactPublisher.php)在服务器独立核对三平台清单签名和归档摘要，写入 OSS 并回读验证。同名不同内容会失败。正式目录为 `sscpay-wallet/main/wallet-incoming/<版本>/`，测试目录为 `sscpay-wallet/dev/wallet-incoming/dev/<完整版本>/`。
+- OSS [单次请求超时](../app/Support/WalletOssRetry.php)最多尝试三次。上传超时后先检查对象是否已写入，已存在时只回读校验。权限或证书错误、同版冲突、验签失败均停止本轮发布，保留原下载版本。若反复超时，检查服务器到 OSS 地域接入点的连通性。
+- 若工作流成功但未发布，先在该次运行的 Artifacts 检查签名制品是否存在、是否过期。核对服务器令牌、OSS 权限以及对 `api.github.com`、`*.blob.core.windows.net`、`results-receiver.actions.githubusercontent.com` 的 HTTPS 出站访问。修复后重试同步，避免重新构建同版文件。
+- [同步服务](../app/Services/WalletReleaseService.php)验证每个平台的安装包及同名 `.json`、`.sig`，共九个文件。签名为覆盖原始清单的 64 字节二进制。三个包的 SHA-256 全部匹配后才发布。`WALLET_RELEASE_DISK=local` 供外部流水线将 `wallet-incoming/` 及其下文件投递到 `storage/app/private/`。
+- 正式目录为 `storage/app/private/wallet-releases/`，开发版在其 `dev/` 子目录内以 `.current` 原子切换，历史版本保留，切回时重新验签。保留自动生成的 `platforms.json`。旧双平台包可使用到下一版，不允许同版补包。维护中、版本变化、缺包、验签失败或 OSS 故障时保留本渠道原下载版。可在「支付方式 → 归集指南」查看渠道和发布状态，检查部署输出、Actions 及应用告警。
 - 下载目录必须持久化，禁止 Web 直连。预留历史版本、临时下载和新归档空间。多节点优先共享支持 `flock` 及同卷原子重命名的私有存储。独立磁盘需逐节点运行调度、确保主机名唯一并保持会话粘性，节点版本一致后再切流量。
 - 有支付方式管理权限的账号从「支付方式 → 归集指南」下载当前版本的安装包、清单和签名。按[验签步骤](#3210-钱包候选包与回退)核对后自行安装。支持 Windows x64、macOS Apple Silicon 和 Linux x64。自动发布不会静默安装、开启自动归集或开放主网转出。
 - 紧急下架时在所有节点清空 `WALLET_RELEASE_PUBLIC_KEY` 并重建配置缓存，停用仓库发布开关，保全已发布目录与审计信息。停用工作流本身不会撤回已发布包。查明原因后使用更高版本修复并核实签名，密钥泄露时同时更换信任公钥并独立通知下载方。已安装客户端按[停签与回退](#3210-钱包候选包与回退)处置。

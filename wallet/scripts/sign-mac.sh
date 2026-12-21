@@ -6,7 +6,12 @@ export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 [[ "$(uname -sm)" == 'Darwin arm64' && "$2" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 bundle="$1"
 info="$bundle/Contents/Info.plist"
-[[ "$(plutil -extract CFBundleIdentifier raw -o - "$info")" == com.sscpay.wallet ]]
+case "${3:-candidate}" in
+    main|candidate) identifier=com.sscpay.wallet ;;
+    dev) identifier=com.sscpay.wallet.dev ;;
+    *) exit 1 ;;
+esac
+[[ "$(plutil -extract CFBundleIdentifier raw -o - "$info")" == "$identifier" ]]
 [[ "$(plutil -extract CFBundleShortVersionString raw -o - "$info")" == "$2" ]]
 
 temp=$(mktemp -d)

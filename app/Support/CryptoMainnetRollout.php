@@ -86,7 +86,7 @@ final class CryptoMainnetRollout
     public static function approved(string $slug, string $scope, bool $automatic): bool
     {
         $pins = config('crypto-mainnet.approvals');
-        if (self::origin() === null || ! is_array($pins) || $pins === []) {
+        if (WalletReleaseService::activeChannel() !== 'main' || self::origin() === null || ! is_array($pins) || $pins === []) {
             return false;
         }
         $match = null;

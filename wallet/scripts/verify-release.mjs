@@ -16,8 +16,15 @@ export function archiveName(platform, version) {
     return 'SSCPay-Wallet-' + version + '-' + platform + '-candidate.' + formats.get(platform);
 }
 
+function releaseBase(version) {
+    if (typeof version !== 'string') throw Error('无效版本');
+    const base = version.replace(/-dev\.[0-9a-f]{40}$/, '');
+    versionNumber(base);
+    return base;
+}
+
 export function releaseName(platform, version) {
-    if (versionNumber(version) <= versionNumber('0.8.0') || !formats.has(platform)) throw Error('平台或正式版本号无效');
+    if (versionNumber(releaseBase(version)) <= versionNumber('0.8.0') || !formats.has(platform)) throw Error('平台或正式版本号无效');
     return 'SSCPay-Wallet-' + version + '-' + platform + '.' + formats.get(platform);
 }
 
@@ -35,12 +42,14 @@ export async function sha256(path) {
 
 export async function manifest(archive, version) {
     const file = basename(archive);
-    const candidate = platforms.find(target => archiveName(target, version) === file);
-    const platform = candidate ?? (versionNumber(version) > versionNumber('0.8.0') &&
+    const base = releaseBase(version);
+    const candidate = base === version ? platforms.find(target => archiveName(target, version) === file) : undefined;
+    const platform = candidate ?? (versionNumber(base) > versionNumber('0.8.0') &&
         platforms.find(target => releaseName(target, version) === file));
     if (!platform) throw Error('安装包与指定版本不符');
     const data = {
-        format: candidate ? 'sscpay-wallet-candidate-v1' : 'sscpay-wallet-release-v1', version, platform, file,
+        format: candidate ? 'sscpay-wallet-candidate-v1' : base === version ? 'sscpay-wallet-release-v1' : 'sscpay-wallet-dev-v1',
+        version, platform, file,
         bytes: size(archive, 1024 ** 3), sha256: await sha256(archive),
     };
     return Buffer.from(JSON.stringify(data, null, 2) + '\n');
@@ -49,7 +58,7 @@ export async function manifest(archive, version) {
 // Run from a trusted checkout. Neither the public key nor the target version comes from the download.
 export async function verifyRelease(archive, trustedPublicKey, expectedVersion) {
     const installed = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
-    if (versionNumber(expectedVersion) < versionNumber(installed)) throw Error('拒绝安装低于当前版本的钱包');
+    if (versionNumber(releaseBase(expectedVersion)) < versionNumber(installed)) throw Error('拒绝安装低于当前版本的钱包');
     size(trustedPublicKey, 1024);
     const pem = readFileSync(trustedPublicKey, 'utf8');
     if (!pem.startsWith('-----BEGIN PUBLIC KEY-----')) throw Error('需提供独立可信的发布公钥');
@@ -70,7 +79,8 @@ if (import.meta.main) {
         const format = await verifyRelease(...process.argv.slice(2));
         console.log(format === 'sscpay-wallet-release-v1'
             ? '正式包签名、版本与摘要核验通过。'
-            : '候选包签名、版本与摘要核验通过，仅供隔离验收。');
+            : format === 'sscpay-wallet-dev-v1' ? '测试版签名、源码版本与摘要核验通过，仅供测试网络使用。'
+                : '候选包签名、版本与摘要核验通过，仅供隔离验收。');
     } catch {
         console.error('验签失败，请停止安装。请核对安装包、清单、签名、独立可信公钥和预期版本。');
         process.exitCode = 1;

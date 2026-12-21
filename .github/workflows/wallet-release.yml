@@ -2,8 +2,25 @@ name: Publish SSCPay Wallet
 
 on:
   push:
-    branches: [main]
-    paths: [wallet/package.json]
+    branches: [main, dev]
+    paths: ['wallet/**', '.github/workflows/wallet-*.yml']
+  workflow_dispatch:
+    inputs:
+      expected_commit:
+        description: Deployed commit SHA (40 hex)
+        required: true
+        type: string
+      expected_release:
+        description: Exact deployed wallet version, including dev tree if applicable
+        required: true
+        type: string
+
+env:
+  WALLET_RELEASE_CHANNEL: ${{ github.ref_name }}
+
+concurrency:
+  group: wallet-build-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -15,10 +32,11 @@ defaults:
 
 jobs:
   check:
-    if: github.ref == 'refs/heads/main' && github.ref_protected && vars.WALLET_RELEASE_ENABLED == 'true' && vars.WALLET_RELEASE_PUBLIC_KEY != ''
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.release.outputs.version }}
+      release: ${{ steps.release.outputs.release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,7 +49,27 @@ jobs:
       - id: release
         env:
           PUSH_BASE: ${{ github.event.before }}
-        run: node scripts/release-ci.mjs check
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+          EXPECTED_RELEASE: ${{ inputs.expected_release }}
+          ENABLED: ${{ vars[github.ref_name == 'dev' && 'WALLET_DEV_RELEASE_ENABLED' || 'WALLET_RELEASE_ENABLED'] }}
+          PUBLIC_KEY: ${{ vars[github.ref_name == 'dev' && 'WALLET_DEV_RELEASE_PUBLIC_KEY' || 'WALLET_RELEASE_PUBLIC_KEY'] }}
+          CERT_SHA256: ${{ vars[github.ref_name == 'dev' && 'WALLET_DEV_WINDOWS_CERT_SHA256' || 'WALLET_WINDOWS_CERT_SHA256'] }}
+          OTHER_KEY: ${{ vars[github.ref_name == 'dev' && 'WALLET_RELEASE_PUBLIC_KEY' || 'WALLET_DEV_RELEASE_PUBLIC_KEY'] }}
+          OTHER_CERT: ${{ vars[github.ref_name == 'dev' && 'WALLET_WINDOWS_CERT_SHA256' || 'WALLET_DEV_WINDOWS_CERT_SHA256'] }}
+        run: |
+          if [[ "$ENABLED" != true || "$GITHUB_REF_PROTECTED" != true ]]; then
+            echo "::error::当前渠道未启用，或分支尚未受保护。请检查 main/dev 规则和对应 RELEASE_ENABLED。"
+            exit 1
+          fi
+          if [[ ! "$PUBLIC_KEY" =~ ^[A-Za-z0-9+/]{43}=$ || ! "$CERT_SHA256" =~ ^[a-fA-F0-9]{64}$ ]]; then
+            echo "::error::缺少发布公钥或 Windows 指纹，或格式错误。"
+            exit 1
+          fi
+          if [[ "$PUBLIC_KEY" == "$OTHER_KEY" || "${CERT_SHA256,,}" == "${OTHER_CERT,,}" ]]; then
+            echo "::error::dev 与 main 必须使用不同的发布密钥和 Windows 证书。"
+            exit 1
+          fi
+          node scripts/release-ci.mjs check
 
   build:
     needs: check
@@ -60,6 +98,7 @@ jobs:
         working-directory: .
       - name: Test wallet and fetch pinned runtimes
         run: |
+          export PATH="$(brew --prefix openssl@3)/bin:$PATH"
           npm ci --ignore-scripts
           npm audit --audit-level=high
           node node_modules/electron/install.js
@@ -92,6 +131,7 @@ jobs:
           node scripts/package.mjs darwin-arm64 --stage-release
           node scripts/release-ci.mjs manifest-unix
           WALLET_RELEASE_TEST=1 npm run test:package
+          node scripts/release-ci.mjs tested-unix
           cd release/stable
           export LC_ALL=C
           echo "digest=$(shasum -a 256 *.json | shasum -a 256 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -196,7 +236,8 @@ jobs:
         env:
           VERSION: ${{ needs.check.outputs.version }}
           SIGNED: ${{ needs.sign-installer.outputs.digest }}
-          CERT_SHA256: ${{ vars.WALLET_WINDOWS_CERT_SHA256 }}
+          CERT_SHA256: ${{ vars[github.ref_name == 'dev' && 'WALLET_DEV_WINDOWS_CERT_SHA256' || 'WALLET_WINDOWS_CERT_SHA256'] }}
+          RELEASE_VERSION: ${{ needs.check.outputs.release }}
           APP_SHA256: ${{ needs.sign-payload.outputs.app }}
           UNINSTALLER_SHA256: ${{ needs.sign-payload.outputs.uninstaller }}
         run: |
@@ -212,7 +253,8 @@ jobs:
           if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $env:SIGNED) { throw 'Installer changed after test.' }
           node scripts/release-ci.mjs manifest-windows
           if ($LASTEXITCODE) { throw 'Could not create Windows manifest.' }
-          "digest=$((Get-FileHash "$file.json" -Algorithm SHA256).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          $manifest = "release/stable/SSCPay-Wallet-$env:RELEASE_VERSION-win32-x64.exe.json"
+          "digest=$((Get-FileHash $manifest -Algorithm SHA256).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           "artifact=wallet-tested-windows-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -225,9 +267,9 @@ jobs:
   publish:
     needs: [check, build, test-windows]
     if: needs.build.outputs.artifact != '' && needs.test-windows.outputs.artifact != ''
-    environment: wallet-publish
+    environment: ${{ github.ref_name == 'dev' && 'wallet-dev-publish' || 'wallet-publish' }}
     runs-on: ubuntu-latest
-    concurrency: wallet-release-${{ needs.check.outputs.version }}
+    concurrency: wallet-release-${{ needs.check.outputs.release }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -250,25 +292,19 @@ jobs:
           LC_ALL: C
           DIGEST: ${{ needs.build.outputs.digest }}
           WINDOWS_DIGEST: ${{ needs.test-windows.outputs.digest }}
-          WALLET_RELEASE_PUBLIC_KEY: ${{ vars.WALLET_RELEASE_PUBLIC_KEY }}
+          WALLET_RELEASE_PUBLIC_KEY: ${{ vars[github.ref_name == 'dev' && 'WALLET_DEV_RELEASE_PUBLIC_KEY' || 'WALLET_RELEASE_PUBLIC_KEY'] }}
           WALLET_RELEASE_SIGNING_KEY: ${{ secrets.WALLET_RELEASE_SIGNING_KEY }}
         run: |
           (cd release/stable && test "$(sha256sum *.zip.json *.tar.gz.json | sha256sum | cut -d' ' -f1)" = "$DIGEST")
           test "$(sha256sum release/stable/*.exe.json | cut -d' ' -f1)" = "$WINDOWS_DIGEST"
           node scripts/release-ci.mjs seal
-      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+          test "$(find release/stable -maxdepth 1 -type f | wc -l)" -eq 9
+      - name: Upload signed wallet bundle for server-side verification
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          php-version: '8.3'
-          extensions: bcmath, zip, gd, intl, sodium
-          coverage: none
-      - run: composer install --no-dev --prefer-dist --no-interaction --no-progress --no-scripts --no-plugins
-        working-directory: .
-      - name: Stage immutable release in private OSS
-        env:
-          WALLET_RELEASE_PUBLIC_KEY: ${{ vars.WALLET_RELEASE_PUBLIC_KEY }}
-          WALLET_OSS_REGION: ${{ vars.WALLET_OSS_REGION }}
-          WALLET_OSS_BUCKET: ${{ vars.WALLET_OSS_BUCKET }}
-          WALLET_OSS_PREFIX: ${{ vars.WALLET_OSS_PREFIX }}
-          WALLET_OSS_ACCESS_KEY_ID: ${{ secrets.WALLET_OSS_ACCESS_KEY_ID }}
-          WALLET_OSS_ACCESS_KEY_SECRET: ${{ secrets.WALLET_OSS_ACCESS_KEY_SECRET }}
-        run: php scripts/stage-oss.php
+          name: sscpay-wallet-signed-${{ needs.check.outputs.release }}
+          path: wallet/release/stable/
+          archive: true
+          compression-level: 0
+          retention-days: 90
+          if-no-files-found: error

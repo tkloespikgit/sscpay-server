@@ -15,6 +15,7 @@ import { feeAccounts, InputError, newDraft, restoreBackup, verifyWords, type Dra
 import type { Action, MainnetStatus, Result, Scope } from '../contracts.js';
 
 export interface FilePicker {
+    readonly testnetOnly?: boolean;
     open(): Promise<string | undefined>;
     save(id: string): Promise<string | undefined>;
     saveConfig(): Promise<string | undefined>;
@@ -231,6 +232,9 @@ export class WalletSession {
             case 'create':
             case 'recover': {
                 if (draft || opened) break;
+                if (this.picker.testnetOnly && action.setup.environment !== 'testnet') {
+                    throw new InputError('测试发布版仅支持测试网络，请勿使用正式钱包助记词。');
+                }
                 const recovery = action.kind === 'recover'
                     ? { phrase: action.phrase, expectedId: action.expectedId } : undefined;
                 this.draft = newDraft(action.setup, recovery);
@@ -289,6 +293,10 @@ export class WalletSession {
                 if (!active()) return { kind: 'locked' };
                 const recovered = await restoreBackup(bytes, action.password, action.passphrase);
                 if (!active()) return { kind: 'locked' };
+                if (this.picker.testnetOnly && recovered.summary.environment !== 'testnet') {
+                    bytes.fill(0);
+                    throw new InputError('测试发布版仅支持测试网络，无法打开正式钱包。');
+                }
                 this.encrypted = bytes;
                 this.opened = recovered;
                 return { kind: 'opened', summary: recovered.summary };

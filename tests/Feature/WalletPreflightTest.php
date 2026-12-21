@@ -57,6 +57,35 @@ class WalletPreflightTest extends TestCase
         Http::assertNotSent(fn (Request $request): bool => ! in_array($request['method'], ['eth_chainId', 'eth_getBlockByNumber'], true));
     }
 
+    public function test_dev_channel_rejects_even_previously_approved_mainnet_operations(): void
+    {
+        Http::preventStrayRequests();
+        [$checkout] = $this->checkoutFixture();
+        $method = PaymentMethod::findOrFail($checkout->payment_method_id);
+        $method->update(['config' => array_replace($method->config, ['network' => 'ethereum-mainnet'])]);
+        $this->enableMainnet($method);
+        $scope = $this->approveWalletRollout($method, $this->merchant->id);
+        $this->setCryptoSettings(['crypto.mainnet_sweep_enabled' => true, 'crypto.mainnet_sweep.eth' => true,
+            'crypto-mainnet.sweep' => ['eth'], 'crypto-mainnet.automatic' => ['eth']]);
+        $this->assertTrue(CryptoMainnetRollout::approved('eth', $scope, true));
+        $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method));
+        $this->assertTrue(CryptoNetworkPolicy::allowsSweep('ethereum-mainnet', 'ETH', true));
+
+        config(['wallet-release.channel' => 'dev']);
+        $this->assertFalse(CryptoMainnetRollout::approved('eth', $scope, false));
+        $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method));
+        $this->assertFalse(CryptoNetworkPolicy::allowsSweep('ethereum-mainnet', 'ETH', false));
+        $this->assertFalse(CryptoNetworkPolicy::allowsSweep('ethereum-mainnet', 'ETH', true));
+        $this->assertTrue(CryptoNetworkPolicy::allowsSweep('ethereum-sepolia', 'ETH', true));
+        $this->artisan('wallet:preflight --deployed --verify-archives')->expectsOutputToContain('发布渠道')->assertFailed();
+        config(['wallet-release.channel' => 'main', 'services.wallet_build.branch' => 'dev']);
+        $this->assertFalse(CryptoMainnetRollout::approved('eth', $scope, true));
+        $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method));
+        $this->assertFalse(CryptoNetworkPolicy::allowsSweep('ethereum-mainnet', 'ETH', true));
+        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('发布渠道')->assertFailed();
+        Http::assertNothingSent();
+    }
+
     public function test_release_and_scope_pins_separate_manual_trial_from_automatic_and_never_follow_a_changed_site(): void
     {
         Http::preventStrayRequests();

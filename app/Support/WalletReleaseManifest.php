@@ -10,14 +10,40 @@ final class WalletReleaseManifest
 
     public const MAX_MANIFEST = 2048;
 
-    public static function validVersion(mixed $version): bool
+    private const BASE_VERSION = '(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}';
+
+    private const DEV_SUFFIX = '-dev\.[0-9a-f]{40}';
+
+    public const DOWNLOAD_VERSION = self::BASE_VERSION.'(?:'.self::DEV_SUFFIX.')?';
+
+    /** The site reads and writes wallet objects independently of the business disk prefix. */
+    public static function ossPrefix(string $channel): string
     {
-        return is_string($version) && preg_match('/^(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}$/D', $version) === 1;
+        if (! in_array($channel, ['dev', 'main'], true)) {
+            throw new UnexpectedValueException('无效的钱包发布渠道。');
+        }
+
+        return 'sscpay-wallet/'.$channel;
+    }
+
+    public static function incomingPath(string $channel, string $version): string
+    {
+        if (! self::validVersion($version, $channel)) {
+            throw new UnexpectedValueException('钱包发布版本与渠道不匹配。');
+        }
+
+        return ($channel === 'dev' ? 'wallet-incoming/dev/' : 'wallet-incoming/').$version.'/';
+    }
+
+    public static function validVersion(mixed $version, string $channel = 'main'): bool
+    {
+        return is_string($version) && in_array($channel, ['main', 'dev'], true)
+            && preg_match('/^'.self::BASE_VERSION.($channel === 'dev' ? self::DEV_SUFFIX : '').'$/D', $version) === 1;
     }
 
     public static function filename(string $version, string $platform): string
     {
-        if (! self::validVersion($version) || ! isset(self::PLATFORMS[$platform])) {
+        if (! preg_match('/^'.self::DOWNLOAD_VERSION.'$/D', $version) || ! isset(self::PLATFORMS[$platform])) {
             throw new UnexpectedValueException('钱包版本或系统不受支持。');
         }
 
@@ -35,9 +61,10 @@ final class WalletReleaseManifest
     }
 
     /** @return array{file:string,bytes:int,sha256:string} */
-    public static function verify(string $version, string $platform, string $json, string $signature, string $publicKey): array
+    public static function verify(string $version, string $platform, string $json, string $signature, string $publicKey, string $channel = 'main'): array
     {
-        if (strlen($json) > self::MAX_MANIFEST || strlen($signature) !== SODIUM_CRYPTO_SIGN_BYTES
+        if (! self::validVersion($version, $channel)
+            || strlen($json) > self::MAX_MANIFEST || strlen($signature) !== SODIUM_CRYPTO_SIGN_BYTES
             || ! sodium_crypto_sign_verify_detached($signature, $json, self::decodePublicKey($publicKey))) {
             throw new UnexpectedValueException('钱包发布签名无效。');
         }
@@ -53,7 +80,7 @@ final class WalletReleaseManifest
         // Match the exact bytes emitted by the release signer, including order and trailing LF.
         $file = self::filename($version, $platform);
         $expected = [
-            'format' => 'sscpay-wallet-release-v1',
+            'format' => $channel === 'dev' ? 'sscpay-wallet-dev-v1' : 'sscpay-wallet-release-v1',
             'version' => $version,
             'platform' => $platform,
             'file' => $file,
@@ -62,7 +89,7 @@ final class WalletReleaseManifest
         ];
         $canonical = str_replace("\n    ", "\n  ", json_encode($expected, JSON_THROW_ON_ERROR | JSON_PRETTY_PRINT))."\n";
         if (! hash_equals($canonical, $json)) {
-            throw new UnexpectedValueException('仅接受与当前版本、平台和文件名一致的正式发行清单。');
+            throw new UnexpectedValueException('仅接受与发布渠道、版本、平台和文件名一致的发行清单。');
         }
 
         return compact('file', 'bytes', 'sha256');

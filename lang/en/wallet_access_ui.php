@@ -5,9 +5,21 @@ return [
     'guide' => [
         'title' => 'Sweep guide',
         'status' => 'Mainnet is read-only by default · Auto-sweep is off by default',
+        'dev_status' => 'Testnet only · Mainnet transfers blocked · Never import a production wallet',
         'screenshot' => 'Desktop example of the five network checks. Refer to your own wallet for current status.',
         'release' => [
             'title' => 'Download SSCPay Wallet',
+            'dev_title' => 'Download SSCPay Wallet Dev for testing',
+            'state' => [
+                'disabled' => 'Wallet publishing is disabled. Contact your administrator.',
+                'waiting' => 'Waiting for the new installers and signatures for all three platforms.',
+                'building' => 'A build has been requested. Links will update once verification succeeds.',
+                'failed' => 'Build or publication failed. Ask your administrator to check the release logs.',
+                'sync_failed' => 'Wallet sync or verification failed. Independently verify any previous version before installing it.',
+                'published' => 'The current version is available.',
+            ],
+            'dev_verify' => 'Obtain the test verifier, test Ed25519 public key and full version from an independent trusted source. Include the -dev. suffix and source identifier without a leading v. Install only after the test signature, version and SHA-256 digest pass verification.',
+            'dev_macos_install' => 'After verification, unzip the file and drag SSCPay Wallet Dev.app into Applications. Keep the production app separate. If macOS blocks installation, stop and contact your administrator.',
             'empty' => 'No signed release is available for download yet.',
             'version' => 'Current release v:version',
             'verify' => 'Save the archive, manifest and signature for your platform in one folder. Keep the original filenames and follow step 1 below to verify the signature before installing.',

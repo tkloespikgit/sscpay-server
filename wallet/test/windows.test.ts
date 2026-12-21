@@ -31,6 +31,7 @@ test('Windows user data stays outside roaming AppData and the program directory'
     const home = 'C:\\Users\\User 1';
     const local = home + '\\AppData\\Local';
     assert.equal(windowsProfilePath(home, local), local + '\\SSCPay Wallet\\User Data');
+    assert.equal(windowsProfilePath(home, local, true), local + '\\SSCPay Wallet Dev\\User Data');
     for (const invalid of [undefined, home + '\\AppData\\Roaming', 'C:\\Temp', local + '\\..\\Local']) {
         assert.throws(() => windowsProfilePath(home, invalid), /本机用户数据/);
     }

@@ -1,7 +1,7 @@
 {
   "name": "sscpay-wallet",
   "productName": "SSCPay Wallet",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "private": true,
   "type": "module",
   "main": "dist/src/main.js",
@@ -17,6 +17,7 @@
     "package:linux": "node scripts/package.mjs linux-x64",
     "package:win": "node scripts/package.mjs win32-x64",
     "certificate:win": "bash scripts/create-windows-certificate.sh",
+    "signing:init": "node scripts/init-signing.mjs",
     "test:windows-sign": "node --test test/windows-signing.e2e.mjs",
     "test:windows": "npm run build && node --test test/windows-package.e2e.mjs",
     "test:package": "npm run build && node --test test/packaged.e2e.mjs",

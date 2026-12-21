@@ -8,18 +8,22 @@ AllowSkipFiles off
 !include "x64.nsh"
 !include "WinVer.nsh"
 !include "WordFunc.nsh"
-!define NAME "SSCPay Wallet"
-!define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\SSCPay Wallet"
-!define ROOT "$LOCALAPPDATA\Programs\SSCPay Wallet"
+!ifdef DEV
+    !define NAME "SSCPay Wallet Dev"
+!else
+    !define NAME "SSCPay Wallet"
+!endif
+!define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${NAME}"
+!define ROOT "$LOCALAPPDATA\Programs\${NAME}"
 !define MUI_ICON "app\wallet.ico"
 !define MUI_UNICON "app\wallet.ico"
 Name "$(title)"
-BrandingText "SSCPay Wallet"
+BrandingText "${NAME}"
 InstallDir "${ROOT}"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "${NAME}"
 VIAddVersionKey "CompanyName" "SSCPay"
-VIAddVersionKey "FileDescription" "SSCPay Wallet Setup"
+VIAddVersionKey "FileDescription" "${NAME} Setup"
 VIAddVersionKey "LegalCopyright" "SSCPay"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
@@ -37,10 +41,10 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !endif
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
-LangString title ${LANG_ENGLISH} "SSCPay Wallet ${VERSION}"
-LangString title ${LANG_SIMPCHINESE} "SSCPay Wallet ${VERSION}"
-LangString closeFirst ${LANG_ENGLISH} "Close SSCPay Wallet and try again."
-LangString closeFirst ${LANG_SIMPCHINESE} "请完全退出 SSCPay Wallet 后重试。"
+LangString title ${LANG_ENGLISH} "${NAME} ${VERSION}"
+LangString title ${LANG_SIMPCHINESE} "${NAME} ${VERSION}"
+LangString closeFirst ${LANG_ENGLISH} "Close ${NAME} and try again."
+LangString closeFirst ${LANG_SIMPCHINESE} "请完全退出 ${NAME} 后重试。"
 
 !ifdef UNINSTALLER
 Section
@@ -59,7 +63,7 @@ Section "Uninstall"
     IfFileExists "$INSTDIR\SSCPay Wallet.exe" busy
     ; Generated allowlist only. Never recursively delete user files or userData.
     !include "remove.nsh"
-    Delete "$SMPROGRAMS\SSCPay Wallet.lnk"
+    Delete "$SMPROGRAMS\${NAME}.lnk"
     DeleteRegKey HKCU "${KEY}"
     Delete "$INSTDIR\Uninstall.exe"
     RMDir "$INSTDIR"
@@ -86,7 +90,7 @@ Function .onInit
     ${If} $0 != ""
         ${VersionCompare} "$0" "${VERSION}" $1
         ${If} $1 == 1
-            MessageBox MB_OK|MB_ICONSTOP "A newer version of SSCPay Wallet is installed." /SD IDOK
+            MessageBox MB_OK|MB_ICONSTOP "A newer version of ${NAME} is installed." /SD IDOK
             SetErrorLevel 1
             Abort
         ${EndIf}
@@ -102,7 +106,7 @@ Function .onInit
     ready:
 FunctionEnd
 
-Section "SSCPay Wallet"
+Section "${NAME}"
     ClearErrors
     SetOutPath "$INSTDIR"
     IfErrors failed
@@ -111,7 +115,7 @@ Section "SSCPay Wallet"
     File "Uninstall.exe"
     IfErrors failed
     ClearErrors
-    CreateShortcut "$SMPROGRAMS\SSCPay Wallet.lnk" "$INSTDIR\SSCPay Wallet.exe" "" "$INSTDIR\wallet.ico"
+    CreateShortcut "$SMPROGRAMS\${NAME}.lnk" "$INSTDIR\SSCPay Wallet.exe" "" "$INSTDIR\wallet.ico"
     WriteRegStr HKCU "${KEY}" "DisplayName" "${NAME}"
     WriteRegStr HKCU "${KEY}" "DisplayVersion" "${VERSION}"
     WriteRegStr HKCU "${KEY}" "Publisher" "SSCPay"

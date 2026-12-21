@@ -4,14 +4,19 @@ import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, re
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { archiveName, manifest, releaseName, sha256 } from './verify-release.mjs';
-import { releaseUi } from './release-ci.mjs';
+import { releaseChannel, releaseUi } from './release-ci.mjs';
 import { stageWindows } from './windows-installer.mjs';
 
 const project = resolve(import.meta.dirname, '..');
 const stable = process.argv[3] === '--stage-release';
+const channel = stable ? releaseChannel() : 'candidate';
+const dev = channel === 'dev';
 const cacheRoot = join(project, 'release');
 const release = stable ? join(cacheRoot, 'stable') : cacheRoot;
 const pkg = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'));
+const productName = dev ? 'SSCPay Wallet Dev' : pkg.productName;
+const packageName = dev ? 'sscpay-wallet-dev' : pkg.name;
+const bundleId = dev ? 'com.sscpay.wallet.dev' : 'com.sscpay.wallet';
 const lock = JSON.parse(readFileSync(join(project, 'package-lock.json'), 'utf8'));
 const electron = pkg.devDependencies.electron;
 const platform = process.argv[2];
@@ -54,15 +59,15 @@ function stageApp(tmp, resources) {
     cpSync(join(compiled, 'src'), join(app, 'dist/src'), { recursive: true });
     for (const path of ['ui/index.html', 'dist/src/renderer.js']) {
         const output = join(app, path);
-        writeFileSync(output, releaseUi(path, readFileSync(output, 'utf8'), pkg.version, stable));
+        writeFileSync(output, releaseUi(path, readFileSync(output, 'utf8'), pkg.version, stable, dev ? 'dev' : 'main'));
     }
     for (const file of ['package.json', 'package-lock.json']) copyFileSync(join(project, file), join(app, file));
     run('npm', ['ci', '--offline', '--ignore-scripts', '--omit=dev', '--no-audit', '--no-fund'], app);
     unlinkSync(join(app, 'package-lock.json'));
     unlinkSync(join(app, 'node_modules/.package-lock.json'));
-    const { name, productName, version, type, main, dependencies } = pkg;
-    writeFileSync(join(app, 'package.json'), JSON.stringify({ name, productName, version, type, main, dependencies,
-        mainnetEligible: stable }));
+    const { version, type, main, dependencies } = pkg;
+    writeFileSync(join(app, 'package.json'), JSON.stringify({ name: packageName, productName, version, type, main, dependencies,
+        releaseChannel: channel, mainnetEligible: channel === 'main' }));
     const packages = Object.entries(lock.packages).filter(([path, item]) => path && !item.dev)
         .map(([path, { version, integrity, license }]) => ({ path, version, integrity, license }));
     writeFileSync(join(app, 'components.json'), JSON.stringify({ electron, zip, checksum, packages }, null, 2));
@@ -88,17 +93,17 @@ function harden(binary) {
 
 function buildMac(tmp, runtime, archive) {
     if (process.platform !== 'darwin' || process.arch !== 'arm64') throw Error('请在 Apple Silicon Mac 上使用 arm64 Node.js 构建');
-    const bundle = join(tmp, pkg.productName + '.app');
+    const bundle = join(tmp, productName + '.app');
     renameSync(join(runtime, 'Electron.app'), bundle);
     const contents = join(bundle, 'Contents');
     const resources = join(contents, 'Resources');
     stageApp(tmp, resources);
     for (const name of ['LICENSE', 'LICENSES.chromium.html']) copyFileSync(join(runtime, name), join(resources, name));
     const plist = join(contents, 'Info.plist');
-    renameSync(join(contents, 'MacOS/Electron'), join(contents, 'MacOS', pkg.productName));
+    renameSync(join(contents, 'MacOS/Electron'), join(contents, 'MacOS', productName));
     const fields = {
-        CFBundleExecutable: pkg.productName,
-        CFBundleName: pkg.productName, CFBundleDisplayName: pkg.productName, CFBundleIdentifier: 'com.sscpay.wallet',
+        CFBundleExecutable: productName,
+        CFBundleName: productName, CFBundleDisplayName: productName, CFBundleIdentifier: bundleId,
         CFBundleShortVersionString: pkg.version, CFBundleVersion: pkg.version,
         LSApplicationCategoryType: 'public.app-category.finance',
     };
@@ -118,29 +123,31 @@ function buildMac(tmp, runtime, archive) {
     const frameworks = join(contents, 'Frameworks');
     for (const helper of readdirSync(frameworks).filter(name => name.endsWith('.app'))) {
         const current = helper.slice(0, -4);
-        const name = current.replace('Electron', pkg.productName);
+        const name = current.replace('Electron', productName);
         const dir = join(frameworks, helper, 'Contents');
         const info = join(dir, 'Info.plist');
         renameSync(join(dir, 'MacOS', current), join(dir, 'MacOS', name));
         run('plutil', ['-replace', 'CFBundleName', '-string', name, info]);
-        run('plutil', ['-replace', 'CFBundleIdentifier', '-string', 'com.sscpay.wallet.helper', info]);
+        run('plutil', ['-replace', 'CFBundleIdentifier', '-string', bundleId + '.helper', info]);
         run('plutil', ['-insert', 'CFBundleExecutable', '-string', name, info]);
         renameSync(join(frameworks, helper), join(frameworks, name + '.app'));
     }
-    run('bash', [join(project, 'scripts/sign-mac.sh'), bundle, pkg.version]);
+    run('bash', [join(project, 'scripts/sign-mac.sh'), bundle, pkg.version, channel]);
     run('ditto', ['-c', '-k', '--norsrc', '--noextattr', '--noacl', '--keepParent', bundle, archive]);
 }
 
 function buildLinux(tmp, runtime, archive) {
     stageApp(tmp, join(runtime, 'resources'));
-    const binary = join(runtime, 'sscpay-wallet');
+    const binary = join(runtime, packageName);
     renameSync(join(runtime, 'electron'), binary);
     harden(binary);
-    copyFileSync(join(project, 'scripts/sscpay-wallet.service'), join(runtime, 'sscpay-wallet.service'));
+    const service = readFileSync(join(project, 'scripts/sscpay-wallet.service'), 'utf8');
+    writeFileSync(join(runtime, packageName + '.service'), service.replaceAll('sscpay-wallet', packageName)
+        .replace('SSCPay Wallet', productName));
     const owners = process.platform === 'darwin'
         ? ['--uid', '0', '--gid', '0', '--uname', 'root', '--gname', 'root']
         : ['--owner=0', '--group=0', '--numeric-owner'];
-    run('tar', [...owners, '-czf', archive, 'sscpay-wallet'], tmp);
+    run('tar', [...owners, '-czf', archive, packageName], tmp);
 }
 
 mkdirSync(release, { recursive: true });
@@ -149,7 +156,7 @@ if (existsSync(output + '.sig') || (stable && existsSync(output))) throw Error('
 const source = await electronArchive();
 const tmp = mkdtempSync(join(release, '.build-'));
 try {
-    const runtime = join(tmp, 'sscpay-wallet');
+    const runtime = join(tmp, packageName);
     const archive = join(tmp, filename);
     run('unzip', ['-q', source, '-d', runtime]);
     if (mac) buildMac(tmp, runtime, archive);
@@ -158,11 +165,11 @@ try {
         const binary = join(runtime, pkg.productName + '.exe');
         renameSync(join(runtime, 'electron.exe'), binary);
         harden(binary);
-        stageWindows(tmp, runtime, stable, archive);
+        stageWindows(tmp, runtime, channel, archive);
     } else buildLinux(tmp, runtime, archive);
     if (stable) {
         if (!win) renameSync(archive, output);
-        console.log('正式构建暂存完成，尚未签发三平台发布清单，不可分发。');
+        console.log(channel + ' 构建暂存完成，尚未签发三平台发布清单，不可分发。');
     } else {
         const data = await manifest(archive, pkg.version);
         writeFileSync(archive + '.json', data, { flag: 'wx' });

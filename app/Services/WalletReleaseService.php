@@ -2,8 +2,10 @@
 
 namespace App\Services;
 
+use App\Support\WalletOssRetry;
 use App\Support\WalletReleaseManifest as Manifest;
 use Illuminate\Filesystem\FilesystemAdapter;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Storage;
 use RuntimeException;
@@ -11,6 +13,26 @@ use Throwable;
 
 class WalletReleaseService
 {
+    /** A server-side override may pin a channel, but must never cross deployment branches. */
+    public static function activeChannel(): ?string
+    {
+        $channel = config('wallet-release.channel', 'main');
+        $branch = config('services.wallet_build.branch');
+        if ($branch !== null && $branch !== $channel) {
+            return null;
+        }
+        if ($channel === 'main' || ($channel === 'dev' && in_array(config('app.env'), ['local', 'testing', 'staging'], true))) {
+            return $channel;
+        }
+
+        return null;
+    }
+
+    private function channel(): string
+    {
+        return self::activeChannel() ?? throw new RuntimeException('钱包发布渠道与部署分支或站点环境不匹配。');
+    }
+
     private function packageVersion(): string
     {
         $package = json_decode(File::get(config('wallet-release.package')), true, 32, JSON_THROW_ON_ERROR);
@@ -19,14 +41,65 @@ class WalletReleaseService
             throw new RuntimeException('无法识别钱包版本。');
         }
 
-        return $version;
+        if ($this->channel() === 'main') {
+            return $version;
+        }
+
+        $tree = config('wallet-release.tree');
+        if (! is_string($tree) || ! Manifest::validVersion($version.'-dev.'.$tree, 'dev')) {
+            throw new RuntimeException('无法确认钱包测试版的源码版本。');
+        }
+
+        return $version.'-dev.'.$tree;
+    }
+
+    /** Read-only status for the download dialog. Never contact GitHub or OSS in a web request. */
+    public function buildStatus(?string $installed): string
+    {
+        try {
+            if (! filled(config('wallet-release.public_key'))) {
+                return 'disabled';
+            }
+            $version = $this->packageVersion();
+            Manifest::decodePublicKey(config('wallet-release.public_key'));
+            if (($installed === null && $this->latestVersion() !== null)
+                || ($installed && $installed !== $version && Cache::has($this->failureKey($installed)))
+                || Cache::has($this->failureKey($version))) {
+                return 'sync_failed';
+            }
+            if ($installed === $version || ($this->channel() === 'main' && $installed && version_compare($installed, $version, '>'))) {
+                return 'published';
+            }
+
+            return app(WalletBuildRequest::class)->status($version) ?? 'waiting';
+        } catch (Throwable) {
+            return 'sync_failed';
+        }
+    }
+
+    private function failureKey(string $version): string
+    {
+        return 'wallet-sync-failed:'.hash('sha256', gethostname().':'.$this->root().':'.$version);
+    }
+
+    private function recordFailure(string $version, bool $failed): void
+    {
+        // A monitoring failure cannot replace a successful promotion or expose the storage URL.
+        if (app()->bound('cache')) {
+            rescue(fn () => $failed
+                ? Cache::put($this->failureKey($version), true, 86400)
+                : Cache::forget($this->failureKey($version)), report: false);
+        }
     }
 
     /** @return array{version:string,status:string} */
     public function sync(bool $dryRun = false): array
     {
+        if (! filled(config('wallet-release.public_key'))) {
+            return ['status' => 'disabled', 'version' => ''];
+        }
         $version = $this->packageVersion();
-        if (! filled(config('wallet-release.public_key')) || version_compare($version, '0.8.0', '<=')) {
+        if (version_compare(explode('-', $version, 2)[0], '0.8.0', '<=')) {
             return ['status' => 'disabled', 'version' => $version];
         }
         if (app()->isDownForMaintenance()) {
@@ -49,7 +122,15 @@ class WalletReleaseService
                 return ['status' => 'busy', 'version' => $version];
             }
 
-            return ['status' => $this->publish($version, false), 'version' => $version];
+            $status = $this->publish($version, false);
+            if (in_array($status, ['published', 'unchanged', 'older'], true)) {
+                $this->recordFailure($version, false);
+            }
+
+            return compact('status', 'version');
+        } catch (Throwable $exception) {
+            $this->recordFailure($version, true);
+            throw $exception;
         } finally {
             fclose($lock);
         }
@@ -57,26 +138,45 @@ class WalletReleaseService
 
     private function publish(string $version, bool $dryRun): string
     {
+        $channel = $this->channel();
+        $dev = $channel === 'dev';
+        $snapshot = $dev && ! $dryRun ? $this->configurationSnapshot() : null;
         $current = $this->latestVersion();
-        if ($current !== null && version_compare($version, $current, '<=')) {
+        if ($current === $version || (! $dev && $current !== null && version_compare($version, $current, '<'))) {
             $this->inspect($current, ! $dryRun);
 
             return $version === $current ? 'unchanged' : 'older';
         }
 
+        $root = $this->root();
+        if ($dev && is_dir($root.'/'.$version)) {
+            // A previously deployed tree may be checked out again. Revalidate before switching back.
+            $this->inspect($version, ! $dryRun);
+
+            return $dryRun ? 'ready' : $this->activateDev($version, $snapshot);
+        }
+
         $source = $this->source();
-        $prefix = 'wallet-incoming/'.$version.'/';
+        $prefix = Manifest::incomingPath($channel, $version);
+        foreach (array_keys(Manifest::PLATFORMS) as $platform) {
+            if (WalletOssRetry::run(fn () => $source->fileExists($prefix.Manifest::filename($version, $platform).'.sig'))) {
+                continue;
+            }
+            if ($dryRun || ! $this->canFetchArtifact($channel)
+                || ! app(WalletArtifactPublisher::class)->publish($source, $root, $version, config('wallet-release.public_key'), $channel)) {
+                return 'pending';
+            }
+            break;
+        }
+
         $files = [];
         foreach (array_keys(Manifest::PLATFORMS) as $platform) {
             $file = Manifest::filename($version, $platform);
-            if (! $source->fileExists($prefix.$file.'.sig')) {
-                return 'pending';
-            }
             $json = $this->metadata($source, $prefix.$file.'.json', Manifest::MAX_MANIFEST);
             $signature = $this->metadata($source, $prefix.$file.'.sig', SODIUM_CRYPTO_SIGN_BYTES);
-            $entry = Manifest::verify($version, $platform, $json, $signature, config('wallet-release.public_key'));
+            $entry = Manifest::verify($version, $platform, $json, $signature, config('wallet-release.public_key'), $channel);
             $this->checkSource($source, $prefix.$file);
-            if ($source->size($prefix.$file) !== $entry['bytes']) {
+            if (WalletOssRetry::run(fn () => $source->size($prefix.$file)) !== $entry['bytes']) {
                 throw new RuntimeException('安装包大小与签名清单不符。');
             }
             $files[] = compact('file', 'entry', 'json', 'signature');
@@ -86,7 +186,6 @@ class WalletReleaseService
         }
 
         // Readers see either complete version. A crash before rename leaves only a hidden staging directory.
-        $root = $this->root();
         $stage = $root.'/.pending-'.bin2hex(random_bytes(16));
         if (! mkdir($stage, 0700)) {
             throw new RuntimeException('无法创建临时发布目录。');
@@ -109,7 +208,7 @@ class WalletReleaseService
             if (app()->isDownForMaintenance() || $version !== $this->packageVersion()) {
                 return 'deferred';
             }
-            if (file_exists($root.'/'.$version) || ! rename($stage, $root.'/'.$version)) {
+            if (is_link($root.'/'.$version) || file_exists($root.'/'.$version) || ! rename($stage, $root.'/'.$version)) {
                 throw new RuntimeException('无法切换钱包发布目录。');
             }
         } finally {
@@ -118,7 +217,45 @@ class WalletReleaseService
             }
         }
 
+        return $dev ? $this->activateDev($version, $snapshot) : 'published';
+    }
+
+    /** A new deployment can replace the cached wallet tree without changing package.json. */
+    private function configurationSnapshot(): ?string
+    {
+        $path = app()->getCachedConfigPath();
+        clearstatcache(true, $path);
+
+        return is_file($path) ? (hash_file('sha256', $path) ?: throw new RuntimeException('无法确认部署配置。')) : null;
+    }
+
+    private function activateDev(string $version, ?string $snapshot): string
+    {
+        if (app()->isDownForMaintenance() || $version !== $this->packageVersion() || $snapshot !== $this->configurationSnapshot()) {
+            return 'deferred';
+        }
+
+        // Trees have no ordering. Only the last fully verified deployment changes this pointer.
+        $pointer = $this->root().'/.current';
+        $temp = $pointer.'-'.bin2hex(random_bytes(16));
+        try {
+            if (File::put($temp, $version) !== strlen($version) || ! rename($temp, $pointer)) {
+                throw new RuntimeException('无法切换钱包测试版本。');
+            }
+        } finally {
+            if (is_file($temp)) {
+                File::delete($temp);
+            }
+        }
+
         return 'published';
+    }
+
+    private function canFetchArtifact(string $channel): bool
+    {
+        return config('wallet-release.disk') === 'oss' && blank(config('wallet-release.oss.bucket'))
+            && config('services.wallet_build.branch') === $channel
+            && (filled(config('services.wallet_build.artifact_token')) || filled(config('services.wallet_build.token')));
     }
 
     private function source(): FilesystemAdapter
@@ -131,30 +268,50 @@ class WalletReleaseService
             throw new RuntimeException('钱包制品存储必须是本地私有目录或 HTTPS OSS。');
         }
 
-        $config = config('filesystems.disks.oss');
-        $dedicated = config('wallet-release.oss');
-        if (filled($dedicated['bucket'] ?? null)) {
-            if (! preg_match('/^[a-z0-9-]+$/D', (string) $dedicated['region'])
-                || ! filled($dedicated['access_key_id']) || ! filled($dedicated['access_key_secret'])) {
-                throw new RuntimeException('请配置钱包独立存储的地域及只读凭据。');
-            }
-            $config = $dedicated + [
-                'driver' => 'oss', 'endpoint' => 'https://oss-'.$dedicated['region'].'.aliyuncs.com',
-                'signatureVersion' => 'v4', 'use_ssl' => true, 'internal' => null, 'domain' => null, 'is_cname' => false,
-            ];
-        }
-        if (! $config['use_ssl'] || ($config['visibility'] ?? null) === 'public') {
-            throw new RuntimeException('请使用 HTTPS 私有 OSS。');
+        // Legacy dedicated storage must be complete. Never fill individual fields with site credentials.
+        $dedicated = array_filter(config('wallet-release.oss', []), static fn (mixed $value): bool => $value !== null && $value !== '');
+        $config = $dedicated ?: $this->siteOssConnection();
+        if (! preg_match('/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/D', (string) ($config['bucket'] ?? ''))
+            || ! preg_match('/^[a-z0-9-]+$/D', (string) ($config['region'] ?? ''))
+            || blank($config['access_key_id'] ?? null) || blank($config['access_key_secret'] ?? null)) {
+            throw new RuntimeException('钱包 OSS 的桶、地域或访问凭据不完整。');
         }
 
-        return Storage::build(array_replace($config, [
-            'connect_timeout' => 5, 'timeout' => 180, 'max_retries' => 0, 'throw' => true,
-        ]));
+        return Storage::build([
+            'driver' => 'oss', 'bucket' => $config['bucket'], 'prefix' => $config['prefix'] ?? '',
+            'access_key_id' => $config['access_key_id'], 'access_key_secret' => $config['access_key_secret'],
+            'region' => $config['region'], 'signatureVersion' => 'v4', 'use_ssl' => true,
+            'endpoint' => 'https://oss-'.$config['region'].(empty($config['internal']) ? '' : '-internal').'.aliyuncs.com',
+            'connect_timeout' => 20, 'timeout' => 180, 'max_retries' => 0, 'throw' => true,
+        ]);
+    }
+
+    /** @return array<string, mixed> */
+    private function siteOssConnection(): array
+    {
+        $site = config('filesystems.disks.oss');
+        if (! filter_var($site['use_ssl'] ?? false, FILTER_VALIDATE_BOOLEAN)
+            || ($site['visibility'] ?? null) === 'public' || ($site['is_cname'] ?? false)
+            || ! preg_match('~^(?:https://)?oss-([a-z0-9-]+?)(-internal)?\.aliyuncs\.com/?$~D', (string) ($site['endpoint'] ?? ''), $matches)) {
+            throw new RuntimeException('请使用 HTTPS 私有 OSS 地域接入点。');
+        }
+        $region = $matches[1];
+        $internal = filled($site['internal'] ?? null);
+        if ($internal && ! preg_match('~^(?:https://)?oss-'.$region.'-internal\.aliyuncs\.com/?$~D', (string) $site['internal'])) {
+            throw new RuntimeException('OSS 内网接入点与地域不匹配。');
+        }
+
+        // Wallet archives live at the bucket root, outside the business disk's OSS_PREFIX.
+        $site['region'] = $region;
+        $site['internal'] = $internal || isset($matches[2]);
+        $site['prefix'] = Manifest::ossPrefix($this->channel());
+
+        return $site;
     }
 
     private function copyArchive(FilesystemAdapter $disk, string $path, string $target, int $bytes): void
     {
-        $input = $disk->readStream($path);
+        $input = WalletOssRetry::run(fn () => $disk->readStream($path));
         if (! is_resource($input)) {
             throw new RuntimeException('钱包制品读取失败。');
         }
@@ -185,11 +342,11 @@ class WalletReleaseService
     private function metadata(FilesystemAdapter $disk, string $path, int $limit): string
     {
         $this->checkSource($disk, $path);
-        $size = $disk->size($path);
+        $size = WalletOssRetry::run(fn () => $disk->size($path));
         if ($size < 1 || $size > $limit) {
             throw new RuntimeException('钱包清单或签名长度无效。');
         }
-        $data = $disk->get($path);
+        $data = WalletOssRetry::run(fn () => $disk->get($path));
         if (! is_string($data) || strlen($data) !== $size) {
             throw new RuntimeException('钱包清单或签名读取失败。');
         }
@@ -204,6 +361,13 @@ class WalletReleaseService
             throw new RuntimeException('钱包发布目录无效。');
         }
 
+        if ($this->channel() === 'dev') {
+            $path .= '/dev';
+            if (is_link($path)) {
+                throw new RuntimeException('钱包测试版目录无效。');
+            }
+        }
+
         return $path;
     }
 
@@ -213,6 +377,19 @@ class WalletReleaseService
         if (! is_dir($root)) {
             return null;
         }
+        if ($this->channel() === 'dev') {
+            $pointer = $root.'/.current';
+            if (! is_link($pointer) && ! file_exists($pointer)) {
+                return null;
+            }
+            $version = ! is_link($pointer) && is_file($pointer) && filesize($pointer) <= 80 ? File::get($pointer) : null;
+            if (! Manifest::validVersion($version, 'dev')) {
+                throw new RuntimeException('当前钱包测试版本无效。');
+            }
+
+            return $version;
+        }
+
         $latest = null;
         foreach (new \DirectoryIterator($root) as $entry) {
             $version = $entry->getFilename();
@@ -229,7 +406,7 @@ class WalletReleaseService
     {
         // Only pre-Windows local releases lack the layout marker and all three Windows files.
         $marker = $folder.'/platforms.json';
-        if (! is_link($marker) && ! file_exists($marker)) {
+        if ($this->channel() === 'main' && ! is_link($marker) && ! file_exists($marker)) {
             $windows = $folder.'/'.Manifest::filename($version, 'win32-x64');
             foreach (['', '.sig', '.json'] as $suffix) {
                 if (is_link($windows.$suffix) || file_exists($windows.$suffix)) {
@@ -253,7 +430,7 @@ class WalletReleaseService
     private function inspect(string $version, bool $verifyArchives = false): array
     {
         $folder = $this->root().'/'.$version;
-        if (is_link($folder) || version_compare($version, '0.8.0', '<=')) {
+        if (is_link($folder) || version_compare(explode('-', $version, 2)[0], '0.8.0', '<=')) {
             throw new RuntimeException('无效的钱包发布版本。');
         }
 
@@ -266,7 +443,7 @@ class WalletReleaseService
                     throw new RuntimeException('本地钱包版本不完整。');
                 }
             }
-            $entry = Manifest::verify($version, $platform, File::get($path.'.json'), File::get($path.'.sig'), config('wallet-release.public_key'));
+            $entry = Manifest::verify($version, $platform, File::get($path.'.json'), File::get($path.'.sig'), config('wallet-release.public_key'), $this->channel());
             if (filesize($path) !== $entry['bytes'] || ($verifyArchives && hash_file('sha256', $path) !== $entry['sha256'])) {
                 throw new RuntimeException('本地钱包制品与清单不符。');
             }
@@ -302,6 +479,8 @@ class WalletReleaseService
         $entry = $release['platforms'][$platform];
         $path = $this->root().'/'.$version.'/'.$entry['file'];
         if ($part === 'archive' && hash_file('sha256', $path) !== $entry['sha256']) {
+            $this->recordFailure($version, true);
+
             return null;
         }
 

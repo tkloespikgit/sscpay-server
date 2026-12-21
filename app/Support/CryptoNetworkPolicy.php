@@ -6,6 +6,7 @@ use App\Models\Merchant;
 use App\Models\PaymentMethod;
 use App\Models\SystemConfig;
 use App\Services\TatumSubscriptionClient;
+use App\Services\WalletReleaseService;
 use DomainException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -251,7 +252,7 @@ final class CryptoNetworkPolicy
     {
         $list = config('crypto-mainnet.'.$operation);
 
-        return is_array($list) && in_array($slug, $list, true);
+        return WalletReleaseService::activeChannel() === 'main' && is_array($list) && in_array($slug, $list, true);
     }
 
     /** @param array<string,string|null> $flags */

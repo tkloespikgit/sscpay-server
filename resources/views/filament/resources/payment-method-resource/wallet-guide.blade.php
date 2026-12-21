@@ -1,7 +1,7 @@
 <div style="display:grid; gap:1rem; line-height:1.6; overflow-wrap:anywhere" class="text-sm">
     <div>
         <x-filament::badge color="warning" style="width:fit-content">
-            {{ __('wallet_access_ui.guide.status') }}
+            {{ __($dev ? 'wallet_access_ui.guide.dev_status' : 'wallet_access_ui.guide.status') }}
         </x-filament::badge>
         <p style="margin-top:.5rem">{{ $custody }}</p>
     </div>
@@ -10,7 +10,8 @@
         {{ __('wallet_access_ui.guide.stop') }}
     </x-filament::section>
 
-    <x-filament::section compact :heading="__('wallet_access_ui.guide.release.title')">
+    <x-filament::section compact :heading="__($dev ? 'wallet_access_ui.guide.release.dev_title' : 'wallet_access_ui.guide.release.title')">
+        <p role="status">{{ __('wallet_access_ui.guide.release.state.'.$buildStatus) }}</p>
         @if ($release === null)
             {{ __('wallet_access_ui.guide.release.empty') }}
         @else
@@ -57,7 +58,7 @@ $cert = (Get-AuthenticodeSignature -LiteralPath $file).SignerCertificate
                         @elseif ($platform === 'darwin-arm64')
                             <p>{{ __('wallet_access_ui.guide.release.macos_verify') }}</p>
                             <p>{{ __('wallet_access_ui.guide.release.macos_upgrade') }}</p>
-                            <p>{{ __('wallet_access_ui.guide.release.macos_install') }}</p>
+                            <p>{{ __($dev ? 'wallet_access_ui.guide.release.dev_macos_install' : 'wallet_access_ui.guide.release.macos_install') }}</p>
                         @endif
                     @else
                         {{ __('wallet_access_ui.guide.release.unavailable', ['platform' => $label]) }}
@@ -71,7 +72,7 @@ $cert = (Get-AuthenticodeSignature -LiteralPath $file).SignerCertificate
         @foreach (__('wallet_access_ui.guide.steps') as $key => $step)
             <li>
                 <h3 class="font-semibold">{{ $loop->iteration }}. {{ $step['title'] }}</h3>
-                <p>{{ $step['body'] }}</p>
+                <p>{{ $dev && $key === 'verify' ? __('wallet_access_ui.guide.release.dev_verify') : $step['body'] }}</p>
                 @if ($key === 'verify')
                     <code dir="ltr">npm run verify:release -- &lt;archive&gt; &lt;trusted-ed25519-public.pem&gt; &lt;expected-version&gt;</code>
                 @endif

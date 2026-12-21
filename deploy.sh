@@ -5,7 +5,7 @@ usage() {
     cat <<'HELP'
 用法：bash deploy.sh [--no-pull] [--check]
 
-默认快速前进更新当前 Git 分支，然后安装依赖、构建前端、迁移、发布插件、刷新缓存并重启队列。恢复访问后自动检查并同步钱包正式版。
+默认快速前进更新当前 Git 分支，然后安装依赖、构建前端、迁移、发布插件、刷新缓存并重启队列。恢复访问后自动检查并同步对应渠道的钱包，配置补建后可请求缺失版本。
 --no-pull  部署已检出的代码，适用于 CI 或重试失败的部署。
 --check    仅检查账号、工具、Git 工作区和目录权限。
 
@@ -367,6 +367,11 @@ run_step '安装网关插件 PHP 依赖' env COMPOSER_ROOT_VERSION=dev-main "$de
 run_step '安装前端构建依赖' npm ci --include=dev --engine-strict
 run_step '构建前端资源' npm run build
 run_step '更新 Filament 资源' "$deploy_php" artisan filament:upgrade --no-interaction
+deploy_step='识别钱包源码和部署分支'
+WALLET_RELEASE_TREE="$(git rev-parse HEAD:wallet)"
+WALLET_RELEASE_COMMIT="$(git rev-parse HEAD)"
+WALLET_RELEASE_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+export WALLET_RELEASE_TREE WALLET_RELEASE_COMMIT WALLET_RELEASE_BRANCH
 run_step '缓存当前环境配置' "$deploy_php" artisan config:cache --no-interaction
 run_step '检查 API 与插件版本同步' "$deploy_php" artisan plugins:check "--base=$deploy_previous_commit" --no-interaction
 run_step '预检全部插件发布' "$deploy_php" artisan plugins:sync --dry-run --no-interaction
@@ -381,8 +386,8 @@ run_step '发布全部插件及下载索引' "$deploy_php" artisan plugins:sync 
 run_step '通知队列进程重启' "$deploy_php" artisan queue:restart --no-interaction
 run_step '恢复站点访问' "$deploy_php" artisan up --no-interaction
 deploy_maintenance=0
-if ! run_step '预检钱包正式版' "$deploy_php" artisan wallet:sync --dry-run --no-interaction ||
-    ! run_step '同步钱包正式版' "$deploy_php" artisan wallet:sync --no-interaction; then
+if ! run_step '预检钱包发布版本' "$deploy_php" artisan wallet:sync --dry-run --no-interaction ||
+    ! run_step '同步钱包发布版本' "$deploy_php" artisan wallet:sync --no-interaction; then
     printf '\n警告，%s失败。本次保留原下载版本，站点已恢复访问。请检查钱包发布日志。\n' "$deploy_step" >&2
 fi
 if ! run_step '核对钱包主网准入' "$deploy_php" artisan wallet:preflight --deployed --verify-archives --no-interaction; then

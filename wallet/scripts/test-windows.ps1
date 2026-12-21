@@ -10,7 +10,14 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$product = 'SSCPay Wallet'
+$channel = $env:WALLET_RELEASE_CHANNEL
+if ($channel -cnotin @('main', 'dev') -or $env:GITHUB_REF -cne "refs/heads/$channel") {
+    throw 'Unexpected release channel.'
+}
+$dev = $channel -ceq 'dev'
+$product = if ($dev) { 'SSCPay Wallet Dev' } else { 'SSCPay Wallet' }
+$packageName = if ($dev) { 'sscpay-wallet-dev' } else { 'sscpay-wallet' }
+$label = if ($dev) { '测试发布版 · 禁止主网转出' } else { '正式发布版 · 主网默认只读' }
 $wallet = Split-Path -Parent $PSScriptRoot
 
 function Assert-WalletSignature([string] $Path, [string] $ExpectedSha256) {
@@ -55,7 +62,7 @@ function Assert-WalletSignature([string] $Path, [string] $ExpectedSha256) {
 }
 
 function Assert-WalletPayload([string] $Directory, [string] $Uninstaller) {
-    $exe = Join-Path $Directory "$product.exe"
+    $exe = Join-Path $Directory 'SSCPay Wallet.exe'
     Assert-WalletSignature $exe $AppSha256
     Assert-WalletSignature $Uninstaller $UninstallerSha256
     $reader = [Reflection.PortableExecutable.PEReader]::new([IO.File]::OpenRead($exe))
@@ -68,13 +75,15 @@ function Assert-WalletPayload([string] $Directory, [string] $Uninstaller) {
     }
     $resources = Join-Path $Directory 'resources'
     $package = Get-Content -LiteralPath (Join-Path $resources 'app\package.json') -Raw | ConvertFrom-Json
-    if ($package.name -cne 'sscpay-wallet' -or $package.version -cne $Version -or
+    if ($package.name -cne $packageName -or $package.version -cne $Version -or
+        $package.releaseChannel -cne $channel -or $package.mainnetEligible -isnot [bool] -or $package.mainnetEligible -ne (!$dev) -or
         $package.productName -cne $product -or $package.main -cne 'dist/src/main.js' -or
         (Test-Path -LiteralPath (Join-Path $resources 'default_app.asar'))) {
         throw 'Unexpected packaged application or version.'
     }
     $page = Get-Content -LiteralPath (Join-Path $resources 'app\ui\index.html') -Raw
-    if (!$page.Contains("v$Version</span>") -or !$page.Contains('正式发布版 · 主网默认只读')) {
+    if (!$page.Contains("v$Version</span>") -or !$page.Contains($label) -or
+        $page.Contains('data-channel="dev"') -ne $dev) {
         throw 'The wallet UI has an incorrect version or distribution channel.'
     }
 }
@@ -129,7 +138,7 @@ $marker = Join-Path $data 'preserve-during-wallet-test.txt'
 [IO.Directory]::CreateDirectory($data) | Out-Null
 [IO.File]::WriteAllText($marker, $InstallerSha256)
 Invoke-WalletProcess $installer $InstallerSha256 @('/S')
-$exe = Join-Path $directory "$product.exe"
+$exe = Join-Path $directory 'SSCPay Wallet.exe'
 $uninstaller = Join-Path $directory 'Uninstall.exe'
 Assert-WalletPayload $directory $uninstaller
 $key = $registry.OpenSubKey($entry, $true)
@@ -169,4 +178,4 @@ $registry.Dispose()
 if ([IO.File]::ReadAllText($marker) -cne $InstallerSha256 -or (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $InstallerSha256) {
     throw 'User data or installer changed during the test.'
 }
-Write-Output "SSCPay Wallet $Version Windows x64 installation, isolated startup and uninstall passed."
+Write-Output "$product $Version Windows x64 installation, isolated startup and uninstall passed."

@@ -2,7 +2,12 @@
 # Run once on the publisher's own computer. CI only needs the encrypted PFX.
 set -euo pipefail
 umask 077
-[[ $# == 1 && "$1" == /* ]] || { echo "请指定仓库外尚不存在的绝对目录。" >&2; exit 1; }
+[[ ( $# == 1 || $# == 2 ) && "$1" == /* ]] || { echo "请指定仓库外尚不存在的绝对目录。" >&2; exit 1; }
+case "${2-main}" in
+    main) publisher='SSCPay Wallet' ;;
+    dev) publisher='SSCPay Wallet Dev' ;;
+    *) echo "签名环境必须为 dev 或 main。" >&2; exit 1 ;;
+esac
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
 parent=$(cd "$(dirname "$1")" && pwd -P)
 dir="$parent/$(basename "$1")"
@@ -27,10 +32,10 @@ cd "$dir"
 trap 'rm -f intermediate.pem' EXIT
 keypass=$(openssl rand -hex 32)
 openssl req -new -x509 -sha256 -newkey rsa:3072 -days 730 \
-    -subj '/CN=SSCPay Wallet' -addext 'basicConstraints=critical,CA:FALSE' \
+    -subj "/CN=$publisher" -addext 'basicConstraints=critical,CA:FALSE' \
     -addext 'keyUsage=critical,digitalSignature' -addext 'extendedKeyUsage=codeSigning' \
     -passout fd:3 -keyout intermediate.pem -out windows.pem 3<<<"$keypass"
-openssl pkcs12 -export -inkey intermediate.pem -in windows.pem -name 'SSCPay Wallet' \
+openssl pkcs12 -export -inkey intermediate.pem -in windows.pem -name "$publisher" \
     -passin fd:3 -passout fd:4 -out windows.pfx 3<<<"$keypass" 4<<<"$password"
 unset password repeat keypass
 openssl x509 -in windows.pem -outform DER | openssl dgst -sha256 -r | cut -d ' ' -f1 > windows.sha256

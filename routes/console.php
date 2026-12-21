@@ -18,7 +18,7 @@ Schedule::command('wallet:sync')
     ->when(fn (): bool => trim((string) config('wallet-release.public_key')) !== '')
     ->createMutexNameUsing('wallet-release-'.hash('sha256', (string) gethostname()))
     ->withoutOverlapping(30)
-    ->onFailure(fn () => Log::warning('钱包正式版同步失败，已保留原下载版本，下轮自动重试。'));
+    ->onFailure(fn () => Log::warning('钱包同步失败，已保留本渠道原下载版本，下轮自动重试。'));
 
 Schedule::command('wallet:preflight --deployed')
     ->everyFifteenMinutes()->runInBackground()

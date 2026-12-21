@@ -100,7 +100,7 @@ trait ConfiguresSharedPanelSettings
                     ->name('plugins.gateway.download');
 
                 Route::get('/wallet/download/{version}/{platform}/{part}', WalletDownloadController::class)
-                    ->where('version', '[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}')
+                    ->where('version', WalletReleaseManifest::DOWNLOAD_VERSION)
                     ->whereIn('platform', array_keys(WalletReleaseManifest::PLATFORMS))
                     ->whereIn('part', ['archive', 'manifest', 'signature'])
                     ->can(Permissions::PAYMENT_METHODS_MANAGE)

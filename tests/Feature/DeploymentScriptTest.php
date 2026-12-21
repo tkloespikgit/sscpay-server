@@ -74,6 +74,57 @@ class DeploymentScriptTest extends TestCase
         $this->assertStringContainsString('wallet:sync --no-interaction', $trace);
     }
 
+    public function test_release_workflows_keep_site_storage_credentials_on_the_server(): void
+    {
+        $release = File::get(base_path('.github/workflows/wallet-release.yml'));
+        $windows = File::get(base_path('.github/workflows/wallet-windows-sign.yml'));
+        $this->assertStringNotContainsString('OSS_', $release.$windows);
+        $this->assertStringNotContainsString('WALLET_ARTIFACT_TOKEN', $release.$windows);
+        $this->assertStringNotContainsString('stage-oss.php', $release);
+        $this->assertStringContainsString('name: sscpay-wallet-signed-${{ needs.check.outputs.release }}', $release);
+        $this->assertStringContainsString('path: wallet/release/stable/', $release);
+        $this->assertStringContainsString('archive: true', $release);
+        $this->assertStringContainsString('retention-days: 90', $release);
+        $this->assertBefore('node scripts/release-ci.mjs seal', 'name: sscpay-wallet-signed-', $release);
+    }
+
+    public function test_only_a_supported_deployment_with_site_oss_selects_the_matching_release_key_by_default(): void
+    {
+        $load = function (string $branch, array $options = []): array {
+            $process = new Process([PHP_BINARY, '-r', <<<'PHP'
+                require 'vendor/autoload.php';
+                new Illuminate\Foundation\Application(getcwd());
+                $cfg = require 'config/wallet-release.php';
+                echo json_encode([$cfg['channel'], $cfg['disk'], $cfg['public_key']], JSON_THROW_ON_ERROR);
+                PHP], base_path(), $options + [
+                'WALLET_RELEASE_BRANCH' => $branch,
+                'WALLET_RELEASE_CHANNEL' => false,
+                'WALLET_RELEASE_DISK' => false,
+                'WALLET_RELEASE_PUBLIC_KEY' => false,
+                'WALLET_OSS_BUCKET' => false,
+                'OSS_BUCKET' => 'site-bucket',
+            ]);
+
+            return json_decode($process->mustRun()->getOutput(), true, flags: JSON_THROW_ON_ERROR);
+        };
+
+        $dev = $load('dev');
+        $main = $load('main');
+        $this->assertSame(['dev', 'oss'], array_slice($dev, 0, 2));
+        $this->assertSame(['main', 'oss'], array_slice($main, 0, 2));
+        $this->assertNotSame($dev[2], $main[2]);
+        foreach ([$dev, $main] as $config) {
+            $this->assertSame(SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES, strlen(base64_decode($config[2], true)));
+        }
+        $this->assertSame(['dev', 'local', null], $load('dev', ['OSS_BUCKET' => false]));
+        $this->assertSame(['HEAD', 'local', null], $load('HEAD'));
+        $this->assertNull($load('dev', ['WALLET_RELEASE_CHANNEL' => 'main'])[2]);
+        $this->assertSame('', $load('main', ['WALLET_RELEASE_PUBLIC_KEY' => ''])[2]);
+        $this->assertSame(['main', 'local', 'custom'], $load('main', [
+            'WALLET_RELEASE_DISK' => 'local', 'WALLET_RELEASE_PUBLIC_KEY' => 'custom',
+        ]));
+    }
+
     public function test_wallet_preflight_failure_skips_publication_and_leaves_the_site_online(): void
     {
         $this->prepareDeployment();
@@ -81,7 +132,7 @@ class DeploymentScriptTest extends TestCase
         $process = $this->deploy([], ['DEPLOY_TEST_FAILURE' => 'php artisan wallet:sync --dry-run --no-interaction']);
 
         $this->assertSame(0, $process->getExitCode());
-        $this->assertStringContainsString('预检钱包正式版失败', $process->getErrorOutput());
+        $this->assertStringContainsString('预检钱包发布版本失败', $process->getErrorOutput());
         $this->assertStringNotContainsString('wallet:sync --no-interaction', File::get($this->directory.'/trace'));
         $this->assertFileDoesNotExist($this->directory.'/storage/framework/down');
     }
@@ -93,7 +144,7 @@ class DeploymentScriptTest extends TestCase
         $process = $this->deploy([], ['DEPLOY_TEST_FAILURE' => 'php artisan wallet:sync --no-interaction']);
 
         $this->assertSame(0, $process->getExitCode());
-        $this->assertStringContainsString('同步钱包正式版失败', $process->getErrorOutput());
+        $this->assertStringContainsString('同步钱包发布版本失败', $process->getErrorOutput());
         $this->assertStringContainsString('部署完成', $process->getOutput());
         $this->assertFileDoesNotExist($this->directory.'/storage/framework/down');
     }
@@ -757,6 +808,8 @@ case "$tool" in
             rev-parse)
                 case "$2" in
                     --absolute-git-dir|--git-common-dir) exec "$DEPLOY_TEST_GIT" "$@" ;;
+                    HEAD:wallet) printf '%s\n' bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ;;
+                    --abbrev-ref) printf '%s\n' dev ;;
                     *) printf '%s\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;
                 esac
                 ;;
@@ -767,6 +820,10 @@ case "$tool" in
         ;;
     php)
         case "$2" in
+            config:cache)
+                [[ "$WALLET_RELEASE_BRANCH" == dev && "$WALLET_RELEASE_TREE" == bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb &&
+                    "$WALLET_RELEASE_COMMIT" == aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ]] || exit 96
+                ;;
             down) touch "$DEPLOY_TEST_DIRECTORY/storage/framework/down" ;;
             up) rm "$DEPLOY_TEST_DIRECTORY/storage/framework/down" ;;
         esac

@@ -1,4 +1,4 @@
-// Exercise the real NSIS and Authenticode tools against a locally built candidate only.
+// Exercise real NSIS and Authenticode against local builds with disposable keys only.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
@@ -7,7 +7,7 @@ import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, 
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import test from 'node:test';
-import { archiveName, manifest, sha256, verifyRelease } from '../scripts/verify-release.mjs';
+import { archiveName, manifest, releaseName, sha256, verifyRelease } from '../scripts/verify-release.mjs';
 import { signWindows, verifyWindows } from '../scripts/sign-windows.mjs';
 import { assembleWindows } from '../scripts/windows-installer.mjs';
 
@@ -15,11 +15,20 @@ test('private certificate signs all three PE files and Ed25519 binds the finishe
     const dir = mkdtempSync(join(tmpdir(), 'sscpay-win-test-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const { version } = JSON.parse(readFileSync('package.json'));
-    const name = archiveName('win32-x64', version);
-    const source = join('release', name);
+    const staged = process.env.WALLET_RELEASE_TEST === '1';
+    const channel = staged ? process.env.WALLET_RELEASE_CHANNEL : 'candidate';
+    const dev = channel === 'dev';
+    const mode = process.env.WALLET_EXPORT_TEST;
+    if (staged) {
+        assert.ok(dev || channel === 'main');
+        assert.ok(!mode, '仅允许导出本地候选包');
+    }
+    const release = dev ? version + '-dev.' + 'a'.repeat(40) : version;
+    const name = staged ? releaseName('win32-x64', release) : archiveName('win32-x64', version);
+    const source = staged ? join('release/stable', releaseName('win32-x64', version)) : join('release', name);
     assert.deepEqual(await manifest(source, version), readFileSync(source + '.json'));
     const password = randomBytes(24).toString('hex');
-    const create = path => execFileSync('bash', ['scripts/create-windows-certificate.sh', path],
+    const create = path => execFileSync('bash', ['scripts/create-windows-certificate.sh', path, dev ? 'dev' : 'main'],
         { input: password + '\n', stdio: 'pipe' });
     const keys = join(dir, 'keys');
     create(keys);
@@ -47,7 +56,8 @@ test('private certificate signs all three PE files and Ed25519 binds the finishe
 
     signWindows([app, uninstall], pfx, password, pin);
     const installer = join(dir, name);
-    assembleWindows(dir, installer);
+    assert.throws(() => assembleWindows(dir, installer, dev ? 'main' : 'dev'), /发布通道/);
+    assembleWindows(dir, installer, channel);
     signWindows([installer], pfx, password, pin);
     const installed = join(dir, 'installed');
     extract(installer, installed);
@@ -58,14 +68,14 @@ test('private certificate signs all three PE files and Ed25519 binds the finishe
     }
     verifyWindows(installer, cert, pin);
     const { publicKey, privateKey } = generateKeyPairSync('ed25519');
-    const json = await manifest(installer, version);
+    const json = await manifest(installer, release);
     writeFileSync(installer + '.json', json);
     writeFileSync(installer + '.sig', sign(null, json, privateKey));
     const trusted = join(dir, 'test-ed25519.pem');
     writeFileSync(trusted, publicKey.export({ format: 'pem', type: 'spki' }));
-    assert.equal(await verifyRelease(installer, trusted, version), 'sscpay-wallet-candidate-v1');
+    const expected = dev ? 'sscpay-wallet-dev-v1' : staged ? 'sscpay-wallet-release-v1' : 'sscpay-wallet-candidate-v1';
+    assert.equal(await verifyRelease(installer, trusted, release), expected);
 
-    const mode = process.env.WALLET_EXPORT_TEST;
     const samples = [installer];
     if (mode === 'all') {
         for (const platform of ['darwin-arm64', 'linux-x64']) {
@@ -86,7 +96,7 @@ test('private certificate signs all three PE files and Ed25519 binds the finishe
     const fd = openSync(modified, 'r+');
     try { writeSync(fd, Buffer.from('modified'), 0, 8, 4096); } finally { closeSync(fd); }
     assert.throws(() => verifyWindows(modified, cert, pin));
-    await assert.rejects(verifyRelease(modified, trusted, version), /清单不符/);
+    await assert.rejects(verifyRelease(modified, trusted, release), /清单不符/);
     if (mode === '1' || mode === 'all') {
         const output = mkdtempSync(join('release', 'self-signed-test-'));
         for (const file of samples) {

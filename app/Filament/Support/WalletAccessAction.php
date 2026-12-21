@@ -51,9 +51,13 @@ final class WalletAccessAction
             ->modalSubmitAction(false)
             ->modalCancelActionLabel(__('wallet_access_ui.close'))
             ->modalContent(function (WalletReleaseService $releases): View {
+                $release = $releases->current();
+
                 return view('filament.resources.payment-method-resource.wallet-guide', [
                     'custody' => self::custodyNotice(auth()->user()),
-                    'release' => $releases->current(),
+                    'release' => $release,
+                    'dev' => config('wallet-release.channel') === 'dev',
+                    'buildStatus' => $releases->buildStatus($release['version'] ?? null),
                     'panel' => Filament::getCurrentOrDefaultPanel(),
                 ]);
             });

@@ -147,6 +147,7 @@ class WalletReleaseDownloadTest extends TestCase
         $disk = Storage::fake('wallet-download');
         $disk->put($archive.$suffix, 'fixture');
         $service = $this->mock(WalletReleaseService::class);
+        $service->shouldReceive('buildStatus')->with('1.2.3')->andReturn('published');
         $service->shouldReceive('current')->andReturn([
             'version' => '1.2.3',
             'platforms' => [
@@ -203,6 +204,34 @@ class WalletReleaseDownloadTest extends TestCase
         $this->assertStringContainsString('no-store', $response->headers->get('Cache-Control'));
     }
 
+    #[TestWith(['zh_CN', 'building'])]
+    #[TestWith(['en', 'failed'])]
+    public function test_test_channel_displays_the_build_status_and_serves_the_full_tree_version(string $locale, string $state): void
+    {
+        $this->signInForWalletGuide('merchant', $locale);
+        config(['wallet-release.channel' => 'dev']);
+        $version = '0.9.1-dev.'.str_repeat('a', 40);
+        $platform = 'darwin-arm64';
+        $archive = WalletReleaseManifest::filename($version, $platform);
+        $disk = Storage::fake('wallet-download');
+        $disk->put($archive, 'fixture');
+        $service = $this->mock(WalletReleaseService::class);
+        $service->shouldReceive('buildStatus')->with($version)->andReturn($state);
+        $service->shouldReceive('current')->andReturn([
+            'version' => $version, 'platforms' => [
+                $platform => ['file' => $archive, 'bytes' => 7, 'sha256' => hash('sha256', 'fixture')],
+            ],
+        ]);
+        $service->shouldReceive('downloadPath')->once()->with($version, $platform, 'archive')->andReturn($disk->path($archive));
+        $panel = Filament::getCurrentPanel();
+        $url = $panel->route('wallet.download', [$version, $platform, 'archive']);
+        $this->guide()->assertSee($version)->assertSee('SSCPay Wallet Dev.app')
+            ->assertSee(__('wallet_access_ui.guide.dev_status'))->assertSee(__('wallet_access_ui.guide.release.state.'.$state))
+            ->assertSeeHtml('href="'.$url.'"')->assertDontSee('wallet_access_ui.guide.');
+        $this->get($url)->assertOk()->assertDownload($archive);
+        $this->get($panel->route('wallet.download', [$version.'z', $platform, 'archive']))->assertNotFound();
+    }
+
     public function test_unavailable_release_has_no_links_and_stale_or_invalid_downloads_return_not_found(): void
     {
         $panel = Filament::getPanel('admin');
@@ -210,6 +239,7 @@ class WalletReleaseDownloadTest extends TestCase
         $this->actingAs(User::factory()->create(['status' => true, 'is_super_admin' => true]));
         $service = $this->mock(WalletReleaseService::class);
         $service->shouldReceive('current')->andReturnNull();
+        $service->shouldReceive('buildStatus')->with(null)->andReturn('disabled');
         $service->shouldReceive('downloadPath')->once()->with('1.2.3', 'linux-x64', 'archive')->andReturnNull();
 
         $this->guide()->assertSee(__('wallet_access_ui.guide.release.empty'))->assertDontSee('/wallet/download/');
