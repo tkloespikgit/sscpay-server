@@ -14,6 +14,7 @@ use App\Services\CryptoWalletImportService;
 use App\Services\PaymentMethodOwnershipService;
 use App\Support\CryptoNetworkPolicy;
 use App\Support\Permissions;
+use Database\Factories\CryptoPublicAccountFactory;
 use Database\Seeders\CryptoPaymentTemplatesSeeder;
 use Filament\Actions\Testing\TestAction;
 use Filament\Auth\MultiFactor\App\AppAuthentication;
@@ -28,6 +29,7 @@ use Livewire\Livewire;
 use PragmaRX\Google2FAQRCode\Google2FA;
 use Tests\Concerns\ApprovesWalletRollout;
 use Tests\Concerns\CreatesTestOrders;
+use Tests\Feature\CryptoAddressAllocationTest;
 use Tests\TestCase;
 
 class CryptoWalletImportTest extends TestCase
@@ -102,12 +104,7 @@ class CryptoWalletImportTest extends TestCase
         $method->refresh();
         $this->assertTrue($method->is_active);
         $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method));
-        config(['crypto-mainnet.checkout' => ['btc']]);
-        SystemConfig::set('crypto.mainnet_checkout_enabled', true);
-        SystemConfig::set('crypto.mainnet_checkout.btc', true);
-        SystemConfig::set('crypto.utxo_min_confirmations.bitcoin-mainnet', '6');
-        SystemConfig::set('crypto.genesis_hashes.bitcoin-mainnet', CryptoNetworkPolicy::GENESIS['bitcoin-mainnet']);
-        $this->approveWalletRollout($method, $this->merchant->id);
+        $this->configureMainnetReceipts();
         $order = $this->makeOrder('first', 'first', ['payment_method_id' => $method->id, 'payment_type' => 'crypto']);
         $allocation = app(CryptoAddressAllocationService::class)->allocate($this->merchant->id, $order->id, $method->id, 'wallet-first-allocation');
         $this->assertSame(2, $allocation->derivation_index);
@@ -125,6 +122,71 @@ class CryptoWalletImportTest extends TestCase
         $this->assertSame('completed', $audit->result);
         $this->assertEquals($results, json_decode($audit->entries, true));
         $this->assertStringNotContainsString('xpub', $audit->entries);
+        Http::assertNothingSent();
+    }
+
+    public function test_merchant_import_accepts_all_five_enabled_assets_only_for_its_owner_without_approval(): void
+    {
+        Http::preventStrayRequests();
+        $other = Merchant::create(['name' => 'Other merchant', 'status' => true]);
+        $this->actor = $this->operator($this->merchant->id);
+        $this->actor->givePermissionTo([Permissions::PAYMENT_METHODS_MANAGE, Permissions::CRYPTO_WALLET_IMPORT]);
+        $this->actingAs($this->actor);
+        $preview = $this->preview();
+        $this->imports->import($this->actor, $preview, $this->importData(array_keys($preview['templates'])));
+        $this->configureMainnetReceipts();
+
+        $methods = PaymentMethod::query()->forMerchant($this->merchant->id)->get();
+        $this->assertCount(5, $methods);
+        $this->assertCount(0, CryptoNetworkPolicy::eligible($methods, $this->merchant->id));
+        foreach ($methods as $method) {
+            $method->update(['is_active' => true]);
+        }
+
+        $this->assertCount(5, CryptoNetworkPolicy::eligible($methods, $this->merchant->id));
+        $this->assertCount(0, CryptoNetworkPolicy::eligible($methods, $other->id));
+        $this->assertDatabaseCount('crypto_wallet_imports', 1);
+        $this->assertDatabaseCount('crypto_wallet_bindings', 5);
+        Http::assertNothingSent();
+    }
+
+    public function test_assigned_system_wallet_still_requires_approval_for_the_order_merchant(): void
+    {
+        Http::preventStrayRequests();
+        $this->imports->import($this->actor, $this->preview(), ['merchant_id' => 'system'] + $this->importData(['crypto_bitcoin_btc']));
+        $method = PaymentMethod::query()->sole();
+        $method->update(['is_active' => true]);
+        $method->assignedMerchants()->attach($this->merchant->id);
+        $this->configureMainnetReceipts();
+        config(['crypto-mainnet.checkout' => ['btc']]);
+
+        $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method, $this->merchant->id));
+        $this->approveWalletRollout($method, $this->merchant->id);
+        $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method, $this->merchant->id));
+        Http::assertNothingSent();
+    }
+
+    public function test_deployed_preflight_does_not_count_a_merchants_approval_for_a_shared_wallet_of_the_same_asset(): void
+    {
+        Http::preventStrayRequests();
+        $this->imports->import($this->actor, $this->preview(), ['merchant_id' => 'system'] + $this->importData(['crypto_bitcoin_btc']));
+        $shared = PaymentMethod::query()->sole();
+        $shared->update(['is_active' => true]);
+        $shared->assignedMerchants()->attach($this->merchant->id);
+        $this->configureMainnetReceipts();
+
+        $addresses = CryptoAddressAllocationTest::mainnetTemplates()['BTC'][2];
+        $own = $shared->replicate(['method_code_uniq']);
+        $own->fill(['merchant_id' => $this->merchant->id, 'method_code' => 'own_btc', 'config' => [
+            'extended_public_key' => CryptoPublicAccountFactory::EXAMPLE_XPUB,
+            'recovery_address_0' => $addresses[0], 'recovery_address_1' => $addresses[1],
+        ] + $shared->config])->save();
+        $this->enableMainnet($own);
+
+        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('商户自有钱包仅收款 · 配置核对通过')
+            ->expectsOutputToContain('未通过 钱包验收范围')->assertFailed();
+        $this->approveWalletRollout($shared, $this->merchant->id);
+        $this->artisan('wallet:preflight --deployed')->assertSuccessful();
         Http::assertNothingSent();
     }
 
@@ -339,6 +401,27 @@ class CryptoWalletImportTest extends TestCase
 
         $this->expectException(ValidationException::class);
         $old->update(['config' => ['contract_address' => $newContract] + $old->config]);
+    }
+
+    private function configureMainnetReceipts(): void
+    {
+        $this->setCryptoSettings([
+            'app.url' => 'https://pay.example.test', 'wallet-release.channel' => 'main', 'services.wallet_build.branch' => 'main',
+            'crypto-mainnet.checkout' => [], 'crypto-mainnet.sweep' => [], 'crypto-mainnet.automatic' => [],
+            'crypto-mainnet.approvals' => [], 'crypto-mainnet.btc_xpub_scopes' => [],
+            'crypto.checkout_enabled' => true, 'crypto.subscriptions_enabled' => true,
+            'crypto.history_enabled' => true, 'crypto.verification_enabled' => true, 'crypto.settlement_enabled' => true,
+            'crypto.webhook_base_url' => 'https://hook.example.test', 'crypto.history_max_head_age_seconds' => '3600',
+            'crypto.api_key' => 'local-test-only', 'crypto.mainnet_hmac_secret' => 'fake-mainnet-local-testing-only',
+            'crypto.mainnet_checkout_enabled' => true, 'crypto.mainnet_checkout.btc' => true,
+            'crypto.mainnet_checkout.ltc' => true, 'crypto.mainnet_checkout.eth' => true,
+            'crypto.mainnet_checkout.usdt_erc20' => true, 'crypto.mainnet_checkout.usdt_trc20' => true,
+            'crypto.utxo_min_confirmations.bitcoin-mainnet' => '6', 'crypto.utxo_min_confirmations.litecoin-mainnet' => '12',
+            'crypto.evm_min_confirmations.ethereum-mainnet' => '12', 'crypto.tron_min_confirmations.tron-mainnet' => '20',
+        ]);
+        foreach (CryptoNetworkPolicy::GENESIS as $network => $genesis) {
+            SystemConfig::set('crypto.genesis_hashes.'.$network, $genesis);
+        }
     }
 
     private function operator(?int $merchantId = null, bool $super = false): User

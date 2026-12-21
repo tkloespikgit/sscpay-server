@@ -23,7 +23,7 @@ class WalletPreflight extends Command
         {--merchant= : 核对指定订单商户，需同时传入渠道}
         {--method= : 核对指定支付方式，手填 BTC xpub 渠道会显示仅收款授权配置}
         {--probe : 只读访问节点，核对网络、最新区块和最终性}
-        {--deployed : 只检查部署已申请开放的资产}
+        {--deployed : 检查已开放的商户自有钱包收款及部署申请的资产}
         {--verify-archives : 额外对本地三平台安装包逐字节验算摘要}';
 
     protected $description = '只读检查钱包网络、收款与归集放行条件，不创建订阅、签名或修改开关';
@@ -52,7 +52,15 @@ class WalletPreflight extends Command
             $auto = config('crypto-mainnet.automatic');
             $requested = array_unique([...$checkout, ...$sweep, ...$auto]);
             $xpubScopes = config('crypto-mainnet.btc_xpub_scopes', []);
-            if ($deployed && ! $requested && ! $xpubScopes) {
+            $channel = $scoped ? PaymentMethod::query()->forMerchant((int) $merchant)->find((int) $method) : null;
+            $bound = $channel?->hasWalletBinding();
+            $active = $env === 'mainnet' && ! $scoped ? CryptoMainnetRollout::activeWalletAssets() : [];
+            $merchantAssets = $active['merchant'] ?? [];
+            if ($deployed) {
+                $merchantAssets = array_filter($merchantAssets, fn (string $slug): bool => in_array($slug, $checkout, true)
+                    || CryptoNetworkPolicy::checkoutEnabled($slug, true), ARRAY_FILTER_USE_KEY);
+            }
+            if ($deployed && ! $requested && ! $xpubScopes && ! $merchantAssets) {
                 $this->info('主网未申请开放，保持只读。');
 
                 return self::SUCCESS;
@@ -74,17 +82,20 @@ class WalletPreflight extends Command
                 if ($asset && $asset !== $slug) {
                     continue;
                 }
-                $checkXpub = $pair === 'bitcoin-mainnet:BTC' && ($scoped
-                    ? PaymentMethod::query()->forMerchant((int) $merchant)->find((int) $method)?->hasWalletBinding() === false
-                    : $xpubScopes !== []);
+                $checkXpub = $pair === 'bitcoin-mainnet:BTC' && ($scoped ? $bound === false : $xpubScopes !== []);
+                $merchantWallet = $scoped ? $bound && ! $channel->isSystemLevel() : isset($merchantAssets[$slug]);
                 $walletRequested = in_array($slug, $requested, true);
-                if ($deployed && ! $walletRequested && ! $checkXpub) {
+                if ($deployed && ! $walletRequested && ! $checkXpub && ! $merchantWallet) {
                     continue;
                 }
 
                 [$network, $symbol] = explode(':', $pair);
                 $checks = ['链参数' => CryptoNetworkPolicy::validVerification($network)];
-                $checkCheckout = $env === 'testnet' || in_array($slug, $checkout, true) || ! $walletRequested;
+                $approvalChecks = [];
+                $listed = in_array($slug, $checkout, true);
+                $sharedCheckout = ! $scoped && $listed && isset($active['shared'][$slug]);
+                $checkCheckout = $env === 'testnet' || $listed || ! $walletRequested
+                    || ($merchantWallet && CryptoNetworkPolicy::checkoutEnabled($slug, true));
                 if ($checkCheckout || $checkXpub) {
                     $checks['订阅凭据及回调配置'] = $provider;
                     $checks['收款服务'] = CryptoCheckoutGuard::enabled();
@@ -93,10 +104,8 @@ class WalletPreflight extends Command
                     $checks['手填 xpub 收款授权范围'] = $this->checkBitcoinXpub($xpubScopes, $scoped ? (int) $merchant : null, $scoped ? (int) $method : null);
                     $checks['主网收款总开关及 BTC 开关'] = CryptoNetworkPolicy::bitcoinXpubEnabled();
                 }
-                $checkWallet = $env === 'mainnet' && (! $checkXpub || (! $scoped && $walletRequested));
+                $checkWallet = $env === 'mainnet' && (! $checkXpub || (! $scoped && ($walletRequested || $merchantWallet)));
                 if ($checkWallet) {
-                    $signed ??= $this->signedRelease($releases);
-                    $checks['钱包三平台发行'] = $signed;
                     $scope = null;
                     if ($scoped) {
                         $scope = CryptoMainnetRollout::currentScope((int) $merchant, (int) $method, $slug, false);
@@ -112,16 +121,22 @@ class WalletPreflight extends Command
                         }
                     }
                     $autoRequested = in_array($slug, $auto, true);
-                    $checks['钱包验收范围'] = $scope !== null ? CryptoMainnetRollout::approved($slug, $scope, $autoRequested)
-                        : CryptoMainnetRollout::hasApproval($slug, $autoRequested, $checkCheckout);
-                    if ($checkCheckout) {
-                        $checks['钱包主网收款'] = CryptoNetworkPolicy::checkoutEnabled($slug);
+                    $sweepRequested = in_array($slug, $sweep, true) || $autoRequested;
+                    if (! $merchantWallet || $sharedCheckout || $sweepRequested) {
+                        $signed ??= $this->signedRelease($releases);
+                        $approvalChecks['钱包三平台发行'] = $signed;
+                        $approvalChecks['钱包验收范围'] = $scope !== null ? CryptoMainnetRollout::approved($slug, $scope, $autoRequested)
+                            : CryptoMainnetRollout::hasApproval($slug, $autoRequested, $listed, $sharedCheckout);
                     }
-                    if (! $walletRequested || in_array($slug, $sweep, true)) {
-                        $checks['主网归集'] = CryptoNetworkPolicy::allowsSweep($network, $symbol, false);
+                    if ($checkCheckout) {
+                        $checks['钱包主网收款'] = CryptoMainnetRollout::origin() !== null
+                            && CryptoNetworkPolicy::checkoutEnabled($slug, $merchantWallet);
+                    }
+                    if ($sweepRequested) {
+                        $approvalChecks['主网归集'] = CryptoNetworkPolicy::allowsSweep($network, $symbol, false);
                     }
                     if ($autoRequested) {
-                        $checks['自动归集许可'] = CryptoNetworkPolicy::allowsSweep($network, $symbol, true);
+                        $approvalChecks['自动归集许可'] = CryptoNetworkPolicy::allowsSweep($network, $symbol, true);
                     }
                 } elseif ($env === 'testnet') {
                     $checks['测试网环境'] = CryptoNetworkPolicy::testnet($pair);
@@ -137,13 +152,24 @@ class WalletPreflight extends Command
                     $nodes[$network] ??= $this->probe($blocks, $network);
                     $checks['节点只读探测'] = $nodes[$network];
                 }
-                $failed = array_keys(array_filter($checks, fn (bool $pass): bool => ! $pass));
                 $label = $slug.' · '.$network;
                 if ($checkXpub) {
                     $label .= $checkWallet ? ' · 手填 xpub 收款及 SSCPay Wallet' : ' · 手填 xpub 仅收款';
+                } elseif ($merchantWallet && $checkCheckout) {
+                    $ok = $this->reportChecks($label.' · 商户自有钱包仅收款', $checks) && $ok;
+                    if ($approvalChecks === []) {
+                        continue;
+                    }
+                    $label .= match (true) {
+                        $sharedCheckout && $sweepRequested => ' · 系统级钱包及归集验收',
+                        $sharedCheckout => ' · 系统级钱包验收',
+                        default => ' · 归集验收',
+                    };
+                    $checks = [];
+                } elseif ($checkWallet && ! $checkCheckout) {
+                    $label .= ' · 仅检查归集';
                 }
-                $this->line($label.' · '.($failed ? '未通过 '.implode('、', $failed) : '配置核对通过'));
-                $ok = $ok && ! $failed;
+                $ok = $this->reportChecks($label, $checks + $approvalChecks) && $ok;
             }
             $this->line('检查不授予签名权限。真实到账、独立复核及本机授权须另行核实。');
 
@@ -153,6 +179,15 @@ class WalletPreflight extends Command
 
             return self::FAILURE;
         }
+    }
+
+    /** @param array<string, bool> $checks */
+    private function reportChecks(string $label, array $checks): bool
+    {
+        $failed = array_keys(array_filter($checks, fn (bool $pass): bool => ! $pass));
+        $this->line($label.' · '.($failed ? '未通过 '.implode('、', $failed) : '配置核对通过'));
+
+        return $failed === [];
     }
 
     private function signedRelease(WalletReleaseService $releases): bool

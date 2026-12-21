@@ -2,6 +2,7 @@
 
 namespace App\Support;
 
+use App\Models\PaymentMethod;
 use App\Services\WalletReleaseService;
 use Illuminate\Support\Facades\DB;
 
@@ -40,30 +41,63 @@ final class CryptoMainnetRollout
             $binding['owner'], $binding['version'], $binding['source_fingerprint'], $slug), $automatic);
     }
 
+    /**
+     * Site-wide preflight only needs the active asset types, never another merchant's credentials.
+     * This inventory cannot authorize an individual payment or sweep.
+     *
+     * @return array{merchant: array<string, true>, shared: array<string, true>}
+     */
+    public static function activeWalletAssets(): array
+    {
+        $assets = ['merchant' => [], 'shared' => []];
+        $pairs = DB::table('crypto_wallet_bindings as b')
+            ->join('payment_methods as m', 'm.id', '=', 'b.payment_method_id')
+            ->where('b.environment', 'mainnet')->where('b.binding_version', 1)
+            ->where('m.payment_type', 'crypto')->where('m.is_active', true)->whereNull('m.deleted_at')
+            ->select('m.config->network as network', 'm.config->asset as asset')
+            ->selectRaw('m.merchant_id IS NULL AS is_shared')->distinct()->get();
+
+        foreach ($pairs as $pair) {
+            $slug = CryptoNetworkPolicy::MAINNET_ASSETS[$pair->network.':'.$pair->asset] ?? null;
+            if ($slug !== null) {
+                $assets[$pair->is_shared ? 'shared' : 'merchant'][$slug] = true;
+            }
+        }
+
+        return $assets;
+    }
+
     /** Resolve the current assignment again. A saved scope cannot establish its own validity. */
     public static function currentScope(int $merchant, int $method, string $slug, bool $checkout): ?string
     {
         $channel = CryptoNetworkPolicy::currentMethods($merchant, [$method])->get($method);
-        $binding = DB::table('crypto_wallet_bindings')->where('payment_method_id', $method)
+
+        return $channel ? self::channelScope($merchant, $channel, $slug, $checkout) : null;
+    }
+
+    private static function channelScope(int $merchant, PaymentMethod $channel, string $slug, bool $checkout): ?string
+    {
+        $binding = DB::table('crypto_wallet_bindings')->where('payment_method_id', $channel->id)
             ->where('environment', 'mainnet')->where('binding_version', 1)->first();
-        if (! self::origin() || ! $channel || ! $binding || ! CryptoNetworkPolicy::matchesBinding($channel, $binding)
-            || ($checkout && (! $channel->is_active || ! $channel->configMap?->is_active))) {
+        if (! self::origin() || ! $binding || ! CryptoNetworkPolicy::matchesBinding($channel, $binding)
+            || ($checkout && (! $channel->is_active || ! $channel->configMap?->is_active || $channel->configMap->payment_type !== 'crypto'))) {
             return null;
         }
         $network = $channel->config['network'];
         $asset = $channel->config['asset'];
         if ((CryptoNetworkPolicy::MAINNET_ASSETS[$network.':'.$asset] ?? null) !== $slug
-            || ! CryptoNetworkPolicy::exclusiveSource(['method_id' => $method, 'network' => $network,
+            || ! CryptoNetworkPolicy::exclusiveSource(['method_id' => $channel->id, 'network' => $network,
                 'owner' => $binding->ownership_scope, 'source_fingerprint' => $binding->source_fingerprint])) {
             return null;
         }
 
-        return self::scope($merchant, $method, $binding->ownership_scope, $binding->binding_version, $binding->source_fingerprint, $slug);
+        return self::scope($merchant, $channel->id, $binding->ownership_scope, $binding->binding_version, $binding->source_fingerprint, $slug);
     }
 
-    public static function hasApproval(string $slug, bool $automatic, bool $checkout): bool
+    public static function hasApproval(string $slug, bool $automatic, bool $checkout, bool $requireShared = false): bool
     {
         $ready = false;
+        $sharedReady = false;
         foreach (config('crypto-mainnet.approvals', []) as $pin) {
             $parts = explode(':', $pin);
             if (($parts[2] ?? null) !== $slug) {
@@ -74,13 +108,15 @@ final class CryptoMainnetRollout
                 return false;
             }
             [$merchant, $method] = explode('.', $scope);
-            if (self::currentScope((int) $merchant, (int) $method, $slug, $checkout) !== $scope) {
+            $channel = CryptoNetworkPolicy::currentMethods((int) $merchant, [(int) $method])->get((int) $method);
+            if (! $channel || self::channelScope((int) $merchant, $channel, $slug, $checkout) !== $scope) {
                 return false;
             }
+            $sharedReady = $sharedReady || $channel->isSystemLevel();
             $ready = $ready || ! $automatic || $parts[6] !== '-';
         }
 
-        return $ready;
+        return $ready && (! $requireShared || $sharedReady);
     }
 
     public static function approved(string $slug, string $scope, bool $automatic): bool

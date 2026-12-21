@@ -2,7 +2,7 @@
 
 return [
     'title' => 'Import wallet settings',
-    'help' => 'Select a public configuration exported by SSCPay Wallet. New methods start disabled with the fees and limit entered here. Existing methods keep their settings.',
+    'help' => 'Select a public configuration exported by SSCPay Wallet. New methods start disabled with the fees and limit entered here. Existing methods keep their settings without another import. Once enabled, merchant-owned wallets receive payments by default. Mainnet sweeps require separate approval.',
     'package' => 'Public configuration file',
     'custody' => 'The merchant authorizes access for its own methods. The owning administrator authorizes access for shared methods. Assignment allows payments only. Use a separate recovery phrase for each custodian.',
     'invalid' => 'Use HTTPS or localhost and select the original sscpay-payment-config.json file under 32 KiB. Never select a backup, recovery phrase or private key.',

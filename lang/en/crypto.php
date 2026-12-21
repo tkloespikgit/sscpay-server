@@ -320,7 +320,7 @@ return [
         'invalid_test_contract' => 'Enter a valid contract address for the selected test network.',
         'runtime' => [
             'checkout_enabled' => 'Allow new blockchain orders. Existing orders continue monitoring and settlement when this is off.',
-            'mainnet_checkout_enabled' => 'Mainnet checkout master switch. Blockchain orders and the asset must also be enabled. Do not use real funds until launch checks pass.',
+            'mainnet_checkout_enabled' => 'Mainnet checkout master switch. Blockchain orders and the asset must also be enabled. Merchant-owned wallets can receive payments without an approval report. Shared wallets require approval to receive payments. All mainnet sweeps require approval.',
             'mainnet_checkout.btc' => 'BTC mainnet checkout requires the mainnet checkout master switch. Manually entered xpubs also require deployment approval for each merchant and payment method.',
             'mainnet_checkout.ltc' => 'LTC mainnet checkout. Requires the mainnet checkout master switch.',
             'mainnet_checkout.eth' => 'ETH mainnet checkout. Requires the mainnet checkout master switch.',

@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Models\PaymentMethod;
 use App\Models\PaymentMethodConfigMap;
 use App\Models\SystemConfig;
+use App\Services\WalletReleaseService;
 use App\Support\BitcoinXpubCheckout;
 use App\Support\CryptoMainnetRollout;
 use App\Support\CryptoNetworkPolicy;
@@ -94,6 +95,39 @@ class WalletPreflightTest extends TestCase
         $this->artisan('wallet:preflight --deployed')->assertSuccessful();
         config(['crypto-mainnet.btc_xpub_scopes' => [$scope]]);
         $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('收款授权范围')->assertFailed();
+        Http::assertNothingSent();
+    }
+
+    public function test_existing_merchant_wallet_preflights_without_release_or_approval_until_sweeps_are_requested(): void
+    {
+        Http::preventStrayRequests();
+        $method = $this->unboundBitcoinMethod();
+        $this->enableMainnet($method);
+        config(['crypto-mainnet.checkout' => [], 'crypto-mainnet.approvals' => []]);
+        $this->mock(WalletReleaseService::class)->shouldNotReceive('current');
+        $args = ['--asset' => 'btc', '--merchant' => $this->merchant->id, '--method' => $method->id];
+
+        $this->artisan('wallet:preflight', $args)->expectsOutputToContain('scopeRef=')
+            ->expectsOutputToContain('商户自有钱包仅收款 · 配置核对通过')->assertSuccessful();
+        $event = collect(app(Schedule::class)->events())->sole(fn ($task): bool => str_contains($task->command ?? '', 'wallet:preflight'));
+        $this->assertTrue($event->filtersPass($this->app));
+        $this->artisan('wallet:preflight --deployed --verify-archives')
+            ->expectsOutputToContain('商户自有钱包仅收款 · 配置核对通过')->assertSuccessful();
+        config(['crypto-mainnet.checkout' => ['btc']]);
+        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('商户自有钱包仅收款')->assertSuccessful();
+        SystemConfig::set('crypto.mainnet_checkout.btc', false);
+        $this->artisan('wallet:preflight', $args)->expectsOutputToContain('未通过 钱包主网收款')->assertFailed();
+        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('商户自有钱包仅收款 · 未通过 钱包主网收款')
+            ->doesntExpectOutputToContain('钱包验收范围')->assertFailed();
+        SystemConfig::set('crypto.mainnet_checkout.btc', true);
+        config(['crypto-mainnet.checkout' => ['eth']]);
+        $this->artisan('wallet:preflight', $args)->expectsOutputToContain('未通过 钱包主网收款')->assertFailed();
+
+        config(['crypto-mainnet.checkout' => [], 'crypto-mainnet.sweep' => ['btc']]);
+        $this->mock(WalletReleaseService::class)->shouldReceive('current')->once()->andReturnNull();
+        $this->artisan('wallet:preflight', $args)->expectsOutputToContain('商户自有钱包仅收款 · 配置核对通过')
+            ->expectsOutputToContain('归集验收 · 未通过 钱包三平台发行、钱包验收范围、主网归集')->assertFailed();
+        $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method));
         Http::assertNothingSent();
     }
 
@@ -225,24 +259,27 @@ class WalletPreflightTest extends TestCase
         $pin = config('crypto-mainnet.approvals')[$scope];
         foreach ([$pin.':extra', str_replace('0.9.0', '0.9.1', $pin), str_replace(hash('sha256', 'mocked wallet release'), hash('sha256', 'other'), $pin)] as $invalid) {
             config(['crypto-mainnet.approvals' => [$invalid]]);
-            $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method));
+            $this->assertFalse(CryptoMainnetRollout::approved('eth', $scope, false));
+            $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method));
         }
         config(['crypto-mainnet.approvals' => [$pin, $pin]]);
-        $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method));
+        $this->assertFalse(CryptoMainnetRollout::approved('eth', $scope, false));
+        $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method));
         config(['crypto-mainnet.approvals' => [$pin]]);
         $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method));
         config(['crypto-mainnet.checkout' => []]);
         SystemConfig::set('crypto.mainnet_checkout_enabled', false);
-        $this->artisan('wallet:preflight', $args)->assertSuccessful();
+        $this->artisan('wallet:preflight', $args)->expectsOutputToContain('仅检查归集')->assertSuccessful();
         config(['crypto-mainnet.checkout' => ['eth']]);
         SystemConfig::set('crypto.mainnet_checkout_enabled', true);
         foreach (['http://wallet.test', 'https://wallet.test:443', 'https://wallet.test.', 'https://wallet.test:70001'] as $invalid) {
             config(['app.url' => $invalid]);
             $this->assertNull(CryptoMainnetRollout::origin());
+            $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method));
         }
         config(['app.url' => 'https://another.example.test']);
         $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('验收范围')->assertFailed();
-        $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method));
+        $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method));
         Http::assertNothingSent();
     }
 }

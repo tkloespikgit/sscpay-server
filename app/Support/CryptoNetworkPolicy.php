@@ -120,17 +120,18 @@ final class CryptoNetworkPolicy
             } elseif ($pair === 'bitcoin-mainnet:BTC' && ($scope = BitcoinXpubCheckout::configuredScope($merchantId, $method)) !== null) {
                 $xpubScopes[$method->id] = $scope;
                 $mainnet[$method->id] = $method;
-            } elseif (isset(self::MAINNET_ASSETS[$pair]) && self::deployed('checkout', self::MAINNET_ASSETS[$pair])) {
+            } elseif (isset(self::MAINNET_ASSETS[$pair]) && self::checkoutListed(self::MAINNET_ASSETS[$pair], ! $method->isSystemLevel())) {
                 $mainnet[$method->id] = $method;
             }
         }
-        if ($mainnet !== [] && self::providerReady('mainnet')) {
-            $current = self::currentMethods($merchantId, array_keys($mainnet));
+        if ($mainnet !== [] && CryptoMainnetRollout::origin() !== null && self::providerReady('mainnet')) {
+            $current = self::currentMethods($merchantId, array_keys($mainnet))
+                ->loadMissing('configMap:id,is_active,payment_type');
             $flags = self::flags('checkout');
             $networks = [];
             if ($xpubScopes !== [] && self::bitcoinXpubEnabled($flags) && self::validVerification('bitcoin-mainnet')) {
                 $networks['bitcoin-mainnet'] = true;
-                $manual = $current->only(array_keys($xpubScopes))->loadMissing('configMap:id,is_active,payment_type');
+                $manual = $current->only(array_keys($xpubScopes));
                 foreach ($manual as $method) {
                     if (BitcoinXpubCheckout::configuredScope($merchantId, $method) === $xpubScopes[$method->id]
                         && BitcoinXpubCheckout::eligibleSource($method)) {
@@ -146,15 +147,24 @@ final class CryptoNetworkPolicy
                 $config = $method->config;
                 $network = $config['network'];
                 $slug = self::MAINNET_ASSETS[$network.':'.$config['asset']];
-                if (! $current->has($method->id) || ! $current[$method->id]->is_active
-                    || ! self::enabled('checkout', $slug, $flags) || ! self::matchesBinding($method, $binding)
-                    || ! self::matchesBinding($current[$method->id], $binding)) {
+                $channel = $current->get($method->id);
+                if (! $channel?->is_active || ! $channel->configMap?->is_active || $channel->configMap->payment_type !== 'crypto'
+                    || ! self::matchesBinding($method, $binding) || ! self::matchesBinding($channel, $binding)) {
+                    continue;
+                }
+                $merchantOwned = (int) $channel->merchant_id === $merchantId;
+                if (! self::checkoutEnabled($slug, $merchantOwned, $flags)) {
                     continue;
                 }
                 $networks[$network] ??= self::validVerification($network);
-                $scope = CryptoMainnetRollout::scope($merchantId, $method->id, $binding->ownership_scope,
-                    $binding->binding_version, $binding->source_fingerprint, $slug);
-                $accepted[$method->id] = $networks[$network] && CryptoMainnetRollout::approved($slug, $scope, false)
+                if (! $merchantOwned) {
+                    $scope = CryptoMainnetRollout::scope($merchantId, $method->id, $binding->ownership_scope,
+                        $binding->binding_version, $binding->source_fingerprint, $slug);
+                    if (! CryptoMainnetRollout::approved($slug, $scope, false)) {
+                        continue;
+                    }
+                }
+                $accepted[$method->id] = $networks[$network]
                     && self::exclusiveSource(['source_fingerprint' => $binding->source_fingerprint, 'owner' => $binding->ownership_scope,
                         'method_id' => $method->id, 'network' => $network]);
             }
@@ -246,9 +256,20 @@ final class CryptoNetworkPolicy
             && ($genesis === null || strtolower((string) ($policy['genesis_hash'] ?? '')) === $genesis);
     }
 
-    public static function checkoutEnabled(string $slug): bool
+    /** @param array<string,string|null>|null $flags */
+    public static function checkoutEnabled(string $slug, bool $merchantOwned = false, ?array $flags = null): bool
     {
-        return in_array($slug, self::MAINNET_ASSETS, true) && self::enabled('checkout', $slug, self::flags('checkout'));
+        return in_array($slug, self::MAINNET_ASSETS, true) && self::checkoutListed($slug, $merchantOwned)
+            && self::switchesEnabled('checkout', $slug, $flags ?? self::flags('checkout'));
+    }
+
+    /** An explicit asset list still limits merchant wallets. Shared wallets always require a listing. */
+    private static function checkoutListed(string $slug, bool $merchantOwned): bool
+    {
+        $list = config('crypto-mainnet.checkout');
+
+        return WalletReleaseService::activeChannel() === 'main' && is_array($list)
+            && (($merchantOwned && $list === []) || in_array($slug, $list, true));
     }
 
     /** @param array<string,string|null>|null $flags */

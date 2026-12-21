@@ -509,6 +509,27 @@ class CryptoWalletSyncTest extends TestCase
         Http::assertNothingSent();
     }
 
+    public function test_merchant_wallet_accepts_checkout_but_returns_422_for_both_sweep_modes_without_approval(): void
+    {
+        $this->owner = User::factory()->create(['merchant_id' => $this->merchant->id, 'is_super_admin' => false, 'status' => true]);
+        $this->owner->saveAppAuthenticationSecret(app(AppAuthentication::class)->generateSecret());
+        $this->owner->givePermissionTo(Permissions::PAYMENT_METHODS_MANAGE, Permissions::CRYPTO_WALLET_IMPORT,
+            Permissions::CRYPTO_WALLET_PAIR, Permissions::CRYPTO_WALLET_SWEEP_CHECK);
+        $this->useMainnetMethod('bitcoin-mainnet', 'BTC');
+        $this->credit($this->prepare($this->merchant), 'vout:0');
+        [$token, $ref] = $this->sweepSession();
+        config(['crypto-mainnet.checkout' => [], 'crypto-mainnet.approvals' => []]);
+
+        $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($this->method, $this->merchant->id));
+        $this->allowMainnetSweep('btc');
+        $this->getSigned($this->checkPath($ref), $token)->assertUnprocessable()->assertJsonMissingPath('proofs');
+        $this->getSigned($this->automaticPath($ref), $token)->assertUnprocessable()->assertJsonMissingPath('proofs');
+
+        $this->approveWalletRollout($this->method, $this->merchant->id);
+        $this->getSigned($this->checkPath($ref), $token)->assertOk()->assertJsonCount(1, 'proofs');
+        $this->getSigned($this->automaticPath($ref), $token)->assertOk()->assertJsonCount(1, 'proofs');
+    }
+
     public function test_shared_fee_account_cannot_issue_proofs_to_conflicting_devices_across_merchants(): void
     {
         $this->useMainnetMethod('ethereum-mainnet', 'USDT');

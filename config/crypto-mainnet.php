@@ -1,6 +1,8 @@
 <?php
 
-// A new deployment never inherits mainnet access from a restored database.
+// Only an empty checkout list defers merchant-owned receipts to the site switches.
+// Preserve invalid entries (including "0") so a typo cannot open all assets.
+$checkout = env('SSCPAY_MAINNET_CHECKOUT', '');
 $assets = static fn (string $name): array => array_values(array_filter(array_map(
     'trim', explode(',', (string) env('SSCPAY_MAINNET_'.$name, ''))
 )));
@@ -8,7 +10,7 @@ $assets = static fn (string $name): array => array_values(array_filter(array_map
 return [
     'btc_xpub_scopes' => $assets('BTC_XPUB_SCOPES'),
     'approvals' => $assets('APPROVALS'),
-    'checkout' => $assets('CHECKOUT'),
+    'checkout' => $checkout === '' ? [] : array_map('trim', explode(',', (string) $checkout)),
     'sweep' => $assets('SWEEP'),
     'automatic' => $assets('AUTOMATIC'),
 ];

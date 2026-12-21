@@ -24,6 +24,7 @@ use App\Support\SignatureCanonicalizer;
 use Database\Factories\CryptoPublicAccountFactory;
 use Database\Seeders\CryptoPaymentTemplatesSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
@@ -224,7 +225,51 @@ class CryptoOrderCreationTest extends TestCase
         Http::assertNothingSent();
     }
 
-    public function test_bound_bitcoin_without_wallet_approval_returns_409_even_with_a_previous_xpub_scope(): void
+    public function test_existing_merchant_wallet_takes_group_and_designated_orders_without_sweep_approval(): void
+    {
+        Http::preventStrayRequests();
+        $method = $this->arrangeBitcoinXpub();
+        $this->enableMainnet($method);
+        config(['crypto-mainnet.checkout' => [], 'crypto-mainnet.approvals' => [],
+            'crypto-mainnet.sweep' => [], 'crypto-mainnet.automatic' => []]);
+
+        $this->sendOrder()->assertOk()->assertJsonPath('data.payment_type', 'crypto');
+        $this->sendOrder(['merchant_order_no' => 'wallet-designated', 'payment_method_key' => $method->method_code])
+            ->assertOk()->assertJsonPath('data.payment_type', 'crypto');
+
+        $this->assertSame([$method->id, $method->id], Order::query()->pluck('payment_method_id')->all());
+        $this->assertDatabaseCount('crypto_checkouts', 2);
+        $this->assertDatabaseCount('crypto_wallet_bindings', 1);
+        $this->assertFalse(CryptoNetworkPolicy::allowsSweep('bitcoin-mainnet', 'BTC', false));
+        $this->assertFalse(CryptoNetworkPolicy::allowsSweep('bitcoin-mainnet', 'BTC', true));
+        Http::assertNothingSent();
+    }
+
+    public function test_merchant_wallet_returns_409_for_an_insecure_site_inactive_template_or_conflicting_source(): void
+    {
+        Http::preventStrayRequests();
+        $method = $this->arrangeBitcoinXpub();
+        $this->enableMainnet($method);
+        config(['crypto-mainnet.checkout' => [], 'crypto-mainnet.approvals' => []]);
+
+        config(['app.url' => 'http://pay.example.test']);
+        $this->sendOrder()->assertConflict()->assertJsonPath('error_code', 'NO_AVAILABLE_PAYMENT_METHOD');
+        config(['app.url' => 'https://pay.example.test']);
+        $method->configMap->update(['is_active' => false]);
+        $this->sendOrder()->assertConflict()->assertJsonPath('error_code', 'NO_AVAILABLE_PAYMENT_METHOD');
+        $method->configMap->update(['is_active' => true]);
+        $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method));
+
+        $duplicate = $method->replicate();
+        $duplicate->method_code = 'legacy-duplicate';
+        $duplicate->is_active = false;
+        $duplicate->save();
+        $this->sendOrder()->assertConflict()->assertJsonPath('error_code', 'NO_AVAILABLE_PAYMENT_METHOD');
+        $this->assertDatabaseCount('orders', 0);
+        Http::assertNothingSent();
+    }
+
+    public function test_mismatched_bitcoin_binding_returns_409_even_with_a_previous_xpub_scope(): void
     {
         Http::preventStrayRequests();
         $method = $this->arrangeBitcoinXpub();
@@ -232,9 +277,13 @@ class CryptoOrderCreationTest extends TestCase
         $this->assertNotNull($scope);
         $this->enableMainnet($method);
         config(['crypto-mainnet.approvals' => [], 'crypto-mainnet.btc_xpub_scopes' => [$scope]]);
+        DB::table('crypto_wallet_bindings')->where('payment_method_id', $method->id)
+            ->update(['ownership_scope' => 'user:1']);
 
         $this->assertNull(BitcoinXpubCheckout::scope($this->merchant->id, $method->id));
         $this->sendOrder()->assertConflict()->assertJsonPath('error_code', 'NO_AVAILABLE_PAYMENT_METHOD');
+        $this->sendOrder(['payment_method_key' => $method->method_code])->assertUnprocessable()
+            ->assertJsonPath('error_code', 'PAYMENT_METHOD_NOT_AVAILABLE');
         $this->assertDatabaseCount('orders', 0);
         Http::assertNothingSent();
     }

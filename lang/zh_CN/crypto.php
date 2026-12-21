@@ -320,7 +320,7 @@ return [
         'invalid_test_contract' => '请输入对应测试网络的有效合约地址。',
         'runtime' => [
             'checkout_enabled' => '允许新建区块链订单；关闭后已有订单继续监听、补查和入账',
-            'mainnet_checkout_enabled' => '主网收款总开关。还需启用区块链订单及对应资产的主网收款开关。通过上线验收前禁止使用真实资金。',
+            'mainnet_checkout_enabled' => '主网收款总开关。还需启用区块链订单及对应资产的主网收款开关。商户自有钱包仅收款无需验收报告，系统级钱包收款和所有主网归集仍需验收。',
             'mainnet_checkout.btc' => 'BTC 主网收款需同时开启主网收款总开关。手填 xpub 的渠道还需在部署时按商户和支付方式授权。',
             'mainnet_checkout.ltc' => 'LTC 主网收款，还需启用主网收款总开关。',
             'mainnet_checkout.eth' => 'ETH 主网收款，还需启用主网收款总开关。',
