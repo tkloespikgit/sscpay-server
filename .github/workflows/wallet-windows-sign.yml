@@ -1,6 +1,11 @@
 name: Sign SSCPay Wallet for Windows
 on:
   workflow_call:
+    secrets:
+      WALLET_WINDOWS_PFX:
+        required: true
+      WALLET_WINDOWS_PFX_PASSWORD:
+        required: true
     inputs:
       phase:
         required: true

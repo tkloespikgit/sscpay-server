@@ -2,7 +2,13 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
-## 2026-12-21 钱包由站点拉取签名包并写入现有 OSS（工作区未提交，未部署）
+## 2026-12-21 Windows 签名工作流显式传递环境凭据（工作区未提交）
+
+- 按授权更新 GitHub 的两个 dev 环境中已有的 Windows 证书、密码和发布私钥，重跑 [dev #2 的失败任务](https://github.com/tkloespikgit/sscpay-server/actions/runs/50722856292/attempts/2)。原提交 `fc8d7dd` 的签名步骤仍收到空值，未产出可发布的签名包。未更改正式环境或 OSS 凭据。
+- [发布工作流](../.github/workflows/wallet-release.yml)在程序和安装包签名时分别按名称传入证书和密码。[签名工作流](../.github/workflows/wallet-windows-sign.yml)声明两项必填，保留分支对应的环境限制。[签名脚本](../wallet/scripts/sign-windows.mjs)单独报告空值。[部署手册](../doc/deployment.md#3211-钱包自动发布)补充首次升级时识别旧版脚本的办法。
+- 部署与钱包发布 PHP 回归通过 181 项、996 个断言，钱包测试通过 295 项。使用临时证书交叉打包，验证 Windows 主程序、卸载程序、安装程序签名和发布清单。Pint 和 actionlint 通过。修复须随新提交在 dev 验证 GitHub 环境凭据传递、Windows 原生安装及站点同步。
+
+## 2026-12-21 钱包由站点拉取签名包并写入现有 OSS（提交 fc8d7dd，测试站部署状态待核实）
 
 - [发布工作流](../.github/workflows/wallet-release.yml)保留双渠道、三平台签名和安装测试，改为保存完整签名 ZIP。移除 CI 的 OSS 直传脚本及存储凭据依赖。[签名初始化工具](../wallet/scripts/init-signing.mjs)只生成签名配置和不含访问密钥的模板。
 - [站点同步](../app/Services/WalletReleaseService.php)发现缺包时，由服务器[核对 GitHub 仓库、工作流、渠道和摘要](../app/Services/WalletArtifactDownload.php)，[验签后上传、回读并拒绝同版覆盖](../app/Services/WalletArtifactPublisher.php)。两站使用站点原有 OSS 连接和各自的桶根目录，不更改业务前缀。共享访问凭据不提供目录级权限隔离。旧专用连接保留读取方式。遇到 OSS 连接超时时，对[单次请求做有限重试](../app/Support/WalletOssRetry.php)。上传响应超时先查是否已写入，再决定补传或只做回读。

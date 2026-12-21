@@ -150,6 +150,9 @@ jobs:
   sign-payload:
     needs: [check, build]
     uses: ./.github/workflows/wallet-windows-sign.yml
+    secrets:
+      WALLET_WINDOWS_PFX: ${{ secrets.WALLET_WINDOWS_PFX }}
+      WALLET_WINDOWS_PFX_PASSWORD: ${{ secrets.WALLET_WINDOWS_PFX_PASSWORD }}
     with:
       version: ${{ needs.check.outputs.version }}
       phase: payload
@@ -206,6 +209,9 @@ jobs:
   sign-installer:
     needs: [check, assemble-windows]
     uses: ./.github/workflows/wallet-windows-sign.yml
+    secrets:
+      WALLET_WINDOWS_PFX: ${{ secrets.WALLET_WINDOWS_PFX }}
+      WALLET_WINDOWS_PFX_PASSWORD: ${{ secrets.WALLET_WINDOWS_PFX_PASSWORD }}
     with:
       version: ${{ needs.check.outputs.version }}
       phase: installer

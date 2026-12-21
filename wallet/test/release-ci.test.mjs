@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -24,6 +24,24 @@ test('only increasing stable versions are eligible, with an explicit read-only m
         assert.doesNotMatch(stable, /验收候选版/);
         if (path.endsWith('.html')) assert.match(stable, /v0\.10\.0/);
         assert.match(releaseUi(path, source, '0.10.0', false), /验收候选版/);
+    }
+});
+
+test('Windows signing stops before opening files when the caller omits an environment secret', () => {
+    const { version } = JSON.parse(readFileSync('package.json'));
+    for (const missing of ['WALLET_WINDOWS_PFX', 'WALLET_WINDOWS_PFX_PASSWORD']) {
+        const result = spawnSync(process.execPath, ['scripts/sign-windows.mjs'], {
+            encoding: 'utf8',
+            env: {
+                PATH: process.env.PATH, GITHUB_ACTIONS: 'true', GITHUB_EVENT_NAME: 'push',
+                GITHUB_REF: 'refs/heads/dev', GITHUB_REF_PROTECTED: 'true',
+                WALLET_RELEASE_CHANNEL: 'dev', VERSION: version, PHASE: 'payload',
+                WALLET_WINDOWS_PFX: 'dummy-cert', WALLET_WINDOWS_PFX_PASSWORD: 'dummy-password', [missing]: '',
+            },
+        });
+        assert.equal(result.status, 1);
+        assert.match(result.stderr, /Windows 签名凭据未传入/);
+        assert.doesNotMatch(result.stdout + result.stderr, /dummy-/);
     }
 });
 

@@ -69,6 +69,10 @@ if (import.meta.main) {
         WALLET_WINDOWS_PFX, WALLET_WINDOWS_PFX_PASSWORD, WALLET_WINDOWS_CERT_SHA256, VERSION, PHASE } = process.env;
     delete process.env.WALLET_WINDOWS_PFX;
     delete process.env.WALLET_WINDOWS_PFX_PASSWORD;
+    if (!WALLET_WINDOWS_PFX?.trim() || !WALLET_WINDOWS_PFX_PASSWORD) {
+        console.error('Windows 签名凭据未传入，请检查调用方的 secrets 映射和当前分支的签名环境。');
+        process.exit(1);
+    }
     try {
         const pkg = JSON.parse(readFileSync('package.json'));
         releaseChannel();

@@ -9,6 +9,7 @@ use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\Process\ExecutableFinder;
 use Symfony\Component\Process\Process;
+use Symfony\Component\Yaml\Yaml;
 use Tests\TestCase;
 
 class DeploymentScriptTest extends TestCase
@@ -86,6 +87,25 @@ class DeploymentScriptTest extends TestCase
         $this->assertStringContainsString('archive: true', $release);
         $this->assertStringContainsString('retention-days: 90', $release);
         $this->assertBefore('node scripts/release-ci.mjs seal', 'name: sscpay-wallet-signed-', $release);
+    }
+
+    public function test_both_windows_signing_calls_pass_only_the_required_environment_secrets(): void
+    {
+        $release = Yaml::parseFile(base_path('.github/workflows/wallet-release.yml'));
+        $windows = Yaml::parseFile(base_path('.github/workflows/wallet-windows-sign.yml'));
+        $bindings = [
+            'WALLET_WINDOWS_PFX' => '${{ secrets.WALLET_WINDOWS_PFX }}',
+            'WALLET_WINDOWS_PFX_PASSWORD' => '${{ secrets.WALLET_WINDOWS_PFX_PASSWORD }}',
+        ];
+        foreach (['sign-payload', 'sign-installer'] as $job) {
+            $this->assertSame('./.github/workflows/wallet-windows-sign.yml', $release['jobs'][$job]['uses']);
+            $this->assertSame($bindings, $release['jobs'][$job]['secrets'] ?? null, $job);
+        }
+        $this->assertSame(array_fill_keys(array_keys($bindings), ['required' => true]), $windows['on']['workflow_call']['secrets'] ?? null);
+        $sign = $windows['jobs']['sign'];
+        $this->assertSame("\${{ github.ref_name == 'dev' && 'wallet-dev-windows' || 'wallet-windows' }}", $sign['environment']);
+        $step = collect($sign['steps'])->firstWhere('id', 'sign');
+        $this->assertSame($bindings, array_intersect_key($step['env'], $bindings));
     }
 
     public function test_only_a_supported_deployment_with_site_oss_selects_the_matching_release_key_by_default(): void

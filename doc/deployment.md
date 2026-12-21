@@ -520,6 +520,8 @@ npm run signing:init -- "$HOME/SSCPay-Signing"
 | `github-secrets/<对应 publish 环境>/` | 在对应环境的 Secrets 录入同名文件 `WALLET_RELEASE_SIGNING_KEY`。两个渠道的环境 Secret 名相同，值须分开 |
 | `server.env.example` | 按上方服务器说明合并本渠道设置。旧模板中的 OSS 参数和 `oss.env.example` 不再使用 |
 
+如果 Windows 签名提示「凭据未传入」，先核对对应环境下的两个 Windows Secret，再检查[主工作流](../.github/workflows/wallet-release.yml)的 `sign-payload` 和 `sign-installer` 是否都按名称传递这两项凭据。[GitHub 的可复用工作流](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-inputs-and-secrets-in-a-reusable-workflow)即使设置了环境也需要调用方显式传递。修复工作流后须运行新提交，[重跑原任务仍使用原提交](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)。无需将私钥复制到仓库级 Secrets。
+
 **缺包自动补建（可选）**
 
 仅在可信服务器设置 `WALLET_BUILD_TOKEN`，该权限可操作本仓库其他工作流。仓库[默认分支必须包含支持手动触发的工作流](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onworkflow_dispatch)。
@@ -571,6 +573,7 @@ openssl base64 -A -in "$HOME/SSCPay-Windows-Signing/windows.pfx" | gh secret set
 
 - [发布工作流](../.github/workflows/wallet-release.yml)检查版本和锁文件。macOS 完成 [Ad Hoc 签名](../wallet/scripts/sign-mac.sh)及解包启动测试，Linux 核对归档内容及用户服务，Windows 完成两轮 [Authenticode 签名](../.github/workflows/wallet-windows-sign.yml)及安装测试。全部通过后才用[独立发布密钥](../wallet/scripts/release-ci.mjs)签署三份清单，两条分支的完整签名制品均设置[保留 90 天](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)。确认仓库允许该期限，及时同步到 OSS。
 - 首次升级先检出含新版脚本的 `dev` 或 `main` 本地分支，再执行 `bash deploy.sh --no-pull`。后续常规部署使用 `bash deploy.sh`。避免分离头指针（detached HEAD）。[脚本](../deploy.sh)在缓存配置前自动记录分支、提交和 `wallet/` 目录树，显式渠道须与分支一致。不要手填这三个 Git 元数据，单独重建配置缓存会丢失脚本注入值，应重新运行部署脚本。`--check` 只检查部署条件。
+- 若测试站日志仍显示「预检钱包正式版」且没有版本号，检查是否由旧脚本在运行中拉取了新版。确认当前分支和脚本已更新后，重新执行上面的首次升级命令。新版步骤为「预检钱包发布版本」，测试渠道应显示 `0.9.1-dev.<目录树 ID>` 或相应的新版本。主网保持只读不影响安装包发布。
 - 恢复访问后自动执行 `php artisan wallet:sync --dry-run --no-interaction` 和 `php artisan wallet:sync --no-interaction`。公钥为空或仍为 0.8.0 时跳过。预检仅核对签名、元数据与大小，不拉包、上传或申请补建。确保每分钟运行 `schedule:run`，[调度器](../routes/console.php)每十分钟复查迟到的安装包。
 - 实际同步优先使用 OSS 中的签名包。缺包时，[下载服务](../app/Services/WalletArtifactDownload.php)只从本仓库对应分支成功的发布工作流拉取 `sscpay-wallet-signed-<完整版本>`。[上传服务](../app/Services/WalletArtifactPublisher.php)在服务器独立核对三平台清单签名和归档摘要，写入 OSS 并回读验证。同名不同内容会失败。正式目录为 `sscpay-wallet/main/wallet-incoming/<版本>/`，测试目录为 `sscpay-wallet/dev/wallet-incoming/dev/<完整版本>/`。
 - OSS [单次请求超时](../app/Support/WalletOssRetry.php)最多尝试三次。上传超时后先检查对象是否已写入，已存在时只回读校验。权限或证书错误、同版冲突、验签失败均停止本轮发布，保留原下载版本。若反复超时，检查服务器到 OSS 地域接入点的连通性。
