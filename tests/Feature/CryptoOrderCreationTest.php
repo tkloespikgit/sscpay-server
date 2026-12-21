@@ -6,15 +6,23 @@ use App\Jobs\SendPaymentLinkJob;
 use App\Models\CheckoutLink;
 use App\Models\CryptoCheckout;
 use App\Models\ExchangeRate;
+use App\Models\Merchant;
 use App\Models\Order;
 use App\Models\PaymentGroup;
 use App\Models\PaymentMethod;
 use App\Models\PaymentMethodConfigMap;
 use App\Models\SystemConfig;
+use App\Models\User;
 use App\Services\Checkout\CheckoutLinkOrderService;
+use App\Services\CryptoAddressDerivationService;
 use App\Services\CryptoCheckoutService;
+use App\Services\CryptoPaymentRequestService;
 use App\Services\ManualOrderService;
+use App\Support\BitcoinXpubCheckout;
+use App\Support\CryptoNetworkPolicy;
 use App\Support\SignatureCanonicalizer;
+use Database\Factories\CryptoPublicAccountFactory;
+use Database\Seeders\CryptoPaymentTemplatesSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
@@ -135,6 +143,102 @@ class CryptoOrderCreationTest extends TestCase
         Http::assertNothingSent();
     }
 
+    public function test_scoped_bitcoin_xpub_takes_group_and_designated_orders_and_reuses_the_legacy_address_without_a_wallet(): void
+    {
+        $this->freezeTime();
+        Http::preventStrayRequests();
+        $method = $this->arrangeBitcoinXpub();
+        $scope = BitcoinXpubCheckout::scope($this->merchant->id, $method->id);
+        $this->assertNotNull($scope);
+        config(['crypto-mainnet.btc_xpub_scopes' => [$scope]]);
+        Http::fake(['https://api.tatum.io/v4/data/rate/symbol*' => Http::response([
+            'value' => '100000', 'symbol' => 'BTC', 'basePair' => 'USD', 'timestamp' => now()->getTimestampMs(),
+        ])]);
+
+        $this->sendOrder()->assertOk()->assertJsonPath('data.payment_type', 'crypto');
+        $order = Order::query()->sole();
+        $this->assertSame($method->id, $order->payment_method_id);
+        Http::assertNothingSent();
+        $service = app(CryptoPaymentRequestService::class);
+        $request = $service->prepareAllocated($this->merchant->id, $order->id, $method->id, 'bitcoin-xpub-request', 100);
+        $repeat = $service->prepareAllocated($this->merchant->id, $order->id, $method->id, 'bitcoin-xpub-request', 101);
+
+        $this->assertSame($request->id, $repeat->id);
+        $this->assertSame('1MvvrdGV8ELBemeR1cMpcBCDVP1q7DA9WB', $request->cryptoAddress->address);
+        $this->assertSame('6', $request->quote_snapshot['verification_policy']['minimum_confirmations']);
+        $this->assertDatabaseCount('crypto_address_allocations', 1);
+        $this->sendOrder(['merchant_order_no' => 'bitcoin-designated', 'payment_method_key' => $method->method_code])->assertOk();
+        $second = Order::query()->where('merchant_order_no', 'bitcoin-designated')->sole();
+        $next = $service->prepareAllocated($this->merchant->id, $second->id, $method->id, 'bitcoin-next-request', 102);
+        $this->assertSame(3, $next->cryptoAddress->derivation_index);
+        $this->assertNotSame($request->cryptoAddress->address, $next->cryptoAddress->address);
+        $this->assertSame($scope, BitcoinXpubCheckout::scope($this->merchant->id, $method->id));
+        $this->assertDatabaseCount('crypto_checkouts', 2);
+        $this->assertDatabaseCount('crypto_wallet_bindings', 0);
+        $this->assertFalse(CryptoNetworkPolicy::allowsSweep('bitcoin-mainnet', 'BTC', false));
+        $this->assertFalse(CryptoNetworkPolicy::allowsSweep('bitcoin-mainnet', 'BTC', true));
+        Http::assertSentCount(1);
+    }
+
+    public function test_bitcoin_xpub_returns_409_without_a_scope_or_when_mainnet_controls_fail(): void
+    {
+        Http::preventStrayRequests();
+        $method = $this->arrangeBitcoinXpub();
+        $this->sendOrder()->assertConflict()->assertJsonPath('error_code', 'NO_AVAILABLE_PAYMENT_METHOD');
+        config(['crypto-mainnet.btc_xpub_scopes' => [BitcoinXpubCheckout::scope($this->merchant->id, $method->id)]]);
+
+        foreach (['crypto.mainnet_checkout_enabled' => false, 'crypto.mainnet_checkout.btc' => false,
+            'crypto.utxo_min_confirmations.bitcoin-mainnet' => '5', 'crypto.webhook_base_url' => 'http://hook.example.test'] as $key => $value) {
+            $previous = SystemConfig::get($key);
+            SystemConfig::set($key, $value);
+            $this->sendOrder()->assertConflict()->assertJsonPath('error_code', 'NO_AVAILABLE_PAYMENT_METHOD');
+            $this->sendOrder(['payment_method_key' => $method->method_code])->assertUnprocessable()->assertJsonPath('error_code', 'PAYMENT_METHOD_NOT_AVAILABLE');
+            SystemConfig::set($key, $previous);
+        }
+        config(['wallet-release.channel' => 'dev']);
+        $this->sendOrder()->assertConflict();
+        config(['wallet-release.channel' => 'main']);
+        $this->assertDatabaseCount('orders', 0);
+        $this->sendOrder()->assertOk();
+        Http::assertNothingSent();
+    }
+
+    public function test_shared_bitcoin_xpub_returns_409_for_another_merchants_scope_or_a_revoked_assignment(): void
+    {
+        Http::preventStrayRequests();
+        $method = $this->arrangeBitcoinXpub();
+        $owner = User::factory()->create(['is_super_admin' => true, 'status' => true, 'merchant_id' => null]);
+        $other = Merchant::create(['name' => 'Other Merchant']);
+        $method->forceFill(['merchant_id' => null, 'owner_id' => $owner->id])->save();
+        $method->assignedMerchants()->attach([$this->merchant->id, $other->id]);
+        $foreign = BitcoinXpubCheckout::scope($other->id, $method->id);
+        $this->assertNotNull($foreign);
+        config(['crypto-mainnet.btc_xpub_scopes' => [$foreign]]);
+
+        $this->sendOrder()->assertConflict()->assertJsonPath('error_code', 'NO_AVAILABLE_PAYMENT_METHOD');
+        config(['crypto-mainnet.btc_xpub_scopes' => [BitcoinXpubCheckout::scope($this->merchant->id, $method->id)]]);
+        $this->sendOrder()->assertOk();
+        $method->assignedMerchants()->detach($this->merchant->id);
+        $this->sendOrder(['merchant_order_no' => 'bitcoin-revoked'])->assertConflict();
+        $this->assertDatabaseCount('orders', 1);
+        Http::assertNothingSent();
+    }
+
+    public function test_bound_bitcoin_without_wallet_approval_returns_409_even_with_a_previous_xpub_scope(): void
+    {
+        Http::preventStrayRequests();
+        $method = $this->arrangeBitcoinXpub();
+        $scope = BitcoinXpubCheckout::scope($this->merchant->id, $method->id);
+        $this->assertNotNull($scope);
+        $this->enableMainnet($method);
+        config(['crypto-mainnet.approvals' => [], 'crypto-mainnet.btc_xpub_scopes' => [$scope]]);
+
+        $this->assertNull(BitcoinXpubCheckout::scope($this->merchant->id, $method->id));
+        $this->sendOrder()->assertConflict()->assertJsonPath('error_code', 'NO_AVAILABLE_PAYMENT_METHOD');
+        $this->assertDatabaseCount('orders', 0);
+        Http::assertNothingSent();
+    }
+
     public function test_assigned_platform_channel_can_collect_for_merchant_and_revoked_assignment_cannot(): void
     {
         $method = $this->arrangeChannel();
@@ -162,6 +266,35 @@ class CryptoOrderCreationTest extends TestCase
         $this->assertDatabaseCount('crypto_checkouts', 1);
         Queue::assertPushed(SendPaymentLinkJob::class, fn ($job) => $job->orderId === $order->id);
         Http::assertNothingSent();
+    }
+
+    private function arrangeBitcoinXpub(): PaymentMethod
+    {
+        $method = $this->arrangeChannel();
+        $this->seed(CryptoPaymentTemplatesSeeder::class);
+        $map = PaymentMethodConfigMap::query()->where('payment_config_tag', 'crypto_bitcoin_btc')->sole();
+        $xpub = CryptoPublicAccountFactory::EXAMPLE_XPUB;
+        $derivation = app(CryptoAddressDerivationService::class);
+        $method->update([
+            'method_code' => 'btc', 'method_name' => 'BTC', 'config_map_id' => $map->id,
+            'config' => array_replace(array_column($map->fields, 'default', 'key'), [
+                'extended_public_key' => $xpub,
+                'recovery_address_0' => $derivation->deriveAddress('bitcoin-mainnet', $xpub, 0, '1'),
+                'recovery_address_1' => $derivation->deriveAddress('bitcoin-mainnet', $xpub, 1, '1'),
+            ]),
+        ]);
+        $this->setCryptoSettings([
+            'app.url' => 'https://pay.example.test', 'app.env' => 'production',
+            'wallet-release.channel' => 'main', 'services.wallet_build.branch' => 'main',
+            'crypto-mainnet.btc_xpub_scopes' => [], 'crypto-mainnet.checkout' => [], 'crypto-mainnet.approvals' => [],
+            'crypto.mainnet_checkout_enabled' => true, 'crypto.mainnet_checkout.btc' => true,
+            'crypto.utxo_min_confirmations.bitcoin-mainnet' => '6',
+            'crypto.genesis_hashes.bitcoin-mainnet' => CryptoNetworkPolicy::GENESIS['bitcoin-mainnet'],
+            'crypto.webhook_base_url' => 'https://hook.example.test', 'crypto.history_max_head_age_seconds' => '3600',
+            'crypto.api_key' => 'local-test-only', 'crypto.mainnet_hmac_secret' => 'fake-mainnet-local-testing-only',
+        ]);
+
+        return $method;
     }
 
     private function arrangeChannel(): PaymentMethod

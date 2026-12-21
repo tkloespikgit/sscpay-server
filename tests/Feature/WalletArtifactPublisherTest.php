@@ -2,17 +2,10 @@
 
 namespace Tests\Feature;
 
-use AlphaSnow\Flysystem\Aliyun\AliyunAdapter;
 use App\Services\WalletArtifactDownload;
 use App\Services\WalletArtifactPublisher;
-use App\Support\WalletOssRetry;
 use App\Support\WalletReleaseManifest as Manifest;
-use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Support\Facades\File;
-use League\Flysystem\Filesystem;
-use League\Flysystem\UnableToReadFile;
-use OSS\Core\OssException;
-use OSS\OssClient;
 use PHPUnit\Framework\Attributes\TestWith;
 use RuntimeException;
 use Tests\TestCase;
@@ -20,51 +13,92 @@ use ZipArchive;
 
 class WalletArtifactPublisherTest extends TestCase
 {
-    #[TestWith(['RequestCoreException: cURL error: timed out (28)', 3])]
-    #[TestWith(['AccessDenied', 1])]
-    #[TestWith(['RequestCoreException: cURL error: SSL failure (60)', 1])]
-    public function test_only_wrapped_oss_timeouts_receive_bounded_retries(string $message, int $expected): void
+    private string $directory;
+
+    protected function setUp(): void
     {
-        $count = 0;
-        $error = UnableToReadFile::fromLocation('package', 'read failed', new OssException($message));
-        try {
-            WalletOssRetry::run(static function () use (&$count, $error): never {
-                $count++;
-                throw $error;
-            });
-            $this->fail('The final error must propagate.');
-        } catch (UnableToReadFile $exception) {
-            $this->assertSame($error, $exception);
-            $this->assertSame($expected, $count);
+        parent::setUp();
+        $this->directory = sys_get_temp_dir().'/wallet-ingest-'.bin2hex(random_bytes(12)).'/stage';
+        File::makeDirectory($this->directory, 0700, true);
+    }
+
+    protected function tearDown(): void
+    {
+        File::deleteDirectory(dirname($this->directory));
+        parent::tearDown();
+    }
+
+    public function test_stages_only_three_platforms_with_their_manifests_and_signatures(): void
+    {
+        $this->fakeBundle();
+
+        $this->assertTrue(app(WalletArtifactPublisher::class)->stage($this->directory, '0.9.1', 'main'));
+
+        $this->assertFileDoesNotExist($this->directory.'/bundle.zip');
+        $this->assertCount(9, File::files($this->directory, true));
+        foreach (array_keys(Manifest::PLATFORMS) as $platform) {
+            $path = $this->directory.'/'.Manifest::filename('0.9.1', $platform);
+            $this->assertSame('test-'.$platform, File::get($path));
+            $this->assertSame('{"test":true}', File::get($path.'.json'));
+            $this->assertSame(str_repeat('s', SODIUM_CRYPTO_SIGN_BYTES), File::get($path.'.sig'));
         }
     }
 
-    #[TestWith(['missing'])]
+    public function test_missing_artifact_leaves_the_staging_directory_empty(): void
+    {
+        $this->mock(WalletArtifactDownload::class)->shouldReceive('download')->once()->andReturnFalse();
+
+        $this->assertFalse(app(WalletArtifactPublisher::class)->stage($this->directory, '0.9.1', 'main'));
+
+        $this->assertSame(['.', '..'], scandir($this->directory));
+    }
+
+    #[TestWith(['existing'])]
+    #[TestWith(['symlink'])]
+    #[TestWith(['wrong-channel'])]
+    public function test_rejects_invalid_staging_target_before_downloading(string $fault): void
+    {
+        $target = $this->directory;
+        if ($fault === 'existing') {
+            File::put($target.'/.existing', 'keep');
+        }
+        if ($fault === 'symlink') {
+            $target = dirname($this->directory).'/link';
+            symlink($this->directory, $target);
+        }
+        $this->mock(WalletArtifactDownload::class)->shouldNotReceive('download');
+
+        $this->expectException(RuntimeException::class);
+        app(WalletArtifactPublisher::class)->stage($target, '0.9.1', $fault === 'wrong-channel' ? 'dev' : 'main');
+    }
+
     #[TestWith(['bad-zip'])]
+    #[TestWith(['missing'])]
     #[TestWith(['extra'])]
     #[TestWith(['traversal'])]
     #[TestWith(['symlink'])]
+    #[TestWith(['empty'])]
     #[TestWith(['oversize'])]
-    #[TestWith(['signature'])]
-    #[TestWith(['payload'])]
-    public function test_incomplete_or_malformed_bundles_never_write_to_oss_and_leave_no_files(string $fault): void
+    #[TestWith(['short-signature'])]
+    #[TestWith(['long-signature'])]
+    public function test_rejects_incomplete_or_malformed_bundles_and_removes_temporary_zip(string $fault): void
     {
-        $root = sys_get_temp_dir().'/wallet-ingest-'.bin2hex(random_bytes(12));
-        File::makeDirectory($root, 0700);
-        $oss = $this->createMock(OssClient::class);
-        $oss->method('getBucketAcl')->willReturn('private');
-        $oss->expects($this->never())->method('uploadFile');
-        $oss->expects($this->never())->method('doesObjectExist');
-        $adapter = new AliyunAdapter($oss, 'test-bucket', Manifest::ossPrefix('main'));
-        $source = new FilesystemAdapter(new Filesystem($adapter), $adapter);
-        $pair = sodium_crypto_sign_keypair();
-        $key = base64_encode(sodium_crypto_sign_publickey($pair));
-        $signer = sodium_crypto_sign_secretkey($pair);
+        $this->fakeBundle($fault);
+
+        $this->expectException(RuntimeException::class);
+        try {
+            app(WalletArtifactPublisher::class)->stage($this->directory, '0.9.1', 'main');
+        } finally {
+            $this->assertFileDoesNotExist($this->directory.'/bundle.zip');
+            $this->assertFileDoesNotExist(dirname($this->directory).'/outside');
+        }
+    }
+
+    private function fakeBundle(?string $fault = null): void
+    {
         $this->mock(WalletArtifactDownload::class)->shouldReceive('download')->once()
-            ->andReturnUsing(function (string $version, string $channel, string $path) use ($fault, $signer): bool {
-                if ($fault === 'missing') {
-                    return false;
-                }
+            ->with('0.9.1', 'main', $this->directory.'/bundle.zip')
+            ->andReturnUsing(function (string $version, string $channel, string $path) use ($fault): bool {
                 if ($fault === 'bad-zip') {
                     File::put($path, 'not a zip');
 
@@ -75,25 +109,24 @@ class WalletArtifactPublisherTest extends TestCase
                 foreach (array_keys(Manifest::PLATFORMS) as $platform) {
                     $file = Manifest::filename($version, $platform);
                     $payload = 'test-'.$platform;
-                    $json = str_replace("\n    ", "\n  ", json_encode([
-                        'format' => 'sscpay-wallet-release-v1', 'version' => $version,
-                        'platform' => $platform, 'file' => $file, 'bytes' => strlen($payload),
-                        'sha256' => hash('sha256', $payload),
-                    ], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR))."\n";
-                    $sig = sodium_crypto_sign_detached($json, $signer);
+                    $json = '{"test":true}';
+                    $sig = str_repeat('s', SODIUM_CRYPTO_SIGN_BYTES);
                     if ($platform === 'win32-x64') {
                         match ($fault) {
                             'extra' => $zip->addFromString('extra', 'unexpected'),
                             'traversal' => $file = '../outside',
+                            'empty' => $payload = '',
                             'oversize' => $json = str_repeat('a', Manifest::MAX_MANIFEST + 1),
-                            'signature' => $sig = random_bytes(SODIUM_CRYPTO_SIGN_BYTES),
-                            'payload' => $payload = strrev($payload),
+                            'short-signature' => $sig = substr($sig, 1),
+                            'long-signature' => $sig .= 's',
                             default => null,
                         };
                     }
                     $zip->addFromString($file, $payload);
                     $zip->addFromString($file.'.json', $json);
-                    $zip->addFromString($file.'.sig', $sig);
+                    if ($fault !== 'missing' || $platform !== 'win32-x64') {
+                        $zip->addFromString($file.'.sig', $sig);
+                    }
                     if ($fault === 'symlink' && $platform === 'win32-x64') {
                         $zip->setExternalAttributesName($file, ZipArchive::OPSYS_UNIX, 0120777 << 16);
                     }
@@ -101,17 +134,5 @@ class WalletArtifactPublisherTest extends TestCase
 
                 return $zip->close();
             });
-
-        try {
-            $service = app(WalletArtifactPublisher::class);
-            if ($fault !== 'missing') {
-                $this->expectException(RuntimeException::class);
-            }
-            $this->assertFalse($service->publish($source, $root, '0.9.1', $key, 'main'));
-        } finally {
-            $remaining = scandir($root);
-            File::deleteDirectory($root);
-            $this->assertSame(['.', '..'], $remaining);
-        }
     }
 }

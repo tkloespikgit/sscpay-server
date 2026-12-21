@@ -15,6 +15,7 @@ use App\Support\CryptoPublicKey;
 use DomainException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use SensitiveParameter;
 
 final class CryptoAddressAllocationService
 {
@@ -37,12 +38,7 @@ final class CryptoAddressAllocationService
                 return $fresh;
             }
             $snapshot = $fresh->public_config_snapshot;
-            foreach ([0, 1] as $index) {
-                $recovered = $this->derivation->deriveAddress($fresh->network, $snapshot['extended_public_key'], $index, $snapshot['recovery_address_0']);
-                if ($this->assets->addressKey($fresh->network, $recovered) !== $this->assets->addressKey($fresh->network, $snapshot['recovery_address_'.$index])) {
-                    throw new DomainException('Local public derivation does not match recovery_address_'.$index.'.');
-                }
-            }
+            $this->assertRecoveryAddresses($fresh->network, $snapshot);
             $address = $this->derivation->deriveAddress($fresh->network, $snapshot['extended_public_key'], $fresh->derivation_index, $snapshot['recovery_address_0']);
             $key = $this->assets->addressKey($fresh->network, $address);
 
@@ -59,6 +55,17 @@ final class CryptoAddressAllocationService
                 return $locked;
             }, 3);
         });
+    }
+
+    /** @param array<string, string> $snapshot */
+    public function assertRecoveryAddresses(string $network, #[SensitiveParameter] array $snapshot): void
+    {
+        foreach ([0, 1] as $index) {
+            $recovered = $this->derivation->deriveAddress($network, $snapshot['extended_public_key'], $index, $snapshot['recovery_address_0']);
+            if ($this->assets->addressKey($network, $recovered) !== $this->assets->addressKey($network, $snapshot['recovery_address_'.$index])) {
+                throw new DomainException('Local public derivation does not match recovery_address_'.$index.'.');
+            }
+        }
     }
 
     private function reserve(int $merchantId, int $orderId, int $methodId, string $key, ?int $blockHeight, ?string $blockHash, ?int $blockTimeMs, ?string $blockNetwork): CryptoAddressAllocation

@@ -6,6 +6,7 @@ $assets = static fn (string $name): array => array_values(array_filter(array_map
 )));
 
 return [
+    'btc_xpub_scopes' => $assets('BTC_XPUB_SCOPES'),
     'approvals' => $assets('APPROVALS'),
     'checkout' => $assets('CHECKOUT'),
     'sweep' => $assets('SWEEP'),

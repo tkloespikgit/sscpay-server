@@ -108,7 +108,7 @@ class DeploymentScriptTest extends TestCase
         $this->assertSame($bindings, array_intersect_key($step['env'], $bindings));
     }
 
-    public function test_only_a_supported_deployment_with_site_oss_selects_the_matching_release_key_by_default(): void
+    public function test_supported_branches_use_github_and_their_own_release_keys_independently_of_oss(): void
     {
         $load = function (string $branch, array $options = []): array {
             $process = new Process([PHP_BINARY, '-r', <<<'PHP'
@@ -122,7 +122,7 @@ class DeploymentScriptTest extends TestCase
                 'WALLET_RELEASE_DISK' => false,
                 'WALLET_RELEASE_PUBLIC_KEY' => false,
                 'WALLET_OSS_BUCKET' => false,
-                'OSS_BUCKET' => 'site-bucket',
+                'OSS_BUCKET' => false,
             ]);
 
             return json_decode($process->mustRun()->getOutput(), true, flags: JSON_THROW_ON_ERROR);
@@ -130,14 +130,16 @@ class DeploymentScriptTest extends TestCase
 
         $dev = $load('dev');
         $main = $load('main');
-        $this->assertSame(['dev', 'oss'], array_slice($dev, 0, 2));
-        $this->assertSame(['main', 'oss'], array_slice($main, 0, 2));
+        $this->assertSame(['dev', 'github'], array_slice($dev, 0, 2));
+        $this->assertSame(['main', 'github'], array_slice($main, 0, 2));
         $this->assertNotSame($dev[2], $main[2]);
         foreach ([$dev, $main] as $config) {
             $this->assertSame(SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES, strlen(base64_decode($config[2], true)));
         }
-        $this->assertSame(['dev', 'local', null], $load('dev', ['OSS_BUCKET' => false]));
-        $this->assertSame(['HEAD', 'local', null], $load('HEAD'));
+        $this->assertSame($main, $load('main', [
+            'WALLET_RELEASE_DISK' => 'oss', 'OSS_BUCKET' => 'site-bucket', 'WALLET_OSS_BUCKET' => 'legacy',
+        ]));
+        $this->assertSame(['HEAD', 'github', null], $load('HEAD'));
         $this->assertNull($load('dev', ['WALLET_RELEASE_CHANNEL' => 'main'])[2]);
         $this->assertSame('', $load('main', ['WALLET_RELEASE_PUBLIC_KEY' => ''])[2]);
         $this->assertSame(['main', 'local', 'custom'], $load('main', [

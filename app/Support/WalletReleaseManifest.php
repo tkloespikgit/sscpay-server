@@ -16,16 +16,6 @@ final class WalletReleaseManifest
 
     public const DOWNLOAD_VERSION = self::BASE_VERSION.'(?:'.self::DEV_SUFFIX.')?';
 
-    /** The site reads and writes wallet objects independently of the business disk prefix. */
-    public static function ossPrefix(string $channel): string
-    {
-        if (! in_array($channel, ['dev', 'main'], true)) {
-            throw new UnexpectedValueException('无效的钱包发布渠道。');
-        }
-
-        return 'sscpay-wallet/'.$channel;
-    }
-
     public static function incomingPath(string $channel, string $version): string
     {
         if (! self::validVersion($version, $channel)) {

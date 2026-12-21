@@ -8,6 +8,8 @@ use App\Models\SystemConfig;
 use App\Services\TatumSubscriptionClient;
 use App\Services\WalletReleaseService;
 use DomainException;
+use Illuminate\Database\Eloquent\Collection as EloquentCollection;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
@@ -70,13 +72,13 @@ final class CryptoNetworkPolicy
      * Recheck the current manager even if a stale assignment still exists.
      *
      * @param  list<int>  $methodIds
-     * @return Collection<int,PaymentMethod>
+     * @return EloquentCollection<int,PaymentMethod>
      */
-    public static function currentMethods(int $merchantId, array $methodIds): Collection
+    public static function currentMethods(int $merchantId, array $methodIds): EloquentCollection
     {
         $merchant = Merchant::query()->where('status', true)->find($merchantId);
         if (! $merchant) {
-            return collect();
+            return new EloquentCollection;
         }
 
         return PaymentMethod::query()->forMerchant($merchantId)->whereKey($methodIds)->where('payment_type', 'crypto')
@@ -98,6 +100,7 @@ final class CryptoNetworkPolicy
     {
         $accepted = [];
         $mainnet = [];
+        $xpubScopes = [];
         foreach ($methods as $method) {
             if ($method->payment_type === 'fiat') {
                 $accepted[$method->id] = true;
@@ -114,6 +117,9 @@ final class CryptoNetworkPolicy
             }
             if (self::testnet($pair)) {
                 $accepted[$method->id] = true;
+            } elseif ($pair === 'bitcoin-mainnet:BTC' && ($scope = BitcoinXpubCheckout::configuredScope($merchantId, $method)) !== null) {
+                $xpubScopes[$method->id] = $scope;
+                $mainnet[$method->id] = $method;
             } elseif (isset(self::MAINNET_ASSETS[$pair]) && self::deployed('checkout', self::MAINNET_ASSETS[$pair])) {
                 $mainnet[$method->id] = $method;
             }
@@ -122,6 +128,16 @@ final class CryptoNetworkPolicy
             $current = self::currentMethods($merchantId, array_keys($mainnet));
             $flags = self::flags('checkout');
             $networks = [];
+            if ($xpubScopes !== [] && self::bitcoinXpubEnabled($flags) && self::validVerification('bitcoin-mainnet')) {
+                $networks['bitcoin-mainnet'] = true;
+                $manual = $current->only(array_keys($xpubScopes))->loadMissing('configMap:id,is_active,payment_type');
+                foreach ($manual as $method) {
+                    if (BitcoinXpubCheckout::configuredScope($merchantId, $method) === $xpubScopes[$method->id]
+                        && BitcoinXpubCheckout::eligibleSource($method)) {
+                        $accepted[$method->id] = true;
+                    }
+                }
+            }
             $bindings = DB::table('crypto_wallet_bindings as b')->whereIn('b.payment_method_id', array_keys($mainnet))
                 ->where('b.environment', 'mainnet')->where('b.binding_version', 1)
                 ->get();
@@ -166,17 +182,30 @@ final class CryptoNetworkPolicy
         }
         $methods = DB::table('crypto_wallet_bindings')->where('ownership_scope', $owner)
             ->where('source_fingerprint', $fingerprint)->select('payment_method_id');
-        if ($conflicts->exists()
-            || DB::table('crypto_addresses')->where('source_fingerprint', $fingerprint)->whereNotIn('payment_method_id', $methods)->exists()
+
+        return ! $conflicts->exists() && self::sourceUsedOnlyBy(explode('-', $binding['network'])[0], $fingerprint, $methods);
+    }
+
+    public static function exclusiveBitcoinXpub(int $methodId, string $fingerprint): bool
+    {
+        return ! DB::table('crypto_wallet_bindings')->where('payment_method_id', $methodId)
+            ->orWhere('source_fingerprint', $fingerprint)->exists()
+            && self::sourceUsedOnlyBy('bitcoin', $fingerprint, [$methodId], $methodId);
+    }
+
+    /** @param Builder|list<int> $methods */
+    private static function sourceUsedOnlyBy(string $family, string $fingerprint, Builder|array $methods, ?int $manualMethodId = null): bool
+    {
+        if (DB::table('crypto_addresses')->where('source_fingerprint', $fingerprint)->whereNotIn('payment_method_id', $methods)->exists()
             || DB::table('crypto_address_allocations')->whereIn('crypto_public_account_id',
                 DB::table('crypto_public_accounts')->where('fingerprint', $fingerprint)->select('id'))
                 ->whereNotIn('payment_method_id', $methods)->exists()) {
             return false;
         }
 
-        $family = explode('-', $binding['network'])[0];
         $legacy = DB::table('payment_methods as m')->leftJoin('crypto_wallet_bindings as b', 'b.payment_method_id', '=', 'm.id')
             ->where('m.payment_type', 'crypto')->whereNull('b.id')->where('m.config->network', 'like', $family.'-%')
+            ->when($manualMethodId !== null, fn (Builder $query) => $query->where('m.id', '!=', $manualMethodId))
             ->select('m.config->extended_public_key as public_key')->distinct()->cursor();
         foreach ($legacy as $method) {
             try {
@@ -222,6 +251,13 @@ final class CryptoNetworkPolicy
         return in_array($slug, self::MAINNET_ASSETS, true) && self::enabled('checkout', $slug, self::flags('checkout'));
     }
 
+    /** @param array<string,string|null>|null $flags */
+    public static function bitcoinXpubEnabled(?array $flags = null): bool
+    {
+        return WalletReleaseService::activeChannel() === 'main'
+            && self::switchesEnabled('checkout', 'btc', $flags ?? self::flags('checkout'));
+    }
+
     public static function matchesBinding(PaymentMethod $method, object $binding): bool
     {
         $owner = $method->isSystemLevel() ? 'user:'.$method->owner_id : 'merchant:'.$method->merchant_id;
@@ -258,8 +294,13 @@ final class CryptoNetworkPolicy
     /** @param array<string,string|null> $flags */
     private static function enabled(string $operation, string $slug, array $flags): bool
     {
-        return self::deployed($operation, $slug)
-            && ($flags['crypto.mainnet_'.$operation.'_enabled'] ?? null) === 'true'
+        return self::deployed($operation, $slug) && self::switchesEnabled($operation, $slug, $flags);
+    }
+
+    /** @param array<string,string|null> $flags */
+    private static function switchesEnabled(string $operation, string $slug, array $flags): bool
+    {
+        return ($flags['crypto.mainnet_'.$operation.'_enabled'] ?? null) === 'true'
             && ($flags['crypto.mainnet_'.$operation.'.'.$slug] ?? null) === 'true';
     }
 

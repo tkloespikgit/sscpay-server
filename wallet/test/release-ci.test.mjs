@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -45,86 +45,53 @@ test('Windows signing stops before opening files when the caller omits an enviro
     }
 });
 
-const mockOss = String.raw`
-    require '../vendor/autoload.php';
-    [$dir, $version, $key, $channel] = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
-    $oss = new class extends OSS\OssClient {
-        public array $objects = [];
-        public ?string $versioning = null;
-        public bool $interrupt = true;
-        public bool $timeoutAfterPut = true;
-        public bool $timeoutDuringRead = true;
-        public function __construct() {}
-        public string $acl = 'private';
-        public function getBucketAcl($bucket, $options = null) { return $this->acl; }
-        public function getBucketVersioning($bucket, $options = null) { return $this->versioning; }
-        public function doesObjectExist($bucket, $object, $options = null) { return isset($this->objects[$object]); }
-        public function getObject($bucket, $object, $options = null) {
-            if ($this->timeoutDuringRead) {
-                $this->timeoutDuringRead = false;
-                fwrite($options[self::OSS_FILE_DOWNLOAD], 'partial');
-                throw new OSS\Core\OssException('RequestCoreException: cURL error: timeout (28)');
-            }
-            fwrite($options[self::OSS_FILE_DOWNLOAD], $this->objects[$object]);
-        }
-        public function uploadFile($bucket, $object, $file, $options = null) {
-            if ($this->interrupt && count($this->objects) === 3) throw new RuntimeException('interrupted');
-            if ($options[self::OSS_HEADERS] !== ['x-oss-forbid-overwrite' => 'true', 'x-oss-object-acl' => 'private']
-                || isset($this->objects[$object])) throw new LogicException('invalid write');
-            $this->objects[$object] = file_get_contents($file);
-            if ($this->timeoutAfterPut) {
-                $this->timeoutAfterPut = false;
-                throw new OSS\Core\OssException('RequestCoreException: cURL error: timeout (28)');
-            }
-        }
-    };
+const syncGitHubArtifact = String.raw`
+    require 'vendor/autoload.php';
+    [$dir, $key, $channel, $tree] = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
+    $app = new Illuminate\Foundation\Application(getcwd());
+    $app->useStoragePath($dir);
+    $app->bind(Illuminate\Contracts\Foundation\MaintenanceMode::class, Illuminate\Foundation\FileBasedMaintenanceMode::class);
+    $app->instance('config', new Illuminate\Config\Repository([
+        'app.env' => $channel === 'dev' ? 'staging' : 'production',
+        'services' => ['wallet_build' => ['branch' => $channel, 'repository' => 'example/pay', 'artifact_token' => 'test-read']],
+        'wallet-release' => [
+            'channel' => $channel, 'tree' => $tree, 'disk' => 'github',
+            'package' => $dir.'/package.json', 'directory' => $dir.'/published', 'public_key' => $key,
+        ],
+    ]));
+    Illuminate\Support\Facades\Facade::setFacadeApplication($app);
+    $app->register(Illuminate\Filesystem\FilesystemServiceProvider::class);
     $download = new class($dir) extends App\Services\WalletArtifactDownload {
+        public bool $available = false;
+        public array $requests = [];
+
         public function __construct(private string $dir) {}
+
         public function download(string $version, string $channel, string $destination): bool {
+            $this->requests[] = [$version, $channel];
+            if (! $this->available) {
+                return false;
+            }
+
             $zip = new ZipArchive;
-            if ($zip->open($destination, ZipArchive::CREATE | ZipArchive::EXCL) !== true) throw new LogicException('zip');
-            foreach (glob($this->dir.'/SSCPay-Wallet-'.$version.'-*') as $file) $zip->addFile($file, basename($file));
+            if ($zip->open($destination, ZipArchive::CREATE | ZipArchive::EXCL) !== true) {
+                throw new LogicException('zip');
+            }
+            foreach (glob($this->dir.'/SSCPay-Wallet-'.$version.'-*') as $file) {
+                $zip->addFile($file, basename($file));
+            }
+
             return $zip->close();
         }
     };
-    $publisher = new App\Services\WalletArtifactPublisher($download, new Illuminate\Filesystem\Filesystem);
-    $publish = function ($prefix) use ($oss, $publisher, $dir, $version, $key, $channel) {
-        $adapter = new AlphaSnow\Flysystem\Aliyun\AliyunAdapter($oss, 'bucket', $prefix);
-        $disk = new Illuminate\Filesystem\FilesystemAdapter(new League\Flysystem\Filesystem($adapter), $adapter);
-        if (!$publisher->publish($disk, $dir, $version, $key, $channel)) throw new LogicException('not published');
-    };
-    $upload = fn () => $publish("sscpay-wallet/$channel/");
-    foreach (['', 'private/', $channel === 'dev' ? 'sscpay-wallet/main/' : 'sscpay-wallet/dev/'] as $wrongPrefix) {
-        try {
-            $publish($wrongPrefix);
-            throw new LogicException('wrong prefix accepted');
-        } catch (RuntimeException $e) {
-            if ($oss->objects) throw new LogicException('wrong prefix written');
-        }
-    }
-    $reject = function () use ($upload) {
-        try { $upload(); } catch (RuntimeException $e) { return; }
-        throw new LogicException('expected failure');
-    };
-    $oss->acl = 'public-read';
-    $reject();
-    if ($oss->objects) throw new LogicException('public write');
-    $oss->acl = 'private';
-    $oss->versioning = 'Suspended';
-    $reject();
-    if ($oss->objects) throw new LogicException('versioned write');
-    $oss->versioning = null;
-    $reject();
-    if (count($oss->objects) !== 3) throw new LogicException('missing partial upload');
-    $oss->interrupt = false;
-    $upload();
-    $upload();
-    $keys = array_keys($oss->objects);
-    unset($oss->objects[$keys[0]]);
-    $oss->objects[$keys[8]] = 'conflict';
-    $reject();
-    if (count($oss->objects) !== 8) throw new LogicException('write before preflight');
-    echo json_encode($keys, JSON_THROW_ON_ERROR);
+    $app->instance(App\Services\WalletArtifactDownload::class, $download);
+    $wallet = $app->make(App\Services\WalletReleaseService::class);
+    $preview = $wallet->sync(true);
+    $missing = $wallet->sync();
+    $download->available = true;
+    $first = $wallet->sync();
+    $second = $wallet->sync();
+    echo json_encode([$preview, $missing, $first, $second, $wallet->current(true), $download->requests], JSON_THROW_ON_ERROR);
 `;
 
 test('only protected matching channels can sign and dev builds have a distinct source identity', () => {
@@ -176,10 +143,12 @@ test('dispatch checks the deployed commit and exact version before enabling any 
     }
 });
 
-for (const channel of ['dev', 'main']) test(channel + ' seals three archives and resumes private uploads without overwrites', async t => {
+for (const channel of ['dev', 'main']) test(channel + ' publishes the signed GitHub artifact locally once it is available', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'sscpay-staging-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
-    const version = buildVersion('0.9.1', channel, 'c'.repeat(40));
+    const tree = 'c'.repeat(40);
+    const version = buildVersion('0.9.1', channel, tree);
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'sscpay-wallet', version: '0.9.1' }));
     const { privateKey, publicKey } = generateKeyPairSync('ed25519');
     const key = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url').toString('base64');
     const secret = privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64');
@@ -202,11 +171,19 @@ for (const channel of ['dev', 'main']) test(channel + ' seals three archives and
     assert.equal(existsSync(mac + '.sig'), false);
     writeFileSync(windows, 'synthetic signed windows');
     await sealRelease(dir, version, secret, key);
-    const objects = JSON.parse(execFileSync('php', ['-r', mockOss], {
-        input: JSON.stringify([dir, version, key, channel]), encoding: 'utf8', timeout: 10000,
-    }));
-    assert.equal(objects.length, 9);
-    const prefix = channel === 'dev' ? 'sscpay-wallet/dev/wallet-incoming/dev/' : 'sscpay-wallet/main/wallet-incoming/';
-    assert.ok(objects.every(object => object.startsWith(prefix + version + '/')));
-    assert.deepEqual(objects.map(object => object.endsWith('.sig')), [false, false, false, false, false, false, true, true, true]);
+    const result = execFileSync('php', ['-r', syncGitHubArtifact], {
+        cwd: new URL('../../', import.meta.url), input: JSON.stringify([dir, key, channel, tree]), encoding: 'utf8', timeout: 10000,
+    });
+    const [preview, missing, first, second, current, requests] = JSON.parse(result);
+    assert.deepEqual([preview.status, missing.status, first.status, second.status], ['download', 'pending', 'published', 'unchanged']);
+    assert.deepEqual(requests, [[version, channel], [version, channel]]);
+    assert.equal(current.version, version);
+    assert.deepEqual(Object.keys(current.platforms), ['darwin-arm64', 'linux-x64', 'win32-x64']);
+    const published = join(dir, 'published', channel === 'dev' ? 'dev' : '', version);
+    const expected = readdirSync(dir).filter(file => file.startsWith('SSCPay-Wallet-'));
+    assert.equal(expected.length, 9);
+    assert.deepEqual(readdirSync(published).sort(), [...expected, 'platforms.json'].sort());
+    for (const file of expected) {
+        assert.deepEqual(readFileSync(join(published, file)), readFileSync(join(dir, file)));
+    }
 });

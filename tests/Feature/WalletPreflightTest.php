@@ -3,9 +3,13 @@
 namespace Tests\Feature;
 
 use App\Models\PaymentMethod;
+use App\Models\PaymentMethodConfigMap;
 use App\Models\SystemConfig;
+use App\Support\BitcoinXpubCheckout;
 use App\Support\CryptoMainnetRollout;
 use App\Support\CryptoNetworkPolicy;
+use Database\Factories\CryptoPublicAccountFactory;
+use Database\Seeders\CryptoPaymentTemplatesSeeder;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
@@ -23,7 +27,7 @@ class WalletPreflightTest extends TestCase
     public function test_default_deployment_stays_off_and_an_invalid_rollout_never_changes_the_switches(): void
     {
         Http::preventStrayRequests();
-        config(['crypto-mainnet.checkout' => [], 'crypto-mainnet.sweep' => [], 'crypto-mainnet.automatic' => []]);
+        config(['crypto-mainnet.checkout' => [], 'crypto-mainnet.sweep' => [], 'crypto-mainnet.automatic' => [], 'crypto-mainnet.btc_xpub_scopes' => []]);
         $event = collect(app(Schedule::class)->events())->sole(fn ($task): bool => str_contains($task->command ?? '', 'wallet:preflight'));
         $this->assertFalse($event->filtersPass($this->app));
         $this->assertTrue($event->withoutOverlapping && $event->runInBackground);
@@ -38,6 +42,118 @@ class WalletPreflightTest extends TestCase
         $this->assertFalse(CryptoNetworkPolicy::allowsSweep('ethereum-mainnet', 'ETH', true));
         $this->assertSame('false', SystemConfig::get('crypto.mainnet_sweep_enabled'));
         Http::assertNothingSent();
+    }
+
+    public function test_bitcoin_xpub_preflight_prints_the_required_scope_and_rechecks_it_without_wallet_archives(): void
+    {
+        Http::preventStrayRequests();
+        $method = $this->unboundBitcoinMethod();
+        $args = ['--asset' => 'btc', '--merchant' => $this->merchant->id, '--method' => $method->id];
+        $scope = BitcoinXpubCheckout::scope($this->merchant->id, $method->id);
+        $this->assertNotNull($scope);
+        $this->artisan('wallet:preflight', $args)
+            ->expectsOutput('SSCPAY_MAINNET_BTC_XPUB_SCOPES='.$scope)
+            ->doesntExpectOutputToContain(substr($method->config['extended_public_key'], 0, 12))
+            ->assertFailed();
+        $this->artisan('wallet:preflight', ['--merchant' => $this->merchant->id + 1] + $args)
+            ->doesntExpectOutputToContain('SSCPAY_MAINNET_BTC_XPUB_SCOPES=')
+            ->assertFailed();
+
+        config(['crypto-mainnet.btc_xpub_scopes' => [$scope]]);
+        $event = collect(app(Schedule::class)->events())->sole(fn ($task): bool => str_contains($task->command ?? '', 'wallet:preflight'));
+        $this->assertTrue($event->filtersPass($this->app));
+        $this->artisan('wallet:preflight', $args)->assertSuccessful();
+        $this->artisan('wallet:preflight --asset=btc')->expectsOutputToContain('配置核对通过')->assertSuccessful();
+        $this->artisan('wallet:preflight --deployed --verify-archives')->expectsOutputToContain('配置核对通过')->assertSuccessful();
+
+        config(['crypto-mainnet.btc_xpub_scopes' => [$scope, 'invalid']]);
+        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('收款授权范围')->assertFailed();
+        config(['crypto-mainnet.btc_xpub_scopes' => [$scope]]);
+        SystemConfig::set('crypto.mainnet_checkout.btc', false);
+        $this->artisan('wallet:preflight', $args)->assertFailed();
+        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('主网收款总开关')->assertFailed();
+        SystemConfig::set('crypto.mainnet_checkout.btc', true);
+        config(['app.url' => 'https://another.example.test']);
+        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('收款授权范围')->assertFailed();
+        $this->assertDatabaseCount('crypto_wallet_bindings', 0);
+        $this->assertDatabaseCount('crypto_address_allocations', 0);
+        Http::assertNothingSent();
+    }
+
+    public function test_deployed_preflight_checks_both_bitcoin_modes_even_if_one_is_already_approved(): void
+    {
+        Http::preventStrayRequests();
+        $method = $this->unboundBitcoinMethod();
+        $scope = BitcoinXpubCheckout::scope($this->merchant->id, $method->id);
+        $this->assertNotNull($scope);
+        config(['crypto-mainnet.btc_xpub_scopes' => [$scope], 'crypto-mainnet.checkout' => ['btc']]);
+        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('三平台发行')->assertFailed();
+
+        config(['crypto-mainnet.btc_xpub_scopes' => []]);
+        $this->enableMainnet($method);
+        $this->artisan('wallet:preflight --deployed')->assertSuccessful();
+        config(['crypto-mainnet.btc_xpub_scopes' => [$scope]]);
+        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('收款授权范围')->assertFailed();
+        Http::assertNothingSent();
+    }
+
+    public function test_bitcoin_xpub_scope_rejects_test_keys_changed_recovery_addresses_and_duplicate_sources(): void
+    {
+        Http::preventStrayRequests();
+        $method = $this->unboundBitcoinMethod();
+        $merchant = $this->merchant->id;
+        $scope = BitcoinXpubCheckout::scope($merchant, $method->id);
+        $this->assertNotNull($scope);
+        config(['crypto-mainnet.btc_xpub_scopes' => [$scope]]);
+        $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method));
+        $original = $method->config;
+        foreach (['extended_public_key' => CryptoPublicAccountFactory::EXAMPLE_TPUB,
+            'recovery_address_1' => CryptoAddressAllocationTest::mainnetTemplates()['BTC'][2][2]] as $field => $value) {
+            $method->update(['config' => array_replace($original, [$field => $value])]);
+            $this->assertNull(BitcoinXpubCheckout::scope($merchant, $method->id));
+            $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method));
+        }
+
+        $method->update(['config' => $original]);
+        $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method));
+        $duplicate = $method->replicate();
+        $duplicate->method_code = 'btc-historical';
+        $duplicate->save();
+        $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method));
+        $duplicate->delete();
+        $this->assertNull(BitcoinXpubCheckout::scope($merchant, $method->id));
+        $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method));
+        Http::assertNothingSent();
+    }
+
+    private function unboundBitcoinMethod(): PaymentMethod
+    {
+        $this->createMerchantAndApplication();
+        $this->seed(CryptoPaymentTemplatesSeeder::class);
+        $map = PaymentMethodConfigMap::query()->where('payment_config_tag', 'crypto_bitcoin_btc')->sole();
+        $addresses = CryptoAddressAllocationTest::mainnetTemplates()['BTC'][2];
+        $this->setCryptoSettings([
+            'app.url' => 'https://pay.example.test', 'wallet-release.public_key' => null,
+            'wallet-release.channel' => 'main', 'services.wallet_build.branch' => 'main',
+            'crypto-mainnet.checkout' => [], 'crypto-mainnet.sweep' => [], 'crypto-mainnet.automatic' => [],
+            'crypto-mainnet.approvals' => [], 'crypto-mainnet.btc_xpub_scopes' => [],
+            'crypto.checkout_enabled' => true, 'crypto.subscriptions_enabled' => true, 'crypto.history_enabled' => true,
+            'crypto.verification_enabled' => true, 'crypto.settlement_enabled' => true,
+            'crypto.mainnet_checkout_enabled' => true, 'crypto.mainnet_checkout.btc' => true,
+            'crypto.utxo_min_confirmations.bitcoin-mainnet' => '6',
+            'crypto.genesis_hashes.bitcoin-mainnet' => CryptoNetworkPolicy::GENESIS['bitcoin-mainnet'],
+            'crypto.webhook_base_url' => 'https://hook.example.test', 'crypto.api_key' => 'local-test-only',
+            'crypto.mainnet_hmac_secret' => 'fake-mainnet-local-testing-only', 'crypto.history_max_head_age_seconds' => '3600',
+        ]);
+
+        return PaymentMethod::create([
+            'merchant_id' => $this->merchant->id, 'method_code' => 'btc', 'method_name' => 'BTC', 'payment_type' => 'crypto',
+            'is_active' => true, 'config_map_id' => $map->id,
+            'config' => array_replace(array_column($map->fields, 'default', 'key'), [
+                'extended_public_key' => CryptoPublicAccountFactory::EXAMPLE_XPUB,
+                'recovery_address_0' => $addresses[0], 'recovery_address_1' => $addresses[1],
+            ]),
+        ]);
     }
 
     public function test_testnet_probe_reads_only_the_selected_chain_and_detects_wrong_network(): void

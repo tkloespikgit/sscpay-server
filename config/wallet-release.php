@@ -8,22 +8,13 @@ $releaseKeys = [
     'dev' => 'sL0zQJMR5KOSLU5EAkxtoZ9OHmElvSfhollAykk8d64=',
     'main' => 'wRh+9m+wKOBuv1pkTj91SWk9LDnggwhk5O6HMCgJb1Q=',
 ];
-$useSiteOss = $branch === $channel && isset($releaseKeys[$channel])
-    && filled(env('OSS_BUCKET')) && blank(env('WALLET_OSS_BUCKET'));
-$disk = env('WALLET_RELEASE_DISK', $useSiteOss ? 'oss' : 'local');
 
 return [
     'channel' => $channel,
     'tree' => env('WALLET_RELEASE_TREE'),
     'package' => base_path('wallet/package.json'),
-    'public_key' => env('WALLET_RELEASE_PUBLIC_KEY', $useSiteOss && $disk === 'oss' ? $releaseKeys[$channel] : null),
-    'disk' => $disk,
+    'public_key' => env('WALLET_RELEASE_PUBLIC_KEY', $branch === $channel ? ($releaseKeys[$channel] ?? null) : null),
+    // Existing deployments with WALLET_RELEASE_DISK=oss switch to GitHub on their next deploy.
+    'disk' => env('WALLET_RELEASE_DISK') === 'local' ? 'local' : 'github',
     'directory' => storage_path('app/private/wallet-releases'),
-    'oss' => [
-        'bucket' => env('WALLET_OSS_BUCKET'),
-        'region' => env('WALLET_OSS_REGION'),
-        'prefix' => env('WALLET_OSS_PREFIX', ''),
-        'access_key_id' => env('WALLET_OSS_ACCESS_KEY_ID'),
-        'access_key_secret' => env('WALLET_OSS_ACCESS_KEY_SECRET'),
-    ],
 ];

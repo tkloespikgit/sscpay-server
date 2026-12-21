@@ -45,7 +45,7 @@ test('initialization produces isolated and usable signing keys for each channel 
         const server = parseEnv(read(dir, 'server.env.example'));
         assert.equal(vars[variable + 'RELEASE_ENABLED'], 'false');
         assert.equal(server.WALLET_RELEASE_CHANNEL, channel);
-        assert.equal(server.WALLET_RELEASE_DISK, 'oss');
+        assert.equal(server.WALLET_RELEASE_DISK, 'github');
         assert.deepEqual(Object.keys(vars).sort(), ['RELEASE_ENABLED', 'RELEASE_PUBLIC_KEY', 'WINDOWS_CERT_SHA256']
             .map(name => variable + name));
         assert.equal(server.WALLET_BUILD_REPOSITORY, 'tkloespikgit/sscpay-server');

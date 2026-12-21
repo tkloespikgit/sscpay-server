@@ -2,12 +2,8 @@
 
 namespace App\Services;
 
-use AlphaSnow\LaravelFilesystem\Aliyun\OssClientAdapter;
-use App\Support\WalletOssRetry;
 use App\Support\WalletReleaseManifest as Manifest;
 use Illuminate\Filesystem\Filesystem;
-use Illuminate\Filesystem\FilesystemAdapter;
-use OSS\OssClient;
 use RuntimeException;
 use ZipArchive;
 
@@ -15,34 +11,32 @@ class WalletArtifactPublisher
 {
     public function __construct(private WalletArtifactDownload $download, private Filesystem $files) {}
 
-    /** Only called by wallet:sync with its local publish lock held. */
-    public function publish(FilesystemAdapter $source, string $root, string $version, string $key, string $channel): bool
+    /** The caller holds the release lock, verifies the extracted files and owns the private staging directory. */
+    public function stage(string $directory, string $version, string $channel): bool
     {
-        $storage = new OssClientAdapter($source);
-        if ($storage->path() !== Manifest::ossPrefix($channel).'/' || ! Manifest::validVersion($version, $channel)) {
-            throw new RuntimeException('钱包制品路径与渠道不符。');
+        if (! Manifest::validVersion($version, $channel) || is_link($directory)
+            || ! is_dir($directory) || ! $this->files->isEmptyDirectory($directory)) {
+            throw new RuntimeException('钱包版本或暂存目录无效。');
         }
 
-        $dir = $root.'/.fetch-'.bin2hex(random_bytes(16));
-        if (! mkdir($dir, 0700)) {
-            throw new RuntimeException('无法创建私有制品目录。');
+        $bundle = $directory.'/bundle.zip';
+        if (! $this->download->download($version, $channel, $bundle)) {
+            return false;
         }
+
         try {
-            if (! $this->download->download($version, $channel, $dir.'/bundle.zip')) {
-                return false;
-            }
-
-            $this->unpack($dir, $version);
-            $this->upload($storage->client(), $storage->bucket(), $storage->path(), $dir, $version, $key, $channel);
-
-            return true;
+            $this->unpack($directory, $version);
         } finally {
-            $this->files->deleteDirectory($dir);
+            if (! $this->files->delete($bundle)) {
+                throw new RuntimeException('无法移除临时签名包。');
+            }
         }
+
+        return true;
     }
 
     /** Stream exact basenames into new regular files. Archive paths and permissions are never applied. */
-    private function unpack(string $dir, string $version): void
+    private function unpack(string $directory, string $version): void
     {
         $expected = [];
         foreach (array_keys(Manifest::PLATFORMS) as $platform) {
@@ -53,7 +47,7 @@ class WalletArtifactPublisher
         }
 
         $zip = new ZipArchive;
-        if ($zip->open($dir.'/bundle.zip', ZipArchive::RDONLY) !== true) {
+        if ($zip->open($directory.'/bundle.zip', ZipArchive::RDONLY) !== true) {
             throw new RuntimeException('GitHub 签名包不是有效 ZIP。');
         }
 
@@ -65,12 +59,13 @@ class WalletArtifactPublisher
                 $entry = $zip->statIndex($index);
                 $name = $entry['name'] ?? '';
                 if (! isset($expected[$name]) || $entry['size'] < 1 || $entry['size'] > $expected[$name]
+                    || (str_ends_with($name, '.sig') && $entry['size'] !== SODIUM_CRYPTO_SIGN_BYTES)
                     || ! $zip->getExternalAttributesIndex($index, $os, $attributes)
                     || ($os === ZipArchive::OPSYS_UNIX && ! in_array(($attributes >> 16) & 0170000, [0, 0100000], true))) {
                     throw new RuntimeException('签名包文件名、类型或大小不符合要求。');
                 }
                 unset($expected[$name]);
-                $this->extractFile($zip, $index, $dir.'/'.$name, $entry['size']);
+                $this->extractFile($zip, $index, $directory.'/'.$name, $entry['size']);
             }
         } finally {
             $zip->close();
@@ -85,7 +80,7 @@ class WalletArtifactPublisher
         }
         try {
             $output = fopen($path, 'xb');
-            if (! $output || stream_copy_to_stream($input, $output, $size + 1) !== $size || ! fflush($output)) {
+            if (! $output || stream_copy_to_stream($input, $output, $size + 1) !== $size || ! fsync($output)) {
                 throw new RuntimeException('签名包文件写入不完整。');
             }
         } finally {
@@ -93,73 +88,6 @@ class WalletArtifactPublisher
             if (is_resource($output ?? null)) {
                 fclose($output);
             }
-        }
-    }
-
-    private function verifyWalletObject(OssClient $oss, string $bucket, string $object, string $path): void
-    {
-        $stream = tmpfile();
-        if (! $stream) {
-            throw new RuntimeException('无法创建 OSS 回读缓存。');
-        }
-        try {
-            $oss->getObject($bucket, $object, [OssClient::OSS_FILE_DOWNLOAD => $stream]);
-            rewind($stream);
-            $hash = hash_init('sha256');
-            if (hash_update_stream($hash, $stream) !== filesize($path)
-                || ! hash_equals(hash_file('sha256', $path), hash_final($hash))) {
-                throw new RuntimeException('同版文件不一致，禁止覆盖。');
-            }
-        } finally {
-            fclose($stream);
-        }
-    }
-
-    /** OSS ignores x-oss-forbid-overwrite on versioned and suspended buckets. */
-    private function upload(OssClient $oss, string $bucket, string $prefix, string $dir, string $version, string $key, string $channel): void
-    {
-        if (! Manifest::validVersion($version, $channel) || version_compare($version, '0.8.0', '<=')
-            || $prefix !== Manifest::ossPrefix($channel).'/'
-            || WalletOssRetry::run(fn () => $oss->getBucketAcl($bucket)) !== 'private'
-            || ! in_array(WalletOssRetry::run(fn () => $oss->getBucketVersioning($bucket)), [null, ''], true)) {
-            throw new RuntimeException('版本、路径或存储桶配置无效。');
-        }
-        $files = $signatures = [];
-        foreach (array_keys(Manifest::PLATFORMS) as $platform) {
-            $file = Manifest::filename($version, $platform);
-            $path = $dir.'/'.$file;
-            $entry = Manifest::verify($version, $platform, file_get_contents($path.'.json'), file_get_contents($path.'.sig'), $key, $channel);
-            if ($entry['bytes'] !== filesize($path) || ! hash_equals($entry['sha256'], hash_file('sha256', $path))) {
-                throw new RuntimeException('归档文件与签名清单不匹配。');
-            }
-            $files[] = $file;
-            $files[] = $file.'.json';
-            $signatures[] = $file.'.sig';
-        }
-
-        // Check every existing object before resuming. Publish signatures last, after read-back.
-        $pending = [];
-        foreach ([...$files, ...$signatures] as $file) {
-            $object = $prefix.Manifest::incomingPath($channel, $version).$file;
-            $path = $dir.'/'.$file;
-            if (WalletOssRetry::run(fn () => $oss->doesObjectExist($bucket, $object))) {
-                WalletOssRetry::run(fn () => $this->verifyWalletObject($oss, $bucket, $object, $path));
-            } else {
-                $pending[$object] = $path;
-            }
-        }
-        foreach ($pending as $object => $path) {
-            WalletOssRetry::run(static function (int $attempt) use ($oss, $bucket, $object, $path): void {
-                // A timeout may follow a successful PUT. Read back any such object instead of replacing it.
-                if ($attempt > 1 && $oss->doesObjectExist($bucket, $object)) {
-                    return;
-                }
-                $oss->uploadFile($bucket, $object, $path, [OssClient::OSS_HEADERS => [
-                    'x-oss-forbid-overwrite' => 'true',
-                    OssClient::OSS_OBJECT_ACL => OssClient::OSS_ACL_TYPE_PRIVATE,
-                ]]);
-            });
-            WalletOssRetry::run(fn () => $this->verifyWalletObject($oss, $bucket, $object, $path));
         }
     }
 }

@@ -2,7 +2,7 @@
 
 namespace Tests\Feature;
 
-use App\Services\WalletArtifactPublisher;
+use App\Services\WalletArtifactDownload;
 use App\Services\WalletReleaseService;
 use App\Support\WalletReleaseManifest;
 use Illuminate\Contracts\Foundation\MaintenanceMode;
@@ -14,6 +14,7 @@ use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\TestWith;
 use RuntimeException;
 use Tests\TestCase;
+use ZipArchive;
 
 class SyncWalletReleaseTest extends TestCase
 {
@@ -39,12 +40,6 @@ class SyncWalletReleaseTest extends TestCase
             'wallet-release.public_key' => base64_encode(sodium_crypto_sign_publickey($keys)),
             'wallet-release.channel' => 'main',
             'wallet-release.disk' => 'local',
-            'wallet-release.oss' => [],
-            'filesystems.disks.oss' => [
-                'driver' => 'oss', 'bucket' => 'site-artifacts', 'endpoint' => 'oss-cn-hangzhou.aliyuncs.com',
-                'access_key_id' => 'example-id', 'access_key_secret' => 'example-key',
-                'prefix' => 'business/attachments', 'use_ssl' => true,
-            ],
             'services.wallet_build.branch' => null,
             'services.wallet_build.repository' => null,
             'services.wallet_build.artifact_token' => null,
@@ -215,14 +210,12 @@ class SyncWalletReleaseTest extends TestCase
             $this->complete('0.9.0-dev.'.$before);
             $this->wallet->sync();
 
-            config(['wallet-release.tree' => $after, 'wallet-release.disk' => 'oss', 'wallet-release.oss' => [
-                'bucket' => 'test', 'region' => 'cn-hangzhou', 'access_key_id' => 'reader', 'access_key_secret' => 'example',
-            ]]);
-            $this->complete('0.9.0-dev.'.$after);
-            Storage::shouldReceive('build')->once()->andReturnUsing(function (): FilesystemAdapter {
+            config(['wallet-release.tree' => $after]);
+            $next = '0.9.0-dev.'.$after;
+            $this->complete($next);
+            $this->useGithub('dev');
+            $this->fakeArtifact($next, 'dev', function (): void {
                 File::put($this->directory.'/cache/config.php', str_repeat('3', 40));
-
-                return $this->disk;
             });
             $this->assertSame('deferred', $this->wallet->sync()['status']);
             $this->assertSame('0.9.0-dev.'.$before, $this->wallet->current(true)['version']);
@@ -231,79 +224,58 @@ class SyncWalletReleaseTest extends TestCase
         }
     }
 
-    #[TestWith(['dev', 'oss-cn-hangzhou.aliyuncs.com', null, 'oss-cn-hangzhou.aliyuncs.com'])]
-    #[TestWith(['main', 'https://oss-cn-hangzhou-internal.aliyuncs.com/', null, 'oss-cn-hangzhou-internal.aliyuncs.com'])]
-    #[TestWith(['dev', 'https://oss-cn-hangzhou.aliyuncs.com', 'oss-cn-hangzhou-internal.aliyuncs.com', 'oss-cn-hangzhou-internal.aliyuncs.com'])]
-    public function test_shared_oss_uses_a_private_channel_prefix_and_v4_without_changing_the_business_disk(
-        string $channel, string $endpoint, ?string $internal, string $host
-    ): void {
-        $tree = str_repeat('a', 40);
-        $version = $channel === 'dev' ? '0.9.0-dev.'.$tree : '0.9.0';
-        config([
-            'wallet-release.channel' => $channel, 'wallet-release.tree' => $tree, 'wallet-release.disk' => 'oss',
-            'filesystems.disks.oss.endpoint' => $endpoint, 'filesystems.disks.oss.internal' => $internal,
-        ]);
-        $this->complete($version);
-        $original = config('filesystems.disks.oss');
-        $manager = Storage::getFacadeRoot();
-        Storage::shouldReceive('build')->twice()->andReturnUsing(function (array $config) use ($manager, $host, $channel): FilesystemAdapter {
-            $adapter = $manager->build($config)->getAdapter();
-            $object = $adapter->getPrefixer()->prefixPath('probe.sig');
-            $url = $adapter->getClient()->signUrl($adapter->getBucket(), $object, 60);
-            parse_str(parse_url($url, PHP_URL_QUERY), $query);
-            $this->assertSame('https', parse_url($url, PHP_URL_SCHEME));
-            $this->assertSame('site-artifacts.'.$host, parse_url($url, PHP_URL_HOST));
-            $this->assertSame('/sscpay-wallet/'.$channel.'/probe.sig', parse_url($url, PHP_URL_PATH));
-            $this->assertSame('OSS4-HMAC-SHA256', $query['x-oss-signature-version']);
-            $this->assertMatchesRegularExpression('~^example-id/\d{8}/cn-hangzhou/oss/aliyun_v4_request$~', $query['x-oss-credential']);
-
-            return $this->disk;
-        });
-
-        $this->assertSame('ready', $this->wallet->sync(true)['status']);
-        $this->assertSame('published', $this->wallet->sync()['status']);
-        $this->assertSame($version, $this->wallet->current(true)['version']);
-        $this->assertSame($original, config('filesystems.disks.oss'));
-    }
-
-    private function useSiteOss(string $channel = 'main', string $token = 'artifact_token'): void
+    private function useGithub(string $channel = 'main', string $token = 'artifact_token'): void
     {
         config([
-            'wallet-release.disk' => 'oss',
+            'wallet-release.disk' => 'github',
             'wallet-release.channel' => $channel,
-            'wallet-release.tree' => str_repeat('a', 40),
             'services.wallet_build.branch' => $channel,
             'services.wallet_build.repository' => 'example/pay',
             'services.wallet_build.commit' => str_repeat('c', 40),
             'services.wallet_build.'.$token => 'example-token',
         ]);
-        Storage::shouldReceive('build')->andReturn($this->disk);
+    }
+
+    private function fakeArtifact(string $version, string $channel, ?\Closure $duringDownload = null): void
+    {
+        $directory = $this->disk->path(WalletReleaseManifest::incomingPath($channel, $version));
+        $this->mock(WalletArtifactDownload::class)->shouldReceive('download')->once()
+            ->with($version, $channel, \Mockery::type('string'))
+            ->andReturnUsing(function (string $version, string $channel, string $destination) use ($directory, $duringDownload): bool {
+                $zip = new ZipArchive;
+                $this->assertTrue($zip->open($destination, ZipArchive::CREATE | ZipArchive::EXCL));
+                foreach (File::files($directory) as $file) {
+                    $zip->addFile($file->getPathname(), $file->getFilename());
+                }
+                $this->assertTrue($zip->close());
+                if ($duringDownload !== null) {
+                    $duringDownload();
+                }
+
+                return true;
+            });
     }
 
     #[TestWith(['main', 'artifact_token'])]
     #[TestWith(['dev', 'token'])]
-    public function test_sync_pulls_missing_signatures_once_and_publishes_the_verified_site_oss_release(string $channel, string $token): void
+    public function test_publishes_a_github_bundle_directly_once_without_accessing_a_storage_disk(string $channel, string $token): void
     {
-        $this->useSiteOss($channel, $token);
+        $this->useGithub($channel, $token);
+        config(['wallet-release.tree' => str_repeat('a', 40)]);
         $version = $channel === 'dev' ? '0.9.0-dev.'.config('wallet-release.tree') : '0.9.0';
         $root = $this->directory.'/releases'.($channel === 'dev' ? '/dev' : '');
-        $this->upload($version, 'darwin-arm64');
-        $this->upload($version, 'linux-x64');
-        $missing = $this->upload($version, 'win32-x64').'.sig';
-        $this->disk->delete($missing);
-        $this->mock(WalletArtifactPublisher::class)->shouldReceive('publish')->once()
-            ->with($this->disk, $root, $version, config('wallet-release.public_key'), $channel)
-            ->andReturnUsing(function () use ($version): bool {
-                $this->upload($version, 'win32-x64');
+        $this->complete($version);
+        $this->fakeArtifact($version, $channel);
+        Storage::shouldReceive('build', 'disk')->never();
 
-                return true;
-            });
-
-        $this->artisan('wallet:sync --dry-run')->expectsOutputToContain('等待自动重试')->assertSuccessful();
-        $this->assertNull($this->wallet->current());
-        $this->assertFalse($this->disk->fileExists($missing));
-        $this->artisan('wallet:sync')->expectsOutputToContain('自动发布')->assertSuccessful();
+        $this->artisan('wallet:sync --dry-run')->expectsOutputToContain('将从 GitHub 下载')->assertSuccessful();
+        $this->assertDirectoryDoesNotExist($root);
+        $this->artisan('wallet:sync')->expectsOutputToContain('自动发布到本机')->assertSuccessful();
         $this->assertSame($version, $this->wallet->current(true)['version']);
+        $this->assertCount(10, File::files($root.'/'.$version));
+        $this->assertFileDoesNotExist($root.'/'.$version.'/bundle.zip');
+        $this->assertSame([], glob($root.'/.pending-*'));
+        $this->artisan('wallet:sync')->expectsOutputToContain('无需更新')->assertSuccessful();
         Http::assertNothingSent();
     }
 
@@ -311,30 +283,27 @@ class SyncWalletReleaseTest extends TestCase
     #[TestWith(['exception'])]
     #[TestWith(['incomplete'])]
     #[TestWith(['changed-signature'])]
-    public function test_sync_preserves_the_previous_release_until_every_signature_is_rechecked_after_pull(string $outcome): void
+    #[TestWith(['changed-payload'])]
+    public function test_sync_preserves_the_previous_release_until_every_signature_and_digest_is_verified(string $outcome): void
     {
         $this->complete('0.9.0');
         $this->wallet->sync();
         $this->checkout('0.9.1');
-        $this->useSiteOss();
-        $mac = $this->upload('0.9.1', 'darwin-arm64');
-        $this->mock(WalletArtifactPublisher::class)->shouldReceive('publish')->once()
-            ->andReturnUsing(function () use ($outcome, $mac): bool {
-                if ($outcome === 'pending') {
-                    return false;
-                }
-                if ($outcome === 'exception') {
-                    throw new RuntimeException('artifact download failed');
-                }
-                if ($outcome === 'incomplete') {
-                    return true;
-                }
-                $this->disk->put($mac.'.sig', random_bytes(SODIUM_CRYPTO_SIGN_BYTES));
+        $this->useGithub();
+        if ($outcome === 'pending') {
+            $this->mock(WalletArtifactDownload::class)->shouldReceive('download')->once()->andReturn(false);
+        } elseif ($outcome === 'exception') {
+            $this->mock(WalletArtifactDownload::class)->shouldReceive('download')->once()->andThrow(new RuntimeException('temporary failure'));
+        } else {
+            $mac = $this->upload('0.9.1', 'darwin-arm64');
+            if ($outcome !== 'incomplete') {
                 $this->upload('0.9.1', 'linux-x64');
                 $this->upload('0.9.1', 'win32-x64');
-
-                return true;
-            });
+                $file = $outcome === 'changed-signature' ? $mac.'.sig' : $mac;
+                $this->disk->put($file, str_repeat('x', $this->disk->size($file)));
+            }
+            $this->fakeArtifact('0.9.1', 'main');
+        }
 
         if ($outcome === 'pending') {
             $this->artisan('wallet:sync')->expectsOutputToContain('等待自动重试')->assertSuccessful();
@@ -343,51 +312,28 @@ class SyncWalletReleaseTest extends TestCase
         }
         $this->assertSame('0.9.0', $this->wallet->current(true)['version']);
         $this->assertDirectoryDoesNotExist($this->directory.'/releases/0.9.1');
+        $this->assertSame([], glob($this->directory.'/releases/.pending-*'));
         Http::assertNothingSent();
     }
 
-    #[TestWith(['missing-token'])]
-    #[TestWith(['missing-branch'])]
-    #[TestWith(['dedicated-oss'])]
-    #[TestWith(['local'])]
-    #[TestWith(['complete'])]
-    public function test_sync_skips_artifact_pull_unless_site_oss_needs_a_configured_build(string $scenario): void
+    #[TestWith(['artifact_token'])]
+    #[TestWith(['branch'])]
+    public function test_does_not_pull_without_a_matching_deployment_and_token(string $missing): void
     {
-        $this->useSiteOss();
-        $this->mock(WalletArtifactPublisher::class)->shouldNotReceive('publish');
-        match ($scenario) {
-            'missing-token' => config(['services.wallet_build.artifact_token' => null]),
-            'missing-branch' => config(['services.wallet_build.branch' => null]),
-            'dedicated-oss' => config(['wallet-release.oss' => [
-                'bucket' => 'test-artifacts', 'region' => 'cn-hangzhou', 'access_key_id' => 'reader', 'access_key_secret' => 'example',
-            ]]),
-            'local' => config(['wallet-release.disk' => 'local']),
-            'complete' => $this->complete('0.9.0'),
-        };
-        if ($scenario === 'local') {
-            Storage::shouldReceive('disk')->with('local')->andReturn($this->disk);
-        }
-        $this->artisan('wallet:sync')->expectsOutputToContain($scenario === 'complete' ? '自动发布' : '等待自动重试')->assertSuccessful();
+        $this->useGithub();
+        config(['services.wallet_build.'.$missing => null]);
+        $this->mock(WalletArtifactDownload::class)->shouldNotReceive('download');
+        $this->artisan('wallet:sync')->expectsOutputToContain('等待自动重试')->assertSuccessful();
+        $this->assertNull($this->wallet->current());
         Http::assertNothingSent();
     }
 
-    #[TestWith(['filesystems.disks.oss.endpoint', 'http://oss-cn-hangzhou.aliyuncs.com'])]
-    #[TestWith(['filesystems.disks.oss.endpoint', 'https://oss-cn-hangzhou.aliyuncs.com.example.org'])]
-    #[TestWith(['filesystems.disks.oss.internal', 'oss-cn-shanghai-internal.aliyuncs.com'])]
-    #[TestWith(['filesystems.disks.oss.internal', 'https://example.org'])]
-    #[TestWith(['filesystems.disks.oss.is_cname', true])]
-    #[TestWith(['filesystems.disks.oss.use_ssl', false])]
-    #[TestWith(['filesystems.disks.oss.visibility', 'public'])]
-    #[TestWith(['filesystems.disks.oss.bucket', 'other.example.com'])]
-    #[TestWith(['filesystems.disks.oss.access_key_secret', ''])]
-    #[TestWith(['wallet-release.oss.access_key_id', 'partial'])]
-    #[TestWith(['wallet-release.oss.region', 'cn-shanghai'])]
-    #[TestWith(['wallet-release.oss.prefix', 'sscpay-wallet/main'])]
-    public function test_insecure_or_partial_oss_settings_do_not_send_site_credentials(string $setting, mixed $value): void
+    #[TestWith(['driver', 'oss'])]
+    #[TestWith(['visibility', 'public'])]
+    public function test_offline_delivery_requires_a_private_local_disk(string $setting, string $value): void
     {
-        config(['wallet-release.channel' => 'dev', 'wallet-release.tree' => str_repeat('a', 40),
-            'wallet-release.disk' => 'oss', $setting => $value]);
-        Storage::shouldReceive('build')->never();
+        config(['filesystems.disks.local.'.$setting => $value]);
+        Storage::shouldReceive('disk')->never();
         $this->artisan('wallet:sync --dry-run')->assertFailed();
         $this->artisan('wallet:sync')->assertFailed();
     }
@@ -551,38 +497,130 @@ class SyncWalletReleaseTest extends TestCase
         $this->artisan('wallet:sync')->assertFailed();
     }
 
-    public function test_oss_uses_bounded_requests_and_cannot_publish_after_a_checkout_change(): void
+    public function test_github_download_cannot_publish_after_a_checkout_change(): void
     {
         $this->complete('0.9.0');
-        config(['wallet-release.disk' => 'oss']);
-        Storage::shouldReceive('build')->once()->withArgs(function (array $config): bool {
+        $this->useGithub();
+        $this->fakeArtifact('0.9.0', 'main', function (): void {
             $this->checkout('0.8.0');
+        });
 
-            return $config['driver'] === 'oss' && $config['timeout'] === 180
-                && $config['connect_timeout'] === 20 && $config['max_retries'] === 0;
-        })->andReturn($this->disk);
         $this->artisan('wallet:sync')->expectsOutputToContain('代码版本已变化')->assertSuccessful();
         $this->assertNull($this->wallet->current());
         $this->assertSame([], glob($this->directory.'/releases/.pending-*'));
     }
 
-    public function test_dedicated_bucket_never_borrows_the_site_credentials_or_changes_its_disk(): void
+    public function test_keeps_the_last_four_complete_numeric_versions_only_after_successful_promotion(): void
+    {
+        $root = $this->directory.'/releases';
+        foreach (['0.9.8', '0.9.9', '0.9.10', '0.10.0'] as $version) {
+            $this->checkout($version);
+            $this->complete($version);
+            $this->assertSame('published', $this->wallet->sync()['status']);
+        }
+        touch($root.'/0.9.8', time() + 3600);
+        $this->checkout('0.10.1');
+        $this->complete('0.10.1');
+        $this->useGithub();
+        $this->fakeArtifact('0.10.1', 'main');
+
+        $this->wallet->sync(true);
+        $this->assertDirectoryExists($root.'/0.9.8');
+        $this->assertSame('published', $this->wallet->sync()['status']);
+        $this->assertDirectoryDoesNotExist($root.'/0.9.8');
+        foreach (['0.9.9', '0.9.10', '0.10.0', '0.10.1'] as $retained) {
+            $this->assertCount(10, File::files($root.'/'.$retained));
+        }
+        $this->assertSame('0.10.1', $this->wallet->current(true)['version']);
+        $this->assertNull($this->wallet->downloadPath('0.10.0', 'win32-x64', 'archive'));
+    }
+
+    public function test_first_successful_sync_prunes_existing_history_but_does_not_touch_unmanaged_paths(): void
+    {
+        $root = $this->directory.'/releases';
+        foreach (['0.9.0', '0.9.1', '0.9.2', '0.9.3', '0.9.4'] as $version) {
+            $this->complete($version);
+            File::copyDirectory($this->disk->path('wallet-incoming/'.$version), $root.'/'.$version);
+            File::put($root.'/'.$version.'/platforms.json', '["darwin-arm64","linux-x64","win32-x64"]');
+        }
+        $this->checkout('0.9.4');
+        foreach (['dev', '.pending-other', '.fetch-other', '0.9.0-backup', '0.8.8'] as $directory) {
+            File::ensureDirectoryExists($root.'/'.$directory);
+            File::put($root.'/'.$directory.'/unrelated', 'keep');
+        }
+        symlink($root.'/dev', $root.'/0.8.7');
+        $this->assertSame('unchanged', $this->wallet->sync(true)['status']);
+        $this->assertDirectoryExists($root.'/0.9.0');
+
+        $this->assertSame('unchanged', $this->wallet->sync()['status']);
+        $this->assertDirectoryDoesNotExist($root.'/0.9.0');
+        $this->assertDirectoryExists($root.'/0.9.1');
+        $this->assertFileExists($root.'/.sync.lock');
+        $this->assertTrue(is_link($root.'/0.8.7'));
+        foreach (['dev', '.pending-other', '.fetch-other', '0.9.0-backup', '0.8.8'] as $directory) {
+            $this->assertFileExists($root.'/'.$directory.'/unrelated');
+        }
+    }
+
+    public function test_failed_and_pending_updates_do_not_evict_an_existing_version(): void
+    {
+        $root = $this->directory.'/releases';
+        foreach (['0.9.0', '0.9.1', '0.9.2', '0.9.3'] as $version) {
+            $this->checkout($version);
+            $this->complete($version);
+            $this->wallet->sync();
+        }
+        $this->checkout('0.9.4');
+        $this->assertSame('pending', $this->wallet->sync()['status']);
+        $this->assertDirectoryExists($root.'/0.9.0');
+        $this->complete('0.9.4');
+        $this->disk->put('wallet-incoming/0.9.4/SSCPay-Wallet-0.9.4-win32-x64.exe.sig', str_repeat('x', 64));
+        $this->useGithub();
+        $this->fakeArtifact('0.9.4', 'main');
+        $this->artisan('wallet:sync')->assertFailed();
+        $this->assertSame('0.9.3', $this->wallet->current(true)['version']);
+        $this->assertCount(4, File::directories($root));
+        $this->assertDirectoryExists($root.'/0.9.0');
+    }
+
+    public function test_a_damaged_historical_archive_does_not_displace_a_complete_version(): void
+    {
+        $root = $this->directory.'/releases';
+        foreach (['0.9.0', '0.9.1', '0.9.2', '0.9.3'] as $version) {
+            $this->checkout($version);
+            $this->complete($version);
+            $this->wallet->sync();
+        }
+        $file = $root.'/0.9.2/SSCPay-Wallet-0.9.2-win32-x64.exe';
+        File::put($file, str_repeat('x', filesize($file)));
+        $this->checkout('0.9.4');
+        $this->complete('0.9.4');
+
+        $this->assertSame('published', $this->wallet->sync()['status']);
+        $this->assertDirectoryExists($root.'/0.9.0');
+        $this->assertSame('0.9.4', $this->wallet->current(true)['version']);
+    }
+
+    public function test_dev_retention_tracks_activation_order_across_switches_without_pruning_main(): void
     {
         $this->complete('0.9.0');
-        config([
-            'wallet-release.disk' => 'oss',
-            'wallet-release.oss' => ['bucket' => 'test-artifacts', 'region' => 'cn-hangzhou', 'prefix' => 'apps', 'access_key_id' => '', 'access_key_secret' => ''],
-            'filesystems.disks.oss.access_key_id' => 'site',
-        ]);
-        Storage::shouldReceive('build')->once()->withArgs(static function (array $config): bool {
-            return $config['bucket'] === 'test-artifacts' && $config['access_key_id'] === 'reader'
-                && $config['endpoint'] === 'https://oss-cn-hangzhou.aliyuncs.com'
-                && $config['signatureVersion'] === 'v4' && $config['prefix'] === 'apps';
-        })->andReturn($this->disk);
-        $this->artisan('wallet:sync')->assertFailed();
-        config(['wallet-release.oss.access_key_id' => 'reader', 'wallet-release.oss.access_key_secret' => 'example']);
-        $this->artisan('wallet:sync')->assertSuccessful();
-        $this->assertSame('site', config('filesystems.disks.oss.access_key_id'));
+        $this->wallet->sync();
+        $root = $this->directory.'/releases/dev';
+        config(['wallet-release.channel' => 'dev']);
+        foreach (['f', '1', 'a', 'b', 'f', '3', '4'] as $tree) {
+            $hash = str_repeat($tree, 40);
+            config(['wallet-release.tree' => $hash]);
+            $this->complete('0.9.0-dev.'.$hash);
+            $this->assertSame('published', $this->wallet->sync()['status']);
+        }
+
+        $this->assertSame('0.9.0-dev.'.str_repeat('4', 40), $this->wallet->current(true)['version']);
+        $this->assertCount(4, File::directories($root));
+        foreach (['4', '3', 'f', 'b'] as $tree) {
+            $this->assertDirectoryExists($root.'/0.9.0-dev.'.str_repeat($tree, 40));
+        }
+        config(['wallet-release.channel' => 'main']);
+        $this->assertSame('0.9.0', $this->wallet->current(true)['version']);
     }
 
     public function test_maintenance_prevents_both_starting_and_finishing_a_release(): void

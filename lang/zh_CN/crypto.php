@@ -321,7 +321,7 @@ return [
         'runtime' => [
             'checkout_enabled' => '允许新建区块链订单；关闭后已有订单继续监听、补查和入账',
             'mainnet_checkout_enabled' => '主网收款总开关。还需启用区块链订单及对应资产的主网收款开关。通过上线验收前禁止使用真实资金。',
-            'mainnet_checkout.btc' => 'BTC 主网收款，还需启用主网收款总开关。',
+            'mainnet_checkout.btc' => 'BTC 主网收款需同时开启主网收款总开关。手填 xpub 的渠道还需在部署时按商户和支付方式授权。',
             'mainnet_checkout.ltc' => 'LTC 主网收款，还需启用主网收款总开关。',
             'mainnet_checkout.eth' => 'ETH 主网收款，还需启用主网收款总开关。',
             'mainnet_checkout.usdt_erc20' => 'USDT-ERC20 主网收款，还需启用主网收款总开关。',
@@ -368,7 +368,7 @@ return [
     'payment_type' => '支付类型',
     'fiat' => '法币支付',
     'crypto' => '区块链支付',
-    'configuration_help' => '仅填写只读扩展公钥和本地恢复校验地址。不要填写助记词、私钥或钱包密码。当前可保存配置，链上收款尚未开放。',
+    'configuration_help' => '仅填写只读扩展公钥和本地恢复校验地址。不要填写助记词、私钥或钱包密码。手填 xpub 的 BTC 主网渠道经部署授权后仅支持收款，无法通过 SSCPay Wallet 归集。',
     'public_derivation_help' => '服务端使用收款分支的扩展公钥在本地派生地址。请从钱包导出该分支索引 0、1 的地址供核对，订单地址从索引 2 开始分配。',
     'saved' => '区块链支付配置已保存',
     'sync_not_applicable' => '区块链支付无需同步到支付插件',

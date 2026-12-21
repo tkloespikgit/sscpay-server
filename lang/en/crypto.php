@@ -321,7 +321,7 @@ return [
         'runtime' => [
             'checkout_enabled' => 'Allow new blockchain orders. Existing orders continue monitoring and settlement when this is off.',
             'mainnet_checkout_enabled' => 'Mainnet checkout master switch. Blockchain orders and the asset must also be enabled. Do not use real funds until launch checks pass.',
-            'mainnet_checkout.btc' => 'BTC mainnet checkout. Requires the mainnet checkout master switch.',
+            'mainnet_checkout.btc' => 'BTC mainnet checkout requires the mainnet checkout master switch. Manually entered xpubs also require deployment approval for each merchant and payment method.',
             'mainnet_checkout.ltc' => 'LTC mainnet checkout. Requires the mainnet checkout master switch.',
             'mainnet_checkout.eth' => 'ETH mainnet checkout. Requires the mainnet checkout master switch.',
             'mainnet_checkout.usdt_erc20' => 'USDT-ERC20 mainnet checkout. Requires the mainnet checkout master switch.',
@@ -366,7 +366,7 @@ return [
         'invalid_overrides' => 'Use a JSON object with supported network:asset keys and integer seconds between 1 and 9999999.',
     ],
     'payment_type' => 'Payment Type', 'fiat' => 'Fiat Payment', 'crypto' => 'Blockchain Payment',
-    'configuration_help' => 'Enter public extended keys and locally recovered verification addresses only. Never enter seed phrases, private keys, or wallet passwords. Configuration can be saved; blockchain checkout is not available yet.',
+    'configuration_help' => 'Enter public extended keys and locally verified recovery addresses only. Never enter seed phrases, private keys, or wallet passwords. Manually entered BTC mainnet xpubs can receive payments after deployment approval. SSCPay Wallet cannot sweep these funds.',
     'public_derivation_help' => 'The server derives addresses locally from the receiving branch’s extended public key. Enter the wallet addresses at indices 0 and 1 for verification. Order addresses start at index 2.',
     'saved' => 'Blockchain payment configuration saved',
     'sync_not_applicable' => 'Blockchain payments do not sync to the payment plugin',

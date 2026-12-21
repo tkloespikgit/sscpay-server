@@ -66,9 +66,9 @@ function initialize(dir, channel) {
 
     save(dir, 'github-variables.env', variable + 'RELEASE_PUBLIC_KEY=' + key + '\n' +
         variable + 'WINDOWS_CERT_SHA256=' + pin + '\n' + variable + 'RELEASE_ENABLED=false\n');
-    save(dir, 'server.env.example', 'WALLET_RELEASE_CHANNEL=' + channel + '\nWALLET_RELEASE_DISK=oss\n' +
+    save(dir, 'server.env.example', 'WALLET_RELEASE_CHANNEL=' + channel + '\nWALLET_RELEASE_DISK=github\n' +
         'WALLET_RELEASE_PUBLIC_KEY=' + key + '\n' +
-        '# 服务器复用站点 OSS 连接。GitHub 无需任何 OSS 配置。\n' +
+        '# 服务器直接从 GitHub Actions 下载签名包，验签后发布到本地私有目录。\n' +
         'WALLET_BUILD_REPOSITORY=tkloespikgit/sscpay-server\n' +
         '# 拉取已签名的安装包。令牌仅授予上述仓库的 Actions 读取权限。\n' +
         'WALLET_ARTIFACT_TOKEN=\n' +
@@ -90,7 +90,7 @@ function main() {
         if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(values.bucket) || !/^[a-z0-9-]+$/.test(values.region)) {
             throw new SetupError('请移除旧版 OSS 桶名和地域参数。');
         }
-        console.log('已忽略旧版 OSS 参数。服务器会使用站点现有配置。');
+        console.log('已忽略旧版 OSS 参数。服务器将直接从 GitHub Actions 下载签名包。');
     }
     try {
         const version = execFileSync('openssl', ['version'], childOptions).toString();
@@ -106,10 +106,10 @@ function main() {
         rmSync(dir, { recursive: true, force: true });
         throw new SetupError('初始化失败，请检查磁盘权限和 OpenSSL。');
     }
-    console.log('已在指定目录生成 dev 与 main 两套独立的签名材料。未连接 GitHub、OSS 或服务器。');
+    console.log('已在指定目录生成 dev 与 main 两套独立的签名材料。未连接 GitHub 或服务器。');
     console.log('请将 PFX 密码与私钥分开离线保管。不要提交或上传整个目录。');
     console.log('按环境分别设置 github-secrets 下的同名 Secrets，配置 github-variables.env 和 server.env.example。');
-    console.log('服务器拉取已签名的安装包并上传至 OSS。请将 OSS 凭据和下载令牌保留在服务器上。');
+    console.log('服务器直接从 GitHub Actions 下载签名包并在本地验签发布。下载令牌仅保存在服务器上。');
     console.log('核对分支保护和环境限制后，再将对应仓库的 WALLET_DEV_RELEASE_ENABLED 或 WALLET_RELEASE_ENABLED 设为 true。');
 }
 
