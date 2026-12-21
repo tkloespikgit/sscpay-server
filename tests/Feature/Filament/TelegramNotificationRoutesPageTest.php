@@ -63,10 +63,11 @@ class TelegramNotificationRoutesPageTest extends TestCase
         $this->assertFalse(TelegramNotificationRoutes::shouldRegisterNavigation());
         $this->get($url)->assertOk()->assertSeeInOrder([
             __('platform_monitoring.overview'),
-            __('platform_monitoring.delivery'),
+            __('platform_monitoring.alert_handling'),
+            __('platform_monitoring.queues'),
             __('platform_monitoring.telegram'),
             __('admin.telegram_routes.groups.merchant'),
-        ]);
+        ])->assertDontSee(__('platform_monitoring.system_alerts'));
         $page = Livewire::test(TelegramNotificationRoutes::class)->assertOk()
             ->call('setNotificationGroup', 'channel')
             ->mountAction(TestAction::make('edit')->table('order_paid'));

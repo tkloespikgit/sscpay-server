@@ -21,22 +21,19 @@
         <strong>{{ __($scope.'diagnosis.next') }}</strong>
         {{ __($scope.'diagnosis.'.$diagnosis['reason'].'.check', ['queue' => $diagnosis['queue']]) }}
     </p>
-    <div class="platform-monitor-links">
-        @if ($queueTarget)
-            <x-filament::link :href="\App\Filament\Pages\PlatformMonitoring::getUrl(['tab' => 'queues', 'queue' => $alertQueue]).'#queue-'.$queueTarget">
-                {{ __($scope.($alertTask ? 'view_queue_task' : 'queues')) }}
-            </x-filament::link>
-        @elseif ($exchangeAlert)
-            <x-filament::link :href="\App\Filament\Pages\ExchangeRateTrends::getUrl()">{{ __($scope.'exchange_trends') }}</x-filament::link>
-        @elseif ($selected->key === 'settlement')
-            <x-filament::link :href="\App\Filament\Resources\OrderSettlementResource::getUrl()">
-                {{ __('settlement.model_label_plural') }}
-            </x-filament::link>
-        @elseif ($selected->key === 'fund-freeze')
-            <x-filament::link :href="\App\Filament\Resources\MerchantFundFreezeResource::getUrl()">
-                {{ __('settlement.reserve.model_label_plural') }}
-            </x-filament::link>
-        @endif
-        <x-filament::link :href="\App\Filament\Pages\LogViewer::getUrl(['alert' => $selected->id])">{{ __($scope.'logs') }}</x-filament::link>
-    </div>
+    @if ($exchangeAlert || in_array($selected->key, ['settlement', 'fund-freeze'], true))
+        <div class="platform-monitor-links">
+            @if ($exchangeAlert)
+                <x-filament::link :href="\App\Filament\Pages\ExchangeRateTrends::getUrl()">{{ __($scope.'exchange_trends') }}</x-filament::link>
+            @elseif ($selected->key === 'settlement')
+                <x-filament::link :href="\App\Filament\Resources\OrderSettlementResource::getUrl()">
+                    {{ __('settlement.model_label_plural') }}
+                </x-filament::link>
+            @else
+                <x-filament::link :href="\App\Filament\Resources\MerchantFundFreezeResource::getUrl()">
+                    {{ __('settlement.reserve.model_label_plural') }}
+                </x-filament::link>
+            @endif
+        </div>
+    @endif
 </section>

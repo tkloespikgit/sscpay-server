@@ -1,4 +1,4 @@
-<section aria-labelledby="platform-monitor-payment-discrepancies-title" class="platform-monitor-order-impact">
+<section id="platform-monitor-affected-orders" tabindex="-1" aria-labelledby="platform-monitor-payment-discrepancies-title" class="platform-monitor-order-impact">
     <h3 id="platform-monitor-payment-discrepancies-title">{{ __($scope.'impact.title') }}</h3>
     <p class="platform-monitor-sub">{{ $selected->details['channel'] ?? '—' }}</p>
     <x-filament::badge color="info">{{ __($scope.'result_count', ['count' => $paymentDiscrepancies->total()]) }}</x-filament::badge>

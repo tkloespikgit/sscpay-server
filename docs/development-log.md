@@ -150,6 +150,24 @@
 - 实现前需验证[补费与归集回调的影响](sscpay-wallet-development-plan.md#82-回调和入账证明)，包括已入账请求收到新交易的未确认通知，以及人工处理后的订单出现已忽略收件。保留原交易失效时的复核保护。
 - 已检查文档渲染、相对链接、五套模板、九个配置字段、标志透明度和缩小显示。现有公钥派生、地址分配、配置、核验、回调、入账、复核及取款测试在 SQLite 内存库和模拟链数据下通过，共 302 项、3,417 个断言。未改程序、依赖或数据库结构。钱包尚未实现，MySQL 并发、真实钱包、节点联调及资金归集均未验收。
 
+## 2026-12-21 优化告警详情和投递排查
+
+- [告警详情](../resources/views/filament/platform-monitoring/alert-detail.blade.php)顶部展示接手人、影响范围和最近证据。可直达受影响订单、对应队列、告警日志和通知投递。实时影响和告警快照按数据来源标注。
+- [通知投递区](../resources/views/filament/platform-monitoring/alert-delivery.blade.php)按消息展示站内 Telegram 的送达状态、最近失败原因、重试次数与相关时间。外部告警使用回传记录中的服务商并提供查询入口，历史记录缺少来源时明确标明。
+- 监控、Telegram 通知管理及日志查看回归通过 70 项测试、698 个断言，前端构建、Pint 和差异检查通过。未做浏览器视觉复核，未提交、未推送、未部署。
+
+## 2026-12-21 调整监控总览和导航
+
+- [监控总览](../resources/views/filament/platform-monitoring/overview.blade.php)顶部显示监控开关、最近成功采集时间和未恢复告警数。暂停时标明读数是历史记录。异常跨分组集中在前面，未接入的可选外部监控可展开查看，网站可用性保留配置入口。异常队列可直接跳到对应队列或任务，监控项可以打开已筛选的告警。
+- [主导航](../resources/views/filament/platform-monitoring/tabs.blade.php)依次显示监控总览、告警处理、队列任务和 Telegram 通知管理。系统告警、业务待办、运维通知归入[告警处理的二级导航](../resources/views/filament/platform-monitoring/alert-tabs.blade.php)。
+- Telegram 通知管理移至主导航后，监控和 Telegram 通知管理回归通过 56 项测试、628 个断言。前端构建、Pint 和差异检查通过。未做浏览器视觉复核，未提交、未推送、未部署。
+- 精简监控总览文案，去掉数据不可用说明和异常排序说明。「刷新页面数据」按钮改用后台统一的黄色实底主色。监控回归通过 47 项测试、536 个断言，前端构建通过。
+
+## 2026-12-21 区分队列探针时效和任务耗时
+
+- [监控总览](../resources/views/filament/platform-monitoring/overview.blade.php)的四个队列探针显示「上次消费 X 秒前」。[采集读数](../app/Services/PlatformMonitoring/QueueReadings.php)标记是否已有真实消费，避免把首次等待时长显示为消费时间。
+- [队列任务](../resources/views/filament/pages/platform-monitoring.blade.php)分别显示「最长等待」和「最长运行」，异常时只强调达到各自阈值的时长。监控回归通过 46 项测试、505 个断言，前端构建、Pint 和差异检查通过。未做浏览器视觉复核，未提交、未推送、未部署。
+
 ## 2026-12-18 修复监控上线时的插件协议校验
 
 - 平台监控新增回传路由时改变了 `routes/api.php` 的全文指纹，部署在插件协议检查处停止。将 Healthchecks 和 HetrixTools 的两条路由迁到[独立文件](../routes/platform-monitoring.php)，保留原路径、限流和控制器。商户 API 文件恢复到原协议指纹，四个商城插件沿用原版本和清单。

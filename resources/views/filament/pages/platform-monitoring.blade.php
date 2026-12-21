@@ -21,12 +21,12 @@
         <div class="platform-monitor-toolbar">
             @include('filament.platform-monitoring.tabs', ['monitoringTab' => $activeTab])
 
-            <x-filament::button size="sm" color="gray" outlined icon="heroicon-m-arrow-path" wire:click="refreshMonitoring">
+            <x-filament::button size="sm" color="primary" icon="heroicon-m-arrow-path" wire:click="refreshMonitoring">
                 {{ __($scope.'refresh_view') }}
             </x-filament::button>
         </div>
 
-        @if (! \App\Support\PlatformMonitoringSettings::enabled())
+        @if ($activeTab !== 'overview' && ! \App\Support\PlatformMonitoringSettings::enabled())
             <div class="platform-monitor-links">
                 <x-filament::badge color="warning">{{ __($scope.'disabled') }}</x-filament::badge>
                 <x-filament::link :href="$configurationUrl">{{ __($scope.'configure') }}</x-filament::link>
@@ -61,6 +61,9 @@
                             </tr>
                         </thead>
                         @foreach ($queueReadings as $queue => $jobs)
+                            @php
+                                $runtimeLimit = (int) config('platform-monitoring.worker_timeouts.'.$queue);
+                            @endphp
                             <tbody class="platform-monitor-queue-group" wire:key="queue-group-{{ $queue }}">
                                 <tr class="platform-monitor-queue-heading" id="queue-{{ $queue }}">
                                     <th scope="rowgroup" colspan="8">
@@ -97,8 +100,12 @@
                                         @foreach (['waiting', 'running', 'retry'] as $stage)
                                             <td class="p-2">{{ $reading['details'][$stage] ?? '—' }}{{ ! empty($reading['details']['sampled']) ? '+' : '' }}</td>
                                         @endforeach
-                                        <td @class(['p-2', 'platform-monitor-emphasis' => in_array($reading['status'], ['critical', 'warning'], true)])>{{ $age($reading['details']['wait_seconds'] ?? null) }}</td>
-                                        <td class="p-2">{{ $age($reading['details']['run_seconds'] ?? null) }}</td>
+                                        @php
+                                            $waitSeconds = $reading['details']['wait_seconds'] ?? null;
+                                            $runSeconds = $reading['details']['run_seconds'] ?? null;
+                                        @endphp
+                                        <td @class(['p-2', 'platform-monitor-emphasis' => $waitSeconds >= \App\Services\PlatformMonitoring\QueueReadings::WARNING_WAIT_SECONDS])>{{ $age($waitSeconds) }}</td>
+                                        <td @class(['p-2', 'platform-monitor-emphasis' => $runSeconds > $runtimeLimit])>{{ $age($runSeconds) }}</td>
                                     </tr>
                                 @empty
                                     <tr><td colspan="8">{{ __($scope.'queue_no_matches') }}</td></tr>
@@ -110,15 +117,8 @@
             </x-filament::section>
         @endif
 
-        @if (in_array($activeTab, ['alerts', 'business'], true))
-            <x-filament::tabs :label="__($scope.'alerts')">
-                <x-filament::tabs.item :active="$activeTab === 'alerts'" :badge="$activeAlertCount"
-                    :badge-color="$activeAlertCount > 0 ? 'warning' : 'gray'" :badge-tooltip="__($scope.'active')"
-                    wire:click="selectTab('alerts')">{{ __($scope.'system_alerts') }}</x-filament::tabs.item>
-                <x-filament::tabs.item :active="$activeTab === 'business'" :badge="$businessTodoCount"
-                    :badge-color="$businessTodoCount > 0 ? 'warning' : 'gray'"
-                    wire:click="selectTab('business')">{{ __($scope.'business_tab') }}</x-filament::tabs.item>
-            </x-filament::tabs>
+        @if (in_array($activeTab, ['alerts', 'business', 'delivery'], true))
+            @include('filament.platform-monitoring.alert-tabs', ['monitoringTab' => $activeTab])
         @endif
 
         @if ($activeTab === 'alerts')

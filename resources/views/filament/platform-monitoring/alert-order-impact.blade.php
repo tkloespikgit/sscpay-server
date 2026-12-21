@@ -1,4 +1,4 @@
-<section class="platform-monitor-order-impact" aria-labelledby="platform-monitor-order-impact-title">
+<section id="platform-monitor-affected-orders" tabindex="-1" class="platform-monitor-order-impact" aria-labelledby="platform-monitor-order-impact-title">
     <h3 id="platform-monitor-order-impact-title">{{ __($scope.'impact.title') }}</h3>
 
     @if ($orderImpact['state'] !== 'available')

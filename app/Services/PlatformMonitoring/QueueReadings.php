@@ -99,7 +99,8 @@ final class QueueReadings
         }
 
         $this->store->observe('worker:'.$queue, $level, [
-            'seconds' => $age, 'stage' => $level === 'critical' ? 'queue-probe-timeout' : 'queue-probe-active',
+            'seconds' => $age, 'has_consumed' => $lastSeen !== null,
+            'stage' => $level === 'critical' ? 'queue-probe-timeout' : 'queue-probe-active',
         ]);
     }
 
