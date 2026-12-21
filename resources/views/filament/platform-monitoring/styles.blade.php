@@ -48,14 +48,20 @@
     .platform-monitor-controls { margin-block-end: 1rem; }
     .platform-monitor-result { margin-inline-start: auto; }
     .platform-monitor-links { font-size: .875rem; }
-    .platform-monitor-overview-grid {
+    .platform-monitor-summary {
         display: grid;
-        gap: 1rem;
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+        gap: .875rem;
     }
-    .platform-monitor-overview-grid > * { min-width: 0; }
-    @media (min-width: 1024px) {
-        .platform-monitor-overview-grid { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+    .platform-monitor-summary > div {
+        padding: .75rem;
+        border: 1px solid var(--pm-line);
+        border-radius: .625rem;
+        background: var(--pm-soft);
     }
+    .platform-monitor-summary dt { font-size: .875rem; color: var(--pm-muted); }
+    .platform-monitor-summary dd { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-block-start: .375rem; font-weight: 650; }
+    .platform-monitor-summary ~ p { margin-block-start: .75rem; }
     .platform-monitor-incidents { margin: 0; }
     .platform-monitor-incident {
         display: flex;
@@ -68,11 +74,7 @@
     }
     .platform-monitor-incident + .platform-monitor-incident { border-block-start: 1px solid var(--pm-line); }
     .platform-monitor-incident:last-child { padding-block-end: 0; }
-    .platform-monitor-incident h3,
-    .platform-monitor-source-health h3 { font-weight: 650; }
-    .platform-monitor-incident h3 { margin-block: .375rem .125rem; }
-    .platform-monitor-source-health { display: grid; gap: .75rem; font-size: .875rem; }
-    .platform-monitor-source-health > div + div { border-block-start: 1px solid var(--pm-line); padding-block-start: .75rem; }
+    .platform-monitor-incident h3 { margin-block: .375rem .125rem; font-weight: 650; }
     .platform-monitor-source-note { padding: .625rem .75rem; border-radius: .5rem; background: var(--pm-soft); color: var(--pm-muted); }
     .platform-monitor-diagnosis {
         display: grid;
@@ -179,17 +181,6 @@
     .platform-monitor-queue-heading .fi-badge { margin-inline-start: .5rem; }
     .platform-monitor-queue-group tr:target > * { background: oklch(78% .14 75 / .18); }
     .platform-monitor-emphasis { font-weight: 650; }
-    .platform-monitor-summary {
-        display: flex;
-        flex-wrap: wrap;
-        gap: .25rem .75rem;
-        padding: .75rem;
-        border: 1px solid var(--pm-line);
-        border-radius: .5rem;
-        background: var(--pm-soft);
-        font-size: .875rem;
-    }
-    .platform-monitor-summary span { color: var(--pm-muted); }
     .platform-monitor-table th[scope="row"] { font-weight: 650; }
     .platform-monitor-unread { color: var(--primary-600); font-size: .75rem; }
 
@@ -238,6 +229,9 @@
     .platform-monitor-drawer-head h2 { margin-block-start: .5rem; font-size: 1.375rem; font-weight: 700; }
     .platform-monitor-drawer-body { display: grid; gap: 1rem; padding: 1.125rem 1.5rem 1.5rem; }
     .platform-monitor-drawer-body h3 { font-size: .875rem; font-weight: 650; }
+    .platform-monitor-drawer-body .platform-monitor-summary { grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); }
+    .platform-monitor-drawer-body .platform-monitor-summary dd { overflow-wrap: anywhere; }
+    .platform-monitor-drawer-body section[tabindex="-1"] { scroll-margin-block-start: 10rem; }
     .platform-monitor-detail-meta dd { margin-block-start: .25rem; font-weight: 600; }
     .platform-monitor-timeline { margin-inline-start: .375rem; border-inline-start: 1px solid var(--pm-line); }
     .platform-monitor-timeline li { position: relative; padding: 0 0 1rem 1rem; padding-inline: 1rem 0; font-size: .875rem; }
@@ -253,6 +247,16 @@
     }
 
     .platform-monitor-incident-deliveries { display: grid; gap: .5rem; font-size: .875rem; }
+    .platform-monitor-delivery-entry {
+        display: grid;
+        gap: .625rem;
+        padding: .75rem;
+        border: 1px solid var(--pm-line);
+        border-radius: .625rem;
+        background: var(--pm-soft);
+    }
+    .platform-monitor-delivery-entry dl { display: flex; flex-wrap: wrap; gap: .625rem 1.25rem; }
+    .platform-monitor-delivery-entry dt { color: var(--pm-muted); font-size: .8125rem; }
 
     @media (max-width: 1100px) {
         .platform-monitor-toolbar { grid-template-columns: minmax(0, 1fr); }

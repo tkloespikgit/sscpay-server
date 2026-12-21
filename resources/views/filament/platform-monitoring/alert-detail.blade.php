@@ -17,8 +17,9 @@
         <div class="platform-monitor-drawer-body">
             @php
                 $externalAlert = str_starts_with($selected->key, 'external:');
-                [$alertType, $alertQueue, $alertTask] = array_pad(explode(':', $externalAlert ? substr($selected->key, 9) : $selected->key, 3), 3, null);
-                $queueTarget = in_array($alertType, ['queue', 'worker'], true) ? $alertQueue.($alertTask ? '-'.$alertTask : '') : null;
+                [$alertType, $alertQueue] = array_pad(explode(':', $externalAlert ? substr($selected->key, 9) : $selected->key, 3), 2, null);
+                $queueUrl = \App\Filament\Pages\PlatformMonitoring::queueUrlForMonitor($selected->key);
+                $latestEvidence = collect($diagnosis['evidence'])->sortByDesc('time')->first();
                 $exchangeAlert = in_array($selected->key, [\App\Services\PlatformMonitoring\ExchangeRateReadings::FETCH, \App\Services\PlatformMonitoring\ExchangeRateReadings::FRESHNESS], true);
                 $rule = match (true) {
                     $externalAlert => __($scope.'rules.external'),
@@ -47,7 +48,53 @@
                     'label' => __($scope.'delivery_timeline', ['event' => __($scope.'states.'.$delivery->event)]),
                 ]))->sortByDesc('time');
             @endphp
+            <dl class="platform-monitor-summary">
+                <div>
+                    <dt>{{ __($scope.'assignee') }}</dt>
+                    <dd>{{ $selected->assignee?->name ?? __($scope.'unassigned') }}</dd>
+                </div>
+                <div>
+                    <dt>{{ __($scope.'affected') }}</dt>
+                    <dd>
+                        @if (($orderImpact['state'] ?? null) === 'available')
+                            {{ __($scope.'impact.distinct_orders', ['count' => $orderImpact['orders'].(! empty($orderImpact['sampled']) ? '+' : '')]) }}
+                        @elseif (isset($selected->details['currency_codes']))
+                            {{ __($scope.'summary_currencies', ['count' => count($selected->details['currency_codes'])]) }}
+                        @elseif (isset($selected->details['count']))
+                            {{ __($scope.'summary_count', ['count' => $selected->details['count']]) }}
+                        @else
+                            —
+                        @endif
+                    </dd>
+                    @if (($orderImpact['state'] ?? null) === 'available')
+                        <span class="platform-monitor-sub">{{ __($scope.'impact.current_as_of', ['time' => $orderImpact['as_of']]) }}</span>
+                    @elseif (isset($selected->details['count']) || isset($selected->details['currency_codes']))
+                        <span class="platform-monitor-sub">{{ __($scope.'historical_snapshot') }}</span>
+                    @endif
+                </div>
+                <div>
+                    <dt>{{ __($scope.'latest_evidence') }}</dt>
+                    <dd><time>{{ $latestEvidence['time'] ?? $selected->last_seen_at }}</time></dd>
+                    @if ($latestEvidence !== null)
+                        <span class="platform-monitor-sub">{{ \App\Services\PlatformMonitoring\MonitorCatalog::label($latestEvidence['key']) }} · {{ __($scope.'states.'.$latestEvidence['status']) }}</span>
+                    @else
+                        <span class="platform-monitor-sub">{{ __($scope.'historical_snapshot') }}</span>
+                    @endif
+                </div>
+            </dl>
+            <nav class="platform-monitor-links" aria-label="{{ __($scope.'alert_shortcuts') }}">
+                @if ($orderImpact !== null || $paymentDiscrepancies !== null)
+                    <x-filament::link href="#platform-monitor-affected-orders">{{ __($scope.'impact.title') }}</x-filament::link>
+                @endif
+                @if ($queueUrl !== null)
+                    <x-filament::link :href="$queueUrl">{{ __($scope.'view_queue_task') }}</x-filament::link>
+                @endif
+                <x-filament::link :href="\App\Filament\Pages\LogViewer::getUrl(['alert' => $selected->id])">{{ __($scope.'logs') }}</x-filament::link>
+                <x-filament::link href="#platform-monitor-alert-delivery">{{ __($scope.'alert_delivery') }}</x-filament::link>
+            </nav>
+
             @include('filament.platform-monitoring.alert-diagnosis')
+            @include('filament.platform-monitoring.alert-delivery')
             @if ($orderImpact !== null)
                 @include('filament.platform-monitoring.alert-order-impact')
             @endif
@@ -56,32 +103,14 @@
             @endif
             @include('filament.platform-monitoring.alert-ai-diagnosis')
 
-            <p class="platform-monitor-sub">{{ __($scope.'diagnosis.alert_snapshot', ['time' => $selected->last_seen_at]) }}</p>
-            @if (isset($selected->details['count']) || isset($selected->details['currency_codes']) || isset($selected->details['seconds']) || isset($selected->details['stage']))
-                <div class="platform-monitor-summary">
-                    @if (isset($selected->details['currency_codes']))
-                        <strong>{{ __($scope.'summary_currencies', ['count' => count($selected->details['currency_codes'])]) }}</strong>
-                    @elseif (isset($selected->details['count']))
-                        <strong>{{ __($scope.'summary_count', ['count' => $selected->details['count']]) }}</strong>
-                    @endif
-                    @if (isset($selected->details['seconds']))
-                        <span>{{ __($scope.'wait') }} · {{ $age($selected->details['seconds']) }}</span>
-                    @endif
-                    @if (isset($selected->details['stage']))
-                        <span>{{ __($scope.'stages.'.$selected->details['stage']) }}</span>
-                    @endif
-                </div>
-            @endif
             @if ($rule)
                 <p class="platform-monitor-source-note"><strong>{{ __($scope.'rule') }}</strong> · {{ $rule }}</p>
             @endif
             <dl class="platform-monitor-detail-meta">
-                <div><dt>{{ __($scope.'state') }}</dt><dd>{{ __($scope.'states.'.$selected->status) }}</dd></div>
                 <div><dt>{{ __($scope.'stage') }}</dt><dd>{{ isset($selected->details['stage']) ? __($scope.'stages.'.$selected->details['stage']) : '—' }}</dd></div>
                 <div><dt>{{ __($scope.'count') }}</dt><dd>{{ $selected->details['count'] ?? '—' }}</dd></div>
                 <div><dt>{{ __($scope.'wait') }}</dt><dd>{{ $age($selected->details['seconds'] ?? null) }}</dd></div>
                 <div><dt>{{ __($scope.'times') }}</dt><dd>{{ $selected->occurrences }}</dd></div>
-                <div><dt>{{ __($scope.'assignee') }}</dt><dd>{{ $selected->assignee?->name ?? __($scope.'unassigned') }}</dd></div>
                 @if (array_key_exists('last_success_at', $selected->details))
                     <div><dt>{{ __($scope.'backup_last_success') }}</dt><dd>{{ $selected->details['last_success_at'] ?? '—' }}</dd></div>
                 @endif
@@ -102,24 +131,6 @@
                     <li><time datetime="{{ $entry['time']->toIso8601String() }}">{{ $entry['time']->toDateTimeString() }}</time>{{ $entry['label'] }}</li>
                 @endforeach
             </ol>
-            @if ($externalAlert)
-                <p class="platform-monitor-source-note">{{ __($scope.'external_alert_delivery') }}</p>
-            @endif
-            @if ($selectedDeliveries->isNotEmpty())
-                <div class="platform-monitor-incident-deliveries">
-                    <h3>{{ __($scope.'sscpay_delivery') }}</h3>
-                    @php $stopped = in_array($selected->key, \App\Services\PlatformMonitoring\MonitorCatalog::RETIRED_BACKUP_KEYS, true); @endphp
-                    @foreach ($selectedDeliveries as $delivery)
-                        @php $failed = ! $delivery->sent_at && $delivery->attempts >= \App\Services\PlatformMonitoring\OpsDelivery::MAX_ATTEMPTS; @endphp
-                        <div class="platform-monitor-links">
-                            <span>{{ __($scope.'states.'.$delivery->event) }}</span>
-                            <x-filament::badge :color="$delivery->sent_at ? 'success' : ($failed ? 'danger' : 'gray')">
-                                {{ __($scope.($delivery->sent_at ? 'sent' : ($failed ? 'failed' : ($stopped ? 'delivery_stopped' : 'pending')))) }}
-                            </x-filament::badge>
-                        </div>
-                    @endforeach
-                </div>
-            @endif
         </div>
         @if ($selected->status === 'open' && ! in_array($selected->key, \App\Services\PlatformMonitoring\MonitorCatalog::RETIRED_BACKUP_KEYS, true))
             <footer class="platform-monitor-drawer-actions platform-monitor-links">

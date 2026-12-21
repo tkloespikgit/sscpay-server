@@ -22,6 +22,14 @@ enum ExternalMonitorProvider: string
         return '~'.implode('|', array_map(fn (self $provider): string => trim($provider->heartbeatPattern(), '~'), self::cases())).'~';
     }
 
+    public function dashboardUrl(): string
+    {
+        return match ($this) {
+            self::Healthchecks => 'https://healthchecks.io/',
+            self::HetrixTools => 'https://hetrixtools.com/dashboard/',
+        };
+    }
+
     public function sendHeartbeat(PendingRequest $http, #[\SensitiveParameter] string $url): bool
     {
         return match ($this) {

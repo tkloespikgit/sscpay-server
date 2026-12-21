@@ -110,6 +110,7 @@ class PlatformMonitoringTest extends TestCase
         $store->observe('settlement', 'critical', ['count' => 8], immediate: true);
 
         Livewire::test(PlatformMonitoring::class)
+            ->assertSee(__('platform_monitoring.monitor_paused_hint'))
             ->assertSeeInOrder([__('platform_monitoring.monitors.settlement'), __('platform_monitoring.monitors.accounting')])
             ->assertSee(__('platform_monitoring.states.stale'))
             ->assertSee(__('platform_monitoring.states.unconfigured'))
@@ -137,11 +138,47 @@ class PlatformMonitoringTest extends TestCase
         $this->assertStringContainsString(__('platform_monitoring.states.critical'), $xpath->evaluate('string(td[@data-monitor-source="external"])', $row->item(0)));
     }
 
+    public function test_overview_uses_collector_time_and_links_abnormal_probes_to_their_queue(): void
+    {
+        $this->freezeTime();
+        Filament::setCurrentPanel('admin');
+        $this->actingAs(User::factory()->create(['is_super_admin' => true, 'status' => true]));
+        SystemConfig::set(PlatformMonitoringSettings::ENABLED, true);
+        $store = app(MonitorStore::class);
+        $collectedAt = now()->subMinute();
+        $store->observe('collector', 'healthy', at: $collectedAt);
+        $store->observe('scheduler', 'healthy');
+        $store->observe('worker:low', 'critical', immediate: true);
+
+        $alertsUrl = PlatformMonitoring::getUrl(['tab' => 'alerts', 'state' => 'all', 'monitor' => 'worker:low']);
+        $queueUrl = PlatformMonitoring::getUrl(['tab' => 'queues', 'queue' => 'low']);
+        $page = Livewire::test(PlatformMonitoring::class)
+            ->assertSeeInOrder([
+                __('platform_monitoring.monitor_on'),
+                $collectedAt->toDateTimeString(),
+                __('platform_monitoring.unresolved_alerts'),
+            ])
+            ->assertSeeHtml('href="'.e($alertsUrl).'"')
+            ->assertSeeHtml('href="'.e($queueUrl.'#queue-low').'"')
+            ->assertSeeInOrder(['wire:key="monitor-worker:low"', 'wire:key="monitor-scheduler"'], escape: false);
+
+        $externalStatusCount = fn (string $html): int => substr_count($html, __('platform_monitoring.states.unconfigured'));
+        $collapsedCount = $externalStatusCount($page->html());
+        $page->set('showUnconfiguredExternal', true)
+            ->assertSee(__('platform_monitoring.collapse_unconfigured_external'));
+        $this->assertGreaterThan($collapsedCount, $externalStatusCount($page->html()));
+
+        $this->get($queueUrl)->assertOk()->assertSeeHtml('id="queue-low"')->assertDontSeeHtml('id="queue-notifications"');
+        $this->get($alertsUrl)->assertOk()
+            ->assertSee(__('platform_monitoring.monitor_filter', ['name' => MonitorCatalog::label('worker:low')]));
+    }
+
     public function test_overview_keeps_active_external_incidents_separate_from_unavailable_local_readings(): void
     {
         Filament::setCurrentPanel('admin');
         $admin = User::factory()->create(['is_super_admin' => true, 'status' => true]);
         $this->actingAs($admin);
+        SystemConfig::set(PlatformMonitoringSettings::ENABLED, true);
         $store = app(MonitorStore::class);
         $store->observe('scheduler', 'healthy', at: now()->subMinutes(5));
         $store->observe('accounting', 'healthy', at: now()->subMinutes(5));
@@ -165,6 +202,7 @@ class PlatformMonitoringTest extends TestCase
         $overview->call('closeAlert')->call('refreshMonitoring')
             ->assertSee(__('platform_monitoring.active_incident_count', ['count' => 0]))
             ->assertDontSee(__('platform_monitoring.external_critical_count', ['count' => 1]))
+            ->assertSee(__('platform_monitoring.recent_recovery'))
             ->assertSee(__('platform_monitoring.states.resolved'))
             ->assertSee(__('platform_monitoring.scheduler_stale_hint'));
     }
@@ -209,7 +247,10 @@ class PlatformMonitoringTest extends TestCase
         $this->actingAs($admin);
         $store = app(MonitorStore::class);
         $key = 'queue:low:SyncSiteProductsJob';
-        $store->observe($key, 'critical', ['count' => 8, 'seconds' => 16100, 'stage' => 'retry'], immediate: true);
+        $store->observe($key, 'critical', [
+            'count' => 8, 'seconds' => 16100, 'stage' => 'retry',
+            'wait_seconds' => 16100, 'run_seconds' => 37,
+        ], immediate: true);
         $store->observe('queue:low:SyncOrderTrackingJob', 'healthy');
         $store->observe('queue:low:ProcessLogisticsImportJob', 'warning', ['waiting' => 987654], at: now()->subMinutes(5));
         $store->observe('worker:low', 'critical', immediate: true);
@@ -217,6 +258,11 @@ class PlatformMonitoringTest extends TestCase
         $store->claim($alert->id, $admin);
 
         Livewire::withQueryParams(['tab' => 'queues', 'queue' => 'low'])->test(PlatformMonitoring::class)
+            ->assertSeeInOrder([__('platform_monitoring.queue_wait'), __('platform_monitoring.queue_run')])
+            ->assertSeeInOrder([
+                __('platform_monitoring.hours_minutes', ['hours' => 4, 'minutes' => 28]),
+                __('platform_monitoring.seconds', ['value' => 37]),
+            ])
             ->assertSeeHtml('id="queue-low-SyncOrderTrackingJob"')
             ->assertDontSeeHtml('id="queue-notifications-SendOrderNotificationJob"')
             ->set('queueFilter', 'abnormal')
@@ -337,6 +383,14 @@ class PlatformMonitoringTest extends TestCase
         app(OpsDelivery::class)->deliver();
         $this->assertDatabaseHas('platform_monitor_deliveries', ['event' => 'critical', 'attempts' => 1, 'failure_reason' => 'rejected']);
         $store->observe('accounting', 'healthy', immediate: true);
+        $alert = PlatformMonitorAlert::query()->sole();
+        $detail = Livewire::test(PlatformMonitoring::class)->call('openAlert', $alert->id)
+            ->assertSeeHtml('href="#platform-monitor-alert-delivery"')
+            ->assertSee(__('platform_monitoring.delivery_waiting_retry'))
+            ->assertSee(__('platform_monitoring.delivery_errors.rejected'))
+            ->assertSee(__('platform_monitoring.delivery_retries', ['count' => 0]))
+            ->assertSee(__('platform_monitoring.next_retry'))
+            ->assertDontSee('raw Telegram response');
         Livewire::test(PlatformMonitoring::class)->call('selectTab', 'delivery')
             ->assertSee(__('platform_monitoring.states.resolved'))
             ->assertSee(__('platform_monitoring.delivery_errors.rejected'))
@@ -346,6 +400,10 @@ class PlatformMonitoringTest extends TestCase
         $this->travel(2)->minutes();
         app(OpsDelivery::class)->deliver();
         $this->assertDatabaseHas('platform_monitor_deliveries', ['event' => 'critical', 'attempts' => 2, 'failure_reason' => null]);
+        $detail->call('refreshMonitoring')
+            ->assertSee(__('platform_monitoring.sent'))
+            ->assertSee(__('platform_monitoring.delivery_retries', ['count' => 1]))
+            ->assertDontSee(__('platform_monitoring.delivery_errors.rejected'));
         Http::assertSentCount(2);
         Http::assertSent(fn ($request): bool => str_ends_with($request->url(), '/bot123456:existing_group_bot/sendMessage')
             && $request['chat_id'] === $group->chat_id);
@@ -663,6 +721,16 @@ class PlatformMonitoringTest extends TestCase
         $this->assertDatabaseCount('platform_monitor_deliveries', 0);
         $this->postJson($hook, [...$down, 'monitor_id' => str_repeat('f', 32)])->assertNotFound();
         $this->postJson($hook, [...$down, 'timestamp' => now()->addMinutes(2)->timestamp])->assertUnprocessable();
+
+        Filament::setCurrentPanel('admin');
+        $this->actingAs(User::factory()->create(['is_super_admin' => true, 'status' => true]));
+        $alert = PlatformMonitorAlert::query()->where('key', 'external:website')->sole();
+        SystemConfig::set(PlatformMonitoringSettings::EXTERNAL_PROVIDERS['website'], 'healthchecks');
+        Livewire::test(PlatformMonitoring::class)->call('openAlert', $alert->id)
+            ->assertSee(__('platform_monitoring.external_delivery_source', ['provider' => 'HetrixTools']))
+            ->assertSeeHtml('href="https://hetrixtools.com/dashboard/"')
+            ->assertDontSeeHtml('href="https://healthchecks.io/"')
+            ->assertDontSee(__('platform_monitoring.sscpay_delivery'));
     }
 
     #[TestWith(['healthchecks', false])]
@@ -970,8 +1038,19 @@ class PlatformMonitoringTest extends TestCase
         DB::table('jobs')->where('id', $unknownJob)->update(['payload' => json_encode($payload, JSON_THROW_ON_ERROR)]);
         app(MonitorStore::class)->observe('queue:notifications:SendOrderNotificationJob', 'critical');
         $alert = PlatformMonitorAlert::query()->sole();
+        app(MonitorStore::class)->claim($alert->id, auth()->user());
 
-        Livewire::test(PlatformMonitoring::class)->call('openAlert', $alert->id)
+        $this->get(PlatformMonitoring::getUrl(['tab' => 'alerts', 'alert' => $alert->id]))->assertOk()
+            ->assertSeeInOrder([
+                __('platform_monitoring.assignee'),
+                auth()->user()->name,
+                __('platform_monitoring.affected'),
+                __('platform_monitoring.impact.distinct_orders', ['count' => 1]),
+                __('platform_monitoring.latest_evidence'),
+            ])
+            ->assertSeeHtml('href="#platform-monitor-affected-orders"')
+            ->assertSeeHtml('id="platform-monitor-affected-orders"')
+            ->assertSeeHtml('queue=notifications#queue-notifications-SendOrderNotificationJob')
             ->assertSee(__('platform_monitoring.impact.tasks', ['count' => 4]))
             ->assertSee(__('platform_monitoring.impact.distinct_orders', ['count' => 1]))
             ->assertSee('IMPACT-CALLBACK-1')
@@ -1388,6 +1467,29 @@ class PlatformMonitoringTest extends TestCase
 
         $this->assertNotNull($alert->refresh()->resolved_at);
         $this->assertDatabaseHas('platform_monitor_deliveries', ['alert_id' => $alert->id, 'event' => 'resolved']);
+    }
+
+    public function test_overview_shows_probe_age_only_when_a_worker_has_consumed_it(): void
+    {
+        $this->freezeTime();
+        Filament::setCurrentPanel('admin');
+        $this->actingAs(User::factory()->create(['is_super_admin' => true, 'status' => true]));
+        config()->set('queue.default', 'database');
+        $this->createJobsTable();
+        Cache::put('platform-monitor:worker:notifications', now()->subSeconds(58)->timestamp, 600);
+        Cache::put('platform-monitor:worker-start:payment-links', now()->subSeconds(180)->timestamp, 600);
+
+        $queues = app(QueueReadings::class);
+        $queues->collect();
+        $page = Livewire::test(PlatformMonitoring::class)
+            ->assertSee(__('platform_monitoring.probe_last_consumed', ['seconds' => 58]))
+            ->assertDontSee(__('platform_monitoring.probe_last_consumed', ['seconds' => 180]));
+
+        $this->travel(3)->minutes();
+        $queues->collect();
+        $page->call('refreshMonitoring')
+            ->assertSee(__('platform_monitoring.probe_last_consumed', ['seconds' => 238]))
+            ->assertDontSee(__('platform_monitoring.probe_last_consumed', ['seconds' => 360]));
     }
 
     public function test_local_queue_probe_timeout_still_enqueues_telegram_when_external_ping_is_configured(): void

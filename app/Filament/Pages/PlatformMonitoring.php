@@ -28,6 +28,7 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\HtmlString;
+use Illuminate\Support\Str;
 use Livewire\Attributes\Locked;
 use Livewire\Attributes\Url;
 use Livewire\WithPagination;
@@ -55,6 +56,8 @@ class PlatformMonitoring extends Page
     public string $monitor = '';
 
     public string $overviewFilter = '';
+
+    public bool $showUnconfiguredExternal = false;
 
     public string $queueFilter = '';
 
@@ -148,6 +151,18 @@ class PlatformMonitoring extends Page
     public function refreshMonitoring(): void
     {
         $this->viewer();
+    }
+
+    public static function queueUrlForMonitor(string $monitor): ?string
+    {
+        [$kind, $queue, $job] = array_pad(explode(':', Str::after($monitor, 'external:'), 3), 3, null);
+        if (! isset(MonitorCatalog::QUEUES[$queue]) || ! in_array($kind, ['queue', 'worker'], true)) {
+            return null;
+        }
+
+        $target = in_array($job, MonitorCatalog::QUEUES[$queue], true) ? $queue.'-'.$job : $queue;
+
+        return static::getUrl(['tab' => 'queues', 'queue' => $queue]).'#queue-'.$target;
     }
 
     public function queueFilterForm(Schema $schema): Schema
@@ -285,7 +300,7 @@ class PlatformMonitoring extends Page
                 ? app(PaymentStatusDiscrepancies::class)->ordersFor($selected, $this->impactPage) : null,
             'aiDiagnosisConfigured' => $selected && $selected->resolved_at === null && filled(PlatformMonitoringSettings::openAiKey()),
             'selectedDeliveries' => $selected ? DB::table('platform_monitor_deliveries')->where('alert_id', $selected->id)
-                ->orderBy('id')->get(['event', 'attempts', 'sent_at']) : collect(),
+                ->orderBy('id')->get(['id', 'event', 'attempts', 'sent_at', 'available_at', 'failure_reason']) : collect(),
             'activeAlertCount' => $showNotificationTabs ? MonitorStore::enabledAlerts()->whereNull('resolved_at')->count() : 0,
             'businessItems' => $businessItems,
             'businessTodoCount' => array_sum(array_column($businessItems, 'count')),
@@ -317,9 +332,8 @@ class PlatformMonitoring extends Page
             'alerts' => $activeCount > 0
                 ? $active->orderByRaw("CASE WHEN severity = 'critical' THEN 0 ELSE 1 END")->latest('last_seen_at')->latest('id')->limit(3)->get()
                 : MonitorStore::enabledAlerts()->whereNotNull('resolved_at')->latest('resolved_at')->limit(1)->get(),
-            'lastLocal' => $summary->except([ExchangeRateReadings::FETCH])->pluck('local.time')->filter()->max(),
-            'lastExternal' => $external->pluck('time')->filter()->max(),
-            'localUnavailable' => $local->where('unavailable', true)->count(),
+            'lastLocal' => $summary->get('collector')['local']['time'] ?? null,
+            'collectionStatus' => $summary->get('collector')['local']['status'] ?? 'awaiting',
             'externalCritical' => $external->where('status', 'critical')->count(),
             'schedulerStale' => $summary->get('scheduler')['local']['status'] === 'stale' && $local->where('status', 'stale')->count() > 1,
         ];
