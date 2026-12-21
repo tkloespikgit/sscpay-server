@@ -566,6 +566,7 @@ openssl base64 -A -in "$HOME/SSCPay-Windows-Signing/windows.pfx" | gh secret set
 
 - [签名任务](../.github/workflows/wallet-windows-sign.yml)仅在受保护的对应分支和环境使用 PFX。[签名脚本](../wallet/scripts/sign-windows.mjs)通过 [osslsigncode](https://github.com/mtrojnar/osslsigncode) 先签署并验签 x64 主程序和卸载程序，再通过 [NSIS](../wallet/scripts/windows.nsi) 组装，最后签署并验签安装器。指纹、有效期、用途、签名或密码不符时停止，不自动降为无签名构建。
 - [Windows 回归](../wallet/scripts/test-windows.ps1)在独立的无签名权限环境核对三个文件与上游已验签的 SHA-256、内嵌证书指纹及签名，验证安装、重装、拒绝降级、开始菜单、系统加密、隔离启动、异常参数、卸载和用户文件保留。测试不修改系统信任。正式安装器的最终字节由 Ed25519 清单绑定。
+- 遇到 `Timed out running` 时，先看用例名和最后记录的阶段。`startup` 检查隔离启动，依次记录临时目录（`profile`）、窗口初始化（`ready`）、页面与沙箱（`page`）、系统加密（`storage`）和检查完成（`passed`）。即使已到 `passed`，进程仍须正常退出。`reject-user-data-dir` 要求进程在创建自检目录前拒绝外部数据路径。两次启动分别使用临时目录，进程退出后由父进程清理。失败时流程会阻止发布。
 - 本地在构建候选包后安装 `osslsigncode` 并执行 `npm run test:windows-sign`。该测试临时生成独立的两套验收密钥，将签过的主程序及卸载器重新打包、签署安装器、解包核对并验证篡改拒绝。测试密钥不用于正式分发。
 - 商户在「支付方式 → 归集指南」下载同版 EXE、JSON 与 SIG。从独立的可信渠道获取 Ed25519 公钥、预期版本、安装包 SHA-256 和 Windows 证书 DER SHA-256，执行[清单验签](#3210-钱包候选包与回退)并按下载页的 PowerShell 提示比对两项摘要。无证书、验签失败、资料不全、系统阻止时停止安装并联系平台。不要关闭安全防护、绕过系统拦截或将自签证书导入受信任根。
 

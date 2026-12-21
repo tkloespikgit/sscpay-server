@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, powerMonitor, protocol, safeStorage, session, utilityProcess } from 'electron';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { paymentConfigFilename } from './core/payment-config.js';
@@ -53,10 +54,21 @@ const unsafeLaunch = app.isPackaged && (['no-sandbox', 'disable-web-security', '
     (windows && !windowsLaunchAllowed(process.execPath, process.argv.slice(1), selfTest)));
 app.enableSandbox();
 app.commandLine.appendSwitch('disable-background-networking');
+let probeStage: ((stage: 'profile' | 'ready' | 'page' | 'storage' | 'passed') => void) | undefined;
 if (!unsafeLaunch && selfTest) {
-    const profile = mkdtempSync(join(app.getPath('temp'), 'sscpay-self-test-'));
+    // An unattended self-test must fail instead of waiting on Electron's exception dialog.
+    process.on('uncaughtException', () => app.exit(2));
+    process.on('unhandledRejection', () => app.exit(2));
+    const managed = app.isPackaged && process.env.SSCPAY_WALLET_SELF_TEST_PARENT === '1';
+    const profile = mkdtempSync(join(managed ? tmpdir() : app.getPath('temp'), 'sscpay-self-test-'));
+    if (managed) {
+        // Chromium can still hold Windows file locks during quit. The parent owns cleanup after exit.
+        probeStage = stage => writeFileSync(join(profile, 'self-test.stage'), stage);
+        probeStage('profile');
+    } else {
+        app.once('quit', () => rmSync(profile, { recursive: true, force: true, maxRetries: 3 }));
+    }
     for (const name of ['userData', 'sessionData', 'crashDumps']) app.setPath(name, profile);
-    app.once('quit', () => rmSync(profile, { recursive: true, force: true, maxRetries: 3 }));
 } else if (!unsafeLaunch && windows) {
     try {
         const profile = createWindowsProfile(app.getPath('home'), process.env.LOCALAPPDATA, dev);
@@ -293,6 +305,7 @@ function createWindow(): void {
     // A packaged smoke test renders the real local page without registering wallet IPC or opening a database.
     if (selfTest) {
         const timeout = setTimeout(() => app.exit(1), 15000);
+        probeStage?.('page');
         void window.loadURL(home).then(async () => {
             if (!app.isPackaged || contents.getURL() !== home || !await contents.executeJavaScript(`
                 !!document.querySelector('#new') && !document.querySelector('#networks').hidden &&
@@ -305,13 +318,16 @@ function createWindow(): void {
                 document.querySelector('input[name=env][value=testnet]').checked
             `)) return app.exit(1);
             if (windows) {
+                probeStage?.('storage');
                 if (!await safeStorage.isAsyncEncryptionAvailable()) return app.exit(1);
                 const probe = 'SSCPay Wallet self-test';
                 const encrypted = await safeStorage.encryptStringAsync(probe);
                 if ((await safeStorage.decryptStringAsync(encrypted)).result !== probe) return app.exit(1);
             }
+            probeStage?.('passed');
             clearTimeout(timeout);
             if (!windows) console.log('SSCPAY_WALLET_SELF_TEST_OK');
+            if (probeStage) return app.exit(0);
             app.quit();
         }).catch(() => app.exit(1));
         return;
@@ -435,8 +451,11 @@ function createWindow(): void {
 
 if (unsafeLaunch && windows) {
     app.exit(1);
-} else if (unsafeLaunch || !app.requestSingleInstanceLock()) {
+} else if (unsafeLaunch) {
     app.quit();
+} else if (!app.requestSingleInstanceLock()) {
+    if (selfTest) app.exit(1);
+    else app.quit();
 } else {
     app.on('second-instance', () => {
         const window = BrowserWindow.getAllWindows()[0];
@@ -447,6 +466,7 @@ if (unsafeLaunch && windows) {
 }
 
 function launch(): void {
+    probeStage?.('ready');
     Menu.setApplicationMenu(process.platform === 'darwin' ? Menu.buildFromTemplate([
         { label: productName, submenu: [{ role: 'quit' }] },
         { label: '编辑', submenu: [{ role: 'selectAll' }, { role: 'paste' }] },

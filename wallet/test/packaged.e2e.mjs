@@ -106,8 +106,15 @@ async function inspect(t, platform) {
         env, cwd: tmp, encoding: 'utf8', timeout: 25000, killSignal: 'SIGKILL',
     }).trim();
     assert.equal(launch(), marker);
+    const profiles = () => readdirSync(tmp).filter(name => name.startsWith('sscpay-self-test-'));
+    assert.deepEqual(profiles(), []);
+    env.SSCPAY_WALLET_SELF_TEST_PARENT = '1';
     assert.equal(launch('--user-data-dir=' + join(tmp, 'rejected')), '');
-    assert.equal(readdirSync(tmp, { recursive: true }).some(path => path.endsWith('addresses.sqlite')), false);
+    assert.deepEqual(profiles(), []);
+    assert.equal(launch(), marker);
+    assert.equal(profiles().length, 1);
+    assert.equal(readFileSync(join(tmp, profiles()[0], 'self-test.stage'), 'utf8'), 'passed');
+    assert.equal(readdirSync(tmp, { recursive: true }).some(path => path.includes('addresses.sqlite')), false);
     if (mac) {
         appendFileSync(join(app, 'ui/index.html'), '\n<!-- changed after signing -->');
         const result = spawnSync('codesign', ['--verify', '--deep', '--strict', folder], { encoding: 'utf8' });

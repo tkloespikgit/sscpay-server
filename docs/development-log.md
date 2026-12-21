@@ -2,7 +2,13 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策；本文件不反推未核实的历史。
 
-## 2026-12-21 Windows 签名工作流显式传递环境凭据（工作区未提交）
+## 2026-12-21 Windows 钱包安装后自检超时（工作区未提交）
+
+- [dev #3](https://github.com/tkloespikgit/sscpay-server/actions/runs/50725563610) 的安装后自检等待程序退出超过 120 秒。原日志无法区分正常启动和拒绝指定数据目录两个用例。原实现在应用退出期间同步删除 Chromium 仍可能占用的目录，存在文件锁和未处理异常风险，实际阻塞位置尚未在 Windows 复现。
+- [主进程](../wallet/src/main.ts)在受测试进程管理的自检中记录阶段，失败时退出，避免异常弹窗。[Windows 测试](../wallet/scripts/test-windows.ps1)在子进程结束后清理各自的临时目录，同时核对退出码、完成标记及临时目录和用户目录下的嵌套数据库文件。保持 120 秒限制和原有验签、沙箱、系统加密检查。排查见[部署手册](../doc/deployment.md#3211-钱包自动发布)。
+- [打包回归](../wallet/test/packaged.e2e.mjs)在旧包上因缺少父进程可核对的标记失败，新 dev 包通过 macOS 隔离启动和 Linux 归档检查。钱包测试 295 项、桌面测试 11 项通过。Windows 交叉打包、静态解包及临时证书验签通过。macOS PowerShell 使用模拟子进程验证 11 种情况，含缩短测试计时的超时清理。原生 Windows 安装和系统加密仍须用新提交验证。
+
+## 2026-12-21 Windows 签名工作流显式传递环境凭据（提交 caf3bad）
 
 - 按授权更新 GitHub 的两个 dev 环境中已有的 Windows 证书、密码和发布私钥，重跑 [dev #2 的失败任务](https://github.com/tkloespikgit/sscpay-server/actions/runs/50722856292/attempts/2)。原提交 `fc8d7dd` 的签名步骤仍收到空值，未产出可发布的签名包。未更改正式环境或 OSS 凭据。
 - [发布工作流](../.github/workflows/wallet-release.yml)在程序和安装包签名时分别按名称传入证书和密码。[签名工作流](../.github/workflows/wallet-windows-sign.yml)声明两项必填，保留分支对应的环境限制。[签名脚本](../wallet/scripts/sign-windows.mjs)单独报告空值。[部署手册](../doc/deployment.md#3211-钱包自动发布)补充首次升级时识别旧版脚本的办法。

@@ -88,23 +88,66 @@ function Assert-WalletPayload([string] $Directory, [string] $Uninstaller) {
     }
 }
 
-function Invoke-WalletProcess([string] $Path, [string] $ExpectedSha256, [string[]] $Arguments, [int[]] $ExpectedExitCodes = @(0)) {
+function Get-WalletProbeStage([string] $Root) {
+    $profiles = @(Get-ChildItem -LiteralPath $Root -Directory -Filter 'sscpay-self-test-*' -Force)
+    if (!$profiles.Count) { return 'before-profile' }
+    if ($profiles.Count -ne 1) { return 'multiple-profiles' }
+    $file = Join-Path $profiles[0].FullName 'self-test.stage'
+    if (!(Test-Path -LiteralPath $file -PathType Leaf)) { return 'missing-stage' }
+    $stage = [IO.File]::ReadAllText($file)
+    if ($stage -cin @('profile', 'ready', 'page', 'storage', 'passed')) { return $stage }
+    return 'invalid-stage'
+}
+
+function Invoke-WalletProcess(
+    [string] $Path, [string] $ExpectedSha256, [string[]] $Arguments, [int[]] $ExpectedExitCodes = @(0),
+    [ValidateSet('startup', 'reject-user-data-dir')][string] $Probe
+) {
     Assert-WalletSignature $Path $ExpectedSha256
     $start = [Diagnostics.ProcessStartInfo]::new($Path)
     $start.WorkingDirectory = $PSScriptRoot
     $start.UseShellExecute = $false
     foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
-    $process = [Diagnostics.Process]::Start($start)
+    $root = $null
+    $process = $null
     try {
-        if (!$process.WaitForExit(120000)) {
-            $process.Kill($true)
-            throw "Timed out running $Path."
+        if ($Probe) {
+            Write-Host "Windows wallet self-test: $Probe"
+            $root = [IO.Directory]::CreateTempSubdirectory('sscpay-probe-').FullName
+            $start.Environment['TEMP'] = $root
+            $start.Environment['TMP'] = $root
+            $start.Environment['SSCPAY_WALLET_SELF_TEST_PARENT'] = '1'
         }
+        $process = [Diagnostics.Process]::Start($start)
+        $timedOut = !$process.WaitForExit(120000)
+        if ($timedOut) {
+            $process.Kill($true)
+            if (!$process.WaitForExit(5000)) { throw "Failed to stop $Path ($Probe)." }
+        }
+        $stage = if ($Probe) { Get-WalletProbeStage $root } else { 'installer' }
+        if ($timedOut) { throw "Timed out running $Path ($Probe, stage: $stage)." }
         if ($process.ExitCode -notin $ExpectedExitCodes) {
-            throw "Unexpected exit code $($process.ExitCode) from $Path."
+            throw "Unexpected exit code $($process.ExitCode) from $Path ($Probe, stage: $stage)."
+        }
+        if (($Probe -eq 'startup' -and $stage -cne 'passed') -or
+            ($Probe -eq 'reject-user-data-dir' -and $stage -cne 'before-profile')) {
+            throw "Unexpected Windows self-test result ($Probe, stage: $stage)."
+        }
+        if ($Probe -and (Get-ChildItem -LiteralPath $root -Recurse -Force -Filter 'addresses.sqlite*')) {
+            throw 'Self-test created a wallet database in its temporary profile.'
         }
     } finally {
-        $process.Dispose()
+        if ($process) { $process.Dispose() }
+        if ($root) {
+            # Only the parent can clean this private directory after Chromium releases its handles.
+            for ($attempt = 0; ; $attempt++) {
+                try { [IO.Directory]::Delete($root, $true); break }
+                catch [IO.IOException], [UnauthorizedAccessException] {
+                    if ($attempt -ge 20) { throw }
+                    Start-Sleep -Milliseconds 250
+                }
+            }
+        }
     }
 }
 
@@ -164,9 +207,9 @@ Assert-WalletPayload $directory $uninstaller
 $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
 if ($link.TargetPath -ne $exe -or $link.Arguments) { throw 'Unexpected Start menu shortcut.' }
 
-Invoke-WalletProcess $exe $AppSha256 @('--self-test')
-Invoke-WalletProcess $exe $AppSha256 @('--self-test', "--user-data-dir=$data") -ExpectedExitCodes @(1)
-if (Test-Path -LiteralPath (Join-Path $data 'addresses.sqlite')) { throw 'Self-test touched real wallet storage.' }
+Invoke-WalletProcess $exe $AppSha256 @('--self-test') -Probe startup
+Invoke-WalletProcess $exe $AppSha256 @('--self-test', "--user-data-dir=$data") -ExpectedExitCodes @(1) -Probe reject-user-data-dir
+if (Get-ChildItem -LiteralPath $data -Recurse -Force -Filter 'addresses.sqlite*') { throw 'Self-test touched real wallet storage.' }
 Invoke-WalletProcess $uninstaller $UninstallerSha256 @('/S')
 # NSIS can spawn a temporary copy to remove its own file.
 $timer = [Diagnostics.Stopwatch]::StartNew()
