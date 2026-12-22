@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { buildVersion, finalizeTestedFiles, prepareManifests, sealRelease } from '../scripts/release-ci.mjs';
+import { buildVersion, finalizeTestedFiles, prepareManifests, sealRelease } from '../scripts/release.mjs';
 import { releaseName, verifyRelease } from '../scripts/verify-release.mjs';
 
 // Mount the real publisher on an isolated local filesystem without loading a site, .env or database.
@@ -21,7 +21,7 @@ const publish = String.raw`
         'crypto-mainnet.approvals' => $pins,
         'wallet-release' => [
             'channel' => $tree ? 'dev' : 'main', 'tree' => $tree,
-            'package' => $dir.'/package.json', 'disk' => 'local',
+            'package' => $dir.'/package.json',
             'directory' => $dir.'/published', 'public_key' => $key,
         ],
         'filesystems.disks.local' => ['driver' => 'local', 'root' => $dir, 'throw' => true],
@@ -38,7 +38,7 @@ const publish = String.raw`
     echo json_encode($result, JSON_THROW_ON_ERROR);
 `;
 
-test('CI signing, PHP promotion and end-user verification agree on all three archives and exact sidecar bytes', async t => {
+test('Local signing, PHP promotion and end-user verification agree on all three archives and exact sidecar bytes', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'sscpay-release-interop-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;

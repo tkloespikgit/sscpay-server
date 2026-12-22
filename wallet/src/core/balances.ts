@@ -26,10 +26,9 @@ export interface BalanceObservation {
 }
 
 type Header = { height: number; hash: string; milliseconds: number };
-type Read = (path: string, body?: object | string) => Promise<string>;
+type Read = (path: string, body?: object | string, fullBlock?: boolean) => Promise<string>;
 const base58 = createBase58check(sha256);
 const { ethereum: mainnetErc20, tron: mainnetTrc20 } = contracts('mainnet');
-const maxResponse = 512 * 1024;
 
 class ObservationError extends Error {}
 
@@ -66,7 +65,9 @@ export function nodeReader(endpoint: string, signal: AbortSignal): Read {
     const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
     check(!url.username && !url.password && (url.protocol === 'https:' || (local && url.protocol === 'http:')),
         '节点须使用 HTTPS 或本机 HTTP，网址不得包含凭据。');
-    return async (path, body) => {
+    return async (path, body, fullBlock = false) => {
+        // Full blocks include every transaction. Keep ordinary responses on the smaller budget.
+        const maxResponse = fullBlock ? 8 * 1024 * 1024 : 512 * 1024;
         signal.throwIfAborted();
         const response = await fetch(path ? url.href.replace(/\/$/, '') + path : url.href, {
             ...(body ? {

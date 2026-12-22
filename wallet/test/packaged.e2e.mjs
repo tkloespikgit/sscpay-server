@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmS
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { archiveName, manifest, releaseName, sha256 } from '../scripts/verify-release.mjs';
-import { releaseUi, updateTrust } from '../scripts/release-ci.mjs';
+import { releaseUi, updateTrust } from '../scripts/release.mjs';
 
 const { version } = JSON.parse(readFileSync('package.json'));
 const host = process.platform + '-' + process.arch;

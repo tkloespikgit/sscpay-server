@@ -5,7 +5,7 @@ usage() {
     cat <<'HELP'
 用法：bash deploy.sh [--no-pull] [--check]
 
-默认快速前进更新当前 Git 分支，然后安装依赖、构建前端、迁移、发布插件、刷新缓存并重启队列。恢复访问后自动检查并同步对应渠道的钱包，配置补建后可请求缺失版本。
+默认快速前进更新当前 Git 分支，然后安装依赖、构建前端、迁移、发布插件、刷新缓存并重启队列。恢复访问后复核本地钱包版本，缺少的签名包可由超管在后台上传。
 --no-pull  部署已检出的代码，适用于 CI 或重试失败的部署。
 --check    仅检查账号、工具、Git 工作区和目录权限。
 
@@ -369,9 +369,8 @@ run_step '构建前端资源' npm run build
 run_step '更新 Filament 资源' "$deploy_php" artisan filament:upgrade --no-interaction
 deploy_step='识别钱包源码和部署分支'
 WALLET_RELEASE_TREE="$(git rev-parse HEAD:wallet)"
-WALLET_RELEASE_COMMIT="$(git rev-parse HEAD)"
 WALLET_RELEASE_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
-export WALLET_RELEASE_TREE WALLET_RELEASE_COMMIT WALLET_RELEASE_BRANCH
+export WALLET_RELEASE_TREE WALLET_RELEASE_BRANCH
 run_step '缓存当前环境配置' "$deploy_php" artisan config:cache --no-interaction
 run_step '检查 API 与插件版本同步' "$deploy_php" artisan plugins:check "--base=$deploy_previous_commit" --no-interaction
 run_step '预检全部插件发布' "$deploy_php" artisan plugins:sync --dry-run --no-interaction

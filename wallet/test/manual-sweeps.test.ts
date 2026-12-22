@@ -213,7 +213,7 @@ test('shared channel merchant isolation and custody pin survive removing the pai
     await assert.rejects(f.run({ ...f.action, refs: [f.item.ref, second.item.ref] }));
     await assert.rejects(f.run({ ...f.action, target: second.item.address }), /订单地址/);
     const offline = await f.add(4, 'user:10', '9', true);
-    await assert.rejects(f.run({ ...f.action, id: offline.scope.id, refs: [offline.item.ref] }), /仅在线/);
+    await assert.rejects(f.run({ ...f.action, id: offline.scope.id, refs: [offline.item.ref] }), /本机扫描或配对/);
     const plan = await f.plan();
     await f.confirm(plan.id);
     f.remove();

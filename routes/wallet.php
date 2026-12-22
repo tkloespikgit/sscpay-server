@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\Route;
 Route::post('pair', CryptoWalletController::class)->middleware('throttle:wallet-pair')->name('wallet.pair');
 
 Route::middleware('throttle:wallet-read')->group(function (): void {
+    Route::post('sweeps', CryptoWalletController::class)->name('wallet.sweeps');
     Route::get('bindings', CryptoWalletController::class)->name('wallet.bindings');
     Route::get('updates/{platform}', CryptoWalletController::class)
         ->whereIn('platform', array_keys(WalletReleaseManifest::PLATFORMS))

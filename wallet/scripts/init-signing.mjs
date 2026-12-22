@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
@@ -38,19 +38,13 @@ function save(dir, name, data) {
 }
 
 function initialize(dir, channel) {
-    const dev = channel === 'dev';
-    const variable = dev ? 'WALLET_DEV_' : 'WALLET_';
-    const environment = dev ? 'wallet-dev-' : 'wallet-';
-    const secrets = join(dir, 'github-secrets');
-    const windows = join(secrets, environment + 'windows');
-    const publish = join(secrets, environment + 'publish');
-    for (const path of [dir, secrets, windows, publish]) mkdirSync(path, { mode: 0o700 });
+    mkdirSync(dir, { mode: 0o700 });
 
     const { privateKey, publicKey } = generateKeyPairSync('ed25519');
     const key = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url').toString('base64');
     const der = privateKey.export({ type: 'pkcs8', format: 'der' });
     try {
-        save(publish, 'WALLET_RELEASE_SIGNING_KEY', der.toString('base64'));
+        save(dir, 'release-private.pk8', der);
     } finally {
         der.fill(0);
     }
@@ -60,20 +54,8 @@ function initialize(dir, channel) {
     const certDir = join(dir, 'windows');
     const password = randomBytes(32).toString('base64url');
     execFileSync('/bin/bash', [certificateTool, certDir, channel], { ...childOptions, input: password + '\n' });
-    const pin = readFileSync(join(certDir, 'windows.sha256'), 'utf8').trim();
-    save(windows, 'WALLET_WINDOWS_PFX', readFileSync(join(certDir, 'windows.pfx')).toString('base64'));
-    save(windows, 'WALLET_WINDOWS_PFX_PASSWORD', password);
-
-    save(dir, 'github-variables.env', variable + 'RELEASE_PUBLIC_KEY=' + key + '\n' +
-        variable + 'WINDOWS_CERT_SHA256=' + pin + '\n' + variable + 'RELEASE_ENABLED=false\n');
-    save(dir, 'server.env.example', 'WALLET_RELEASE_CHANNEL=' + channel + '\nWALLET_RELEASE_DISK=github\n' +
-        'WALLET_RELEASE_PUBLIC_KEY=' + key + '\n' +
-        '# 服务器直接从 GitHub Actions 下载签名包，验签后发布到本地私有目录。\n' +
-        'WALLET_BUILD_REPOSITORY=tkloespikgit/sscpay-server\n' +
-        '# 拉取已签名的安装包。令牌仅授予上述仓库的 Actions 读取权限。\n' +
-        'WALLET_ARTIFACT_TOKEN=\n' +
-        '# 可选，缺包时请求补建。此令牌需上述仓库的 Actions 写入权限，也可在读取令牌留空时用于拉取。\n' +
-        'WALLET_BUILD_TOKEN=\n');
+    save(certDir, 'password', password);
+    save(dir, 'server.env.example', 'WALLET_RELEASE_CHANNEL=' + channel + '\nWALLET_RELEASE_PUBLIC_KEY=' + key + '\n');
 }
 
 function main() {
@@ -90,7 +72,7 @@ function main() {
         if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(values.bucket) || !/^[a-z0-9-]+$/.test(values.region)) {
             throw new SetupError('请移除旧版 OSS 桶名和地域参数。');
         }
-        console.log('已忽略旧版 OSS 参数。服务器将直接从 GitHub Actions 下载签名包。');
+        console.log('已忽略旧版 OSS 参数。');
     }
     try {
         const version = execFileSync('openssl', ['version'], childOptions).toString();
@@ -106,11 +88,9 @@ function main() {
         rmSync(dir, { recursive: true, force: true });
         throw new SetupError('初始化失败，请检查磁盘权限和 OpenSSL。');
     }
-    console.log('已在指定目录生成 dev 与 main 两套独立的签名材料。未连接 GitHub 或服务器。');
-    console.log('请将 PFX 密码与私钥分开离线保管。不要提交或上传整个目录。');
-    console.log('按环境分别设置 github-secrets 下的同名 Secrets，配置 github-variables.env 和 server.env.example。');
-    console.log('服务器直接从 GitHub Actions 下载签名包并在本地验签发布。下载令牌仅保存在服务器上。');
-    console.log('核对分支保护和环境限制后，再将对应仓库的 WALLET_DEV_RELEASE_ENABLED 或 WALLET_RELEASE_ENABLED 设为 true。');
+    console.log('已在指定目录生成 dev 与 main 两套独立的签名材料。请离线备份，并将 PFX 密码与私钥分开保管。');
+    console.log('服务器只配置每个渠道 server.env.example 中的公开信息。请勿上传整个目录。');
+    console.log('可通过 WALLET_SIGNING_DIR 指定本目录，在相应分支执行 npm run release -- dev 或 main。');
 }
 
 try {

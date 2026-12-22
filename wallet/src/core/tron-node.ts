@@ -1,6 +1,9 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { nodeReader } from './balances.js';
+import type { LocalObservation, LocalPayment } from './local-scan.js';
+import { previousReceipts, type LocalBoundary } from './previous-sweep.js';
+import { sweepEligible } from './sync-protocol.js';
 import type { TronAccount, TronBlock, TronContext, TronIntent, TronNode, TronSigned, TronSnapshot, TronStatus } from './tron.js';
 import { tronAddressBytes, tronWire } from './tron-codec.js';
 import { assertTronAuthority, assertTronProfile } from './tron-policy.js';
@@ -65,8 +68,7 @@ function zero(value: unknown): number {
 function validate(context: TronContext): bigint {
     const { item, proofs } = context;
     assertTronProfile(context);
-    check(item.credited && !item.review &&
-        ['credited', 'resolved'].includes(item.status) && Number.isSafeInteger(item.index) && item.index >= 2 &&
+    check(sweepEligible(item) && Number.isSafeInteger(item.index) && item.index >= 2 &&
         proofs.length > 0 && proofs.length <= 20 && proofs.length === item.evidence.length);
     let sum = 0n;
     const seen = new Set<string>();
@@ -169,20 +171,38 @@ function success(info: Json, tx: Json, token: boolean): boolean {
     return result === 'SUCCESS';
 }
 
+async function verifiedLogs(rpc: Rpc, tip: Heads, info: Json, txid: string, height: number) {
+    const data = await rpc(solid, 'getblock', { detail: true, id_or_num: String(height) });
+    const at = header(data, height);
+    matches(at.timestamp <= tip.confirmed.timestamp && hash(info.id) === txid &&
+        integer(info.blockNumber) === height && integer(info.blockTimeStamp) === at.timestamp);
+    matches(success(info, included(data, txid), true) && Array.isArray(info.log));
+    return { logs: info.log.map(obj), blockHash: at.hash, at };
+}
+
+async function verifyPrevious(rpc: Rpc, tip: Heads, source: string, contract: string, previous: LocalBoundary) {
+    matches(previous.height <= tip.confirmed.height);
+    const info = await rpc(solid, 'gettransactioninfobyid', { value: previous.txid });
+    const { logs, blockHash, at } = await verifiedLogs(rpc, tip, info, previous.txid, previous.height);
+    const expected = hex(contract);
+    const outgoing = logs.filter(log => (log.address === expected || log.address === expected.slice(2)) &&
+        Array.isArray(log.topics) && log.topics[0] === transfer);
+    const log = outgoing[0];
+    matches(blockHash === previous.blockHash && outgoing.length === 1 && log && Array.isArray(log.topics) &&
+        log.topics.length === 3 && log.topics[1] === topic(source) && log.topics[2] !== topic(source) &&
+        BigInt('0x' + hash(log.data)) > 0n);
+    sameBlock(at, await block(rpc, full, previous.height));
+}
+
 async function verifyIncome(rpc: Rpc, tip: Heads, context: TronContext): Promise<void> {
+    if (context.previousSweep) await verifyPrevious(rpc, tip, context.item.address, context.contract, context.previousSweep);
     for (const [i, proof] of context.proofs.entries()) {
         check(tip.confirmed.height - proof.height + 1 >= context.minimum,
             '来款尚未固化或确认数不足。');
-        const [info, data] = await Promise.all([
-            rpc(solid, 'gettransactioninfobyid', { value: proof.tx_hash }),
-            rpc(solid, 'getblock', { detail: true, id_or_num: String(proof.height) }),
-        ]);
-        const at = header(data, proof.height);
-        matches(at.hash === proof.block_hash && at.timestamp <= tip.confirmed.timestamp && hash(info.id) === proof.tx_hash &&
-            integer(info.blockNumber) === proof.height && integer(info.blockTimeStamp) === at.timestamp);
-        const tx = included(data, proof.tx_hash);
-        matches(success(info, tx, true) && Array.isArray(info.log));
-        event(obj(info.log[Number(proof.position.slice(4))]), context.contract, context.item.address, context.item.evidence[i]!.units);
+        const info = await rpc(solid, 'gettransactioninfobyid', { value: proof.tx_hash });
+        const { logs, blockHash } = await verifiedLogs(rpc, tip, info, proof.tx_hash, proof.height);
+        matches(blockHash === proof.block_hash);
+        event(obj(logs[Number(proof.position.slice(4))]), context.contract, context.item.address, context.item.evidence[i]!.units);
     }
 }
 
@@ -267,23 +287,78 @@ async function prices(rpc: Rpc) {
     };
 }
 
+async function constant(rpc: Rpc, view: View, owner: string, contract: string, selector: string, args: string) {
+    const result = await rpc(view, 'triggerconstantcontract', {
+        owner_address: hex(owner), contract_address: hex(contract),
+        function_selector: selector, parameter: args, visible: false,
+    });
+    const ret = obj(result.transaction).ret;
+    check(obj(result.result).result === true && !obj(result.result).message &&
+        (ret === undefined || (Array.isArray(ret) && ret.every(entry =>
+            (obj(entry).ret === undefined || obj(entry).ret === 'SUCESS' || obj(entry).ret === 'SUCCESS') &&
+            (obj(entry).contractRet === undefined || obj(entry).contractRet === 'SUCCESS')))),
+    'TRC20 合约模拟执行失败。');
+    check(Array.isArray(result.constant_result) && result.constant_result.length === 1);
+    return { result, value: BigInt('0x' + hash(result.constant_result[0])) };
+}
+
+async function discoverAddress(read: ReturnType<typeof nodeReader>, rpc: Rpc, tip: Heads, source: string,
+    contract: string, minimum: number, previous?: LocalBoundary): Promise<LocalObservation> {
+    // Constant reads do not need the fee account. Use an existing account even for an unactivated recipient.
+    const [confirmed, latest] = await Promise.all(([solid, full] as const).map(view =>
+        constant(rpc, view, contract, contract, 'balanceOf(address)', topic(source))));
+    check(confirmed && latest);
+    if (confirmed.value !== latest.value) return 'pending';
+    if (confirmed.value === 0n) return 'empty';
+    const spent = previous && previousReceipts(previous, 'trc20');
+    if (previous) await verifyPrevious(rpc, tip, source, contract, previous);
+    // TronGrid is only an index. Never use its amounts, recipients or confirmation flags as evidence.
+    const path = '/v1/accounts/' + source + '/transactions/trc20?only_confirmed=true&only_to=true&limit=100&contract_address=' + contract;
+    const indexed = obj(JSON.parse(await read(path)));
+    check(indexed.success === true && Array.isArray(indexed.data) && indexed.data.length <= 100, '无法读取 TronGrid 转账索引。');
+    const ids = new Set(indexed.data.map(obj).filter(row => row.type === 'Transfer' && row.to === source &&
+        obj(row.token_info).address === contract && row.value !== '0').map(row => hash(row.transaction_id)));
+    const payments: LocalPayment[] = [];
+    let units = 0n;
+    const expected = hex(contract);
+    for (const txid of ids) {
+        const info = await rpc(solid, 'gettransactioninfobyid', { value: txid });
+        const height = integer(info.blockNumber);
+        check(height > 0);
+        if (previous && height < (previous.startHeight ?? previous.height)) continue;
+        if (tip.confirmed.height - height + 1 < minimum) return 'pending';
+        const { logs, blockHash } = await verifiedLogs(rpc, tip, info, txid, height);
+        for (const [index, log] of logs.entries()) {
+            if ((log.address !== expected && log.address !== expected.slice(2)) || !Array.isArray(log.topics)
+                || log.topics[0] !== transfer || log.topics[2] !== topic(source)) continue;
+            if (spent?.has(txid + ':log:' + index)) continue;
+            const amount = BigInt('0x' + hash(log.data));
+            if (amount === 0n) continue;
+            if (index > 9999 || payments.length === 20) return 'unsupported';
+            event(log, contract, source, String(amount));
+            units += amount;
+            payments.push({ tx_hash: txid, position: 'log:' + index, units: String(amount), height, block_hash: blockHash });
+        }
+        if (units === confirmed.value) break;
+    }
+    if (units > confirmed.value) return 'unsupported';
+    check(units === confirmed.value, 'TRC20 余额与已核验来款不一致，请确认 TronGrid 索引已同步。');
+    return payments;
+}
+
 async function token(rpc: Rpc, context: TronContext, expected: bigint, active: boolean) {
     const { contract, item, target, cleanup } = context;
+    let heldDuringCleanup: bigint | undefined;
     const call = async (view: View, selector: string, args: string, value: bigint) => {
-        const result = await rpc(view, 'triggerconstantcontract', {
-            owner_address: hex(active ? item.address : context.feeAddress), contract_address: hex(contract),
-            function_selector: selector, parameter: args, visible: false,
-        });
-        const ret = obj(result.transaction).ret;
-        check(obj(result.result).result === true && !obj(result.result).message &&
-            (ret === undefined || (Array.isArray(ret) && ret.every(entry =>
-                (obj(entry).ret === undefined || obj(entry).ret === 'SUCESS' || obj(entry).ret === 'SUCCESS') &&
-                (obj(entry).contractRet === undefined || obj(entry).contractRet === 'SUCCESS')))),
-        'TRC20 合约模拟执行失败。');
-        check(Array.isArray(result.constant_result) && result.constant_result.length === 1 &&
-            BigInt('0x' + hash(result.constant_result[0])) === value,
-        'USDT 合约精度、余额或转账模拟结果与预期不符。');
-        return result;
+        const response = await constant(rpc, view, active ? item.address : context.feeAddress, contract, selector, args);
+        // After a confirmed transfer the only permitted steps are resource
+        // reclamation and a TRX refund. New USDT cannot be spent in this round.
+        if (context.transferred && cleanup && selector === 'balanceOf(address)') {
+            heldDuringCleanup ??= response.value;
+            value = heldDuringCleanup;
+        }
+        check(response.value === value, 'USDT 合约精度、余额或转账模拟结果与预期不符。');
+        return response.result;
     };
     for (const view of [solid, full] as const) {
         await Promise.all([call(view, 'decimals()', '', 6n),
@@ -434,11 +509,23 @@ export class TronRpcNode implements TronNode {
     private rpc(timeout = 60_000): Rpc {
         const read = nodeReader(this.url, AbortSignal.any([this.signal, AbortSignal.timeout(timeout)]));
         return async (view, method, body = {}) => {
-            const value = obj(JSON.parse(await read('/' + view + '/' + method, body), parse));
+            const value = obj(JSON.parse(await read('/' + view + '/' + method, body, method === 'getblock' && body.detail === true), parse));
             check(!('Error' in value || 'error' in value) &&
                 (method === 'broadcasthex' || !('code' in value || 'message' in value)), 'TRON 节点请求失败。');
             return value;
         };
+    }
+
+    async discover(addresses: string[], contract: string, genesis: string, minimum: number,
+        previous: (LocalBoundary | undefined)[] = []): Promise<LocalObservation[]> {
+        const rpc = this.rpc();
+        const tip = await heads(rpc, genesis);
+        const decimals = await constant(rpc, solid, contract, contract, 'decimals()', '');
+        check(decimals.value === 6n, 'TRC20 合约精度不符。');
+        const read = nodeReader(this.url, AbortSignal.any([this.signal, AbortSignal.timeout(60_000)]));
+        const results = await Promise.all(addresses.map((source, i) => discoverAddress(read, rpc, tip, source, contract, minimum, previous[i])));
+        await recheck(rpc, tip);
+        return results;
     }
 
     async inspect(context: TronContext, locked?: TronSnapshot): Promise<TronSnapshot> {

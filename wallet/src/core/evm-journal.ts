@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Scope } from '../contracts.js';
 import type { EvmIntent, EvmStatus } from './evm.js';
-import { custodian } from './sweep-journal.js';
+import { accountHistory, accountTables, assertJournalOwner, custodian, deposits, freshDeposits, type ReceiptHistory } from './sweep-journal.js';
 import { fields, hash, ref, valid } from './sync-protocol.js';
 import { InputError } from './wallet.js';
 
@@ -42,16 +42,11 @@ export function evmState(prior: EvmStatus, next: EvmStatus): EvmStatus {
     return conflict ? { ...prior, state: 'conflict' } : next;
 }
 
-// One durable job per receipt address. The owner and nonce locks also apply after unpairing.
+// Each new deposit set starts its own job. Owner and nonce locks survive unpairing.
 export class EvmJournal {
     constructor(private readonly db: DatabaseSync) {
+        accountTables(db, 'evm');
         db.exec(`
-            CREATE TABLE IF NOT EXISTS evm_jobs (
-                id TEXT PRIMARY KEY, wallet TEXT NOT NULL, owner TEXT NOT NULL, scope TEXT NOT NULL,
-                receipt TEXT NOT NULL, source TEXT NOT NULL UNIQUE, target TEXT NOT NULL, payer TEXT NOT NULL,
-                UNIQUE(scope, receipt)
-            );
-            CREATE INDEX IF NOT EXISTS evm_wallet ON evm_jobs(wallet);
             CREATE TABLE IF NOT EXISTS evm_legs (
                 id TEXT PRIMARY KEY, job TEXT NOT NULL REFERENCES evm_jobs(id), step TEXT NOT NULL,
                 sender TEXT NOT NULL, nonce INTEGER NOT NULL, txid TEXT NOT NULL UNIQUE,
@@ -75,6 +70,10 @@ export class EvmJournal {
         }
     }
 
+    history(wallet: string, scope: Scope, address: string): ReceiptHistory {
+        return accountHistory(this.db, 'evm', wallet, scope, addressKey(address), checkedStatus);
+    }
+
     occupied(wallet: string, scope: Scope, receipt: string): boolean {
         return !!this.db.prepare('SELECT 1 FROM evm_jobs WHERE wallet=? AND scope=? AND receipt=?')
             .get(wallet, scope.id, receipt);
@@ -84,17 +83,18 @@ export class EvmJournal {
     // Check custody for every restored job without applying the live nonce gate to historical signatures.
     checkRoles(wallet: string, intent: EvmIntent) {
         const { scope, target, item, feeAddress } = intent;
-        const owner = custodian(scope);
+        const owner = assertJournalOwner(this.db, wallet, scope);
         const source = addressKey(item.address);
         const payer = addressKey(feeAddress);
         const destination = addressKey(target);
         // Pairing removal can clear the address cache. The journal still protects all three address roles.
         const reused = this.db.prepare(`SELECT 1 FROM evm_jobs WHERE
             source IN (:payer, :target) OR payer IN (:source, :target) OR target IN (:source, :payer)
-            OR (owner<>:owner AND (wallet=:wallet OR source=:source OR payer=:payer OR target=:target))
-            LIMIT 1`).get({ ':source': source, ':payer': payer, ':target': destination, ':owner': owner, ':wallet': wallet });
-        if (reused || this.db.prepare('SELECT 1 FROM sweep_jobs WHERE wallet=? AND owner<>? LIMIT 1').get(wallet, owner)
-            || this.db.prepare('SELECT 1 FROM tron_jobs WHERE wallet=? AND owner<>? LIMIT 1').get(wallet, owner)) {
+            OR (owner<>:owner AND wallet<>:wallet AND (source=:source OR payer=:payer OR target=:target))
+            OR (scope=:scope AND receipt=:receipt AND source<>:source)
+            LIMIT 1`).get({ ':source': source, ':payer': payer, ':target': destination, ':owner': owner, ':wallet': wallet,
+                ':scope': scope.id, ':receipt': item.ref });
+        if (reused) {
             throw new InputError('钱包归属或地址用途冲突，请为每个保管方分开使用收款、补费和总钱包地址。');
         }
         valid(new Set([source, payer, destination]).size === 3);
@@ -104,12 +104,16 @@ export class EvmJournal {
     check(wallet: string, intent: EvmIntent, previous: string | null): void {
         const { scope, item, from, nonce } = intent;
         const { source, payer, destination } = this.checkRoles(wallet, intent);
-        const prior = this.db.prepare(`SELECT j.wallet, j.scope, j.receipt, j.target, j.payer, l.id AS leg, l.status, l.step
-            FROM evm_jobs j JOIN evm_legs l ON l.job=j.id WHERE j.source=? ORDER BY l.rowid DESC LIMIT 1`)
+        const prior = this.db.prepare(`SELECT j.wallet, j.scope, j.receipt, j.target, j.payer, j.deposits, l.id AS leg, l.status, l.step
+            FROM evm_jobs j LEFT JOIN evm_legs l ON l.job=j.id WHERE j.source=? ORDER BY j.rowid DESC,l.rowid DESC LIMIT 1`)
             .get(source);
-        if (!previous && prior) throw new InputError('该收款地址已有归集记录，请先核对原交易。');
+        if (!previous && !prior) valid(!intent.previousSweep);
+        if (!previous && prior && !freshDeposits(this.history(wallet, scope, item.address), intent)) {
+            throw new InputError('该收款地址已有归集记录，请先核对原交易。');
+        }
         if (previous) {
             valid(prior && prior.wallet === wallet && prior.scope === scope.id && prior.receipt === item.ref &&
+                (prior.deposits === null || prior.deposits === deposits(intent)) &&
                 prior.target === destination && prior.payer === payer && prior.leg === previous &&
                 checkedStatus(JSON.parse(String(prior.status))).state === 'confirmed' &&
                 ((prior.step === 'fund' && intent.step === 'token') || (prior.step === 'token' && intent.step === 'refund')));
@@ -134,8 +138,8 @@ export class EvmJournal {
                 valid(this.db.prepare('SELECT 1 FROM evm_legs WHERE id=? AND job=?').get(previous, job));
             } else {
                 valid(id === job && (step === 'eth' || step === 'fund' || step === 'token'));
-                this.db.prepare('INSERT INTO evm_jobs(id,wallet,owner,scope,receipt,source,target,payer) VALUES(?,?,?,?,?,?,?,?)')
-                    .run(job, wallet, custodian(scope), scope.id, item.ref, addressKey(item.address), addressKey(target), addressKey(feeAddress));
+                this.db.prepare('INSERT INTO evm_jobs(id,wallet,owner,scope,receipt,source,target,payer,deposits) VALUES(?,?,?,?,?,?,?,?,?)')
+                    .run(job, wallet, custodian(scope), scope.id, item.ref, addressKey(item.address), addressKey(target), addressKey(feeAddress), deposits(intent));
             }
             const initial = JSON.stringify({ state: 'unknown' });
             this.db.prepare('INSERT INTO evm_legs(id,job,step,sender,nonce,txid,sealed,status) VALUES(?,?,?,?,?,?,?,?)')
@@ -153,7 +157,7 @@ export class EvmJournal {
 
     read(wallet: string, id: string) {
         ref(id);
-        const row = this.db.prepare(`SELECT l.*,j.scope,j.receipt,j.owner,j.source,j.target,j.payer
+        const row = this.db.prepare(`SELECT l.*,j.scope,j.receipt,j.owner,j.source,j.target,j.payer,j.deposits
             FROM evm_legs l JOIN evm_jobs j ON j.id=l.job WHERE j.wallet=? AND l.id=?`).get(wallet, id);
         valid(row && row.sealed instanceof Uint8Array);
         const status = checkedStatus(JSON.parse(String(row.status)));
@@ -163,7 +167,8 @@ export class EvmJournal {
     verify(wallet: string, archive: EvmArchive): EvmStatus {
         const { row, status } = this.read(wallet, archive.id);
         const { intent: i } = archive;
-        valid(row.job === archive.job && row.step === i.step && row.txid === archive.signed.txid && row.nonce === i.nonce &&
+        valid((row.deposits === null || row.deposits === deposits(i)) &&
+            row.job === archive.job && row.step === i.step && row.txid === archive.signed.txid && row.nonce === i.nonce &&
             row.sender === addressKey(i.from) && row.source === addressKey(i.item.address) && row.target === addressKey(i.target)
             && row.payer === addressKey(i.feeAddress) && row.owner === custodian(i.scope) && row.scope === i.scope.id && row.receipt === i.item.ref);
         return status;

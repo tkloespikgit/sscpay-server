@@ -491,6 +491,7 @@ APP_LOCALE=zh_CN                    # 后台默认语言，可选 en
 FILAMENT_PLATFORM_DOMAIN=sma.example.com   # 平台面板：超级管理员 + 商户级管理员登录
 FILAMENT_MERCHANT_DOMAIN=applo.example.com # 商户面板：商户自己的管理员登录
 API_DOMAIN=apios.example.com               # 商户 API：下单/查询/发货；支付网关 webhook 不受此限制
+# WALLET_BASE_URL=https://apios.example.com  # 钱包独立站点，留空使用 APP_URL。已配对的主网钱包须保留原站点。
 
 DB_CONNECTION=mysql
 DB_HOST=127.0.0.1
@@ -542,6 +543,10 @@ BAIDU_TRANSLATE_SECRET_KEY=…
 ### 11.4 生产部署要点
 
 > 📘 更完整的上线运维配置（www-data 运行身份、目录权限、Crontab、Supervisor、logrotate、Nginx/PHP-FPM、发布流程与检查清单）见 [`doc/deployment.md`](doc/deployment.md)。
+
+**独立钱包**　从 0.10.0 起可在钱包首页[扫描收款地址](doc/blockchain-local-sweep-guide.md#独立运行和可选配对)，按链上实际确认金额手动或自动归集。后台配对可选。0.10.1 支持[同一地址多次补款](doc/blockchain-local-sweep-guide.md#客户向原地址补款)，每次只归集新确认且尚未转出的来款。配对并同步地址后，已确认的归集分笔显示在订单详情的区块链信息中，不影响订单状态和商户余额。
+
+**钱包发布**　按[首次配置与验收说明](doc/deployment.md#3211-钱包本机打包与后台发布)在 Apple Silicon Mac 上准备工具和签名材料。提交钱包改动后，双击 [打包钱包.command](wallet/打包钱包.command)，或在 `wallet/` 目录执行 `npm run release -- main`（测试分支用 `npm run release -- dev`）。站点部署到对应版本后，由超级管理员到「平台管理 → 钱包版本发布」上传 `wallet/release/sscpay-wallet-signed-<完整版本>.zip`。三平台验签通过后统一发布。普通网站更新无需重新打包钱包。
 
 **Crontab**（Laravel 调度入口）：
 
@@ -595,7 +600,7 @@ environment=APP_ENV="production"
 - 零停机发布：`php artisan queue:restart`（写时间戳到 Redis cache，Worker 处理完当前 Job 自行退出后由 Supervisor 拉起；**依赖 Redis 连通性**）；两个进程池都要重启，`queue:restart` 会对所有 worker 生效；
 - 配置 `/etc/logrotate.d/order-system` 做日志轮转，轮转后确保新文件属主为 `www-data`。
 
-**部署后检查清单**：`php artisan config:cache && route:cache && view:cache`、`php artisan filament:upgrade`、`storage:link`（如使用 public 磁盘）、确认 `APP_KEY` 与生产环境一致（换了 key 会导致已加密的 `api_key` 无法解密）。
+**部署后检查**　确认 [deploy.sh](deploy.sh) 已更新 Filament 资源并刷新配置、路由和视图缓存，保留钱包部署分支和目录树信息。使用 public 磁盘时检查 `storage:link`，并确认 `APP_KEY` 与生产环境一致，避免已加密的 `api_key` 无法解密。
 
 ---
 

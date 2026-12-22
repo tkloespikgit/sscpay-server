@@ -1,4 +1,5 @@
 import type { Scope } from '../contracts.js';
+import type { LocalBoundary } from './previous-sweep.js';
 import type { Item } from './sync-protocol.js';
 
 export const shastaGenesis = '0000000000000000de1aa88295e1fcf982742f773e0419c5a9c134c994a9059e';
@@ -13,6 +14,7 @@ export interface TronProof {
 }
 
 export interface TronContext {
+    previousSweep?: LocalBoundary;
     scope: Scope;
     item: Item;
     proofs: TronProof[];

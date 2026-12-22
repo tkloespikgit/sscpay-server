@@ -14,11 +14,13 @@ class WalletReleaseService
 {
     private const RETAINED_VERSIONS = 4;
 
+    public function __construct(private WalletArtifactPublisher $publisher) {}
+
     /** A server-side override may pin a channel, but must never cross deployment branches. */
     public static function activeChannel(): ?string
     {
         $channel = config('wallet-release.channel', 'main');
-        $branch = config('services.wallet_build.branch');
+        $branch = config('wallet-release.branch');
         if ($branch !== null && $branch !== $channel) {
             return null;
         }
@@ -34,7 +36,7 @@ class WalletReleaseService
         return self::activeChannel() ?? throw new RuntimeException('钱包发布渠道与部署分支或站点环境不匹配。');
     }
 
-    private function packageVersion(): string
+    public function targetVersion(): string
     {
         $package = json_decode(File::get(config('wallet-release.package')), true, 32, JSON_THROW_ON_ERROR);
         $version = $package['version'] ?? null;
@@ -54,14 +56,14 @@ class WalletReleaseService
         return $version.'-dev.'.$tree;
     }
 
-    /** Read-only status for the download dialog. Never contact GitHub in a web request. */
+    /** Read-only status for the download dialog. */
     public function buildStatus(?string $installed): string
     {
         try {
             if (! filled(config('wallet-release.public_key'))) {
                 return 'disabled';
             }
-            $version = $this->packageVersion();
+            $version = $this->targetVersion();
             Manifest::decodePublicKey(config('wallet-release.public_key'));
             if (($installed === null && $this->latestVersion() !== null)
                 || ($installed && $installed !== $version && Cache::has($this->failureKey($installed)))
@@ -72,7 +74,7 @@ class WalletReleaseService
                 return 'published';
             }
 
-            return app(WalletBuildRequest::class)->status($version) ?? 'waiting';
+            return 'waiting';
         } catch (Throwable) {
             return 'sync_failed';
         }
@@ -85,7 +87,6 @@ class WalletReleaseService
 
     private function recordFailure(string $version, bool $failed): void
     {
-        // A monitoring failure cannot replace a successful promotion or expose the storage URL.
         if (app()->bound('cache')) {
             rescue(fn () => $failed
                 ? Cache::put($this->failureKey($version), true, 86400)
@@ -96,10 +97,29 @@ class WalletReleaseService
     /** @return array{version:string,status:string} */
     public function sync(bool $dryRun = false): array
     {
+        return $this->synchronize($dryRun);
+    }
+
+    /**
+     * The caller must remove its private upload in all outcomes. The scheduler only reads offline deliveries.
+     *
+     * @return array{version:string,status:string}
+     */
+    public function publishBundle(string $path, string $expectedVersion): array
+    {
+        return $this->synchronize(false, $path, $expectedVersion);
+    }
+
+    /** @return array{version:string,status:string} */
+    private function synchronize(bool $dryRun, ?string $bundle = null, ?string $expectedVersion = null): array
+    {
         if (! filled(config('wallet-release.public_key'))) {
             return ['status' => 'disabled', 'version' => ''];
         }
-        $version = $this->packageVersion();
+        $version = $this->targetVersion();
+        if ($bundle !== null && $expectedVersion !== $version) {
+            throw new RuntimeException('钱包上传版本与当前部署目标不符。');
+        }
         if (version_compare(explode('-', $version, 2)[0], '0.8.0', '<=')) {
             return ['status' => 'disabled', 'version' => $version];
         }
@@ -113,6 +133,9 @@ class WalletReleaseService
 
         $root = $this->root();
         File::ensureDirectoryExists($root, 0700);
+        if (is_link($root.'/.sync.lock')) {
+            throw new RuntimeException('钱包发布锁无效。');
+        }
         $lock = fopen($root.'/.sync.lock', 'c');
         if (! $lock) {
             throw new RuntimeException('钱包发布目录不可用。');
@@ -123,7 +146,7 @@ class WalletReleaseService
                 return ['status' => 'busy', 'version' => $version];
             }
 
-            $status = $this->publish($version, false);
+            $status = $this->publish($version, false, $bundle);
             if (in_array($status, ['published', 'unchanged', 'older'], true)) {
                 $this->recordFailure($version, false);
                 try {
@@ -142,11 +165,11 @@ class WalletReleaseService
         }
     }
 
-    private function publish(string $version, bool $dryRun): string
+    private function publish(string $version, bool $dryRun, ?string $bundle = null): string
     {
         $channel = $this->channel();
         $dev = $channel === 'dev';
-        $snapshot = $dev && ! $dryRun ? $this->configurationSnapshot() : null;
+        $snapshot = $dryRun ? null : $this->configurationSnapshot();
         $current = $this->latestVersion();
         if ($current === $version || (! $dev && $current !== null && version_compare($version, $current, '<'))) {
             $this->inspect($current, ! $dryRun);
@@ -158,29 +181,21 @@ class WalletReleaseService
         if ($dev && is_dir($root.'/'.$version)) {
             // A previously deployed tree may be checked out again. Revalidate before switching back.
             $this->inspect($version, ! $dryRun);
+            if ($bundle !== null) {
+                throw new RuntimeException('已保留的开发版需通过同步重新启用，不允许覆盖。');
+            }
 
             return $dryRun ? 'ready' : $this->activateDev($version, $snapshot);
         }
 
-        $incoming = null;
-        if (config('wallet-release.disk') === 'local') {
-            $incoming = $this->localIncoming($version, $channel);
-            if ($incoming === null) {
-                return 'pending';
-            }
-            if ($dryRun) {
-                $this->inspect($version, false, $incoming);
+        $source = $bundle ?? $this->localIncoming($version, $channel);
+        if ($source === null) {
+            return 'pending';
+        }
+        if ($dryRun) {
+            $this->inspect($version, false, $source);
 
-                return 'ready';
-            }
-        } else {
-            if (config('services.wallet_build.branch') !== $channel
-                || (blank(config('services.wallet_build.artifact_token')) && blank(config('services.wallet_build.token')))) {
-                return 'pending';
-            }
-            if ($dryRun) {
-                return 'download';
-            }
+            return 'ready';
         }
 
         // Readers see either complete version. A crash before rename leaves only a hidden staging directory.
@@ -190,10 +205,10 @@ class WalletReleaseService
         }
 
         try {
-            if ($incoming !== null) {
-                $this->stageLocalFiles($incoming, $stage, $version);
-            } elseif (! app(WalletArtifactPublisher::class)->stage($stage, $version, $channel)) {
-                return 'pending';
+            if ($bundle === null) {
+                $this->stageLocalFiles($source, $stage, $version);
+            } else {
+                $this->publisher->stage($bundle, $stage, $version, $channel);
             }
 
             $this->inspect($version, true, $stage);
@@ -201,7 +216,7 @@ class WalletReleaseService
             if (File::put($stage.'/platforms.json', $layout) !== strlen($layout)) {
                 throw new RuntimeException('无法保存钱包发布平台记录。');
             }
-            if (app()->isDownForMaintenance() || $version !== $this->packageVersion()) {
+            if (app()->isDownForMaintenance() || $version !== $this->targetVersion() || $snapshot !== $this->configurationSnapshot()) {
                 return 'deferred';
             }
             if (is_link($root.'/'.$version) || file_exists($root.'/'.$version) || ! rename($stage, $root.'/'.$version)) {
@@ -227,7 +242,7 @@ class WalletReleaseService
 
     private function activateDev(string $version, ?string $snapshot): string
     {
-        if (app()->isDownForMaintenance() || $version !== $this->packageVersion() || $snapshot !== $this->configurationSnapshot()) {
+        if (app()->isDownForMaintenance() || $version !== $this->targetVersion() || $snapshot !== $this->configurationSnapshot()) {
             return 'deferred';
         }
 
@@ -247,7 +262,7 @@ class WalletReleaseService
         return 'published';
     }
 
-    /** Private offline delivery is opt-in and never uses the site's default storage disk. */
+    /** Offline delivery must never use the site's default storage disk. */
     private function localIncoming(string $version, string $channel): ?string
     {
         $disk = config('filesystems.disks.local');
@@ -256,6 +271,9 @@ class WalletReleaseService
         }
 
         $directory = Storage::disk('local')->path(rtrim(Manifest::incomingPath($channel, $version), '/'));
+        if (is_link($directory) || is_link(dirname($directory)) || ($channel === 'dev' && is_link(dirname($directory, 2)))) {
+            throw new RuntimeException('钱包投递目录无效。');
+        }
         foreach (array_keys(Manifest::PLATFORMS) as $platform) {
             if (! is_file($directory.'/'.Manifest::filename($version, $platform).'.sig')) {
                 return null;

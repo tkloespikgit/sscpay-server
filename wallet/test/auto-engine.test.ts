@@ -18,6 +18,7 @@ import { WalletSession } from '../src/core/session.js';
 import { activateMainnet, clearMainnet, mainnetDepth, tronMainnetGenesis } from '../src/core/mainnet.js';
 import { contracts } from '../src/core/payment-config.js';
 import { custodian } from '../src/core/sweep-journal.js';
+import { reportSweeps } from '../src/core/sweep-reports.js';
 import { AutomaticBlocked } from '../src/core/sweep-errors.js';
 import { signRequest } from '../src/core/sign-request.js';
 import { deviceKey, hash, type Item, type Transport } from '../src/core/sync-protocol.js';
@@ -53,16 +54,16 @@ async function setup(t: TestContext, coin: number, mainnet = false, path = ':mem
     const tron = coin === 4;
     const branch = wallet.branches[coin]!;
     const inputs = new Map<string, UtxoInput>();
-    function receipt(index: number): Item {
+    function receipt(index: number, round = 1): Item {
         const address = derivePublicAddress(branch, index);
-        const units = policy.maxAmount;
+        const units = round === 1 ? policy.maxAmount : String(BigInt(policy.maxAmount) / 2n);
         const reference = hash('receipt' + index);
-        let tx_hash = hash('incoming' + index);
+        let tx_hash = hash('incoming' + index + '-' + round);
         if (utxo) {
             const params = mainnet ? (coin === 0 ? NETWORK : { ...NETWORK, pubKeyHash: 0x30 }) : TEST_NETWORK;
             const tx = Transaction.fromRaw(RawTx.encode({
                 version: 2, segwitFlag: false, witnesses: undefined, lockTime: 0,
-                inputs: [{ txid: Buffer.alloc(32, index), index: 1, finalScriptSig: Uint8Array.of(1), sequence: 0xffffffff }],
+                inputs: [{ txid: Buffer.alloc(32, index), index: round, finalScriptSig: Uint8Array.of(1), sequence: 0xffffffff }],
                 outputs: [{ amount: BigInt(units), script: OutScript.encode(Address(params).decode(address)) }],
             }));
             tx_hash = tx.id;
@@ -146,7 +147,16 @@ async function setup(t: TestContext, coin: number, mainnet = false, path = ':mem
     const trx = tron ? f.shasta(true).intent.snapshot : null;
     const evmNode: EvmNode = {
         async inspect(context) {
-            if (context.item.ref === manual.ref) return f.ethereum().intent.snapshot;
+            if (context.item.ref === manual.ref) {
+                const snapshot = f.ethereum().intent.snapshot;
+                if (context.previousSweep) {
+                    snapshot.sourceNonce = context.previousSweep.nonce ?? snapshot.sourceNonce + 1;
+                    const amount = context.item.evidence[0]!.units;
+                    if (coin === 2) snapshot.sourceWei = String(BigInt(amount) + BigInt(context.previousSweep.remainingWei!));
+                    else snapshot.tokenUnits = amount;
+                }
+                return snapshot;
+            }
             assert.equal(context.minimum, Math.max(state.minimum, policy.confirmations));
             return structuredClone(eth!);
         },
@@ -154,7 +164,11 @@ async function setup(t: TestContext, coin: number, mainnet = false, path = ':mem
     };
     const tronNode: TronNode = {
         async inspect(context, locked) {
-            if (context.item.ref === manual.ref) return locked ?? f.shasta().intent.snapshot;
+            if (context.item.ref === manual.ref) {
+                const snapshot = locked ?? f.shasta().intent.snapshot;
+                if (context.previousSweep && !locked) snapshot.tokenUnits = context.item.evidence[0]!.units;
+                return snapshot;
+            }
             assert.equal(context.minimum, Math.max(state.minimum, policy.confirmations));
             return structuredClone(trx!);
         },
@@ -212,7 +226,7 @@ async function setup(t: TestContext, coin: number, mainnet = false, path = ':mem
         await sweep.execute(wallet, data, { kind: 'evmCheck', id, nodeUrl });
         return id;
     };
-    return { wallet, engine, policy, scope, item, manual, pair, rosters, signal, state, sent, prepare, authorize,
+    return { wallet, engine, policy, scope, item, manual, pair, receipt, receipts, rosters, signal, state, sent, prepare, authorize,
         observe, verify, trial, resolve, eth, trx, store, secrets, sync, password, passphrase,
         evmNode, tronNode, signedUtxo, vault, close, backup: Buffer.from(backup) };
 }
@@ -491,6 +505,48 @@ test('pairing again with the same custody identity and scope revokes the previou
     assert.equal(await f.create().session.resume(), false);
     assert.equal(f.runner.recoverable, false);
 });
+
+for (const [coin, name] of ['BTC', 'LTC', 'ETH', 'ERC20', 'TRC20'].entries()) {
+    test('paired ' + name + ' automatically sweeps only the top-up after a manual underpayment transfer', async t => {
+        const f = await setup(t, coin, true);
+        const { manual, store, scope, wallet, signal, policy, engine } = f;
+        Object.assign(manual, { version: 2, status: 'confirmed', credited: false });
+        const update = (row: Item) => {
+            f.receipts.set(row.ref, row);
+            store.commit(scope.id, [row, f.item], { reset: true, more: false, cursor: hash(scope.id) });
+        };
+        update(manual);
+        const original = await f.trial();
+        const supplement = f.receipt(manual.index, 2);
+        const cumulative = { ...supplement, version: 3, evidence: [...manual.evidence, ...supplement.evidence] };
+        update(cumulative);
+        assert.deepEqual(store.snapshot(wallet, scope, [manual.ref]), [cumulative]);
+        const expected = { ...cumulative, evidence: supplement.evidence };
+        assert.deepEqual(store.selected(wallet, scope, [manual.ref]), [expected]);
+        assert.deepEqual([...store.automaticReceipts(wallet, scope)].find(i => i.ref === manual.ref), expected);
+        assert.equal(await f.verify(), original);
+        const plan = await engine.prepare(wallet, policy, manual.ref, null, signal.signal);
+        await plan.confirm(await f.authorize(), () => {});
+        assert.equal((await engine.observe(wallet, policy, manual.ref, plan.quote.id, signal.signal)).state, 'confirmed');
+        assert.deepEqual(store.history(wallet, scope, manual.address).consumed, cumulative.evidence);
+        assert.equal([...store.automaticReceipts(wallet, scope)].some(i => i.ref === manual.ref), false);
+        await assert.rejects(f.trial(), /占用/);
+        assert.equal(new Set(f.sent).size, 2);
+        const reports = new Map<string, string>();
+        const flush = () => reportSweeps(store, wallet, f.secrets, async request => {
+            const body = JSON.parse(request.body);
+            assert.equal(body.address, manual.address);
+            reports.set(body.tx_hash, body.amount_units);
+            return { status: 200, json: '{"recorded":true}' };
+        }, signal.signal);
+        assert.equal(await flush(), 2);
+        assert.equal(await flush(), 0);
+        const [first, second] = f.sent.map(id => id.replace(/^0x/, ''));
+        assert.ok(first && second && reports.has(first));
+        assert.equal(reports.get(second), plan.quote.units);
+        assert.ok(BigInt(reports.get(first)!) > BigInt(plan.quote.units));
+    });
+}
 
 for (const mainnet of [false, true]) for (const [coin, name] of ['BTC', 'LTC', 'ETH', 'ERC20', 'TRC20'].entries()) {
     test((mainnet ? 'Mainnet ' : 'Testnet ') + name + ' verifies a manual transfer, signs with its branch and reconciles each step', async t => {

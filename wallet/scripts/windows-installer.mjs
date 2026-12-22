@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { releaseName, versionNumber } from './verify-release.mjs';
-import { releaseChannel } from './release-ci.mjs';
+import { releaseChannel } from './release.mjs';
 
 const project = resolve(import.meta.dirname, '..');
 const { version } = JSON.parse(readFileSync(join(project, 'package.json')));
@@ -39,7 +39,7 @@ export function stageWindows(dir, runtime, channel, archive) {
     if (!lstatSync(join(dir, 'Uninstall.exe')).isFile()) throw Error('缺少卸载程序');
     if (channel !== 'candidate') {
         if (existsSync(windows)) throw Error('请使用干净的 Windows 构建目录');
-        // Move only the runtime and generated uninstaller to the signing job.
+        // Only the runtime and the generated uninstaller proceed to signing.
         const stage = join(dir, 'windows');
         mkdirSync(stage);
         renameSync(app, join(stage, 'app'));
@@ -63,7 +63,7 @@ export function assembleWindows(dir, output, channel = 'candidate') {
     renameSync(join(dir, installer), output);
 }
 
-// Called on a fresh build runner after both payload executables have been signed.
+// Assemble only after signing both payload executables.
 if (import.meta.main) {
     const output = join(project, 'release/stable', releaseName('win32-x64', version));
     mkdirSync(join(project, 'release/stable'), { recursive: true });

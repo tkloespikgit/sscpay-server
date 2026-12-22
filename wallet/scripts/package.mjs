@@ -4,7 +4,7 @@ import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, re
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { archiveName, manifest, releaseName, sha256 } from './verify-release.mjs';
-import { releaseChannel, releaseUi, updateTrust } from './release-ci.mjs';
+import { releaseChannel, releaseUi, updateTrust } from './release.mjs';
 import { stageWindows } from './windows-installer.mjs';
 
 const project = resolve(import.meta.dirname, '..');
@@ -33,12 +33,26 @@ function run(command, args, cwd) {
 async function electronArchive() {
     const cache = process.platform === 'darwin' ? join(homedir(), 'Library/Caches/electron')
         : join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'electron');
-    const paths = [join(cacheRoot, 'cache', zip)];
+    const local = join(cacheRoot, 'cache', zip);
+    const paths = [local];
     if (existsSync(cache)) {
         for (const item of readdirSync(cache)) paths.push(join(cache, item, zip));
     }
-    const file = paths.find(path => existsSync(path) && lstatSync(path).isFile());
-    if (!file) throw Error('请先下载官方运行包到 release/cache/。https://github.com/electron/electron/releases/download/v' + electron + '/' + zip);
+    let file = paths.find(path => existsSync(path) && lstatSync(path).isFile());
+    if (!file) {
+        const url = 'https://github.com/electron/electron/releases/download/v' + electron + '/' + zip;
+        if (!stable) throw Error('请先下载官方运行包到 release/cache/。' + url);
+        const temp = mkdtempSync(join(cacheRoot, 'cache', '.download-'));
+        try {
+            const incoming = join(temp, zip);
+            run('curl', ['-fsSL', '--proto', '=https', '--retry', '3', '--max-time', '300', '-o', incoming, url]);
+            if (await sha256(incoming) !== checksum) throw Error('Electron 下载摘要不符');
+            renameSync(incoming, local);
+            file = local;
+        } finally {
+            rmSync(temp, { recursive: true, force: true });
+        }
+    }
     if (lock.packages['node_modules/electron'].version !== electron || await sha256(file) !== checksum) {
         throw Error('Electron 版本或摘要不符');
     }

@@ -6,7 +6,7 @@ import type { Result, Scope, SweepAction, SweepPreview, SweepRecord, SweepView }
 import type { AutomaticRun } from './auto-engine.js';
 import { checkIntent, verifyIntent, type Intent, type SignRequest } from './sign-request.js';
 import { custodian } from './sweep-journal.js';
-import { assertSingleAssignment, assignmentOf, fields, hash, ref, valid, type Item } from './sync-protocol.js';
+import { assertSingleAssignment, assignmentOf, fields, hash, ref, sweepEligible, valid, type Item } from './sync-protocol.js';
 import type { SecretStorage, WalletSync } from './sync.js';
 import type { SyncStore } from './sync-store.js';
 import { EsploraNode } from './utxo-node.js';
@@ -51,8 +51,8 @@ function preview(plan: Plan): SweepPreview {
 function eligible(items: Item[]): void {
     assertSingleAssignment(items);
     const count = items.reduce((sum, item) => sum + item.evidence.length, 0);
-    if (count > 20 || items.some(i => !i.credited || i.review || !i.evidence.length || !['credited', 'resolved'].includes(i.status))) {
-        throw new InputError('请选择已入账且无需复核的收款，每批最多 20 个输入。');
+    if (count > 20 || items.some(i => !sweepEligible(i))) {
+        throw new InputError('请选择链上已确认且证据完整的收款，每批最多 20 个输入。');
     }
 }
 
@@ -98,10 +98,10 @@ export class ManualSweeps {
     private boundary(wallet: PublicWallet, scope: Scope, target: string): void {
         const b = scope.binding;
         if (scope.offline || !['bitcoin-testnet', 'litecoin-testnet', 'bitcoin-mainnet', 'litecoin-mainnet'].includes(b.network)) {
-            throw new InputError('仅在线配对的 BTC 或 LTC 来源可以发起归集。');
+            throw new InputError('请使用本机扫描或配对同步的 BTC、LTC 地址。');
         }
         assertScopeAllowed(scope, this.automatic ? 'auto' : 'sweep');
-        if (this.store.sources(wallet).some(s => !s.offline && custodian(s) !== custodian(scope))) {
+        if (this.store.conflictingOwner(wallet, scope)) {
             throw new InputError('同一钱包已关联不同站点或保管方，暂停签名。请核对原始归属并为各方使用独立钱包。');
         }
         valid(typeof target === 'string' && /^[A-Za-z0-9]{26,90}$/.test(target));
@@ -140,6 +140,26 @@ export class ManualSweeps {
         return { kind: 'sweepRecords', records, warning };
     }
 
+    private async verifyPrevious(wallet: PublicWallet, scope: Scope, items: Item[], node: UtxoNode, signal: AbortSignal): Promise<void> {
+        const checked = new Set<string>();
+        for (const item of items) {
+            const last = this.store.history(wallet, scope, item.address).last;
+            if (!last || checked.has(last.id)) continue;
+            const { spend, signed, proofs } = await this.archive(wallet, last.id);
+            valid(signed.txid === last.txid && spend.inputs.some(input => input.address === item.address));
+            const result = await node.status(spend, signed);
+            signal.throwIfAborted();
+            const journal = this.store.journal;
+            journal.record(wallet.summary.id, last.id, 'observed', result);
+            const status = journal.read(wallet.summary.id, last.id).state;
+            const minimum = Math.max(3, mainnetDepth(scope.binding.network), ...proofs.map(p => p.minimum));
+            if (status.state !== 'confirmed' || status.confirmations! < minimum) {
+                throw new InputError('上轮归集确认状态发生变化，请先核对归集记录。');
+            }
+            checked.add(last.id);
+        }
+    }
+
     private async prepare(wallet: PublicWallet, action: Extract<SweepAction, {kind:'planSweep'}>, signal: AbortSignal): Promise<Result> {
         fields(action, ['kind','id','refs','target','maxRate','maxFee','nodeUrl']);
         const { scope } = this.store.load(wallet, action.id);
@@ -155,7 +175,9 @@ export class ManualSweeps {
         valid(branch);
         const items = this.store.selected(wallet, scope, refs);
         eligible(items);
+        for (const item of items) this.store.assertAvailable(wallet, scope, item);
         const node = this.connect(nodeUrl, branch.network, signal);
+        await this.verifyPrevious(wallet, scope, items, node, signal);
         const proofs = await this.sync.checkSpend(wallet, scope, items, target, signal);
         const inspection = await node.inspect(items);
         compareFunding(inspection, proofs, Math.max(mainnetDepth(branch.network), this.automatic?.confirmations ?? 3));
@@ -178,6 +200,7 @@ export class ManualSweeps {
         this.boundary(wallet, scope, spend.target);
         const selected = this.store.selected(wallet, scope, items.map(item => item.ref));
         valid(isDeepStrictEqual(selected, items));
+        await this.verifyPrevious(wallet, scope, items, node, signal);
         const now = await node.inspect(items);
         compareFunding(now, plan.proofs, Math.max(mainnetDepth(spend.branch.network), this.automatic?.confirmations ?? 3));
         if ((!retry && now.rate !== spend.rate) || !isDeepStrictEqual(now.inputs, spend.inputs)) {

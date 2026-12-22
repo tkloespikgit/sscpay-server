@@ -3,7 +3,10 @@ import { nodeReader } from './balances.js';
 import { assertEvmAllowed, ethereumChainId, evmChainId, sepoliaChainId } from './evm-network.js';
 import { verifyEvm } from './evm-sign.js';
 import type { EvmContext, EvmIntent, EvmNode, EvmSigned, EvmSnapshot, EvmStatus } from './evm.js';
+import type { LocalObservation, LocalPayment } from './local-scan.js';
 import { contracts } from './payment-config.js';
+import { previousReceipts, type LocalBoundary } from './previous-sweep.js';
+import { sweepEligible } from './sync-protocol.js';
 import { InputError } from './wallet.js';
 
 type Rpc = (method: string, params: unknown[]) => Promise<unknown>;
@@ -99,7 +102,8 @@ function validate(context: EvmContext) {
     const chainId = evmChainId(context);
     const { scope, item, target, feeAddress, proofs, contract, refund } = context;
     const binding = scope.binding;
-    check(item.credited && !item.review && ['credited', 'resolved'].includes(item.status) && item.index >= 2 &&
+    if (context.previousSweep) previousReceipts(context.previousSweep, binding.asset === 'ETH' ? 'eth' : 'erc20', proofs);
+    check(sweepEligible(item) && item.index >= 2 &&
         proofs.length > 0 && proofs.length <= 20 && proofs.length === item.evidence.length);
     const addresses = [item.address, target, feeAddress];
     check(new Set(addresses).size === 3 && addresses.every(a => address(a) === a && BigInt(a) > 0xffffn),
@@ -188,13 +192,154 @@ async function account(rpc: Rpc, owner: string, tag: Tag) {
     return { wei: quantity(balance), nonce: integer(count) };
 }
 
-async function tokenBalance(rpc: Rpc, source: string, contract: string, tag: Tag) {
+// Re-anchor the previous signed payment on this node. Returning the debit lets the
+// history reader remove that outgoing movement even if another payment arrived in its block.
+async function previousDebit(rpc: Rpc, tip: Heads, source: string, contract: string | null, previous: LocalBoundary) {
+    const { txid } = previous;
+    const [data, result] = await Promise.all([rpc('eth_getTransactionByHash', [txid]), rpc('eth_getTransactionReceipt', [txid])]);
+    const tx = obj(data);
+    const receipt = obj(result);
+    const location = await locate(rpc, tip, receipt, tx, txid);
+    matches(receipt.status === '0x1' && location.height <= tip.finalized.height && location.height === previous.height &&
+        location.blockHash === previous.blockHash && address(tx.from) === source && address(tx.to) !== source);
+    if (contract) {
+        const events = transfers(receipt, contract);
+        const transfer = events[0];
+        matches(address(tx.to) === address(contract) && events.length === 1 && transfer && transfer.from === source &&
+            transfer.to !== source && transfer.units > 0n);
+        return transfer.units;
+    }
+    matches(integer(tx.nonce) + 1 === previous.nonce && quantity(receipt.gasUsed) === 21_000n &&
+        tx.input === '0x' && quantity(tx.value) > 0n);
+    return quantity(tx.value) + 21_000n * quantity(receipt.effectiveGasPrice);
+}
+
+// Ethereum JSON-RPC has no standard address history index. Locate a balance increase by
+// bracketing it backwards, then require receipts from that exact block to explain the delta.
+async function previousChange(balanceAt: (height: number) => Promise<bigint>, height: number, balance: bigint, floor: number) {
+    let upper = height;
+    let lower = height;
+    let before = balance;
+    for (let jump = 1; lower > floor && before === balance; jump *= 2) {
+        upper = lower;
+        lower = Math.max(floor, height - jump);
+        before = await balanceAt(lower);
+    }
+    if (before >= balance) return null;
+    while (upper - lower > 1) {
+        const mid = lower + Math.floor((upper - lower) / 2);
+        const value = await balanceAt(mid);
+        if (value > balance) return null;
+        if (value === balance) upper = mid;
+        else {
+            lower = mid;
+            before = value;
+        }
+    }
+    return { height: upper, before };
+}
+
+async function incomingTransactions(rpc: Rpc, source: string, contract: string | null, height: number) {
+    const tag = toQuantity(height);
+    if (contract) {
+        const logs = await rpc('eth_getLogs', [{
+            fromBlock: tag, toBlock: tag, address: contract, topics: [transferTopic, null, '0x' + padded(source)],
+        }]);
+        check(Array.isArray(logs));
+        return [...new Set(logs.map(log => hash(obj(log).transactionHash)))];
+    }
+    const mined = obj(await rpc('eth_getBlockByNumber', [tag, true]));
+    check(mined.number === tag && Array.isArray(mined.transactions));
+    return mined.transactions.map(obj).filter(tx => tx.to !== null && address(tx.to) === source &&
+        address(tx.from) !== source && quantity(tx.value) > 0n).map(tx => hash(tx.hash));
+}
+
+async function discoverAddress(rpc: Rpc, tip: Heads, source: string, contract: string | null, minimum: number,
+    previous?: LocalBoundary): Promise<LocalObservation> {
+    check(address(source) === source);
+    const read = async (tag: Tag | string): Promise<bigint> => {
+        if (!contract) return quantity(await rpc('eth_getBalance', [source, tag]));
+        const result = await rpc('eth_call', [{ to: contract, data: '0x70a08231' + padded(source) }, tag]);
+        if (result === '0x' && typeof tag === 'string' && await rpc('eth_getCode', [contract, tag]) === '0x') return 0n;
+        return word(result);
+    };
+    const [latest, confirmed] = await Promise.all([read(pin(tip.latest)), read(pin(tip.finalized))]);
+    if (latest !== confirmed) return 'pending';
+    const spent = previous && previousReceipts(previous, contract ? 'erc20' : 'eth');
+    const remaining = BigInt(previous?.remainingWei ?? '0');
+    if (confirmed < remaining) return 'unsupported';
+    if (confirmed === remaining) return 'empty';
+    if (await rpc('eth_getCode', [source, pin(tip.latest)]) !== '0x') return 'unsupported';
+    const debit = previous ? await previousDebit(rpc, tip, source, contract, previous) : 0n;
+    if (previous && !contract && integer(await rpc('eth_getTransactionCount', [source, pin(tip.finalized)])) !== previous.nonce) {
+        return 'unsupported';
+    }
+    const floor = previous ? (previous.startHeight ?? previous.height) - 1 : 0;
+    const history = async (height: number) => {
+        if (previous && height === floor) return 0n;
+        try {
+            // Before the last transfer the source still held its output and gas.
+            // Measure only changes above that baseline. Earlier incoming events are
+            // excluded below by hash and position, including in the boundary block.
+            const held = remaining + (previous && height < previous.height ? debit : 0n);
+            return await read(toQuantity(height)) - held;
+        } catch {
+            throw new InputError('无法读取 Ethereum 历史余额，请使用支持历史状态的归档节点。');
+        }
+    };
+    const payments: LocalPayment[] = [];
+    let height = tip.finalized.height;
+    let balance = confirmed - remaining;
+    while (balance > 0n) {
+        if (payments.length === 20) return 'unsupported';
+        const change = await previousChange(history, height, balance, floor);
+        if (!change || change.before < 0n) return 'unsupported';
+        if (tip.latest.height - change.height + 1 < minimum) return 'pending';
+        const ids = await incomingTransactions(rpc, source, contract, change.height);
+        if (ids.length > 20 + (spent?.size ?? 0)) return 'unsupported';
+        let incoming = 0n;
+        for (const id of ids) {
+            const [receiptData, txData] = await Promise.all([
+                rpc('eth_getTransactionReceipt', [id]), rpc('eth_getTransactionByHash', [id]),
+            ]);
+            const receipt = obj(receiptData);
+            const tx = obj(txData);
+            const location = await locate(rpc, tip, receipt, tx, id);
+            matches(location.height === change.height);
+            if (receipt.status === '0x0') continue;
+            const events = contract ? transfers(receipt, contract)
+                .filter(log => log.to === source && log.from !== source && log.units > 0n)
+                .map(log => ({ position: 'log:' + log.index, units: log.units })) :
+                [{ position: 'native:0', units: quantity(tx.value) }];
+            if (!contract) matches(address(tx.to) === source && address(tx.from) !== source);
+            for (const { position, units } of events) {
+                if (spent?.has(id.slice(2) + ':' + position)) continue;
+                if (payments.length === 20) return 'unsupported';
+                incoming += units;
+                payments.push({ tx_hash: id.slice(2), position, units: String(units),
+                    height: location.height, block_hash: location.blockHash });
+            }
+        }
+        // Internal ETH transfers and addresses with mixed spending history require individual review.
+        if (incoming !== balance - change.before) return 'unsupported';
+        height = change.height - 1;
+        balance = change.before;
+    }
+    return payments;
+}
+
+async function tokenCode(rpc: Rpc, contract: string, tag: Tag) {
     const code = await rpc('eth_getCode', [contract, tag]);
     check(typeof code === 'string' && /^0x(?:[\da-fA-F]{2})+$/.test(code) && !code.toLowerCase().startsWith('0xef0100'),
         'USDT 合约缺失或存在委托执行。');
-    const call = async (data: string) => word(await rpc('eth_call', [{ to: contract, data }, tag]));
-    check(await call('0x313ce567') === 6n, 'USDT 合约精度不符。');
-    return { code, units: await call('0x70a08231' + padded(source)) };
+    check(word(await rpc('eth_call', [{ to: contract, data: '0x313ce567' }, tag])) === 6n, 'USDT 合约精度不符。');
+    return code;
+}
+
+async function tokenBalance(rpc: Rpc, source: string, contract: string, tag: Tag) {
+    const code = await tokenCode(rpc, contract, tag);
+    const units = word(await rpc('eth_call', [{ to: contract, data: '0x70a08231' + padded(source) }, tag]));
+    return { code, units };
 }
 
 async function tokenGas(rpc: Rpc, context: EvmContext, units: bigint, balance: bigint, cap: bigint, priority: bigint,
@@ -242,8 +387,10 @@ async function snapshot(rpc: Rpc, tip: Heads, context: EvmContext, sum: bigint, 
         check(locked.sourceWei === String(origin.wei) && locked.sourceNonce === origin.nonce &&
             locked.tokenUnits === String(expected), '来源余额或交易序号与原计划不符。');
     }
-    if (!token && !refund) check(origin.wei === sum, 'ETH 余额与核准来款不符，请核对追加或内部转账。');
+    if (!token && !refund) check(origin.wei === sum + BigInt(context.previousSweep?.remainingWei ?? '0') &&
+        (!context.previousSweep || origin.nonce === context.previousSweep.nonce), 'ETH 余额、序号与核准来款不符，请核对追加或内部转账。');
     let contractCode: string | undefined;
+    let heldDuringRefund: bigint | undefined;
     for (const tag of [latest, pin(tip.finalized), 'pending'] as const) {
         await Promise.all([source, target, feeAddress].map(async owner => {
             check(await rpc('eth_getCode', [owner, tag]) === '0x', '来源、总钱包和手续费账户必须是无代码的普通地址。');
@@ -254,7 +401,11 @@ async function snapshot(rpc: Rpc, tip: Heads, context: EvmContext, sum: bigint, 
         }
         if (contract) {
             const state = await tokenBalance(rpc, source, contract, tag);
-            check(state.units === expected && (!contractCode || state.code === contractCode), 'USDT 余额或合约发生变化，请复核。');
+            // A refund returns only proven ETH to the fee account. Any later USDT
+            // stays in the source and is excluded from this operation's tokenUnits.
+            if (refund && origin.nonce > 0) heldDuringRefund ??= state.units;
+            check(state.units === (heldDuringRefund ?? expected) && (!contractCode || state.code === contractCode),
+                'USDT 余额或合约发生变化，请复核。');
             contractCode = state.code;
         }
     }
@@ -263,7 +414,7 @@ async function snapshot(rpc: Rpc, tip: Heads, context: EvmContext, sum: bigint, 
     const budget = BigInt(gasLimit) * cap;
     if (!token || budget > origin.wei) {
         const to = token ? source : refund ? feeAddress : target;
-        const amount = token ? budget - origin.wei : origin.wei - budget;
+        const amount = token ? budget - origin.wei : (refund ? origin.wei : sum) - budget;
         check(amount > 0n, '余额不足以支付 ETH 转账费用。');
         if (token) {
             assertEvmAllowed(context.scope, 'fund');
@@ -362,11 +513,22 @@ export class EthereumNode implements EvmNode {
         let serial = 0;
         return async (method, params) => {
             const id = ++serial;
-            const data = obj(JSON.parse(await read('', { id, jsonrpc: '2.0', method, params })));
+            const data = obj(JSON.parse(await read('', { id, jsonrpc: '2.0', method, params },
+                method === 'eth_getBlockByNumber' && params[1] === true)));
             check(data.id === id && data.jsonrpc === '2.0' && !('error' in data) && 'result' in data,
                 'RPC 请求失败，请核对节点是否支持最终性、区块哈希查询及覆盖余额估费。');
             return data.result;
         };
+    }
+
+    async discover(addresses: string[], mainnet: boolean, contract: string | null, minimum: number,
+        previous: (LocalBoundary | undefined)[] = []): Promise<LocalObservation[]> {
+        const rpc = this.rpc();
+        const tip = await heads(rpc, mainnet ? ethereumChainId : sepoliaChainId);
+        if (contract !== null) await tokenCode(rpc, contract, pin(tip.finalized));
+        const results = await Promise.all(addresses.map((source, i) => discoverAddress(rpc, tip, source, contract, minimum, previous[i])));
+        await recheck(rpc, tip);
+        return results;
     }
 
     async inspect(context: EvmContext, locked?: EvmSnapshot): Promise<EvmSnapshot> {
@@ -375,6 +537,8 @@ export class EthereumNode implements EvmNode {
             assertEvmAllowed(context.scope);
             const rpc = this.rpc();
             const tip = await heads(rpc, chainId);
+            if (context.previousSweep) await previousDebit(rpc, tip, context.item.address,
+                context.scope.binding.asset === 'ETH' ? null : context.contract, context.previousSweep);
             await verifyIncome(rpc, tip, context);
             const state = await snapshot(rpc, tip, context, sum, locked);
             await recheck(rpc, tip);

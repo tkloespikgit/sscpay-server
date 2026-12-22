@@ -134,6 +134,7 @@ export class WalletSession {
 
     async tick(): Promise<void> {
         this.auto?.expire();
+        if (this.opened && !this.busy && !this.background) this.sync?.report?.(this.opened);
         if (this.busy || this.background || !this.opened || !this.auto?.active) return;
         this.background = true;
         try { await this.auto.tick(this.opened); } finally { this.background = false; }
@@ -158,6 +159,11 @@ export class WalletSession {
         try {
             const result = await this.execute(action, generation);
             if (generation !== this.generation) return { kind: 'locked' };
+            if (this.opened && ['checkSweep', 'evmCheck', 'tronCheck', 'confirmScope', 'syncPage'].includes(action.kind)
+                && result.kind !== 'error') {
+                this.sync?.report?.(this.opened, ['checkSweep', 'evmCheck', 'tronCheck', 'confirmScope'].includes(action.kind)
+                    || (action.kind === 'syncPage' && action.refresh && result.kind === 'addresses' && !result.data.next));
+            }
             if (result.kind === 'migrationSaved' || result.kind === 'migrationRestored' || result.kind === 'locked') this.lock();
             return result;
         } catch (error) {
@@ -288,6 +294,7 @@ export class WalletSession {
             }
             case 'sources':
             case 'deviceFingerprint':
+            case 'scanLocal':
             case 'pairPreview':
             case 'manifestPreview':
             case 'confirmScope':

@@ -487,7 +487,7 @@ final readonly class CryptoWalletAccessService
 
     public function origin(string $field = 'merchant_id'): string
     {
-        $origin = CryptoMainnetRollout::origin();
+        $origin = CryptoMainnetRollout::walletOrigin();
         if ($origin === null) {
             throw ValidationException::withMessages([$field => __('wallet_access.origin')]);
         }

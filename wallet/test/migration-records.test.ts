@@ -2,12 +2,20 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { AutoEngine } from '../src/core/auto-engine.js';
 import { accountFor, today } from '../src/core/auto-journal.js';
+import { EthereumNode } from '../src/core/evm-node.js';
 import { signEvm } from '../src/core/evm-sign.js';
+import { EvmSweeps } from '../src/core/evm-sweeps.js';
+import type { LocalObservation, LocalPayment } from '../src/core/local-scan.js';
+import { localSource } from '../src/core/local-source.js';
 import { activateMainnet, assertScopeAllowed, clearMainnet } from '../src/core/mainnet.js';
 import { signRequest } from '../src/core/sign-request.js';
+import { custodian } from '../src/core/sweep-journal.js';
+import { hash } from '../src/core/sync-protocol.js';
 import { WalletSync, type SecretStorage } from '../src/core/sync.js';
 import { scopeId, SyncStore } from '../src/core/sync-store.js';
+import { TronRpcNode } from '../src/core/tron-node.js';
 import { signTron } from '../src/core/tron-sign.js';
+import { EsploraNode } from '../src/core/utxo-node.js';
 import { verifiedBackup } from '../src/core/wallet.js';
 import { fixture } from './auto-grant-fixture.js';
 
@@ -287,4 +295,174 @@ test('a second move preserves a confirmed gas payment, its token transfer and an
     assert.equal(third.importedTransfer(unsigned), false);
     assert.equal(third.importedTransfer(key), true);
     assert.deepEqual((await third.auto.read(id, legacy)).accounts, book.accounts);
+});
+
+test('a repeated local ETH address retains both signed rounds across moves and can sweep a later payment', async t => {
+    const first = new SyncStore(':memory:');
+    const second = new SyncStore(':memory:');
+    const third = new SyncStore(':memory:');
+    t.after(() => { first.close(); second.close(); third.close(); });
+    const fixtureEth = fixture(2);
+    const { backup, password, passphrase } = fixtureEth.grant;
+    const wallet = await verifiedBackup(backup, password, passphrase);
+    const id = wallet.summary.id;
+    const request = fixtureEth.ethereum();
+    const base = request.intent;
+    const scope = localSource(wallet, { kind: 'scanLocal', nodeUrl: fixtureEth.policy.nodeUrl, first: 2, last: 2,
+        fingerprint: base.scope.binding.source_fingerprint, contractAddress: '' });
+    const { address, ref } = base.item;
+    const scan = (store: SyncStore, index: number) => {
+        const tx_hash = hash('deposit-' + index);
+        const evidence = [{ ...base.item.evidence[0]!, tx_hash }];
+        const item = { ...base.item, status: 'confirmed', credited: false, evidence };
+        const proofs = [{ ...base.proofs[0]!, tx_hash, height: 120 + index * 20, block_hash: '0x' + hash('deposit-block-' + index) }];
+        store.commitLocal(wallet, scope, [{ item, proofs, minimum: base.minimum }]);
+        const receipt = store.selected(wallet, scope, [ref])[0]!;
+        assert.deepEqual(receipt.evidence, evidence);
+        const previousSweep = store.boundary(wallet, scope, address);
+        const nonce = previousSweep?.nonce ?? base.nonce;
+        const sourceWei = String(BigInt(base.snapshot.sourceWei) + BigInt(previousSweep?.remainingWei ?? '0'));
+        return { ...base, scope, item: receipt, ...store.localProof(wallet, scope, receipt), nonce,
+            ...(previousSweep ? { previousSweep } : {}), snapshot: { ...base.snapshot, sourceNonce: nonce, sourceWei } };
+    };
+    const sweep = async (store: SyncStore, index: number) => {
+        const intent = scan(store, index);
+        const key = hash('transfer-' + index);
+        const signed = await signEvm({ ...request, intent, backup: Buffer.from(backup), password, passphrase });
+        const archive = { id: key, job: key, created: new Date().toISOString(), intent, signed };
+        store.evm.save(id, archive, await legacy.seal(JSON.stringify(archive)), null, Date.now() + 60_000);
+        assert.equal(store.history(wallet, scope, address).busy, true);
+        store.evm.record(id, key, 'observed', { state: 'confirmed', height: 130 + index * 20, confirmations: 30,
+            blockHash: '0x' + hash('outgoing-block-' + index), fee: '21000000000000' });
+        assert.equal(store.history(wallet, scope, address).busy, false);
+    };
+    await sweep(first, 1);
+    await sweep(first, 2);
+    const data = await first.exportMigration(wallet, legacy);
+    const tampered = JSON.parse(JSON.stringify(data));
+    tampered.evm[1].archive.intent.previousSweep.txid = '0x' + hash('unrelated');
+    assert.throws(() => second.inspectMigration(wallet, tampered));
+    await second.importMigration(wallet, data, current);
+    assert.deepEqual(second.history(wallet, scope, address), first.history(wallet, scope, address));
+    assert.equal(second.boundary(wallet, scope, address)?.remainingWei, '42000000000000');
+    assert.equal(second.boundary(wallet, scope, address)?.nonce, 5);
+    scan(second, 3);
+    // Move again before signing the most recent local snapshot.
+    await third.importMigration(wallet, await second.exportMigration(wallet, current), legacy);
+    await sweep(third, 3);
+    const history = third.history(wallet, scope, address);
+    assert.deepEqual(history.consumed.map(e => e.tx_hash), [1, 2, 3].map(i => hash('deposit-' + i)));
+    assert.equal(history.last?.remainingWei, '63000000000000');
+    assert.equal(third.inspectMigration(wallet, await third.exportMigration(wallet, legacy)).transactions, 3);
+});
+
+test('a local move restores signed input and token proofs after a rescan and resumes at token transfer, without repeating funding', async t => {
+    const old = new SyncStore(':memory:');
+    const restored = new SyncStore(':memory:');
+    t.after(() => { old.close(); restored.close(); clearMainnet(); });
+    t.mock.method(globalThis, 'fetch', async () => assert.fail('unexpected external request'));
+    const bitcoin = fixture(0, true);
+    const ether = fixture(3, true);
+    const usdt = fixture(4, true);
+    const { backup, password, passphrase } = bitcoin.grant;
+    const wallet = await verifiedBackup(backup, password, passphrase);
+    const id = wallet.summary.id;
+    const created = new Date().toISOString();
+    const auth = () => ({ backup: Buffer.from(backup), password, passphrase });
+    const request = bitcoin.bitcoin();
+    const gas = ether.ethereum(true);
+    const trc = usdt.shasta();
+    const { nodeUrl } = bitcoin.policy;
+    const paired = bitcoin.policy.scope;
+    clearMainnet();
+
+    const input = request.spend.inputs[0]!;
+    const btcPayment = { tx_hash: input.txid, position: 'vout:0', units: input.units, height: 32, block_hash: '5'.repeat(64) };
+    let spent = false;
+    const discover = (payment: LocalPayment, transferred = true) =>
+        async (): Promise<LocalObservation[]> => [spent && transferred ? 'empty' : [payment]];
+    t.mock.method(EsploraNode.prototype, 'discover', discover(btcPayment));
+    t.mock.method(EthereumNode.prototype, 'discover', discover({ ...gas.intent.proofs[0]!, units: gas.intent.snapshot.tokenUnits }, false));
+    t.mock.method(TronRpcNode.prototype, 'discover', discover({ ...trc.intent.proofs[0]!, units: trc.intent.snapshot.tokenUnits }));
+    const sync = (store: SyncStore, secrets: SecretStorage) =>
+        new WalletSync(store, secrets, async () => undefined, async () => assert.fail('no platform requests'));
+    const scan = async (service: WalletSync, index: number) => {
+        const result = await service.execute(wallet, { kind: 'scanLocal', nodeUrl, first: 2, last: 2,
+            fingerprint: wallet.branches[index]!.fingerprint, contractAddress: '' });
+        assert.ok(result.kind === 'addresses');
+        return { scope: result.data.scope, item: result.data.rows[0]!.item };
+    };
+    const source = sync(old, legacy);
+    const coin = await scan(source, 0);
+    const eth = await scan(source, 3);
+    const trx = await scan(source, 4);
+    for (const { scope } of [coin, eth, trx]) activateMainnet(scope, { auto: false, fund: true, delegate: false });
+    const signal = new AbortController().signal;
+    const { spend } = request;
+    const items = [coin.item];
+    const signed = await signRequest({ ...request, ...auth(), scope: coin.scope, items });
+    const proofs = await source.checkSpend(wallet, coin.scope, items, spend.target, signal);
+    const transfer = { id: btc, scope: coin.scope, items, spend, signed, proofs, created };
+    old.journal.reserve(id, coin.scope, btc, spend, Date.now() + 60_000);
+    old.journal.save(id, coin.scope, btc, spend, signed.txid, await legacy.seal(JSON.stringify(transfer)));
+    const intent = { ...gas.intent, ...eth };
+    const funding = { id: evm, job: evm, created, intent, signed: await signEvm({ ...gas, ...auth(), intent }) };
+    old.evm.save(id, funding, await legacy.seal(JSON.stringify(funding)), null, Date.now() + 60_000);
+    const tronIntent = { ...trc.intent, ...trx };
+    const tronTransfer = { id: tron, job: tron, parent: null, intent: tronIntent,
+        signed: await signTron({ ...trc, ...auth(), intent: tronIntent }) };
+    old.tron.save(id, tronTransfer, await legacy.seal(JSON.stringify(tronTransfer)), Date.now() + 10_000);
+
+    const local = JSON.parse(JSON.stringify(await old.exportMigration(wallet, legacy)));
+    assert.equal(local.owner, null);
+    assert.throws(() => restored.inspectMigration(wallet, { ...local, owner: custodian(coin.scope) }));
+    const invalid = structuredClone(local);
+    invalid.sources[0].rows[0].item.evidence[0].units = '10';
+    await assert.rejects(restored.importMigration(wallet, invalid, current));
+    restored.assertMigrationDestination(wallet);
+    old.register(wallet, paired, token, [], device);
+    const combined = JSON.parse(JSON.stringify(await old.exportMigration(wallet, legacy)));
+    assert.equal(combined.owner, custodian(paired));
+    await restored.importMigration(wallet, combined, current);
+    assert.throws(() => restored.load(wallet, paired.id), /重新授权/);
+    assert.equal(restored.mainnetDevice(wallet, paired), null);
+    assert.throws(() => restored.selected(wallet, eth.scope, [eth.item.ref]), /扫描/);
+    assert.throws(() => assertScopeAllowed(eth.scope));
+    const destination = sync(restored, current);
+    spent = true;
+    for (const [index, original] of [[0, coin], [3, eth], [4, trx]] as const) {
+        const moved = await scan(destination, index);
+        assert.deepEqual(moved, original);
+        assert.deepEqual(restored.localProof(wallet, moved.scope, moved.item), old.localProof(wallet, original.scope, original.item));
+        assert.deepEqual([...restored.automaticReceipts(wallet, moved.scope)], []);
+        activateMainnet(moved.scope, { auto: false, fund: false, delegate: false });
+    }
+    assert.deepEqual(await destination.checkSpend(wallet, coin.scope, items, spend.target, signal), proofs);
+    assert.deepEqual((await destination.checkTron(wallet, trx.scope, trx.item, tronIntent.target, signal)).proofs, tronIntent.proofs);
+
+    const sent: string[] = [];
+    const service = new EvmSweeps(restored, current, destination, async () => true, signEvm, () => ({
+        async inspect(context) {
+            assert.deepEqual(context.proofs, intent.proofs);
+            return ether.ethereum().intent.snapshot;
+        },
+        async status(_, prior) {
+            assert.equal(prior.txid, funding.signed.txid);
+            return { state: 'confirmed', height: 400, confirmations: 20, blockHash: '0x' + 'b'.repeat(64), fee: '21000000000000' };
+        },
+        async broadcast(next, _, beforeSend) {
+            assert.ok(beforeSend);
+            await beforeSend();
+            sent.push(next.txid);
+        },
+    }));
+    const preview = await service.execute(wallet, Buffer.from(backup), { kind: 'evmNext', id: evm, nodeUrl });
+    assert.ok(preview.kind === 'evmPreview' && preview.plan.step === 'token');
+    await service.execute(wallet, Buffer.from(backup), { kind: 'evmConfirm', id: preview.plan.id,
+        target: intent.target, password, passphrase });
+    assert.equal(sent.length, 1);
+    assert.notEqual(sent[0], funding.signed.txid);
+    assert.deepEqual(restored.evm.ids(id, evm), [preview.plan.id, evm]);
+    const movedAgain = await restored.exportMigration(wallet, current);
+    assert.equal(restored.inspectMigration(wallet, movedAgain).transactions, 4);
 });

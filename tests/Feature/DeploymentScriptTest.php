@@ -9,7 +9,6 @@ use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\Process\ExecutableFinder;
 use Symfony\Component\Process\Process;
-use Symfony\Component\Yaml\Yaml;
 use Tests\TestCase;
 
 class DeploymentScriptTest extends TestCase
@@ -75,47 +74,21 @@ class DeploymentScriptTest extends TestCase
         $this->assertStringContainsString('wallet:sync --no-interaction', $trace);
     }
 
-    public function test_release_workflows_keep_site_storage_credentials_on_the_server(): void
+    public function test_wallet_publication_is_independent_of_github_actions(): void
     {
-        $release = File::get(base_path('.github/workflows/wallet-release.yml'));
-        $windows = File::get(base_path('.github/workflows/wallet-windows-sign.yml'));
-        $this->assertStringNotContainsString('OSS_', $release.$windows);
-        $this->assertStringNotContainsString('WALLET_ARTIFACT_TOKEN', $release.$windows);
-        $this->assertStringNotContainsString('stage-oss.php', $release);
-        $this->assertStringContainsString('name: sscpay-wallet-signed-${{ needs.check.outputs.release }}', $release);
-        $this->assertStringContainsString('path: wallet/release/stable/', $release);
-        $this->assertStringContainsString('archive: true', $release);
-        $this->assertStringContainsString('retention-days: 90', $release);
-        $this->assertBefore('node scripts/release-ci.mjs seal', 'name: sscpay-wallet-signed-', $release);
+        $this->assertSame([], glob(base_path('.github/workflows/wallet-*.yml')));
+        $this->assertArrayNotHasKey('wallet_build', config('services'));
+        $this->assertArrayNotHasKey('disk', config('wallet-release'));
     }
 
-    public function test_both_windows_signing_calls_pass_only_the_required_environment_secrets(): void
-    {
-        $release = Yaml::parseFile(base_path('.github/workflows/wallet-release.yml'));
-        $windows = Yaml::parseFile(base_path('.github/workflows/wallet-windows-sign.yml'));
-        $bindings = [
-            'WALLET_WINDOWS_PFX' => '${{ secrets.WALLET_WINDOWS_PFX }}',
-            'WALLET_WINDOWS_PFX_PASSWORD' => '${{ secrets.WALLET_WINDOWS_PFX_PASSWORD }}',
-        ];
-        foreach (['sign-payload', 'sign-installer'] as $job) {
-            $this->assertSame('./.github/workflows/wallet-windows-sign.yml', $release['jobs'][$job]['uses']);
-            $this->assertSame($bindings, $release['jobs'][$job]['secrets'] ?? null, $job);
-        }
-        $this->assertSame(array_fill_keys(array_keys($bindings), ['required' => true]), $windows['on']['workflow_call']['secrets'] ?? null);
-        $sign = $windows['jobs']['sign'];
-        $this->assertSame("\${{ github.ref_name == 'dev' && 'wallet-dev-windows' || 'wallet-windows' }}", $sign['environment']);
-        $step = collect($sign['steps'])->firstWhere('id', 'sign');
-        $this->assertSame($bindings, array_intersect_key($step['env'], $bindings));
-    }
-
-    public function test_supported_branches_use_github_and_their_own_release_keys_independently_of_oss(): void
+    public function test_supported_branches_use_their_own_release_keys_independently_of_legacy_storage(): void
     {
         $load = function (string $branch, array $options = []): array {
             $process = new Process([PHP_BINARY, '-r', <<<'PHP'
                 require 'vendor/autoload.php';
                 new Illuminate\Foundation\Application(getcwd());
                 $cfg = require 'config/wallet-release.php';
-                echo json_encode([$cfg['channel'], $cfg['disk'], $cfg['public_key']], JSON_THROW_ON_ERROR);
+                echo json_encode([$cfg['channel'], $cfg['branch'], $cfg['public_key']], JSON_THROW_ON_ERROR);
                 PHP], base_path(), $options + [
                 'WALLET_RELEASE_BRANCH' => $branch,
                 'WALLET_RELEASE_CHANNEL' => false,
@@ -130,8 +103,8 @@ class DeploymentScriptTest extends TestCase
 
         $dev = $load('dev');
         $main = $load('main');
-        $this->assertSame(['dev', 'github'], array_slice($dev, 0, 2));
-        $this->assertSame(['main', 'github'], array_slice($main, 0, 2));
+        $this->assertSame(['dev', 'dev'], array_slice($dev, 0, 2));
+        $this->assertSame(['main', 'main'], array_slice($main, 0, 2));
         $this->assertNotSame($dev[2], $main[2]);
         foreach ([$dev, $main] as $config) {
             $this->assertSame(SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES, strlen(base64_decode($config[2], true)));
@@ -139,10 +112,10 @@ class DeploymentScriptTest extends TestCase
         $this->assertSame($main, $load('main', [
             'WALLET_RELEASE_DISK' => 'oss', 'OSS_BUCKET' => 'site-bucket', 'WALLET_OSS_BUCKET' => 'legacy',
         ]));
-        $this->assertSame(['HEAD', 'github', null], $load('HEAD'));
+        $this->assertSame(['HEAD', 'HEAD', null], $load('HEAD'));
         $this->assertNull($load('dev', ['WALLET_RELEASE_CHANNEL' => 'main'])[2]);
         $this->assertSame('', $load('main', ['WALLET_RELEASE_PUBLIC_KEY' => ''])[2]);
-        $this->assertSame(['main', 'local', 'custom'], $load('main', [
+        $this->assertSame(['main', 'main', 'custom'], $load('main', [
             'WALLET_RELEASE_DISK' => 'local', 'WALLET_RELEASE_PUBLIC_KEY' => 'custom',
         ]));
     }
@@ -843,8 +816,7 @@ case "$tool" in
     php)
         case "$2" in
             config:cache)
-                [[ "$WALLET_RELEASE_BRANCH" == dev && "$WALLET_RELEASE_TREE" == bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb &&
-                    "$WALLET_RELEASE_COMMIT" == aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ]] || exit 96
+                [[ "$WALLET_RELEASE_BRANCH" == dev && "$WALLET_RELEASE_TREE" == bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ]] || exit 96
                 ;;
             down) touch "$DEPLOY_TEST_DIRECTORY/storage/framework/down" ;;
             up) rm "$DEPLOY_TEST_DIRECTORY/storage/framework/down" ;;

@@ -12,9 +12,7 @@ return [
             'dev_title' => 'Download SSCPay Wallet Dev for testing',
             'state' => [
                 'disabled' => 'Wallet publishing is disabled. Contact your administrator.',
-                'waiting' => 'Waiting for the new installers and signatures for all three platforms.',
-                'building' => 'A build has been requested. Links will update once verification succeeds.',
-                'failed' => 'Build or publication failed. Ask your administrator to check the release logs.',
+                'waiting' => 'Waiting for the administrator to publish the next wallet release. Any existing version remains available.',
                 'sync_failed' => 'Wallet sync or verification failed. Independently verify any previous version before installing it.',
                 'published' => 'The current version is available.',
             ],
@@ -41,7 +39,7 @@ return [
             'super' => 'As a super administrator, you can pair only system methods originally bound to your account. You can pause or revoke sweeps on other mainnet system methods in an emergency. You cannot authorize, resume, export or sign for their owners.',
         ],
         'stop_title' => 'Stop signing if an address, amount or receipt looks wrong',
-        'stop' => 'Stop auto-sweep and lock the wallet. Verify funding and transfers using their original hashes. Emergency pause retains the paired device on mainnet system channels. After checking the device and pending transfers, the owner can resume with an authenticator code. Revoke all wallet access immediately if the device is lost or untrusted. Signed transactions cannot be recalled.',
+        'stop' => 'Pausing or revoking a paired device cannot stop standalone sweeps. Stop them on the device. Stop auto-sweep and lock the wallet. Verify funding and transfers using their original hashes. Emergency pause retains the paired device on mainnet system channels. After checking the device and pending transfers, the owner can resume with an authenticator code. Revoke all wallet access immediately if the device is lost or untrusted. Signed transactions cannot be recalled.',
         'steps' => [
             'verify' => [
                 'title' => 'Verify the signature before installing',
@@ -52,8 +50,8 @@ return [
                 'body' => 'Keep recovery phrases, fee accounts and treasury wallets separate by custodian and site. Use separate wallets for testnet and mainnet. Sign on only one device. Back up and restore offline. Under Import wallet settings, select only sscpay-payment-config.json and compare fingerprints, the first two addresses, networks and contracts. Never upload a recovery phrase, private key or backup.',
             ],
             'pair' => [
-                'title' => 'Verify the owner and pairing scope',
-                'body' => 'For mainnet system methods, the owner needs pairing and network permissions. Select Manage wallet → Authorize channel sweeps. Confirm current and future assignments and optionally allow automation. Use your authenticator code, then verify the trusted HTTPS site and pair in Addresses and balances within five minutes. Mainnet channel sweep devices have no fixed expiry. Single-merchant pairing lasts 30 days and is read-only on mainnet system methods. Testnet and merchant-owned methods still pair per merchant.',
+                'title' => 'Scan receiving addresses and optionally pair',
+                'body' => 'Use Scan receiving addresses on the wallet home screen. Choose a network, index range and trusted node. Pair and sync addresses to see sweep reports in order details. For mainnet system methods, the owner needs pairing and network permissions. Select Manage wallet → Authorize channel sweeps. Confirm current and future assignments and optionally allow automation. Use your authenticator code, then verify the trusted HTTPS site and pair in Addresses and balances within five minutes. Mainnet channel sweep devices have no fixed expiry. Single-merchant pairing lasts 30 days and is read-only on mainnet system methods. Testnet and merchant-owned methods still pair per merchant.',
             ],
             'device' => [
                 'title' => 'Pause, revoke or replace a device',
@@ -65,11 +63,11 @@ return [
             ],
             'manual' => [
                 'title' => 'Sweep a small test payment manually',
-                'body' => 'Choose a credited source with no pending review. Verify the receipt on an independent node and check the merchant, full treasury address, amount and fees before signing locally. Confirm delivery, remaining balance and actual fees on chain. Sweeps leave the order ledger and merchant withdrawals unchanged.',
+                'body' => 'Select confirmed deposits with complete evidence. Underpayments, overpayments and late deposits can be swept without approving or crediting an order. If the customer pays again to the same address, you can sweep the new funds manually or automatically once both the previous sweep and the new payment are confirmed. Verify the receipt on an independent node and check the merchant, full treasury address, amount and fees before signing locally. Confirm delivery, remaining balance and actual fees on chain. Sweeps leave the order ledger and merchant withdrawals unchanged.',
             ],
             'auto' => [
                 'title' => 'Enable auto-sweep only if needed',
-                'body' => 'Confirm a manual transfer to the same treasury on chain. Mainnet system channels need one trial and share the destination and daily limit across current and future assignments. Other sources require a trial per merchant. Set the threshold, transfer and daily limits, fee and funding caps. Review a dry run before enabling locally. Timed access is the default. Permanently paired mainnet system channels also offer continuous or unattended operation. Only unattended tasks run with the screen locked and resume after the original user signs in and checks pass. Use a dedicated computer. Stopping the task or locking the wallet cancels automatic recovery.',
+                'body' => 'Confirm a manual transfer to the same treasury on chain. Mainnet system channels need one trial and share the destination and daily limit across current and future assignments. Standalone wallets require a trial per range. Other paired sources require a trial per merchant. Set the threshold, transfer and daily limits, fee and funding caps. Review a dry run before enabling locally. Timed access is the default. Standalone mainnet wallets can also run continuously. Permanently paired mainnet system channels also offer continuous or unattended operation. Only unattended tasks run with the screen locked and resume after the original user signs in and checks pass. Use a dedicated computer. Stopping the task or locking the wallet cancels automatic recovery.',
             ],
         ],
     ],
@@ -115,6 +113,7 @@ return [
     'pair' => 'Pair a read-only device',
     'pair_help' => 'Allow access to receiving addresses and order status for the selected merchant on this channel, including past orders. Access lasts 30 days. Pairing a new device replaces the previous one for this account, channel and merchant.',
     'issue' => 'Generate a one-time code',
+    'pairing_site' => 'Verify the wallet site and enter the address below in the trusted site field.',
     'copy' => 'Click to select, copy the entire code and paste it into your SSCPay wallet within 5 minutes. Keep it private and clear your clipboard after pairing.',
     'clear' => 'Clear the code from this page',
     'close' => 'Close',

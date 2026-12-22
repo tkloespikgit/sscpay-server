@@ -90,6 +90,8 @@ async function pair(payload, expectedOwner, expectedIndex) {
 
     const { key, token } = JSON.parse(vault[Number(sealed.toString())]);
     const direct = path => signedRequest(transport, new AbortController().signal, origin, key, path, { token });
+    const reportSweep = report => signedRequest(transport, new AbortController().signal, origin, key,
+        '/wallet/v1/sweeps', { token, report });
     const target = treasury.branches.find(b => b.network === binding.network && b.asset === binding.asset).addresses[0];
     async function check(automatic, receipt = item) {
         const client = automatic ? sync.forAutomation() : sync;
@@ -102,7 +104,7 @@ async function pair(payload, expectedOwner, expectedIndex) {
         }
         return client.checkSpend(wallet, scope, [receipt], target, signal);
     }
-    return { id, item, check, direct, scope };
+    return { id, item, check, direct, reportSweep, scope };
 }
 
 async function verifyActive(source) {
@@ -196,6 +198,15 @@ try {
     const primary = await pair(start.primary, start.owner, 2);
     if (setup.environment === 'testnet') await verifyUpdate(process.argv[3]);
     await verifyActive(primary);
+    const { index, address, evidence } = primary.item;
+    const report = { index, address, tx_hash: hash('interop-sweep'),
+        amount_units: String(BigInt(evidence[0].units) - 1n), confirmed_at: new Date(Date.now() - 13).toISOString() };
+    // Retry the same confirmed transfer with a fresh nonce after a simulated lost acknowledgement.
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const reply = await primary.reportSweep(report);
+        assert.equal(reply.status, 200);
+        assert.deepEqual(JSON.parse(reply.json), { recorded: true });
+    }
     if (start.channel) {
         await verifyMainnetChannel(primary);
     } else if (start.sibling) {
@@ -204,6 +215,7 @@ try {
         await verifyMerchant(primary);
     }
     assert.equal((await primary.direct('/wallet/v1/updates/linux-x64')).status, 401);
+    assert.equal((await primary.reportSweep(report)).status, 401);
     process.stdout.write(JSON.stringify({ op: 'finished', total }) + '\n');
 } catch {
     // Never print the request, credentials, response or an assertion's raw input.

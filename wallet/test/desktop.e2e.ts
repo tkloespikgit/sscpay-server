@@ -364,13 +364,13 @@ function sweepFixture(environment: 'testnet' | 'mainnet') {
     const data: AddressPage = {
         scope: source, page: 0, next: false, total: 3, checked: 0, fresh: 0, subtotal: '0', oldest: null,
         rows: [item, reviewed, reserved].map(item => ({ item, balance: null, stale: true,
-            reserved: environment === 'testnet' && item === reserved })),
+            eligible: !item.review, reserved: environment === 'testnet' && item === reserved })),
     };
     const sources = [source, { ...source, id: '2'.repeat(64), offline: true, timestamp: new Date().toISOString() }];
     return { summary, data, sources };
 }
 
-test('Electron UI with stubbed IPC: only eligible online testnet receipts reach sweep confirmation and history', { timeout: 60000 }, async t => {
+test('Electron UI with stubbed IPC: only eligible independent or paired testnet receipts reach sweep confirmation and history', { timeout: 60000 }, async t => {
     const dir = await mkdtemp(join(tmpdir(), 'sscpay-sweep-ui-'));
     let app: ElectronApplication | undefined;
     t.after(async () => {
@@ -410,6 +410,14 @@ test('Electron UI with stubbed IPC: only eligible online testnet receipts reach 
                     wallet = mainnet;
                     return { kind: 'locked' };
                 case 'sources': return { kind: 'sources', sources: wallet.sources };
+                case 'scanLocal': {
+                    if (action.fingerprint !== wallet.data.scope.binding.source_fingerprint || action.first !== 2 ||
+                        action.last !== 21 || action.contractAddress !== '' || action.nodeUrl !== nodeUrl) break;
+                    const scope = { ...wallet.data.scope, origin: 'local', timestamp: null,
+                        binding: { ...wallet.data.scope.binding, method_id: '2-21', merchant_id: 'local', owner: 'local:' + wallet.summary.id } };
+                    const rows = wallet.data.rows.map(r => ({ ...r, repeat: r.eligible, item: { ...r.item, credited: false, status: 'confirmed' } }));
+                    return { kind: 'addresses', data: { ...wallet.data, scope, rows } };
+                }
                 case 'pairPreview':
                     if (wallet !== mainnet || action.origin !== channel.origin) break;
                     return { kind: 'scopePreview', scope: channel, count: 0 };
@@ -460,6 +468,22 @@ test('Electron UI with stubbed IPC: only eligible online testnet receipts reach 
         assert.equal(await choices.count(), 0);
     };
     await open();
+    await click('scanWallet');
+    assert.equal(await page.locator('#first').inputValue(), '2');
+    assert.equal(await page.locator('#last').inputValue(), '21');
+    assert.match(await page.locator('#nodeType').innerText(), /Esplora/);
+    await fill('endpoint', nodeUrl);
+    await click('startScan');
+    await page.locator('#selection').waitFor();
+    assert.match(await page.locator('#scopeInfo').innerText(), /独立钱包.*收款索引 2-21/);
+    assert.match(await page.locator('#subtotal').innerText(), /0\.001 BTC/);
+    assert.match(await page.locator('#records').innerText(), /新增来款/);
+    assert.equal(await choices.count(), 1);
+    assert.equal(await page.locator('#history').isVisible(), false);
+    await click('refresh');
+    assert.ok(await page.locator('#first').isEditable() === false);
+    await click('back');
+    await click('back');
     await click('sweepStart');
     await page.getByText('查看清单', { exact: true }).click();
     await readOnly();
@@ -700,7 +724,7 @@ function sepoliaFixture() {
                     request_ref: String(index + 3).repeat(64), version: 1, status: 'credited', credited: true, review: index === 3,
                     evidence: [{ tx_hash: String(index).repeat(64), position: native ? 'native:0' : 'log:4',
                         units: native ? '1000000000000000001' : '5000056' }] },
-                balance: null, stale: true, reserved: index === 4,
+                balance: null, stale: true, eligible: index === 2, reserved: index === 4,
             })),
         };
     }
@@ -884,7 +908,7 @@ function shastaFixture() {
             item: { index, address: derivePublicAddress(branch, index), ref: String(index).repeat(64),
                 request_ref: String(index + 3).repeat(64), version: 1, status: 'credited', credited: index !== 5, review: index === 3,
                 evidence: [{ tx_hash: String(index).repeat(64), position: 'log:4', units: tokenUnits }] },
-            balance: null, stale: true, reserved: index === 4,
+            balance: null, stale: true, eligible: index === 2, reserved: index === 4,
         })),
     };
     const source = receipts.rows[0]!.item.address;

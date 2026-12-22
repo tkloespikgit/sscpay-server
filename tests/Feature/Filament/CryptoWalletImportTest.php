@@ -444,7 +444,7 @@ class CryptoWalletImportTest extends TestCase
     private function configureMainnetReceipts(): void
     {
         $this->setCryptoSettings([
-            'app.url' => 'https://pay.example.test', 'wallet-release.channel' => 'main', 'services.wallet_build.branch' => 'main',
+            'app.url' => 'https://pay.example.test', 'wallet-release.channel' => 'main', 'wallet-release.branch' => 'main',
             'crypto-mainnet.checkout' => [], 'crypto-mainnet.sweep' => [], 'crypto-mainnet.automatic' => [],
             'crypto-mainnet.approvals' => [], 'crypto-mainnet.btc_xpub_scopes' => [],
             'crypto.checkout_enabled' => true, 'crypto.subscriptions_enabled' => true,

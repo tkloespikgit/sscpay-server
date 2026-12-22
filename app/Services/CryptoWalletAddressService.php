@@ -3,7 +3,9 @@
 namespace App\Services;
 
 use App\Exceptions\BalanceOperationException;
+use App\Models\CryptoPaymentRequest;
 use App\Models\CryptoPaymentResolution;
+use App\Models\Order;
 use App\Support\CryptoPublicKey;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Collection;
@@ -36,6 +38,7 @@ final class CryptoWalletAddressService
             ->select([
                 'a.id', 'a.merchant_id', 'a.address', 'a.derivation_index', 'a.network', 'a.source_fingerprint', 'a.order_id', 'a.scan_from_block',
                 'r.id as request_id', 'r.status', 'r.credited_at', 'r.review_reason', 'r.quote_snapshot', 'r.decimals',
+                'r.due_units', 'r.created_at as quoted_at', 'r.expires_at',
                 'r.order_id as request_order', 'r.network as request_network', 'r.asset as request_asset',
                 'r.merchant_id as request_merchant', 'r.payment_method_id as request_method',
                 'x.order_id as allocation_order', 'x.status as allocation_status', 'x.recovery_checked_at',
@@ -63,13 +66,15 @@ final class CryptoWalletAddressService
         $unresolved = DB::table('crypto_webhook_receipts as w')
             ->join('crypto_payment_requests as q', 'q.id', '=', 'w.crypto_payment_request_id')
             ->where('w.merchant_id', $merchant)->where('q.merchant_id', $merchant)->whereIn('q.order_id', $orders)
-            ->whereNotIn('w.status', ['verified', 'ignored'])->pluck('q.order_id')->flip();
+            ->whereNotIn('w.status', ['verified', 'ignored'])
+            ->get(['q.order_id', 'q.id as request_id', 'w.status', 'w.last_error_code', 'w.transaction_hash'])->groupBy('order_id');
         $uncreditedEvents = DB::table('crypto_chain_events as e')
             ->join('crypto_payment_requests as q', 'q.id', '=', 'e.crypto_payment_request_id')
             ->where('e.merchant_id', $merchant)->where('q.merchant_id', $merchant)->whereIn('q.order_id', $orders)
-            ->whereNull('q.credited_at')->whereNull('e.orphaned_at')->pluck('q.order_id')->flip();
-        $reviews = DB::table('crypto_payment_requests')->where('merchant_id', $merchant)->whereIn('order_id', $orders)
-            ->where(fn (Builder $q) => $q->whereNotNull('review_reason')->orWhere('status', 'review'))->pluck('order_id')->flip();
+            ->whereNull('q.credited_at')->whereNull('e.orphaned_at')->distinct()->get(['q.order_id', 'q.id'])->groupBy('order_id');
+        $flagged = DB::table('crypto_payment_requests')->where('merchant_id', $merchant)->whereIn('order_id', $orders)
+            ->where(fn (Builder $q) => $q->whereNotNull('review_reason')->orWhere('status', 'review')->orWhereNotNull('credited_at'))
+            ->get(['id', 'order_id', 'review_reason', 'status'])->groupBy('order_id');
         $credits = DB::table('crypto_ledger_entries')->where('merchant_id', $merchant)->whereIn('order_id', $orders)
             ->where('network', $binding['network'])->where('asset', $binding['asset'])->where('type', 'order_paid')
             ->whereIn('crypto_asset_balance_id', DB::table('crypto_asset_balances')->where('merchant_id', $merchant)
@@ -87,10 +92,13 @@ final class CryptoWalletAddressService
         $items = [];
         foreach ($rows as $row) {
             $this->assertSource($scope, $row);
-            $review = $row->order_status === 'crypto_review' || $reviews->has($row->order_id);
+            $flags = $flagged->get($row->order_id, collect());
+            $review = $row->order_status === Order::STATUS_CRYPTO_REVIEW
+                || $flags->contains(fn (object $flag): bool => $flag->review_reason !== null || $flag->status === 'review');
+            $confirmed = false;
             $resolution = $resolutions->get($row->order_id);
-            if ($resolution) {
-                $quote = $approved->get($row->order_id)[$row->request_id] ?? null;
+            $quote = $approved->get($row->order_id)[$row->request_id] ?? null;
+            if ($resolution && (! ($quote['additional'] ?? false) || $quote['address_id'] !== $row->id)) {
                 $root = $resolution->crypto_payment_request_id === $row->request_id;
                 $review = $review || ($quote['address_id'] ?? null) !== $row->id
                     || $row->status !== ($root ? 'credited' : 'resolved') || $root !== ($row->credited_at !== null);
@@ -100,28 +108,49 @@ final class CryptoWalletAddressService
                 $income = $credits->get($row->order_id);
                 $credited = $row->paid_at !== null && $row->credited_at !== null && $income?->crypto_payment_request_id === $row->request_id;
                 $evidence = [];
+                $late = [];
                 $gross = '0';
-                foreach ($events->get($row->request_id, []) as $event) {
+                $invalid = false;
+                $transfers = $events->get($row->request_id, collect());
+                foreach ($transfers as $event) {
                     if ($event->network !== $binding['network'] || $event->asset !== $binding['asset']
                         || $event->confirmed_at === null || $event->verified_at === null || $event->orphaned_at !== null
+                        || ! $event->block_time || $event->block_time < $row->quoted_at || $event->block_height < $row->scan_from_block
                         || ! $this->supportedTransfer($event->transaction_hash, $event->event_position, $event->amount_units)) {
-                        $review = true;
+                        $invalid = true;
 
                         continue;
+                    }
+                    if ($event->block_time > $row->expires_at) {
+                        $late[$event->transaction_hash] = true;
                     }
                     $gross = bcadd($gross, $event->amount_units, 0);
                     $evidence[] = ['tx_hash' => $event->transaction_hash, 'position' => $event->event_position, 'units' => $event->amount_units];
                 }
-                $review = $review || $unresolved->has($row->order_id) || $uncreditedEvents->has($row->order_id) || ($row->credited_at !== null && ! $credited)
+                if (! $invalid && $evidence !== []
+                    && ! $flags->contains(fn (object $flag): bool => $flag->id !== $row->request_id)
+                    && $this->isPaymentDiscrepancy($row, $late, $unresolved->get($row->order_id, collect()))) {
+                    $confirmed = $credited
+                        ? ! in_array($row->order_status, Order::NEVER_PAID_STATUSES, true)
+                            && ! $uncreditedEvents->has($row->order_id)
+                            && $this->hasAdditionalPayment($row, $income, $resolution, $transfers)
+                        : ! $resolution && ! $income && $row->paid_at === null && $row->credited_at === null
+                            && in_array($row->order_status, [Order::STATUS_CRYPTO_REVIEW, 'expired'], true)
+                            && $uncreditedEvents->get($row->order_id)?->pluck('id')->all() === [$row->request_id];
+                }
+                $review = ! $confirmed && ($review || $invalid || $unresolved->has($row->order_id) || $uncreditedEvents->has($row->order_id) || ($row->credited_at !== null && ! $credited)
                     || ($credited && (! $evidence || $gross !== $income->gross_units || $row->status !== 'credited'))
-                    || (! $credited && $evidence !== []);
+                    || (! $credited && $evidence !== []));
             }
+            $waiting = $review && $this->awaitingReceipts($row, $flags, $unresolved->get($row->order_id, collect()),
+                $events->get($row->request_id, collect()));
             $items[$row->id] = [
                 'ref' => $this->reference($binding['ref'], ($scope['channel'] ?? false) ? 'address:'.$scope['assignment_id'] : 'address', $row->id),
                 'request_ref' => $this->reference($binding['ref'], 'request', $row->request_id),
-                'index' => $row->derivation_index, 'address' => $row->address, 'status' => $row->status,
+                'index' => $row->derivation_index, 'address' => $row->address,
+                'status' => $waiting ? 'sweep_pending' : ($confirmed ? 'confirmed' : $row->status),
                 'credited' => $credited, 'review' => $review,
-                'evidence' => $credited ? $evidence : [],
+                'evidence' => $credited || $confirmed ? $evidence : [],
             ];
             if ($scope['channel'] ?? false) {
                 $items[$row->id] += ['merchant_id' => (string) $merchant, 'assignment_id' => (string) $scope['assignment_id']];
@@ -132,11 +161,107 @@ final class CryptoWalletAddressService
     }
 
     /**
+     * Keep the review gate closed while the node is still confirming a payment.
+     * This only tells the wallet when it can retry synchronization without a new grant.
+     *
+     * @param  Collection<int,object>  $flags
+     * @param  Collection<int,object>  $receipts
+     * @param  Collection<int,object>  $events
+     */
+    private function awaitingReceipts(object $row, Collection $flags, Collection $receipts, Collection $events): bool
+    {
+        if ($receipts->isEmpty() || $flags->contains(fn (object $flag): bool => $flag->id !== $row->request_id)
+            || ($row->review_reason !== null && ! in_array($row->review_reason, $row->credited_at === null
+                ? CryptoPaymentRequest::PAYMENT_DISCREPANCIES : CryptoPaymentRequest::POSSIBLE_ADDITIONAL_PAYMENTS, true))) {
+            return false;
+        }
+
+        $late = [];
+        foreach ($events as $event) {
+            if ($event->orphaned_at || ! $event->verified_at || ! $event->block_time
+                || $event->block_time < $row->quoted_at || $event->block_height < $row->scan_from_block) {
+                return false;
+            }
+            if ($event->confirmed_at && $event->block_time > $row->expires_at) {
+                $late[$event->transaction_hash] = true;
+            }
+        }
+        $waiting = false;
+        foreach ($receipts as $receipt) {
+            if ($receipt->request_id !== $row->request_id) {
+                return false;
+            }
+            if (in_array($receipt->status, ['pending', 'confirming'], true)
+                && in_array($receipt->last_error_code, [null, 'solid_receipt_unavailable'], true)) {
+                $waiting = true;
+            } elseif ($receipt->status !== 'review' || $receipt->last_error_code !== 'manual_review_required'
+                || ! isset($late[$receipt->transaction_hash])) {
+                return false;
+            }
+        }
+
+        return $waiting;
+    }
+
+    /**
+     * A late verified receipt can still require merchant review. Only its own
+     * confirmed transaction may clear that flag for the wallet projection.
+     *
+     * @param  array<string,true>  $late
+     * @param  Collection<int,object>  $receipts
+     */
+    private function isPaymentDiscrepancy(object $row, array $late, Collection $receipts): bool
+    {
+        $allowed = match ($row->status) {
+            'expired' => $row->credited_at === null && $row->order_status === 'expired' && $row->review_reason === null,
+            'review' => in_array($row->review_reason, $row->credited_at === null
+                ? CryptoPaymentRequest::PAYMENT_DISCREPANCIES : CryptoPaymentRequest::POSSIBLE_ADDITIONAL_PAYMENTS, true)
+                && ($row->review_reason !== 'late_or_mismatched_transfer' || $late !== []),
+            default => false,
+        };
+
+        return $allowed && $receipts->every(fn (object $receipt): bool => $receipt->request_id === $row->request_id
+            && $receipt->status === 'review' && $receipt->last_error_code === 'manual_review_required'
+            && isset($late[$receipt->transaction_hash]));
+    }
+
+    /**
+     * Evidence is ordered by event id. The original credit must still be covered
+     * in full before counting another transaction as a separate deposit.
+     *
+     * @param  Collection<int, object>  $transfers
+     */
+    private function hasAdditionalPayment(object $row, object $income, ?CryptoPaymentResolution $resolution, Collection $transfers): bool
+    {
+        if (! $resolution && ($income->gross_units !== $row->due_units || $row->review_reason === 'resolved_evidence_changed')) {
+            return false;
+        }
+        $remaining = $resolution?->gross_after_units ?? $income->gross_units;
+        $original = [];
+        $additional = false;
+        foreach ($transfers as $event) {
+            if ($remaining !== '0') {
+                if (! $resolution && ($event->block_time > $row->expires_at || $event->confirmed_at > $row->credited_at)) {
+                    return false;
+                }
+                $remaining = bcsub($remaining, $event->amount_units, 0);
+                $original[$event->transaction_hash] = true;
+            } elseif (isset($original[$event->transaction_hash]) || $event->confirmed_at < $row->credited_at) {
+                return false;
+            } else {
+                $additional = true;
+            }
+        }
+
+        return $original !== [] && $additional;
+    }
+
+    /**
      * The original income voucher never changes on adjustment. Check the latest
      * whole-order approval even when this page contains just one of its addresses.
      *
      * @param  array<string,mixed>  $binding
-     * @return array<int,array{address_id:int,evidence:list<array{tx_hash:string,position:string,units:string}>}>
+     * @return array<int,array{address_id:int,evidence:list<array{tx_hash:string,position:string,units:string}>,additional?:bool}>
      */
     private function approvedEvidence(CryptoPaymentResolution $resolution, ?object $income, array $binding): array
     {
@@ -148,9 +273,15 @@ final class CryptoWalletAddressService
         try {
             $current = $this->evidence->capture($resolution->order);
             $root = $current['request'];
-            if ($root->id !== $resolution->crypto_payment_request_id || $root->credited_at === null || $root->status !== 'credited'
-                || $current['gross'] !== $resolution->gross_after_units || $current['confirmed_gross'] !== $resolution->gross_after_units
-                || ! in_array($current['issue'], [null, 'history'], true)
+            if ($root->id !== $resolution->crypto_payment_request_id || $root->credited_at === null
+                || $current['gross'] !== $current['confirmed_gross'] || ! in_array($current['issue'], [null, 'history'], true)) {
+                return [];
+            }
+            if ($root->status === 'review' && in_array($root->review_reason, ['resolved_evidence_changed', 'late_or_mismatched_transfer'], true)
+                && $this->evidence->hasResolutionPrefix($resolution, $current)) {
+                return [$root->id => ['address_id' => $root->crypto_address_id, 'evidence' => [], 'additional' => true]];
+            }
+            if ($root->status !== 'credited' || $current['gross'] !== $resolution->gross_after_units
                 || $this->evidence->compareResolution($resolution, $current) !== 'unchanged') {
                 return [];
             }
@@ -199,7 +330,7 @@ final class CryptoWalletAddressService
     }
 
     /** @param array<string,mixed> $scope */
-    private function assertSource(array $scope, object $row): void
+    public function assertSource(array $scope, object $row): void
     {
         $binding = $scope['binding'];
         $config = $scope['config'];

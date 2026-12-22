@@ -411,6 +411,65 @@ class CryptoReceiptPollingTest extends TestCase
         $this->assertDatabaseCount('crypto_ledger_entries', 1);
     }
 
+    public function test_late_transfer_keeps_polling_until_confirmed_without_settling_the_reviewed_order(): void
+    {
+        [$monitor, $rpc] = $this->historyFixture();
+        $this->travel(16)->minutes();
+        $rpc['blocks'][100]['timestamp'] = $rpc['blocks'][102]['timestamp'] = '0x'.dechex(now()->timestamp);
+        $rpc['finalized'] = 99;
+        $this->fakeHistoryRpc($rpc);
+        $receipt = $this->receive($monitor);
+
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+        $this->assertSame('confirming', $receipt->refresh()->status);
+        $this->assertNotNull($receipt->next_attempt_at);
+        $this->assertNull(CryptoChainEvent::query()->sole()->confirmed_at);
+        $this->assertSame('late_or_mismatched_transfer', $monitor->paymentRequest->fresh()->review_reason);
+        $this->assertSame(Order::STATUS_CRYPTO_REVIEW, $monitor->paymentRequest->order->fresh()->status);
+
+        $this->travelTo($receipt->next_attempt_at);
+        $rpc['finalized'] = 102;
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+        $this->assertNotNull(CryptoChainEvent::query()->sole()->confirmed_at);
+        $this->assertSame('manual_review_required', $receipt->refresh()->last_error_code);
+        $this->assertNull($receipt->next_attempt_at);
+        $this->assertSame('review', app(CryptoSettlementService::class)->settle($monitor->merchant_id, $monitor->crypto_payment_request_id));
+        $this->assertSame(Order::STATUS_CRYPTO_REVIEW, $monitor->paymentRequest->order->fresh()->status);
+        $this->assertDatabaseCount('crypto_ledger_entries', 0);
+    }
+
+    public function test_late_top_up_after_credit_keeps_polling_until_final_without_another_credit(): void
+    {
+        [$monitor, $rpc] = $this->historyFixture('USDT');
+        $this->fakeHistoryRpc($rpc);
+        $request = $this->creditFromWebhook($monitor);
+        $this->travel(16)->minutes();
+        $hash = str_repeat('f', 64);
+        $this->addHistoryTransfer($rpc, $monitor, 103, $hash, '1');
+        $rpc['blocks'][103]['timestamp'] = '0x'.dechex(now()->timestamp);
+        $rpc['head'] = 103;
+        $receipt = app(TatumWebhookService::class)->receive($monitor, [
+            'subscriptionType' => 'ADDRESS_EVENT', 'txId' => $hash, 'to' => $monitor->address->address,
+        ], 'late top up', 'raw');
+
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+        $this->assertSame('confirming', $receipt->refresh()->status);
+        $this->assertNotNull($receipt->next_attempt_at);
+        $this->assertDatabaseHas('crypto_chain_events', ['transaction_hash' => $hash, 'confirmed_at' => null]);
+        $this->travelTo($receipt->next_attempt_at);
+        $rpc['blocks'][105]['timestamp'] = '0x'.dechex(now()->timestamp);
+        $rpc['head'] = $rpc['finalized'] = 105;
+        $this->artisan('crypto:verify-receipts')->assertSuccessful();
+        $this->assertNotNull(CryptoChainEvent::query()->where('transaction_hash', $hash)->sole()->confirmed_at);
+        $this->assertSame('manual_review_required', $receipt->refresh()->last_error_code);
+        $this->assertNull($receipt->next_attempt_at);
+        $this->assertSame('review', app(CryptoSettlementService::class)->settle($request->merchant_id, $request->id));
+        $this->assertSame('late_or_mismatched_transfer', $request->refresh()->review_reason);
+        $this->assertSame('paid', $request->order->status);
+        $this->assertSame($request->net_units, $this->assetBalance->fresh()->balance_units);
+        $this->assertDatabaseCount('crypto_ledger_entries', 1);
+    }
+
     public function test_unconfirmed_late_transfer_does_not_clear_an_exhausted_receipt(): void
     {
         [$monitor, $rpc] = $this->historyFixture();

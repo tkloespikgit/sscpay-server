@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { assertNetworkAllowed, assertScopeAllowed, mainnetDepth, tronMainnetGenesis } from './mainnet.js';
 import { contracts } from './payment-config.js';
+import { previousReceipts } from './previous-sweep.js';
 import type { TronAccount, TronBudget, TronContext, TronIntent, TronProgress, TronSnapshot, TronStep, TronTx } from './tron.js';
 import { shastaGenesis } from './tron.js';
 import { tronAddressBytes, tronSize } from './tron-codec.js';
@@ -70,6 +71,7 @@ export function assertTronProfile(context: TronContext): void {
     const { scope, genesis, contract, minimum, item, target, feeAddress } = context;
     const { binding } = scope;
     const mainnet = binding.environment === 'mainnet';
+    if (context.previousSweep) previousReceipts(context.previousSweep, 'trc20', context.proofs);
     check(scope.offline === false && (mainnet || binding.environment === 'testnet') &&
         binding.network === (mainnet ? 'tron-mainnet' : 'tron-shasta') &&
         genesis === (mainnet ? tronMainnetGenesis : shastaGenesis) &&
@@ -202,7 +204,8 @@ export function assertTronPolicy(intent: TronIntent): void {
     const { scope, item, proofs, minimum, genesis, target, feeAddress, contract, transferred, cleanup,
         maxCost, maxFunding, maxDelegate, spent, funded, delegated, didFund, didDelegate, didActivate,
         didReclaim, didRefund, initialSun, tokenFee, snapshot, tx } = intent;
-    const rebuilt = calculateTronIntent({ scope, item, proofs, minimum, genesis, target, feeAddress, contract, transferred, cleanup },
+    const rebuilt = calculateTronIntent({ scope, item, proofs, minimum, genesis, target, feeAddress, contract, transferred, cleanup,
+        ...(intent.previousSweep ? { previousSweep: intent.previousSweep } : {}) },
         snapshot, { maxCost, maxFunding, maxDelegate }, { spent, funded, delegated, didFund, didDelegate, didActivate,
             didReclaim, didRefund, initialSun, tokenFee }, tx.timestamp);
     check(isDeepStrictEqual(rebuilt, intent), '交易与本地重算的资源、补费或归集计划不符。');

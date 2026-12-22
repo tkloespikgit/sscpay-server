@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Scope } from '../contracts.js';
-import { custodian } from './sweep-journal.js';
+import { accountHistory, accountTables, assertJournalOwner, custodian, deposits, freshDeposits, type ReceiptHistory } from './sweep-journal.js';
 import { fields, hash, ref, valid } from './sync-protocol.js';
 import type { TronIntent, TronSigned, TronStatus } from './tron.js';
 import { InputError } from './wallet.js';
@@ -41,13 +41,8 @@ export function tronState(prior: TronStatus, next: TronStatus): TronStatus {
 // TRON has no account nonce. A receipt keeps the complete sequence of attempts, including expired ones.
 export class TronJournal {
     constructor(private readonly db: DatabaseSync) {
+        accountTables(db, 'tron');
         db.exec(`
-            CREATE TABLE IF NOT EXISTS tron_jobs (
-                id TEXT PRIMARY KEY, wallet TEXT NOT NULL, owner TEXT NOT NULL, scope TEXT NOT NULL,
-                receipt TEXT NOT NULL, source TEXT NOT NULL UNIQUE, target TEXT NOT NULL, payer TEXT NOT NULL,
-                UNIQUE(scope, receipt)
-            );
-            CREATE INDEX IF NOT EXISTS tron_wallet ON tron_jobs(wallet);
             CREATE TABLE IF NOT EXISTS tron_legs (
                 id TEXT PRIMARY KEY, job TEXT NOT NULL REFERENCES tron_jobs(id),
                 parent TEXT UNIQUE REFERENCES tron_legs(id), sender TEXT NOT NULL, step TEXT NOT NULL,
@@ -73,6 +68,10 @@ export class TronJournal {
         }
     }
 
+    history(wallet: string, scope: Scope, address: string): ReceiptHistory {
+        return accountHistory(this.db, 'tron', wallet, scope, hash(address), checked);
+    }
+
     occupied(wallet: string, scope: Scope, receipt: string): boolean {
         return !!this.db.prepare('SELECT 1 FROM tron_jobs WHERE wallet=? AND scope=? AND receipt=?').get(wallet, scope.id, receipt);
     }
@@ -85,28 +84,32 @@ export class TronJournal {
 
     checkRoles(wallet: string, intent: TronIntent) {
         const { scope, item } = intent;
-        const owner = custodian(scope);
+        const owner = assertJournalOwner(this.db, wallet, scope);
         const source = hash(item.address);
         const payer = hash(intent.feeAddress);
         const target = hash(intent.target);
         valid(new Set([source, payer, target]).size === 3);
         const reused = this.db.prepare(`SELECT 1 FROM tron_jobs WHERE
             source IN (:payer,:target) OR payer IN (:source,:target) OR target IN (:source,:payer)
-            OR (owner<>:owner AND (wallet=:wallet OR source=:source OR payer=:payer OR target=:target))
-            LIMIT 1`).get({ ':source': source, ':payer': payer, ':target': target, ':owner': owner, ':wallet': wallet });
-        const other = this.db.prepare(`SELECT 1 FROM sweep_jobs WHERE wallet=? AND owner<>?
-            UNION ALL SELECT 1 FROM evm_jobs WHERE wallet=? AND owner<>? LIMIT 1`).get(wallet, owner, wallet, owner);
-        if (reused || other) throw new InputError('钱包归属或地址用途冲突，请分开保管收款、手续费与总钱包。');
+            OR (owner<>:owner AND wallet<>:wallet AND (source=:source OR payer=:payer OR target=:target))
+            OR (scope=:scope AND receipt=:receipt AND source<>:source)
+            LIMIT 1`).get({ ':source': source, ':payer': payer, ':target': target, ':owner': owner, ':wallet': wallet,
+                ':scope': scope.id, ':receipt': item.ref });
+        if (reused) throw new InputError('钱包归属或地址用途冲突，请分开保管收款、手续费与总钱包。');
         return { source, payer, target, owner };
     }
 
     check(wallet: string, intent: TronIntent, parent: string | null): void {
         const { scope, tx, item } = intent;
         const { source, payer, target, owner } = this.checkRoles(wallet, intent);
-        const job = this.db.prepare('SELECT * FROM tron_jobs WHERE source=?').get(source);
-        if (!parent && job) throw new InputError('该收款地址已有记录，请从 TRON 记录继续。');
+        const job = this.db.prepare('SELECT * FROM tron_jobs WHERE source=? ORDER BY rowid DESC LIMIT 1').get(source);
+        if (!parent && !job) valid(!intent.previousSweep);
+        if (!parent && job && !freshDeposits(this.history(wallet, scope, item.address), intent)) {
+            throw new InputError('该收款地址已有记录，请从 TRON 记录继续。');
+        }
         if (parent) {
             valid(job && job.wallet === wallet && job.owner === owner && job.scope === scope.id && job.receipt === item.ref &&
+                (job.deposits === null || job.deposits === deposits(intent)) &&
                 job.payer === payer && job.target === target && this.ids(wallet, String(job.id))[0] === parent);
             const prior = this.read(wallet, parent).status;
             valid(['confirmed','expired','failed'].includes(prior.state));
@@ -130,8 +133,8 @@ export class TronJournal {
                 valid(this.db.prepare('SELECT 1 FROM tron_legs WHERE id=? AND job=?').get(parent, job));
             } else {
                 valid(id === job && !intent.cleanup);
-                this.db.prepare('INSERT INTO tron_jobs(id,wallet,owner,scope,receipt,source,target,payer) VALUES(?,?,?,?,?,?,?,?)')
-                    .run(job, wallet, custodian(scope), scope.id, item.ref, hash(item.address), hash(intent.target), hash(intent.feeAddress));
+                this.db.prepare('INSERT INTO tron_jobs(id,wallet,owner,scope,receipt,source,target,payer,deposits) VALUES(?,?,?,?,?,?,?,?,?)')
+                    .run(job, wallet, custodian(scope), scope.id, item.ref, hash(item.address), hash(intent.target), hash(intent.feeAddress), deposits(intent));
             }
             const status = JSON.stringify({ state: 'unknown' });
             this.db.prepare('INSERT INTO tron_legs(id,job,parent,sender,step,txid,expires,sealed,status) VALUES(?,?,?,?,?,?,?,?,?)')
@@ -143,7 +146,7 @@ export class TronJournal {
 
     read(wallet: string, id: string) {
         ref(id);
-        const row = this.db.prepare(`SELECT l.*, j.owner,j.scope,j.receipt,j.source,j.target,j.payer FROM tron_legs l
+        const row = this.db.prepare(`SELECT l.*, j.owner,j.scope,j.receipt,j.source,j.target,j.payer,j.deposits FROM tron_legs l
             JOIN tron_jobs j ON j.id=l.job WHERE j.wallet=? AND l.id=?`).get(wallet, id);
         valid(row && row.sealed instanceof Uint8Array);
         return { row, sealed: Buffer.from(row.sealed), status: checked(JSON.parse(String(row.status))) };
@@ -152,7 +155,8 @@ export class TronJournal {
     verify(wallet: string, archive: TronArchive): TronStatus {
         const { row, status } = this.read(wallet, archive.id);
         const { scope, item, tx, feeAddress, target } = archive.intent;
-        valid(row.job === archive.job && row.parent === archive.parent && row.txid === archive.signed.txid &&
+        valid((row.deposits === null || row.deposits === deposits(archive.intent)) &&
+            row.job === archive.job && row.parent === archive.parent && row.txid === archive.signed.txid &&
             row.step === tx.step && row.sender === hash(tx.from) && row.expires === tx.expiration &&
             row.owner === custodian(scope) && row.scope === scope.id && row.receipt === item.ref &&
             row.source === hash(item.address) && row.payer === hash(feeAddress) && row.target === hash(target));

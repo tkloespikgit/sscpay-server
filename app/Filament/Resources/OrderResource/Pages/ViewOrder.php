@@ -44,6 +44,7 @@ use App\Services\OrderShippingService;
 use App\Support\CryptoAmount;
 use App\Support\OrderStatusColor;
 use App\Support\Permissions;
+use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
 use Filament\Actions\Action;
 use Filament\Forms\Components\DateTimePicker;
@@ -631,7 +632,7 @@ class ViewOrder extends ViewRecord
     }
 
     /**
-     * @return array{groups: list<array{id: int, title: string, expanded: bool, address: ?string, quoted: string, expires: string, status: string, status_color: ?string, reason: ?string, review_summary: ?string, transfer_summary: string, events: list<array{hash: string, amount: string, status: string, status_color: ?string, block_time: string, confirmations: string, last_checked: ?string, next_check: ?string, verified: string, confirmed: string}>}>}
+     * @return array{groups: list<array{id: int, title: string, expanded: bool, address: ?string, quoted: string, expires: string, status: string, status_color: ?string, reason: ?string, review_summary: ?string, transfer_summary: string, sweeps: list<array{hash: string, amount: string, confirmed: string}>, events: list<array{hash: string, amount: string, status: string, status_color: ?string, block_time: string, confirmations: string, last_checked: ?string, next_check: ?string, verified: string, confirmed: string}>}>}
      */
     private function cryptoTable(Order $record): array
     {
@@ -639,9 +640,12 @@ class ViewOrder extends ViewRecord
 
         $creditedId = $order->cryptoIncome?->crypto_payment_request_id;
         $latestId = $order->cryptoRequests->max('id');
+        $sweeps = DB::table('crypto_wallet_sweeps')->where('merchant_id', $order->merchant_id)->where('order_id', $order->id)
+            ->orderByDesc('confirmed_at')->orderByDesc('id')
+            ->get(['crypto_address_id', 'transaction_hash', 'amount_units', 'confirmed_at'])->groupBy('crypto_address_id');
 
         return [
-            'groups' => $order->cryptoRequests->sortBy('id')->values()->map(function (CryptoPaymentRequest $request) use ($creditedId, $latestId): array {
+            'groups' => $order->cryptoRequests->sortBy('id')->values()->map(function (CryptoPaymentRequest $request) use ($creditedId, $latestId, $sweeps): array {
                 $isCredited = $request->id === $creditedId;
                 $isLatest = $request->id === $latestId;
 
@@ -672,6 +676,11 @@ class ViewOrder extends ViewRecord
                     'reason' => $request->review_reason,
                     'review_summary' => self::cryptoQuoteReviewSummary($request),
                     'transfer_summary' => $transferSummary,
+                    'sweeps' => $sweeps->get($request->crypto_address_id, collect())->map(fn (object $sweep): array => [
+                        'hash' => $sweep->transaction_hash,
+                        'amount' => CryptoFinanceDisplay::amount($request, $sweep->amount_units),
+                        'confirmed' => $this->chainTime(CarbonImmutable::parse($sweep->confirmed_at)),
+                    ])->all(),
                     'events' => $events->map(function (CryptoChainEvent $event) use ($receipts, $required): array {
                         $status = CryptoFinanceDisplay::eventStatus($event);
                         $deliveries = $receipts->get($event->transaction_hash, collect());

@@ -146,6 +146,21 @@ test('ETH and token amounts, gas limits, priority fees, nonces and destinations 
         i => Object.assign(i, { data: '0x095ea7b3' }));
 });
 
+test('a second ETH signature cannot include leftover gas, a previously consumed receipt, or a changed nonce', () => {
+    const intent = plan('eth');
+    const prior = { height: 1200, blockHash: '0x' + 'e'.repeat(64), txid: '0x' + 'd'.repeat(64), nonce: 3,
+        remainingWei: '3242', startHeight: 1100, consumed: ['2'.repeat(64) + ':native:0'] };
+    intent.previousSweep = prior;
+    intent.snapshot.sourceWei = String(BigInt(intent.snapshot.sourceWei) + 3242n);
+    checkEvmIntent(wallet, intent);
+    assert.throws(() => checkEvmIntent(wallet, { ...intent, units: String(BigInt(intent.units) + 3242n) }));
+    for (const changes of [{ nonce: 4 }, { remainingWei: '3243' }, { startHeight: 1235 },
+        { consumed: [] }, { consumed: ['2'.repeat(64) + ':log:2'] }, { height: intent.proofs[0]!.height, blockHash: '0x' + '1'.repeat(64) },
+        { consumed: [intent.item.evidence[0]!.tx_hash + ':native:0'] }, { metadata: 'forged' }]) {
+        assert.throws(() => checkEvmIntent(wallet, { ...intent, previousSweep: { ...prior, ...changes } }));
+    }
+});
+
 test('only the exact one-time token deficit is eligible for fee funding and only proven economical gas can return', () => {
     deny('fund', i => i.funded = '1', i => i.spent = '1', i => i.units = '170000000000001',
         i => i.maxFunding = '169999999999999', i => i.maxFunding = '50000000000000001', i => i.maxCost = '221999999999999',

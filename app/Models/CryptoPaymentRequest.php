@@ -13,6 +13,11 @@ class CryptoPaymentRequest extends Model
     use BelongsToMerchant;
     use HasFactory;
 
+    /** These review reasons still require independent confirmation of every transfer. */
+    public const PAYMENT_DISCREPANCIES = ['underpayment', 'expired_underpayment', 'overpayment', 'late_or_mismatched_transfer', 'order_not_payable'];
+
+    public const POSSIBLE_ADDITIONAL_PAYMENTS = ['additional_payment', 'resolved_evidence_changed', 'late_or_mismatched_transfer'];
+
     protected static function booted(): void
     {
         static::updating(function (self $request): void {

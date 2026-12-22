@@ -16,11 +16,12 @@ final readonly class CryptoWalletDeviceService
         private CryptoWalletAccessService $access,
         private CryptoWalletSyncService $sync,
         private CryptoWalletChannelService $channels,
+        private CryptoWalletSweepService $reports,
     ) {}
 
     /**
      * @param  array{method:string,origin:string,uri:string,time:string,nonce:string,signature:string,body:string,token:string,key:string}  $signed
-     * @param  array<string,string|bool>  $params
+     * @param  array<string,string|bool|int>  $params
      * @return array<string,mixed>
      */
     public function respond(string $operation, #[SensitiveParameter] array $signed, array $params): array
@@ -65,6 +66,12 @@ final readonly class CryptoWalletDeviceService
                 abort_unless(hash_equals($binding['ref'], $params['binding']), 404);
             }
             $merchantId = $locked->merchant_id;
+            if ($operation === 'sweeps') {
+                $merchantId = $this->reports->record($scope, $locked, $params);
+                $this->access->audit('sweeps', $locked->actor_id, $locked->payment_method_id, $merchantId, $locked->id, 1, $nonce);
+
+                return ['recorded' => true];
+            }
             if ($operation === 'bindings' && ($params['automatic'] ?? false) === true) {
                 $status = $this->automaticStatus($scope, $locked);
                 $this->access->audit('auto-status-'.$status, $locked->actor_id, $locked->payment_method_id, $merchantId, $locked->id, 1, $nonce);

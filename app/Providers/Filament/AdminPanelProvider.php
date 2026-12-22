@@ -5,11 +5,14 @@ namespace App\Providers\Filament;
 use AchyutN\FilamentLogViewer\FilamentLogViewer;
 use App\Filament\Pages\LogViewer;
 use App\Filament\Pages\PlatformMonitoring;
+use App\Filament\Pages\WalletRelease;
 use App\Filament\Support\RecentLogProvider;
+use App\Http\Controllers\WalletReleaseUploadController;
 use App\Providers\Filament\Concerns\ConfiguresSharedPanelSettings;
 use Filament\Panel;
 use Filament\PanelProvider;
 use Filament\View\PanelsRenderHook;
+use Illuminate\Support\Facades\Route;
 
 /**
  * 平台面板：超级管理员 + 商户级管理员登录（见 App\Models\User::canAccessPanel()
@@ -36,7 +39,12 @@ class AdminPanelProvider extends PanelProvider
             ->domain(config('app.platform_domain'));
 
         return $this->applySharedSettings($panel)
-            ->pages([PlatformMonitoring::class])
+            ->pages([PlatformMonitoring::class, WalletRelease::class])
+            ->authenticatedRoutes(function (): void {
+                Route::post('/wallet-release/upload', WalletReleaseUploadController::class)
+                    ->middleware('throttle:1500,1,wallet-upload')
+                    ->name('wallet.upload');
+            })
             ->renderHook(PanelsRenderHook::USER_MENU_BEFORE, fn () => view('filament.platform-monitoring.bell-hook'))
             ->plugins([
                 // Laravel 日志查看（achyutn/filament-log-viewer）：挂在"平台管理"分组下，仅超管可见。

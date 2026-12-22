@@ -7,10 +7,12 @@ import type { EvmStatus } from './evm.js';
 import { checkedStatus, evmState, type EvmArchive } from './evm-journal.js';
 import { verifyEvmArchive } from './evm-sign.js';
 import { canRefund } from './evm-sweeps.js';
-import { clearMainnet } from './mainnet.js';
+import type { LocalReceipt } from './local-scan.js';
+import type { LocalBoundary } from './previous-sweep.js';
+import { clearMainnet, mainnetDepth } from './mainnet.js';
 import { verifyIntent, type Intent } from './sign-request.js';
-import { checkedSweepState, custodian, sweepState } from './sweep-journal.js';
-import { fields, hash, ref, scopeExpiry, timestamp, trustedOrigin, valid, verifyBinding, verifyItem, type Item } from './sync-protocol.js';
+import { checkedSweepState, custodian, deposits, sweepState, transferBoundary } from './sweep-journal.js';
+import { fields, hash, ref, scopeExpiry, timestamp, scopeOrigin, valid, verifyBinding, verifyItem, type Item } from './sync-protocol.js';
 import { scopeId, type SyncStore } from './sync-store.js';
 import type { SecretStorage } from './sync.js';
 import type { TronStatus } from './tron.js';
@@ -151,8 +153,8 @@ function verifyBook(wallet: PublicWallet, data: Records, scopes: Map<string, Sco
     }
 }
 
-function validateLeg<A extends { id: string }, S extends { state: string }>(leg: Leg<A, S>, keys: string[],
-    check: (s: S) => S, reduce: (prior: S, next: S) => S): void {
+function validateLeg<A extends { id: string }, S extends { state: string; confirmations?: number }>(leg: Leg<A, S>, keys: string[],
+    check: (s: S) => S, reduce: (prior: S, next: S) => S): S | undefined {
     fields(leg, ['archive', 'status', 'events']);
     const { archive, status, events } = leg;
     if (archive.autoPolicy !== undefined) {
@@ -163,18 +165,25 @@ function validateLeg<A extends { id: string }, S extends { state: string }>(leg:
     ref(archive.id);
     valid(Array.isArray(events) && events.length && same(events[0]?.details, { state: 'unknown' }));
     let current = events[0]!.details;
+    let confirmed: S | undefined;
     for (const [index, entry] of events.entries()) {
         fields(entry, ['event','details','created']);
         timestamp(entry.created);
         valid(index === 0 ? entry.event === 'signed' : ['blocked','broadcast','retry','observed','timeout'].includes(entry.event));
         current = reduce(current, check(entry.details));
+        if (current.state === 'confirmed' && current.confirmations! > (confirmed?.confirmations ?? 0)) confirmed = current;
     }
     valid(same(status, current));
+    return confirmed;
 }
 
 // Verify the wallet, ownership, signed transactions, previous-step links and the audit trails before import.
 // Never copy a SQLite file or a device-bound ciphertext from another computer.
 export function inspectRecords(wallet: PublicWallet, raw: unknown): MigrationSummary {
+    return validateRecords(wallet, raw).summary;
+}
+
+function validateRecords(wallet: PublicWallet, raw: unknown) {
     fields(raw, ['wallet','owner','sources','utxo','evm','tron','book','events','attempts']);
     const data = raw as unknown as Records;
     if (Buffer.byteLength(JSON.stringify(raw)) > 60 * 1024 * 1024) {
@@ -191,14 +200,72 @@ export function inspectRecords(wallet: PublicWallet, raw: unknown): MigrationSum
     const transfers = new Map<string, Transfer>();
     const activeJobs = new Set<string>();
     const latest = new Map<string, string>();
+    const localRows = new Map<string, Map<string, Item>>();
+    const localProofs = new Map<string, { scope: string; receipt: LocalReceipt }>();
+    const claimed = new Map<string, string>();
+    const rounds = new Map<string, { job: string; deposits: string; boundary?: LocalBoundary }>();
+    // A late conflict must not erase a later signed round during recovery. Its
+    // current status will still block any fresh signatures after import.
+    const transferred = new Set<string>();
+    const conflicts = new Set<string>();
+    function round({ archive: a, status }: Leg<EvmArchive, EvmStatus> | Leg<TronArchive, TronStatus>,
+        confirmed: EvmStatus | TronStatus | undefined): void {
+        const { intent, job } = a;
+        const source = intent.scope.binding.network + ':' + intent.item.address;
+        const saved = rounds.get(source);
+        const data = deposits(intent);
+        if (a.id === job) {
+            valid((!saved || saved.boundary) && same(saved?.boundary, intent.previousSweep));
+            if (saved && !conflicts.has(saved.job)) activeJobs.delete(saved.job);
+            rounds.set(source, { job, deposits: data });
+        } else valid(saved?.job === job && saved.deposits === data);
+
+        if (status.state === 'conflict') conflicts.add(job);
+        const step = 'step' in intent ? intent.step : intent.tx.step;
+        if (step !== 'eth' && step !== 'token') return;
+        if (!confirmed || confirmed.confirmations! < Math.max(intent.minimum, mainnetDepth(intent.scope.binding.network))) return;
+        const current = rounds.get(source)!;
+        valid(!current.boundary);
+        current.boundary = transferBoundary(JSON.parse(data), a.signed.txid, confirmed,
+            'step' in intent && intent.step === 'eth' ? intent.nonce : undefined);
+        transferred.add(job);
+    }
     let addresses = 0;
     function remember(scope: Scope): void {
         fields(scope, ['id', 'origin', 'binding', 'offline', 'timestamp']);
         scopeExpiry(scope);
-        const b = verifyBinding(wallet, scope.binding);
-        valid(typeof scope.offline === 'boolean' && scope.id === scopeId(wallet, trustedOrigin(scope.origin), b, scope.offline));
-        if (!scope.offline && wallet.summary.environment === 'mainnet') valid(custodian(scope) === data.owner);
+        const b = verifyBinding(wallet, scope.binding, scope.origin);
+        valid(typeof scope.offline === 'boolean' && scope.id === scopeId(wallet, scopeOrigin(scope), b, scope.offline));
+        // The owner pin belongs to the paired device and survives removal of its last source.
+        if (scope.origin === 'local') valid(custodian(scope) !== data.owner);
+        else if (!scope.offline && wallet.summary.environment === 'mainnet') valid(custodian(scope) === data.owner);
         scopes.set(scope.id, scope);
+    }
+    // A fresh scan cannot rediscover spent outputs or a transferred token balance. Recover only
+    // evidence from verified signed jobs, never a current balance, pairing credential or grant.
+    function recover(scope: Scope, { item, minimum, proofs }: LocalReceipt, job: string): void {
+        const keyOf = (e: Item['evidence'][number]) => e.tx_hash.toLowerCase().replace(/^0x/, '') + ':' + e.position;
+        for (const e of item.evidence) {
+            const event = scope.binding.network + ':' + keyOf(e);
+            valid(!claimed.has(event) || claimed.get(event) === job);
+            claimed.set(event, job);
+        }
+        const rows = localRows.get(scope.id);
+        if (!rows) return; // A deleted source must not be re-enrolled by migration.
+        const row = rows.get(item.ref);
+        valid(row && row.address === item.address && row.index === item.index && row.request_ref === item.request_ref &&
+            minimum >= Math.max(3, mainnetDepth(scope.binding.network)) && minimum <= 100000);
+        if (!same({ ...item, version: row.version }, row)) {
+            // Only the current snapshot is restored into the address cache.
+            // A completed, superseded round remains in its sealed journal.
+            valid(transferred.has(job) && !row.evidence.some(e => item.evidence.some(prior => keyOf(prior) === keyOf(e))));
+            return;
+        }
+        const key = scope.id + ':' + item.ref;
+        const saved = localProofs.get(key);
+        const receipt = { item: row, minimum, proofs };
+        valid(!saved || same(saved.receipt, receipt));
+        localProofs.set(key, { scope: scope.id, receipt });
     }
     function target(scope: Scope, destination: string, automatic: boolean): void {
         const b = scope.binding;
@@ -230,18 +297,19 @@ export function inspectRecords(wallet: PublicWallet, raw: unknown): MigrationSum
         valid(Array.isArray(rows) && !scopes.has(scope.id));
         remember(scope);
         const indexes = new Set<number>();
-        const refs = new Set<string>();
+        const refs = new Map<string, Item>();
+        if (scope.origin === 'local') localRows.set(scope.id, refs);
         for (const row of rows) {
             fields(row, ['item', 'seen']);
             const item = verifyItem(wallet, scope.binding, row.item);
             valid(!indexes.has(item.index) && !refs.has(item.ref) && [0,1].includes(row.seen));
             indexes.add(item.index);
-            refs.add(item.ref);
+            refs.set(item.ref, item);
             addresses++;
         }
     }
     for (const leg of data.utxo) {
-        validateLeg(leg, ['id','scope','items','spend','signed','created','proofs'], checkedSweepState, sweepState);
+        const confirmed = validateLeg(leg, ['id','scope','items','spend','signed','created','proofs'], checkedSweepState, sweepState);
         const a = leg.archive;
         timestamp(a.created);
         fields(a.spend, ['branch', 'inputs', 'target', 'rate', 'maxRate', 'maxFee']);
@@ -256,31 +324,48 @@ export function inspectRecords(wallet: PublicWallet, raw: unknown): MigrationSum
         }
         verifyIntent(wallet, a);
         verifySigned(a.spend, a.signed);
+        if (confirmed && confirmed.confirmations! >= mainnetDepth(a.scope.binding.network)) transferred.add(a.id);
+        if (a.scope.origin === 'local') {
+            for (const item of a.items) {
+                const minimum = a.proofs[0]!.minimum;
+                const proofs = item.evidence.map(({ tx_hash, position }) => {
+                    const proof = a.proofs.find(p => p.txid === tx_hash && 'vout:' + p.vout === position);
+                    valid(proof && proof.minimum === minimum && proof.height > 0);
+                    return { tx_hash, position, height: proof.height, block_hash: proof.blockHash };
+                });
+                recover(a.scope, { item, minimum, proofs }, a.id);
+            }
+        }
         transfer(a.scope, a.id, a.spend.target, a.id, a.items[0]!.ref, leg.status.state !== 'confirmed',
             a.scope.binding.asset.toLowerCase(), a.autoPolicy);
     }
     for (const leg of data.evm) {
-        validateLeg(leg, ['id','job','created','intent','signed'], checkedStatus, evmState);
+        const confirmed = validateLeg(leg, ['id','job','created','intent','signed'], checkedStatus, evmState);
         const a = leg.archive;
         timestamp(a.created);
         verifyEvmArchive(wallet, a.intent, a.signed);
+        round(leg, confirmed);
         transfer(a.intent.scope, a.id, a.intent.target, a.job, a.intent.item.ref,
             leg.status.state !== 'confirmed' || a.intent.step === 'fund' || canRefund({ ...a, status: leg.status }),
             a.intent.step, a.autoPolicy);
     }
     for (const leg of data.tron) {
-        validateLeg(leg, ['id','job','parent','intent','signed'], checked, tronState);
+        const confirmed = validateLeg(leg, ['id','job','parent','intent','signed'], checked, tronState);
         const a = leg.archive;
         fields(a.intent, ['scope','item','proofs','minimum','genesis','target','feeAddress','contract','transferred','cleanup',
             'maxCost','maxFunding','maxDelegate','spent','funded','delegated','didFund','didDelegate','didActivate','didReclaim',
-            'didRefund','initialSun','tokenFee','snapshot','tx','energyBudget','bandwidth','cost']);
+            'didRefund','initialSun','tokenFee','snapshot','tx','energyBudget','bandwidth','cost',
+            ...(a.intent.previousSweep ? ['previousSweep'] : [])]);
         checkTronRecord(wallet, a.intent);
         verifyTron(a.intent, a.signed);
+        round(leg, confirmed);
         const options = tronOptions({ ...a, status: leg.status }, true);
         transfer(a.intent.scope, a.id, a.intent.target, a.job, a.intent.item.ref,
             leg.status.state !== 'confirmed' || options.next || options.cleanup,
             a.intent.tx.step, a.autoPolicy, a.parent);
     }
+    // A funding leg can be superseded only after its later token leg was confirmed.
+    for (const { archive: { intent, job } } of [...data.evm, ...data.tron]) recover(intent.scope, intent, job);
     verifyBook(wallet, data, scopes, transfers);
     for (const [id, account] of Object.entries(data.book.accounts)) {
         target(scopes.get(id)!, account.settings.target, true);
@@ -290,8 +375,9 @@ export function inspectRecords(wallet: PublicWallet, raw: unknown): MigrationSum
     const platformMethods = [...new Set([...scopes.values()]
         .filter(s => !s.offline && s.binding.environment === 'mainnet' && s.binding.owner.startsWith('user:'))
         .map(s => s.binding.method_id))].sort();
-    return { sources: data.sources.length, platformMethods, addresses, transactions: transfers.size, pending: activeJobs.size,
+    const summary = { sources: data.sources.length, platformMethods, addresses, transactions: transfers.size, pending: activeJobs.size,
         policies: Object.keys(data.book.accounts).length, targets: [...targets.values()] };
+    return { summary, localProofs };
 }
 
 type Family = 'sweep' | 'evm' | 'tron';
@@ -398,7 +484,7 @@ export async function importRecords(db: DatabaseSync, store: SyncStore, wallet: 
     secrets: SecretStorage, active: () => boolean): Promise<void> {
     assertDestination(db, wallet);
     const data = structuredClone(raw) as Records;
-    inspectRecords(wallet, data);
+    const { localProofs } = validateRecords(wallet, data);
     const { wallet: id, book } = data;
     const archives = new Map<string, Buffer>();
     for (const { archive } of [...data.utxo, ...data.evm, ...data.tron]) {
@@ -415,9 +501,14 @@ export async function importRecords(db: DatabaseSync, store: SyncStore, wallet: 
         const source = db.prepare('INSERT INTO scopes(id,wallet,scope) VALUES(?,?,?)');
         const address = db.prepare('INSERT INTO addresses(scope,ref,idx,item,seen,priority,stale) VALUES(?,?,?,?,?,1,1)');
         for (const { scope, rows } of data.sources) {
-            const restored = scope.offline ? scope : { ...scope, timestamp: new Date(0).toISOString() };
+            const restored = scope.offline || scope.origin === 'local' ? scope : { ...scope, timestamp: new Date(0).toISOString() };
             source.run(scope.id, id, JSON.stringify(restored));
             for (const { item, seen } of rows) address.run(scope.id, item.ref, item.index, JSON.stringify(item), seen);
+        }
+        // Leave the cursor unset until this device has scanned the entire local range.
+        const proof = db.prepare('INSERT INTO local_proofs(scope,ref,proof) VALUES(?,?,?)');
+        for (const { scope, receipt: { item, minimum, proofs } } of localProofs.values()) {
+            proof.run(scope, item.ref, JSON.stringify({ minimum, proofs }));
         }
         // auto_attempts has cross-table triggers on the three journals. Never update a pre-existing attempt.
         const prior = db.prepare('SELECT 1 FROM auto_attempts WHERE id=?');
@@ -435,13 +526,13 @@ export async function importRecords(db: DatabaseSync, store: SyncStore, wallet: 
         }
         for (const leg of data.utxo) {
             const { id: key, spend, scope, signed } = leg.archive;
-            store.journal.check(id, scope, spend);
+            store.journal.checkArchive(id, scope, spend);
             const network = scope.binding.network;
             db.prepare(`INSERT INTO sweep_jobs(id,wallet,scope,owner,network,destination,txid,sealed,state,updated)
                 VALUES(?,?,?,?,?,?,?,?,?,?)`).run(key, id, scope.id, custodian(scope), network, hash(spend.target),
                 signed.txid, archives.get(key)!, JSON.stringify(leg.status), leg.events.at(-1)!.created);
-            const lock = db.prepare('INSERT INTO sweep_inputs(network,txid,vout,job,expires) VALUES(?,?,?,?,NULL)');
-            for (const input of spend.inputs) lock.run(network, input.txid, input.vout, key);
+            const lock = db.prepare('INSERT INTO sweep_inputs(network,txid,vout,job,expires,source,units) VALUES(?,?,?,?,NULL,?,?)');
+            for (const input of spend.inputs) lock.run(network, input.txid, input.vout, key, hash(input.address), input.units);
             audit('sweep', leg);
         }
         for (const leg of data.evm) {
@@ -449,8 +540,8 @@ export async function importRecords(db: DatabaseSync, store: SyncStore, wallet: 
             const { scope, item, step, from, nonce } = intent;
             if (job === key) {
                 const { owner, source, destination, payer } = store.evm.checkRoles(id, intent);
-                db.prepare('INSERT INTO evm_jobs(id,wallet,owner,scope,receipt,source,target,payer) VALUES(?,?,?,?,?,?,?,?)')
-                    .run(job, id, owner, scope.id, item.ref, source, destination, payer);
+                db.prepare('INSERT INTO evm_jobs(id,wallet,owner,scope,receipt,source,target,payer,deposits) VALUES(?,?,?,?,?,?,?,?,?)')
+                    .run(job, id, owner, scope.id, item.ref, source, destination, payer, deposits(intent));
             }
             db.prepare('INSERT INTO evm_legs(id,job,step,sender,nonce,txid,sealed,status) VALUES(?,?,?,?,?,?,?,?)')
                 .run(key, job, step, hash(from.toLowerCase()), nonce, signed.txid, archives.get(key)!, JSON.stringify(leg.status));
@@ -461,8 +552,8 @@ export async function importRecords(db: DatabaseSync, store: SyncStore, wallet: 
             const { scope, item, tx } = intent;
             if (job === key) {
                 const { owner, source, target, payer } = store.tron.checkRoles(id, intent);
-                db.prepare('INSERT INTO tron_jobs(id,wallet,owner,scope,receipt,source,target,payer) VALUES(?,?,?,?,?,?,?,?)')
-                    .run(job, id, owner, scope.id, item.ref, source, target, payer);
+                db.prepare('INSERT INTO tron_jobs(id,wallet,owner,scope,receipt,source,target,payer,deposits) VALUES(?,?,?,?,?,?,?,?,?)')
+                    .run(job, id, owner, scope.id, item.ref, source, target, payer, deposits(intent));
             }
             db.prepare('INSERT INTO tron_legs(id,job,parent,sender,step,txid,expires,sealed,status) VALUES(?,?,?,?,?,?,?,?,?)')
                 .run(key, job, parent, hash(tx.from), tx.step, signed.txid, tx.expiration, archives.get(key)!, JSON.stringify(leg.status));

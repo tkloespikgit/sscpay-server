@@ -57,6 +57,9 @@
                     <span aria-label="{{ __('crypto.order.quote_status') }}">{!! $cryptoColor($group['status_color'], $group['status']) !!}</span>
                     <span>{{ __('crypto.order.quoted_amount') }} {{ $group['quoted'] }}</span>
                     <span>{{ $group['transfer_summary'] }}</span>
+                    @if ($group['sweeps'])
+                        <span>{{ trans_choice('crypto.order.sweep_count', count($group['sweeps'])) }}</span>
+                    @endif
                 </span>
                 @if ($group['review_summary'])
                     <small class="order-crypto-review">{{ $group['review_summary'] }}</small>
@@ -137,6 +140,33 @@
                 @empty
                     <p>{{ __('crypto.order.no_transfers') }}</p>
                 @endforelse
+
+                @if ($group['sweeps'])
+                    <div class="order-crypto-event">
+                        <h4><strong>{{ __('crypto.order.sweeps') }}</strong></h4>
+                        <small>{{ __('crypto.order.sweeps_help') }}</small>
+                    </div>
+                    @foreach ($group['sweeps'] as $sweep)
+                        <dl class="order-crypto-fields order-crypto-event">
+                            <div>
+                                <dt>{{ __('crypto.order.sweep_amount') }}</dt>
+                                <dd>{{ $sweep['amount'] }}</dd>
+                            </div>
+                            <div>
+                                <dt>{{ __('crypto.order.sweep_time') }}</dt>
+                                <dd>{{ $sweep['confirmed'] }}</dd>
+                            </div>
+                            <div class="order-crypto-hash">
+                                <dt>{{ __('crypto.order.sweep_hash') }}</dt>
+                                <dd x-data="{ feedback: '' }">
+                                    <code>{{ $sweep['hash'] }}</code>
+                                    <button type="button" class="order-crypto-copy" x-on:click="feedback = await copy(@js($sweep['hash']))">{{ __('crypto.order.copy') }}</button>
+                                    <span class="order-crypto-copy-feedback" role="status" x-text="feedback"></span>
+                                </dd>
+                            </div>
+                        </dl>
+                    @endforeach
+                @endif
             </div>
         </details>
     @endforeach

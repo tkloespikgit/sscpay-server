@@ -138,6 +138,7 @@ function signIsolated(request: ChainRequest | AutoGrantRequest | AutoSignRequest
 }
 
 function approvalScope(b: Binding, order?: Assignment): string {
+    if (b.merchant_id === 'local') return '独立钱包 · 收款索引 ' + b.method_id;
     const channel = '渠道 #' + b.method_id + ' · ';
     if (b.merchant_id !== 'channel') return channel + '订单商户 #' + b.merchant_id;
     if (!order) return channel + '覆盖当前和今后新增的所有已分配商户';
@@ -200,7 +201,7 @@ function createSync(window: BrowserWindow, checkSession: (automaticScope?: strin
             message: (b.environment === 'mainnet' ? '主网真实资金 · ' : '测试网 · ') +
                 (replay ? '确认重播原交易？' : '确认签名并广播这笔交易？'),
             detail: [
-                plan.scope.origin, b.network + '  ·  ' + (b.owner.startsWith('user:') ? '管理员 #' : '商户 #') + b.owner.split(':')[1],
+                plan.scope.origin, b.merchant_id === 'local' ? b.network : b.network + '  ·  ' + (b.owner.startsWith('user:') ? '管理员 #' : '商户 #') + b.owner.split(':')[1],
                 approvalScope(b, plan),
                 plan.inputs.length + ' 个输入合计 ' + plan.total + ' ' + unit,
                 '矿工费 ' + plan.fee + ' ' + unit + '  ·  最高费率 ' + plan.maxRate + ' ' + unit + '/vB',
@@ -382,7 +383,8 @@ function createWindow(): void {
                 ...(payer ? ['手续费账户 ' + payer, '补费 ' + (permissions.fund ? '允许' : '禁止')] : []),
                 ...(b.network === 'tron-mainnet' ? ['能量委托 ' + (permissions.delegate ? '允许' : '禁止')] : []),
                 '手动签名和广播 · 每次确认', permissions.auto ? '允许另外申请自动归集授权' : '禁止自动归集',
-                scope.timestamp === null ? '设备配对长期有效。手动权限限本次解锁。无人值守须另行确认，撤销或换机后停止。'
+                scope.origin === 'local' ? '独立钱包仅授权所选范围。锁定后权限失效。自动归集须另行确认。'
+                    : scope.timestamp === null ? '设备配对长期有效。手动权限限本次解锁。无人值守须另行确认，撤销或换机后停止。'
                     : '授权仅本次解锁有效，最迟在配对失效时结束。请核实真实资金风险和所有归属信息。',
             ].join('\n'),
             buttons: ['取消', '允许此主网来源'], defaultId: 0, cancelId: 0,

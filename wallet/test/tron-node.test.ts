@@ -239,6 +239,9 @@ test('resource decisions use activated accounts, same-pair Stake 2.0 principal a
     assert.equal(snapshot.delegatedSun, '250000000');
     assert.equal(snapshot.energyRequired, 0);
     assert.equal(state.simulations, 2);
+    state.tokens = units + 1n;
+    assert.equal((await node.inspect(context)).tokenUnits, '0');
+    assert.equal(state.simulations, 2);
     for (const delegated of [[{ ...record, from: hex(target) }], [record, record], [{ ...record, expire_time_for_energy: 1 }]]) {
         state.delegated = delegated;
         await assert.rejects(node.inspect(context), InputError);
@@ -302,6 +305,18 @@ test('broadcast rejects foreign networks before sending and treats a different t
     };
     await assert.rejects(node.broadcast(signed, intent.tx.expiration, async () => {}, intent), /查链/);
     assert.equal(state.broadcasts, 1);
+});
+
+test('TRC20 inspection rechecks the previous outgoing transfer before sweeping an overlapping deposit', async t => {
+    const { node, state, sign, mine, context } = fixture(t);
+    const { signed } = await sign();
+    mine();
+    state.confirmed = 125;
+    context.previousSweep = { txid: signed.txid, height: 121, blockHash: blockHash(121), startHeight: 60,
+        consumed: [digest('ff') + ':log:0'] };
+    assert.equal((await node.inspect(context)).tokenUnits, String(units));
+    state.info.log = [event(target, source)];
+    await assert.rejects(node.inspect(context), /回执与原记录不一致/);
 });
 
 test('signed token transaction goes to broadcasthex once and requires canonical, matching solid receipts and Transfer', async t => {

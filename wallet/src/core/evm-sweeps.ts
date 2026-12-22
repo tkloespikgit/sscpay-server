@@ -9,9 +9,8 @@ import { EthereumNode } from './evm-node.js';
 import { checkEvmIntent, verifyEvm, verifyEvmArchive } from './evm-sign.js';
 import type { EvmContext, EvmIntent, EvmNode, EvmSigned, EvmSignRequest, EvmSnapshot, EvmStatus } from './evm.js';
 import { mainnetDepth } from './mainnet.js';
-import { custodian } from './sweep-journal.js';
 import { AutomaticBlocked, UneconomicRefund } from './sweep-errors.js';
-import { assignmentOf, fields, ref, scopeExpiry, valid, type Item } from './sync-protocol.js';
+import { assignmentOf, fields, ref, scopeExpiry, sweepEligible, valid, type Item } from './sync-protocol.js';
 import type { SyncStore } from './sync-store.js';
 import type { SecretStorage, WalletSync } from './sync.js';
 import { feeAccounts, InputError, restoreBackup, type PublicWallet } from './wallet.js';
@@ -55,7 +54,7 @@ function alive(plan: Plan, signal: AbortSignal): void {
 function originMatches(a: EvmContext, b: EvmContext): boolean {
     return a.scope.id === b.scope.id && same(a.scope.binding, b.scope.binding) &&
         same({ ...a.item, version: b.item.version }, b.item) && same(a.proofs, b.proofs) &&
-        a.minimum === b.minimum && a.target === b.target && a.feeAddress === b.feeAddress && a.contract === b.contract;
+        same(a.previousSweep, b.previousSweep) && a.minimum === b.minimum && a.target === b.target && a.feeAddress === b.feeAddress && a.contract === b.contract;
 }
 
 export function canRefund(entry: Verified): boolean {
@@ -93,7 +92,8 @@ function planIntent(context: EvmContext, snapshot: EvmSnapshot, maxCost: string,
         }
     }
     const funding = step === 'fund';
-    const units = funding ? String(cost - amount) : step === 'token' ? snapshot.tokenUnits : String(amount - cost);
+    const deposits = context.item.evidence.reduce((sum, e) => sum + BigInt(e.units), 0n);
+    const units = funding ? String(cost - amount) : step === 'token' ? snapshot.tokenUnits : String((eth ? deposits : amount) - cost);
     if (funding && BigInt(units) > BigInt(maxFunding)) throw new InputError('补费缺口超过授权额度，请核对单次补费上限。');
     return { ...context, step, snapshot, gasLimit: funding ? 21000 : snapshot.gasLimit, maxFeePerGas, maxPriorityFeePerGas,
         from: funding ? context.feeAddress : context.item.address, nonce: funding ? snapshot.feeNonce : snapshot.sourceNonce,
@@ -132,11 +132,12 @@ export class EvmSweeps {
             signal.throwIfAborted();
             try {
                 const entry = await this.load(wallet, id);
-                const { job, signed, status, intent } = entry;
-                const next = seen.has(job) || status.state !== 'confirmed' ? null :
+                const { signed, status, intent } = entry;
+                const source = entry.intent.scope.binding.network + ':' + entry.intent.item.address;
+                const next = seen.has(source) || status.state !== 'confirmed' ? null :
                     intent.step === 'fund' ? 'token' : canRefund(entry) ? 'refund' : null;
                 records.push({ ...view(entry), ...status, txid: signed.txid, next });
-                seen.add(job);
+                seen.add(source);
             } catch {
                 warning = '部分记录无法核验，请保留原设备和交易档案。未解除任何占用。';
             }
@@ -171,14 +172,14 @@ export class EvmSweeps {
     }
 
     private async context(wallet: PublicWallet, scope: Scope, item: Item, target: string, refund: boolean,
-        signal: AbortSignal, floor = 1): Promise<EvmContext> {
+        signal: AbortSignal, floor = 1, original?: EvmContext): Promise<EvmContext> {
         const { feeAddress } = feeAccounts(wallet);
         assertEvmAllowed(scope, undefined, !!this.automatic);
         const { environment, network } = scope.binding;
         if (wallet.summary.environment !== environment ||
             network !== (environment === 'mainnet' ? 'ethereum-mainnet' : 'ethereum-sepolia') ||
-            this.store.sources(wallet).some(s => !s.offline && custodian(s) !== custodian(scope))) {
-            throw new InputError('只允许在线配对的单一保管方操作 Ethereum 账户。');
+            this.store.conflictingOwner(wallet, scope)) {
+            throw new InputError('请使用同一保管方的本地或配对来源操作 Ethereum 账户。');
         }
         if (typeof target !== 'string' || !/^0x[\da-fA-F]{40}$/.test(target) || target === feeAddress ||
             wallet.branches.some(b => b.addresses.includes(target)) || this.store.isOrderAddress(target)) {
@@ -187,20 +188,30 @@ export class EvmSweeps {
         try {
             valid(getAddress(target) === target && BigInt(target) > 65535n);
         } catch { throw new InputError('总钱包地址必须使用正确的 EIP-55 校验大小写。'); }
-        valid(item.credited && !item.review && item.evidence.length > 0 && item.evidence.length <= 20);
-        const proof = await this.sync.checkEvm(wallet, scope, item, target, signal);
+        if (refund) {
+            valid(original);
+            const settled = this.store.settled(wallet, scope, original.item);
+            valid(settled);
+            item = settled;
+        }
+        valid(sweepEligible(item) && item.evidence.length <= 20);
+        const previousSweep = refund ? original?.previousSweep : this.store.boundary(wallet, scope, item.address);
+        const archived = refund && scope.origin === 'local' && original;
+        const proof = archived ? { proofs: archived.proofs, minimum: archived.minimum, contract: archived.contract }
+            : await this.sync.checkEvm(wallet, scope, item, target, signal);
         if (refund || scope.binding.asset === 'USDT') {
             valid(!this.store.isOrderAddress(feeAddress));
-            if (!this.automatic && environment === 'testnet') valid(same(proof, await this.sync.checkEvm(wallet, scope, item, feeAddress, signal)));
+            if (!archived && !this.automatic && environment === 'testnet') valid(same(proof, await this.sync.checkEvm(wallet, scope, item, feeAddress, signal)));
         }
-        return { scope, item, target, feeAddress, refund, ...proof,
+        return { scope, item: refund ? original!.item : item, target, feeAddress, refund, ...proof,
+            ...(previousSweep ? { previousSweep } : {}),
             minimum: Math.max(proof.minimum, floor, mainnetDepth(network), this.automatic?.confirmations ?? 1) };
     }
 
     private selection(wallet: PublicWallet, id: string, receipt: string) {
         ref(receipt);
         const { scope, sealed } = this.store.load(wallet, id);
-        valid(sealed && !scope.offline);
+        valid((scope.origin === 'local' || sealed) && !scope.offline);
         const [item] = this.store.selected(wallet, scope, [receipt]);
         valid(item);
         return { scope, item };
@@ -217,7 +228,7 @@ export class EvmSweeps {
         }
         const prior = previous ? await this.predecessor(wallet, previous, node, signal) : undefined;
         const snapshot = await node.inspect(intent, intent.snapshot);
-        const fresh = await this.context(wallet, scope, item, intent.target, intent.refund, signal, intent.minimum);
+        const fresh = await this.context(wallet, scope, item, intent.target, intent.refund, signal, intent.minimum, intent);
         if (!originMatches(fresh, intent)) throw new InputError('来款区块、确认要求或合约已经变化，请复核。');
         const old = intent.snapshot;
         const changedFunding = intent.step === 'fund' && (old.feeNonce !== snapshot.feeNonce || old.feeWei !== snapshot.feeWei ||
@@ -249,7 +260,7 @@ export class EvmSweeps {
             valid(typeof maxCost === 'string' && /^[1-9]\d{0,17}$/.test(maxCost) && BigInt(maxCost) <= 100000000000000000n &&
                 typeof maxFunding === 'string' && /^(0|[1-9]\d{0,16})$/.test(maxFunding) && BigInt(maxFunding) <= 50000000000000000n);
             const { scope, item } = this.selection(wallet, action.id, action.ref);
-            if (this.store.evm.occupied(key, scope, item.ref)) throw new InputError('此地址已签名，请从 Ethereum 记录继续。');
+            this.store.assertAvailable(wallet, scope, item);
             const context = await this.context(wallet, scope, item, action.target, false, signal);
             intent = planIntent(context, await node.inspect(context), maxCost, maxFunding);
         } else {
@@ -272,7 +283,7 @@ export class EvmSweeps {
                 const prior = await this.predecessor(wallet, old.id, node, signal);
                 const { scope, item } = this.selection(wallet, old.intent.scope.id, old.intent.item.ref);
                 const { target, maxCost, maxFunding } = old.intent;
-                const context = await this.context(wallet, scope, item, target, old.intent.step === 'token', signal, old.intent.minimum);
+                const context = await this.context(wallet, scope, item, target, old.intent.step === 'token', signal, old.intent.minimum, old.intent);
                 intent = planIntent(context, await node.inspect(context), maxCost, maxFunding, prior);
                 previous = old.id;
             }
@@ -329,7 +340,7 @@ export class EvmSweeps {
             await node.broadcast(entry.signed, expires, async () => {
                 automatic?.guard();
                 const { scope, item } = this.selection(wallet, intent.scope.id, intent.item.ref);
-                const current = await this.context(wallet, scope, item, intent.target, intent.refund, signal, intent.minimum);
+                const current = await this.context(wallet, scope, item, intent.target, intent.refund, signal, intent.minimum, intent);
                 valid(originMatches(current, intent));
                 alive(plan, signal);
                 automatic?.guard();

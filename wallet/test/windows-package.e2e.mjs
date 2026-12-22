@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { archiveName, manifest, releaseName, sha256 } from '../scripts/verify-release.mjs';
-import { releaseUi, updateTrust } from '../scripts/release-ci.mjs';
+import { releaseUi, updateTrust } from '../scripts/release.mjs';
 
 const { version, productName, devDependencies } = JSON.parse(readFileSync('package.json'));
 const stable = process.env.WALLET_RELEASE_TEST === '1';

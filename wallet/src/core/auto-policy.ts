@@ -3,7 +3,7 @@ import type { Scope } from '../contracts.js';
 import type { AutoPolicy, AutoSettings } from './auto-types.js';
 import { nodeReader } from './balances.js';
 import { contracts } from './payment-config.js';
-import { fields, hash, ref, scopeExpiry, trustedOrigin, valid, verifyBinding, type Item } from './sync-protocol.js';
+import { fields, hash, ref, scopeExpiry, scopeOrigin, sweepEligible, valid, verifyBinding, type Item } from './sync-protocol.js';
 import { scopeId } from './sync-store.js';
 import { tronAddressBytes } from './tron-codec.js';
 import { scriptFor } from './utxo-sign.js';
@@ -37,7 +37,7 @@ function version(scope: Scope, settings: AutoSettings): string {
 function expiry(scope: Scope, issuedAt: number, duration: AutoSettings['durationMinutes']): number | null {
     const pairedUntil = scopeExpiry(scope);
     if (duration === 'continuous' || duration === 'unattended') {
-        if (pairedUntil !== null) throw new InputError('持续运行仅适用于长期配对的主网平台统一钱包。');
+        if (pairedUntil !== null) throw new InputError('持续运行适用于独立主网钱包和永久配对的主网渠道。');
         return null;
     }
     range(duration, 5, 1440);
@@ -64,11 +64,11 @@ export function checkPolicy(wallet: PublicWallet, policy: AutoPolicy): void {
     const { scope, issuedAt, expires, durationMinutes } = policy;
     fields(scope, ['id', 'origin', 'binding', 'offline', 'timestamp']);
     ref(scope.id);
-    const b = verifyBinding(wallet, scope.binding);
+    const b = verifyBinding(wallet, scope.binding, scope.origin);
     assertScopeAllowed(scope, 'auto');
     if (scope.offline !== false || b.environment !== wallet.summary.environment ||
-        wallet.summary.id !== policy.walletId || scopeId(wallet, trustedOrigin(scope.origin), b, false) !== scope.id ||
-        policy.version !== version(scope, policy)) throw new InputError('自动归集只允许原钱包在线配对的来源，策略或归属变更须重新授权。');
+        wallet.summary.id !== policy.walletId || scopeId(wallet, scopeOrigin(scope), b, false) !== scope.id ||
+        policy.version !== version(scope, policy)) throw new InputError('请使用原钱包的本地或配对来源。策略或归属变更须重新授权。');
     const now = Date.now();
     if (!Number.isSafeInteger(issuedAt) || issuedAt < 0 || issuedAt > now ||
         expires !== expiry(scope, issuedAt, durationMinutes) ||
@@ -90,7 +90,8 @@ export function verifySettings(wallet: PublicWallet, scope: Scope, settings: Aut
     if (settings.durationMinutes === 'continuous' || settings.durationMinutes === 'unattended') {
         // Restored online records are deliberately expired until the new device pairs.
         const end = scopeExpiry(scope);
-        valid(!scope.offline && b.environment === 'mainnet' && b.merchant_id === 'channel' && (end === null || end === 0));
+        valid(!scope.offline && b.environment === 'mainnet' && (b.merchant_id === 'channel' ||
+            (scope.origin === 'local' && settings.durationMinutes === 'continuous')) && (end === null || end === 0));
     } else range(settings.durationMinutes, 5, 1440);
     range(policy.intervalMinutes, 1, 60);
     range(policy.confirmations, Math.max(1, mainnetDepth(b.network)), 100000);
@@ -129,7 +130,7 @@ export function verifySettings(wallet: PublicWallet, scope: Scope, settings: Aut
 }
 
 export function amountOf(item: Item): string {
-    valid(item.credited && !item.review && item.status === 'credited' && item.evidence.length && item.evidence.length <= 20);
+    valid(sweepEligible(item) && item.evidence.length <= 20);
     return item.evidence.reduce((total, e) => total + positive(e.units), 0n).toString();
 }
 

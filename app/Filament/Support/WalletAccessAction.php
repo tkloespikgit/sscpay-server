@@ -9,6 +9,7 @@ use App\Models\User;
 use App\Services\CryptoWalletAccessService;
 use App\Services\PlatformRoleProvisioningService;
 use App\Services\WalletReleaseService;
+use App\Support\CryptoMainnetRollout;
 use App\Support\Permissions;
 use Filament\Actions\Action;
 use Filament\Actions\ActionGroup;
@@ -188,7 +189,9 @@ final class WalletAccessAction
             ->modalSubmitActionLabel(__($replace ? 'wallet_access_ui.replace_issue' : 'wallet_access_ui.issue'))
             ->modalCancelActionLabel(__('wallet_access_ui.close'))
             ->modalSubmitAction(fn (Action $action, ListPaymentMethods $livewire): Action|bool => $livewire->walletPairingIssued ? false : $action)
-            ->modalContentFooter(view('filament.resources.payment-method-resource.wallet-pairing'))
+            ->modalContentFooter(fn (): View => view('filament.resources.payment-method-resource.wallet-pairing', [
+                'walletOrigin' => CryptoMainnetRollout::walletOrigin(),
+            ]))
             ->mountUsing(function (ListPaymentMethods $livewire, Schema $schema): void {
                 $livewire->walletPairingIssued = false;
                 $schema->fill();

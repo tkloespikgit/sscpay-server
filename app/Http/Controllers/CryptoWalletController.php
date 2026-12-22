@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Services\CryptoWalletDeviceService;
 use App\Services\WalletReleaseService;
+use App\Support\CryptoAmount;
 use Illuminate\Http\Request;
 use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpFoundation\Response;
@@ -31,10 +32,15 @@ final class CryptoWalletController extends Controller
                 $token = $fields['code'];
                 $key = $fields['public_key'];
             } else {
-                abort_unless($request->getRealMethod() === 'GET' && $body === '', 400);
+                if ($operation !== 'sweeps') {
+                    abort_unless($request->getRealMethod() === 'GET' && $body === '', 400);
+                }
                 abort_unless(preg_match('/^Bearer ([a-f0-9]{64})$/D', (string) $request->header('Authorization'), $match), 401);
                 $token = $match[1];
-                if ($operation === 'update-check' || $operation === 'update-archive') {
+                if ($operation === 'sweeps') {
+                    abort_unless($request->isJson() && $request->getRealMethod() === 'POST' && $uri === '/wallet/v1/sweeps', 400);
+                    $params = $this->sweepReport($body);
+                } elseif ($operation === 'update-check' || $operation === 'update-archive') {
                     $path = '/wallet/v1/updates/'.$request->route('platform');
                     if ($operation === 'update-archive') {
                         $path .= '/'.$request->route('version').'/archive';
@@ -96,5 +102,21 @@ final class CryptoWalletController extends Controller
 
             return response()->json(['error' => 'wallet_request_denied'], $status, ['Cache-Control' => 'private, no-store']);
         }
+    }
+
+    /** @return array{index:int,address:string,tx_hash:string,amount_units:string,confirmed_at:string} */
+    private function sweepReport(string $body): array
+    {
+        $fields = json_decode($body, true, 3);
+        abort_unless(is_array($fields) && array_keys($fields) === ['index', 'address', 'tx_hash', 'amount_units', 'confirmed_at']
+            && is_int($fields['index']) && $fields['index'] >= 2 && $fields['index'] <= 2147483647
+            && is_string($fields['address']) && preg_match('/^[a-zA-Z0-9]{1,128}$/D', $fields['address'])
+            && is_string($fields['tx_hash']) && preg_match('/^[a-f0-9]{64}$/D', $fields['tx_hash']) && $fields['tx_hash'] !== str_repeat('0', 64)
+            && is_string($fields['amount_units']) && preg_match('/^[1-9][0-9]{0,77}$/D', $fields['amount_units'])
+            && bccomp($fields['amount_units'], CryptoAmount::MAX_UNITS, 0) <= 0
+            && is_string($fields['confirmed_at']) && preg_match('/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/D', $fields['confirmed_at'])
+            && json_encode($fields, JSON_UNESCAPED_SLASHES) === $body, 400);
+
+        return $fields;
     }
 }

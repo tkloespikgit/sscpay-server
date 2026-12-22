@@ -22,7 +22,7 @@ return [
     'reset' => 'Start again',
     'scope' => 'Your access',
     'test' => 'Testnet only',
-    'notice' => 'All five assets use simulated orders. Mainnet is read-only by default. Never copy sample addresses, contracts or amounts.',
+    'notice' => 'To run independently, choose 扫描收款地址 on the wallet home screen and enter a range and trusted node. Pair and sync to send sweep reports. Screenshots show paired examples using simulated orders. Mainnet is read-only by default. Never copy sample addresses, contracts or amounts.',
     'sample' => 'Demo screenshot',
     'actual' => 'Actual size',
     'fit' => 'Fit to window',
@@ -176,7 +176,7 @@ return [
         'pair' => [
             'title' => 'Pair in the desktop wallet',
             'instructions' => [
-                'Open 地址与余额' => 'From the wallet overview, open Addresses and balances. Enter your trusted HTTPS site manually.',
+                'Open 地址与余额' => 'Open Addresses and balances. Verify and manually enter the HTTPS wallet site shown in the pairing dialog. It may differ from the panel login domain.',
                 'Paste the pairing value' => 'Paste only the one-time value. Never enter a recovery phrase, password or private key here.',
                 'Verify online pairing' => 'Click 核对在线配对. Check the channel, custodian, merchant, fingerprint and network before syncing. For existing sources use 继续同步.',
             ],
@@ -196,7 +196,7 @@ return [
             'instructions' => [
                 'Check the source' => 'In 地址与余额 select the online source and continue syncing. Check the site, merchant, channel, network and contract.',
                 'Sync and check independently' => 'Sync changes. For balance checks use Esplora and the genesis hash for BTC or LTC, and JSON-RPC for ETH. Verify the token contract for USDT.',
-                'Compare both records' => 'This example shows 100 USDT credited and 100 USDT on chain. Stop on a mismatch, pending confirmation or review.',
+                'Compare both records' => 'This example shows 100 USDT credited and 100 USDT on chain. Underpayments, overpayments and late deposits are eligible once confirmed. Stop if the chain evidence conflicts or is incomplete.',
                 'Prepare a manual sweep' => 'Select the asset above. For BTC or LTC tick 选择归集. For ETH or either USDT channel use the sweep button on the address.',
             ],
             'tip' => 'Stop automation and reconcile pending transactions before manual work. Sweeps do not credit an order again or settle a withdrawal.',
@@ -205,7 +205,7 @@ return [
             'title' => 'Prepare the TRX fee account',
             'instructions' => [
                 'Open the Shasta records' => 'Choose Shasta 记录与手续费账户 in the overview. Select 查看专用 TRX 手续费及能量账户.',
-                'Check the dedicated address' => 'Prepare test TRX or staked resources for this custodian only. Return to the credited receipt and start its sweep.',
+                'Check the dedicated address' => 'Prepare test TRX or staked resources for this custodian only. Return to the confirmed receipt and start its sweep.',
             ],
             'tip' => 'Receiving, fee and treasury addresses have different purposes. Never send funds to addresses in a screenshot.',
         ],
@@ -253,7 +253,7 @@ return [
             'title' => 'Select addresses from one source',
             'instructions' => [
                 'Verify the synced source' => 'Open 地址与余额 and choose BTC or LTC. Match the site, custodian, channel and order merchant. Finish online sync first.',
-                'Tick 选择归集' => 'Compare the credited amount and on-chain balance. Only select cleared addresses with no pending review.',
+                'Tick 选择归集' => 'Check the actual deposit amount. Only select confirmed deposits with complete evidence.',
                 'Add more on this page' => 'Each batch allows up to 5 addresses and 20 inputs. A single address may have several unspent payments.',
                 'Choose 准备归集' => 'The wallet combines this batch into one transaction. Split larger batches. Keep merchants separate.',
             ],
@@ -305,7 +305,7 @@ return [
         'eth-setup' => [
             'title' => 'Reserve gas for an ETH sweep',
             'instructions' => [
-                'Select a credited ETH address' => 'Click 归集 ETH. Check Sepolia, the custodian, merchant and order address. Process one address at a time.',
+                'Select an ETH address with a confirmed deposit' => 'Click 归集 ETH. Check Sepolia, the custodian, merchant and order address. Process one address at a time.',
                 'Enter a separate treasury' => 'Use a regular address of this custodian with its EIP-55 capitalization. Avoid contract and order addresses.',
                 'Use a trusted JSON-RPC node' => 'Check that the node serves Sepolia.',
                 'Set the gas budget in ETH' => 'Enter a positive amount up to 0.1 ETH. The wallet reserves the maximum fee from the receipt, capped at 5%.',
@@ -328,7 +328,7 @@ return [
             'instructions' => [
                 'Find the dedicated fee account' => 'Open Sepolia 记录与手续费账户 from the overview. Click 查看专用 ETH 手续费账户.',
                 'Verify the address' => 'If funding is needed, prepare this custodian’s test ETH only. Cover the shortfall and the gas for the funding transaction.',
-                'Return to the order' => 'In 地址与余额 choose USDT on Sepolia and click 归集 USDT-ERC20 on the credited address.',
+                'Return to the order' => 'In 地址与余额 choose USDT on Sepolia and click 归集 USDT-ERC20 on the address with a confirmed deposit.',
             ],
             'tip' => 'Order, fee and treasury addresses serve different purposes. Never send to sample addresses.',
         ],
@@ -402,7 +402,7 @@ return [
                 'Check the scope' => 'Check the site, custodian, channel and network. Mainnet system channels need one trial per channel. Future assignments share the treasury and daily budget. Other sources still require a trial per merchant.',
                 'Click the off switch' => 'Open the policy for this source. It starts only after a dry run and local approval.',
             ],
-            'tip' => 'First confirm a manual transfer of a standard credited payment for the same scope and treasury. Funding alone does not count.',
+            'tip' => 'First confirm a manual transfer of a confirmed deposit for the same scope and treasury. Funding alone does not count.',
         ],
         'policy' => [
             'title' => 'Configure a dry run',

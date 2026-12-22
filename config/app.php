@@ -65,7 +65,7 @@ return [
     |
     */
 
-    'timezone' => env("APP_TIMEZONE",'PRC'),
+    'timezone' => env('APP_TIMEZONE', 'PRC'),
 
     /*
     |--------------------------------------------------------------------------
@@ -86,6 +86,8 @@ return [
     'observer_domain' => env('FILAMENT_OBSERVER_DOMAIN'),
 
     'api_domain' => env('API_DOMAIN'),
+
+    'wallet_base_url' => env('WALLET_BASE_URL'),
 
     /*
     |--------------------------------------------------------------------------

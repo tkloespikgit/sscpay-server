@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash, createPublicKey, X509Certificate } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
     rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { parseEnv } from 'node:util';
-import { buildVersion, prepareManifests, sealRelease } from '../scripts/release-ci.mjs';
+import { buildVersion, prepareManifests, sealRelease } from '../scripts/release.mjs';
+import { signingMaterial } from '../scripts/signing-material.mjs';
 import { platforms, releaseName, verifyRelease } from '../scripts/verify-release.mjs';
 
 const options = { skip: process.platform === 'win32' };
@@ -39,27 +40,17 @@ test('initialization produces isolated and usable signing keys for each channel 
     const passwords = new Set();
     for (const channel of ['dev', 'main']) {
         const dir = join(dest, channel);
-        const variable = channel === 'dev' ? 'WALLET_DEV_' : 'WALLET_';
-        const env = channel === 'dev' ? 'wallet-dev-' : 'wallet-';
-        const vars = parseEnv(read(dir, 'github-variables.env'));
+        const keys = signingMaterial(dest, channel);
         const server = parseEnv(read(dir, 'server.env.example'));
-        assert.equal(vars[variable + 'RELEASE_ENABLED'], 'false');
+        assert.deepEqual(Object.keys(server), ['WALLET_RELEASE_CHANNEL', 'WALLET_RELEASE_PUBLIC_KEY']);
         assert.equal(server.WALLET_RELEASE_CHANNEL, channel);
-        assert.equal(server.WALLET_RELEASE_DISK, 'github');
-        assert.deepEqual(Object.keys(vars).sort(), ['RELEASE_ENABLED', 'RELEASE_PUBLIC_KEY', 'WINDOWS_CERT_SHA256']
-            .map(name => variable + name));
-        assert.equal(server.WALLET_BUILD_REPOSITORY, 'tkloespikgit/sscpay-server');
-        assert.equal(server.WALLET_ARTIFACT_TOKEN, '');
-        assert.equal(server.WALLET_BUILD_TOKEN, '');
-        assert.deepEqual(Object.keys(server).filter(name => name.includes('OSS_')), []);
-        assert.deepEqual(readdirSync(join(dir, 'github-secrets', env + 'publish')), ['WALLET_RELEASE_SIGNING_KEY']);
-        const secret = (job, key) => read(dir, 'github-secrets', env + job, key);
-        const pkcs8 = secret('publish', 'WALLET_RELEASE_SIGNING_KEY');
+        assert.equal(existsSync(join(dir, 'github-secrets')), false);
+        const pkcs8 = readFileSync(join(dir, 'release-private.pk8')).toString('base64');
         const publicKey = createPublicKey(read(dir, 'release-public.pem'));
         assert.equal(publicKey.asymmetricKeyType, 'ed25519');
         const raw = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url').toString('base64');
         assert.equal(server.WALLET_RELEASE_PUBLIC_KEY, raw);
-        assert.equal(vars[variable + 'RELEASE_PUBLIC_KEY'], raw);
+        assert.equal(keys.publicKey, raw);
         publicKeys.add(raw);
         assert.equal(read(dir, 'release-public.sha256').trim(),
             createHash('sha256').update(publicKey.export({ type: 'spki', format: 'der' })).digest('hex'));
@@ -68,7 +59,7 @@ test('initialization produces isolated and usable signing keys for each channel 
         const archives = platforms.map(platform => join(dir, releaseName(platform, version)));
         for (const file of archives) writeFileSync(file, 'synthetic archive');
         await prepareManifests(dir, version);
-        await sealRelease(dir, version, pkcs8, vars[variable + 'RELEASE_PUBLIC_KEY']);
+        await sealRelease(dir, version, keys.privateKey(), keys.publicKey);
         const otherKey = join(dest, channel === 'dev' ? 'main' : 'dev', 'release-public.pem');
         for (const file of archives) {
             assert.equal(await verifyRelease(file, join(dir, 'release-public.pem'), version),
@@ -76,9 +67,8 @@ test('initialization produces isolated and usable signing keys for each channel 
             await assert.rejects(verifyRelease(file, otherKey, version), /签名不匹配/);
         }
 
-        const password = secret('windows', 'WALLET_WINDOWS_PFX_PASSWORD');
-        const pfx = secret('windows', 'WALLET_WINDOWS_PFX');
-        assert.ok(readFileSync(join(dir, 'windows/windows.pfx')).equals(Buffer.from(pfx, 'base64')));
+        const { password, pfx } = keys.windows();
+        assert.ok(readFileSync(join(dir, 'windows/windows.pfx')).equals(pfx));
         passwords.add(password);
         const extracted = spawnSync('openssl', ['pkcs12', '-in', join(dir, 'windows/windows.pfx'),
             '-passin', 'stdin', '-clcerts', '-nokeys'], { input: password + '\n' });
@@ -89,11 +79,26 @@ test('initialization produces isolated and usable signing keys for each channel 
         assert.ok(!cert.ca && cert.keyUsage.includes('1.3.6.1.5.5.7.3.3') && cert.verify(cert.publicKey));
         const pin = cert.fingerprint256.replaceAll(':', '').toLowerCase();
         pins.add(pin);
-        assert.equal(vars[variable + 'WINDOWS_CERT_SHA256'], pin);
+        assert.equal(keys.fingerprint, pin);
         assert.equal(read(dir, 'windows/windows.sha256').trim(), pin);
         assert.equal(existsSync(join(dir, 'windows/intermediate.pem')), false);
-        const exposed = output.stdout + output.stderr + JSON.stringify([vars, server]);
-        for (const value of [pkcs8, pfx, password]) assert.ok(!exposed.includes(value));
+        const exposed = output.stdout + output.stderr + JSON.stringify(server);
+        for (const value of [pkcs8, pfx.toString('base64'), password]) assert.ok(!exposed.includes(value));
+
+        // Recreate the previous initializer layout, including the channel-specific secret folders.
+        const legacy = join(dir, 'github-secrets');
+        const prefix = channel === 'dev' ? 'wallet-dev-' : 'wallet-';
+        for (const folder of ['publish', 'windows']) mkdirSync(join(legacy, prefix + folder), { recursive: true, mode: 0o700 });
+        const save = (job, key, value) => writeFileSync(join(legacy, prefix + job, key), value, { mode: 0o600 });
+        save('publish', 'WALLET_RELEASE_SIGNING_KEY', pkcs8);
+        save('windows', 'WALLET_WINDOWS_PFX_PASSWORD', password);
+        save('windows', 'WALLET_WINDOWS_PFX', pfx.toString('base64'));
+        rmSync(join(dir, 'release-private.pk8'));
+        rmSync(join(dir, 'windows/password'));
+        const original = signingMaterial(dest, channel);
+        assert.ok(original.privateKey() === pkcs8 && original.windows().password === password);
+        assert.equal(original.publicKey, raw);
+        assert.equal(original.fingerprint, pin);
     }
     assert.equal(publicKeys.size, 2);
     assert.equal(pins.size, 2);
@@ -109,10 +114,18 @@ test('legacy OSS options do not appear in signing materials or logs', options, t
     assert.match(output.stdout, /已忽略/);
     assert.doesNotMatch(output.stdout + output.stderr, /wallet-example|cn-hangzhou/);
     for (const channel of ['dev', 'main']) {
-        const vars = parseEnv(read(dest, channel, 'github-variables.env'));
         const server = parseEnv(read(dest, channel, 'server.env.example'));
-        assert.doesNotMatch(JSON.stringify([vars, server]), /OSS_|wallet-example|cn-hangzhou/);
+        assert.doesNotMatch(JSON.stringify(server), /OSS_|GITHUB|wallet-example|cn-hangzhou/);
     }
+    const path = join(dest, 'main', 'release-private.pk8');
+    chmodSync(path, 0o644);
+    assert.throws(() => signingMaterial(dest, 'main'), /权限/);
+    chmodSync(path, 0o600);
+    const pin = join(dest, 'main/windows/windows.sha256');
+    writeFileSync(pin, read(dest, 'dev/windows/windows.sha256'));
+    assert.throws(() => signingMaterial(dest, 'main'), /独立/);
+    writeFileSync(join(dest, 'main/server.env.example'), read(dest, 'dev/server.env.example'));
+    assert.throws(() => signingMaterial(dest, 'main'), /渠道/);
 });
 
 test('initialization rejects symlinks, Git directories and unsafe OSS settings before writing', options, t => {

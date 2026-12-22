@@ -1,4 +1,5 @@
 import type { Scope } from '../contracts.js';
+import type { LocalBoundary } from './previous-sweep.js';
 import type { Item } from './sync-protocol.js';
 
 export type EvmStep = 'eth' | 'fund' | 'token' | 'refund';
@@ -11,6 +12,7 @@ export interface EvmProof {
 }
 
 export interface EvmContext {
+    previousSweep?: LocalBoundary;
     scope: Scope;
     item: Item;
     proofs: EvmProof[];

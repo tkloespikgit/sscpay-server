@@ -115,7 +115,9 @@ test('no automatic signature after expiration, clock rollback or a policy bounda
     const f = await authorized(3);
     const request = f.ethereum(true);
     for (const changes of [{ maxFunding: '300000000000000' }, { maxCost: '400000000000000' },
-        { minimum: 1 }, { target: fixture(2).policy.target }, { item: { ...request.intent.item, status: 'resolved' } }]) {
+        { minimum: 1 }, { target: fixture(2).policy.target }, { item: { ...request.intent.item, status: 'pending' } },
+        { item: { ...request.intent.item, status: 'resolved', credited: false } },
+        { item: { ...request.intent.item, status: 'confirmed', credited: false, review: true } }]) {
         await assert.rejects(autoSign(f.input({ ...request, intent: { ...request.intent, ...changes } })), InputError);
     }
     const large = structuredClone(request);
@@ -161,7 +163,7 @@ test('only an explicitly selected continuous policy on a permanent platform wall
     assert.throws(() => checkPolicy(wallet, { ...continuous, durationMinutes: 'unattended' }), InputError);
     assert.throws(() => checkPolicy(wallet, { ...continuous, expires: policy.expires }), InputError);
     assert.throws(() => makePolicy(wallet, { ...scope, timestamp: new Date(Date.now() + 3600000).toISOString() },
-        { ...settings, durationMinutes: 'continuous' }), /长期配对/);
+        { ...settings, durationMinutes: 'continuous' }), /永久配对/);
     for (const durationMinutes of [null, 0, 4, 1441, '1440', 'forever', false]) {
         assert.throws(() => makePolicy(wallet, scope, { ...settings, durationMinutes } as AutoSettings), InputError);
     }

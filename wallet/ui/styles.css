@@ -111,11 +111,11 @@ button[hidden], [hidden] { display: none; }
 .link { color: var(--accent); font-size: 14px; }
 .sheet p { line-height: 1.7; margin-bottom: 20px; }
 label, legend, summary { display: block; font-size: 14px; font-weight: 550; margin-top: 17px; }
-input, textarea {
+input, textarea, select {
     width: 100%; font: inherit; font-weight: 400; color: inherit; border: 1px solid #ccd7e6;
     border-radius: 10px; padding: 11px 13px; outline: 0; margin-top: 7px; background: #fcfdff;
 }
-input:focus, textarea:focus { border-color: #5386ee; box-shadow: 0 0 0 3px #266cf414; }
+input:focus, textarea:focus, select:focus { border-color: #5386ee; box-shadow: 0 0 0 3px #266cf414; }
 input[type=checkbox], input[type=radio] { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); flex: none; }
 textarea { resize: vertical; min-height: 86px; }
 .masked { -webkit-text-security: disc; }

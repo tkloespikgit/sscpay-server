@@ -203,10 +203,19 @@ final class CryptoReceiptVerificationService
             if ($existing->contains(fn (CryptoChainEvent $event): bool => $event->orphaned_at !== null) && $request->credited_at) {
                 $reviewReason ??= 'credited_chain_reorg';
             }
-            $status = $reviewReason !== null ? 'review' : ($positions === [] ? 'ignored' : ($observation['confirmed'] ? 'verified' : 'confirming'));
             if ($reviewReason !== null) {
                 $this->flagForReview($request, $order, $reviewReason);
             }
+            // Finality polling is independent of the original payment's accounting status.
+            if ($reviewReason === 'late_or_mismatched_transfer' && ! $observation['confirmed']
+                && $observation['block']['time']->gt($request->expires_at) && $observation['block']['height'] >= $address->scan_from_block
+                && ($request->credited_at === null
+                    ? $order->status === Order::STATUS_CRYPTO_REVIEW && in_array($request->review_reason, CryptoPaymentRequest::PAYMENT_DISCREPANCIES, true)
+                    : $order->paid_at !== null && ! in_array($order->status, Order::NEVER_PAID_STATUSES, true)
+                        && in_array($request->review_reason, CryptoPaymentRequest::POSSIBLE_ADDITIONAL_PAYMENTS, true))) {
+                $reviewReason = null;
+            }
+            $status = $reviewReason !== null ? 'review' : ($positions === [] ? 'ignored' : ($observation['confirmed'] ? 'verified' : 'confirming'));
             if (in_array($status, ['confirming', 'verified'], true)) {
                 $height = $observation['block']['height'];
                 $changes['confirmation_block_height'] = $height;

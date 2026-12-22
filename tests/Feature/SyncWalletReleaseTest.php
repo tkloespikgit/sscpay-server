@@ -2,7 +2,6 @@
 
 namespace Tests\Feature;
 
-use App\Services\WalletArtifactDownload;
 use App\Services\WalletReleaseService;
 use App\Support\WalletReleaseManifest;
 use Illuminate\Contracts\Foundation\MaintenanceMode;
@@ -39,11 +38,7 @@ class SyncWalletReleaseTest extends TestCase
             'wallet-release.directory' => $this->directory.'/releases',
             'wallet-release.public_key' => base64_encode(sodium_crypto_sign_publickey($keys)),
             'wallet-release.channel' => 'main',
-            'wallet-release.disk' => 'local',
-            'services.wallet_build.branch' => null,
-            'services.wallet_build.repository' => null,
-            'services.wallet_build.artifact_token' => null,
-            'services.wallet_build.token' => null,
+            'wallet-release.branch' => null,
         ]);
         $this->disk = Storage::build(['driver' => 'local', 'root' => $this->directory.'/incoming', 'throw' => true]);
         Storage::set('local', $this->disk);
@@ -163,10 +158,10 @@ class SyncWalletReleaseTest extends TestCase
     {
         $tree = str_repeat('e', 40);
         $version = $channel === 'dev' ? '0.9.0-dev.'.$tree : '0.9.0';
-        config(['wallet-release.channel' => $channel, 'wallet-release.tree' => $tree, 'services.wallet_build.branch' => $channel]);
+        config(['wallet-release.channel' => $channel, 'wallet-release.tree' => $tree, 'wallet-release.branch' => $channel]);
         $this->complete($version);
         $this->assertSame('published', $this->wallet->sync()['status']);
-        config(['services.wallet_build.branch' => $wrongBranch]);
+        config(['wallet-release.branch' => $wrongBranch]);
         $this->artisan('wallet:sync --dry-run')->assertFailed();
         $this->artisan('wallet:sync')->assertFailed();
         $this->assertNull($this->wallet->downloadPath($version, 'linux-x64', 'archive'));
@@ -214,119 +209,97 @@ class SyncWalletReleaseTest extends TestCase
             config(['wallet-release.tree' => $after]);
             $next = '0.9.0-dev.'.$after;
             $this->complete($next);
-            $this->useGithub('dev');
-            $this->fakeArtifact($next, 'dev', function (): void {
-                File::put($this->directory.'/cache/config.php', str_repeat('3', 40));
-            });
-            $this->assertSame('deferred', $this->wallet->sync()['status']);
+            $path = $this->bundle($next);
+            $this->mock(MaintenanceMode::class)->shouldReceive('active')->twice()->andReturnUsing(
+                static fn (): bool => false,
+                function (): bool {
+                    File::put($this->directory.'/cache/config.php', str_repeat('3', 40));
+
+                    return false;
+                },
+            );
+
+            $this->assertSame('deferred', $this->wallet->publishBundle($path, $next)['status']);
+            $this->assertDirectoryDoesNotExist($this->directory.'/releases/dev/'.$next);
             $this->assertSame('0.9.0-dev.'.$before, $this->wallet->current(true)['version']);
         } finally {
             $this->app->useBootstrapPath($bootstrap);
         }
     }
 
-    private function useGithub(string $channel = 'main', string $token = 'artifact_token'): void
+    private function bundle(string $version): string
     {
-        config([
-            'wallet-release.disk' => 'github',
-            'wallet-release.channel' => $channel,
-            'services.wallet_build.branch' => $channel,
-            'services.wallet_build.repository' => 'example/pay',
-            'services.wallet_build.commit' => str_repeat('c', 40),
-            'services.wallet_build.'.$token => 'example-token',
-        ]);
+        $source = WalletReleaseManifest::incomingPath(config('wallet-release.channel'), $version);
+        $path = $this->directory.'/'.$version.'.zip';
+        $zip = new ZipArchive;
+        $this->assertTrue($zip->open($path, ZipArchive::CREATE | ZipArchive::EXCL));
+        foreach ($this->disk->files($source) as $file) {
+            $zip->addFile($this->disk->path($file), basename($file));
+        }
+        $this->assertTrue($zip->close());
+        $this->disk->deleteDirectory($source);
+
+        return $path;
     }
 
-    private function fakeArtifact(string $version, string $channel, ?\Closure $duringDownload = null): void
+    #[TestWith(['main'])]
+    #[TestWith(['dev'])]
+    public function test_upload_publishes_the_deployed_version_and_cannot_overwrite_it(string $channel): void
     {
-        $directory = $this->disk->path(WalletReleaseManifest::incomingPath($channel, $version));
-        $this->mock(WalletArtifactDownload::class)->shouldReceive('download')->once()
-            ->with($version, $channel, \Mockery::type('string'))
-            ->andReturnUsing(function (string $version, string $channel, string $destination) use ($directory, $duringDownload): bool {
-                $zip = new ZipArchive;
-                $this->assertTrue($zip->open($destination, ZipArchive::CREATE | ZipArchive::EXCL));
-                foreach (File::files($directory) as $file) {
-                    $zip->addFile($file->getPathname(), $file->getFilename());
-                }
-                $this->assertTrue($zip->close());
-                if ($duringDownload !== null) {
-                    $duringDownload();
-                }
-
-                return true;
-            });
-    }
-
-    #[TestWith(['main', 'artifact_token'])]
-    #[TestWith(['dev', 'token'])]
-    public function test_publishes_a_github_bundle_directly_once_without_accessing_a_storage_disk(string $channel, string $token): void
-    {
-        $this->useGithub($channel, $token);
-        config(['wallet-release.tree' => str_repeat('a', 40)]);
-        $version = $channel === 'dev' ? '0.9.0-dev.'.config('wallet-release.tree') : '0.9.0';
+        $tree = str_repeat('a', 40);
+        config(['wallet-release.channel' => $channel, 'wallet-release.tree' => $tree]);
+        $version = $channel === 'dev' ? '0.9.0-dev.'.$tree : '0.9.0';
         $root = $this->directory.'/releases'.($channel === 'dev' ? '/dev' : '');
         $this->complete($version);
-        $this->fakeArtifact($version, $channel);
-        Storage::shouldReceive('build', 'disk')->never();
-
-        $this->artisan('wallet:sync --dry-run')->expectsOutputToContain('将从 GitHub 下载')->assertSuccessful();
+        $path = $this->bundle($version);
+        $this->assertSame($version, $this->wallet->targetVersion());
+        $this->assertSame('pending', $this->wallet->sync(true)['status']);
         $this->assertDirectoryDoesNotExist($root);
-        $this->artisan('wallet:sync')->expectsOutputToContain('自动发布到本机')->assertSuccessful();
+
+        $this->assertSame(['status' => 'published', 'version' => $version], $this->wallet->publishBundle($path, $version));
+
         $this->assertSame($version, $this->wallet->current(true)['version']);
         $this->assertCount(10, File::files($root.'/'.$version));
-        $this->assertFileDoesNotExist($root.'/'.$version.'/bundle.zip');
         $this->assertSame([], glob($root.'/.pending-*'));
+        $this->assertSame($channel === 'main', $this->wallet->signedUpdateManifest('linux-x64') !== null);
+        File::put($path, 'invalid replacement');
+        $this->assertSame('unchanged', $this->wallet->publishBundle($path, $version)['status']);
         $this->artisan('wallet:sync')->expectsOutputToContain('无需更新')->assertSuccessful();
         Http::assertNothingSent();
     }
 
-    #[TestWith(['pending'])]
-    #[TestWith(['exception'])]
+    #[TestWith(['stale-version'])]
+    #[TestWith(['wrong-release'])]
     #[TestWith(['incomplete'])]
     #[TestWith(['changed-signature'])]
     #[TestWith(['changed-payload'])]
-    public function test_sync_preserves_the_previous_release_until_every_signature_and_digest_is_verified(string $outcome): void
+    public function test_invalid_upload_never_displaces_the_previous_version_or_leaves_an_offline_delivery(string $fault): void
     {
         $this->complete('0.9.0');
         $this->wallet->sync();
         $this->checkout('0.9.1');
-        $this->useGithub();
-        if ($outcome === 'pending') {
-            $this->mock(WalletArtifactDownload::class)->shouldReceive('download')->once()->andReturn(false);
-        } elseif ($outcome === 'exception') {
-            $this->mock(WalletArtifactDownload::class)->shouldReceive('download')->once()->andThrow(new RuntimeException('temporary failure'));
-        } else {
-            $mac = $this->upload('0.9.1', 'darwin-arm64');
-            if ($outcome !== 'incomplete') {
-                $this->upload('0.9.1', 'linux-x64');
-                $this->upload('0.9.1', 'win32-x64');
-                $file = $outcome === 'changed-signature' ? $mac.'.sig' : $mac;
-                $this->disk->put($file, str_repeat('x', $this->disk->size($file)));
-            }
-            $this->fakeArtifact('0.9.1', 'main');
+        $version = $fault === 'wrong-release' ? '0.9.2' : '0.9.1';
+        $this->complete($version);
+        $file = 'wallet-incoming/'.$version.'/SSCPay-Wallet-'.$version.'-darwin-arm64.zip';
+        if ($fault === 'incomplete') {
+            $this->disk->delete($file);
         }
-
-        if ($outcome === 'pending') {
-            $this->artisan('wallet:sync')->expectsOutputToContain('等待自动重试')->assertSuccessful();
-        } else {
-            $this->artisan('wallet:sync')->expectsOutputToContain('保留原版本')->assertFailed();
+        if (in_array($fault, ['changed-signature', 'changed-payload'], true)) {
+            $file .= $fault === 'changed-signature' ? '.sig' : '';
+            $this->disk->put($file, str_repeat('x', $this->disk->size($file)));
         }
-        $this->assertSame('0.9.0', $this->wallet->current(true)['version']);
-        $this->assertDirectoryDoesNotExist($this->directory.'/releases/0.9.1');
-        $this->assertSame([], glob($this->directory.'/releases/.pending-*'));
-        Http::assertNothingSent();
-    }
+        $path = $this->bundle($version);
 
-    #[TestWith(['artifact_token'])]
-    #[TestWith(['branch'])]
-    public function test_does_not_pull_without_a_matching_deployment_and_token(string $missing): void
-    {
-        $this->useGithub();
-        config(['services.wallet_build.'.$missing => null]);
-        $this->mock(WalletArtifactDownload::class)->shouldNotReceive('download');
-        $this->artisan('wallet:sync')->expectsOutputToContain('等待自动重试')->assertSuccessful();
-        $this->assertNull($this->wallet->current());
-        Http::assertNothingSent();
+        $this->expectException(RuntimeException::class);
+        try {
+            $this->wallet->publishBundle($path, $fault === 'stale-version' ? '0.9.0' : '0.9.1');
+        } finally {
+            $this->assertSame('pending', $this->wallet->sync()['status']);
+            $this->assertSame('0.9.0', $this->wallet->current(true)['version']);
+            $this->assertDirectoryDoesNotExist($this->directory.'/releases/0.9.1');
+            $this->assertSame([], glob($this->directory.'/releases/.pending-*'));
+            Http::assertNothingSent();
+        }
     }
 
     #[TestWith(['driver', 'oss'])]
@@ -337,6 +310,17 @@ class SyncWalletReleaseTest extends TestCase
         Storage::shouldReceive('disk')->never();
         $this->artisan('wallet:sync --dry-run')->assertFailed();
         $this->artisan('wallet:sync')->assertFailed();
+    }
+
+    public function test_offline_delivery_rejects_a_linked_parent_even_if_the_files_are_signed(): void
+    {
+        $this->complete('0.9.0');
+        $source = $this->disk->path('wallet-incoming');
+        rename($source, $source.'-moved');
+        symlink($source.'-moved', $source);
+
+        $this->artisan('wallet:sync')->assertFailed();
+        $this->assertNull($this->wallet->current());
     }
 
     #[TestWith(['dev', 'main'])]
@@ -385,6 +369,7 @@ class SyncWalletReleaseTest extends TestCase
         $this->artisan('wallet:sync')->expectsOutputToContain('无需更新')->assertSuccessful();
         $this->checkout('0.9.0');
         $this->artisan('wallet:sync')->expectsOutputToContain('禁止自动降级')->assertSuccessful();
+        $this->assertSame('older', $this->wallet->publishBundle($this->directory.'/old.zip', '0.9.0')['status']);
         $this->assertSame('0.10.0', $this->wallet->current()['version']);
     }
 
@@ -498,15 +483,20 @@ class SyncWalletReleaseTest extends TestCase
         $this->artisan('wallet:sync')->assertFailed();
     }
 
-    public function test_github_download_cannot_publish_after_a_checkout_change(): void
+    public function test_an_upload_cannot_publish_after_a_checkout_change(): void
     {
         $this->complete('0.9.0');
-        $this->useGithub();
-        $this->fakeArtifact('0.9.0', 'main', function (): void {
-            $this->checkout('0.8.0');
-        });
+        $path = $this->bundle('0.9.0');
+        $this->mock(MaintenanceMode::class)->shouldReceive('active')->twice()->andReturnUsing(
+            static fn (): bool => false,
+            function (): bool {
+                $this->checkout('0.9.1');
 
-        $this->artisan('wallet:sync')->expectsOutputToContain('代码版本已变化')->assertSuccessful();
+                return false;
+            },
+        );
+
+        $this->assertSame('deferred', $this->wallet->publishBundle($path, '0.9.0')['status']);
         $this->assertNull($this->wallet->current());
         $this->assertSame([], glob($this->directory.'/releases/.pending-*'));
     }
@@ -522,12 +512,11 @@ class SyncWalletReleaseTest extends TestCase
         touch($root.'/0.9.8', time() + 3600);
         $this->checkout('0.10.1');
         $this->complete('0.10.1');
-        $this->useGithub();
-        $this->fakeArtifact('0.10.1', 'main');
+        $path = $this->bundle('0.10.1');
 
         $this->wallet->sync(true);
         $this->assertDirectoryExists($root.'/0.9.8');
-        $this->assertSame('published', $this->wallet->sync()['status']);
+        $this->assertSame('published', $this->wallet->publishBundle($path, '0.10.1')['status']);
         $this->assertDirectoryDoesNotExist($root.'/0.9.8');
         foreach (['0.9.9', '0.9.10', '0.10.0', '0.10.1'] as $retained) {
             $this->assertCount(10, File::files($root.'/'.$retained));
@@ -576,8 +565,6 @@ class SyncWalletReleaseTest extends TestCase
         $this->assertDirectoryExists($root.'/0.9.0');
         $this->complete('0.9.4');
         $this->disk->put('wallet-incoming/0.9.4/SSCPay-Wallet-0.9.4-win32-x64.exe.sig', str_repeat('x', 64));
-        $this->useGithub();
-        $this->fakeArtifact('0.9.4', 'main');
         $this->artisan('wallet:sync')->assertFailed();
         $this->assertSame('0.9.3', $this->wallet->current(true)['version']);
         $this->assertCount(4, File::directories($root));
@@ -643,6 +630,7 @@ class SyncWalletReleaseTest extends TestCase
         try {
             $this->assertTrue(flock($lock, LOCK_EX | LOCK_NB));
             $this->artisan('wallet:sync')->expectsOutputToContain('已有发布任务')->assertSuccessful();
+            $this->assertSame('busy', $this->wallet->publishBundle($this->directory.'/bundle.zip', '0.9.0')['status']);
             $this->assertNull($this->wallet->current());
         } finally {
             fclose($lock);

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run once on the publisher's own computer. CI only needs the encrypted PFX.
+# Run once on the publisher's own computer.
 set -euo pipefail
 umask 077
 [[ ( $# == 1 || $# == 2 ) && "$1" == /* ]] || { echo "请指定仓库外尚不存在的绝对目录。" >&2; exit 1; }

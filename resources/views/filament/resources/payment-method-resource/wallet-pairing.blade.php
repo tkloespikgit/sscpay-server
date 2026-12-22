@@ -21,6 +21,8 @@
     x-cloak
     x-show="payload"
 >
+    <p>{{ __('wallet_access_ui.pairing_site') }}</p>
+    <p><strong class="break-all font-mono">{{ $walletOrigin }}</strong></p>
     <label>
         {{ __('wallet_access_ui.copy') }}
         <textarea

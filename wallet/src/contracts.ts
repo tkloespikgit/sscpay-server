@@ -137,7 +137,7 @@ export interface Scope {
     origin: string;
     binding: Binding;
     offline: boolean;
-    /** null is reserved for a paired online mainnet platform channel. */
+    /** Local sources and permanently paired channels have no pairing expiry. */
     timestamp: string | null;
 }
 
@@ -150,12 +150,13 @@ export interface AddressPage {
     fresh: number;
     subtotal: string;
     oldest: string | null;
-    rows: { item: Item; balance: BalanceObservation | null; stale: boolean; reserved: boolean }[];
+    rows: { item: Item; balance: BalanceObservation | null; stale: boolean; reserved: boolean; eligible: boolean; repeat?: boolean }[];
     warning?: string;
 }
 
 export type SyncAction =
     | { kind: 'sources' }
+    | { kind: 'scanLocal'; fingerprint: string; first: number; last: number; nodeUrl: string; contractAddress: string }
     | { kind: 'deviceFingerprint'; id: string }
     | { kind: 'pairPreview'; origin: string; package: string }
     | { kind: 'manifestPreview'; origin: string }

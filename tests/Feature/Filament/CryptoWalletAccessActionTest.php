@@ -94,6 +94,7 @@ class CryptoWalletAccessActionTest extends TestCase
 
     public function test_pairing_code_is_transient_and_the_super_admin_can_only_revoke_a_merchant_wallet(): void
     {
+        config(['app.wallet_base_url' => 'https://api.example.test']);
         $method = $this->importWallet($this->super, $this->merchant->id);
         $actor = $this->operator($this->merchant->id);
         $actor->givePermissionTo(Permissions::PAYMENT_METHODS_MANAGE, Permissions::CRYPTO_WALLET_PAIR);
@@ -112,13 +113,15 @@ class CryptoWalletAccessActionTest extends TestCase
 
         $page->setActionData(['mfa_code' => $this->code($actor)])->callMountedAction()
             ->assertHasNoActionErrors()->assertSet('walletPairingIssued', true)
+            ->assertMountedActionModalSee('https://api.example.test')
             ->assertDispatched('wallet-pairing-issued', function (string $event, array $params) use (&$payload): bool {
                 $payload = json_decode($params['payload'], true, flags: JSON_THROW_ON_ERROR);
 
-                return $payload['origin'] === 'https://wallet.example.test'
+                return $payload['origin'] === 'https://api.example.test'
                     && $payload['binding']['merchant_id'] === (string) $this->merchant->id;
             });
         $this->assertSame(hash('sha256', $payload['code']), DB::table('crypto_wallet_devices')->sole()->code_hash);
+        $page->assertMountedActionModalDontSee($payload['code']);
         $this->assertStringNotContainsString($payload['code'], json_encode($page->instance()->mountedActions, JSON_THROW_ON_ERROR));
         $this->assertStringNotContainsString($payload['code'], $page->html());
         $this->assertNull($page->instance()->mountedActions[0]['data']['mfa_code'] ?? null);

@@ -1,11 +1,15 @@
 import { basename } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { Result, Scope, SyncAction } from '../contracts.js';
+import { derivePublicAddress } from './hd.js';
+import { scanLocal, type LocalBoundary, type LocalReceipt } from './local-scan.js';
+import { checkRange, localSource } from './local-source.js';
+import { reportSweeps } from './sweep-reports.js';
 import { observeBalances } from './balances.js';
 import { readLocalFile } from './local-file.js';
 import {
     assertMainnetOwner, assertSingleAssignment, deviceFingerprint, deviceKey, fields, fileLimit, hash, httpsTransport, pairingCurrent, parseJson, ref,
-    signedRequest, timestamp, trustedOrigin, valid, verifyBinding, verifyItem, type Item, type Transport,
+    localRange, signedRequest, timestamp, trustedOrigin, valid, verifyBinding, verifyItem, type Item, type Transport,
 } from './sync-protocol.js';
 import { scopeId, SyncStore } from './sync-store.js';
 import { feeAccounts, InputError, type PublicWallet } from './wallet.js';
@@ -40,6 +44,7 @@ interface Pending {
 }
 
 const inputKeys: Record<SyncAction['kind'], string[]> = {
+    scanLocal: ['fingerprint', 'first', 'last', 'nodeUrl', 'contractAddress'],
     sources: [], deviceFingerprint: ['id'], pairPreview: ['origin', 'package'], manifestPreview: ['origin'],
     confirmScope: ['id'], forgetScope: ['id'], syncPage: ['id', 'page', 'refresh'],
     syncItem: ['id', 'page', 'ref'], checkBalances: ['id', 'page', 'nodeUrl', 'genesisHash', 'contractAddress'],
@@ -57,6 +62,7 @@ async function checkedItems(wallet: PublicWallet, scope: Scope, values: unknown,
 }
 
 export class WalletSync {
+    private nextReport = 0;
     private pending: Pending | undefined;
     private controller = new AbortController();
 
@@ -68,10 +74,48 @@ export class WalletSync {
         private readonly observe: typeof observeBalances = observeBalances,
         private readonly automatic = false,
         private readonly checkSession?: (automaticScope?: string) => void,
+        private readonly scan: typeof scanLocal = scanLocal,
     ) {}
 
     forAutomation(): WalletSync {
-        return new WalletSync(this.store, this.secrets, this.pickManifest, this.transport, this.observe, true, this.checkSession);
+        return new WalletSync(this.store, this.secrets, this.pickManifest, this.transport, this.observe, true, this.checkSession, this.scan);
+    }
+
+    async report(wallet: PublicWallet, immediate = false): Promise<void> {
+        if (!immediate && Date.now() < this.nextReport) return;
+        this.nextReport = Date.now() + 60000;
+        const signal = this.controller.signal;
+        await reportSweeps(this.store, wallet, this.secrets, this.transport, signal, async scope => {
+            const { sealed, cursor } = this.store.load(wallet, scope.id);
+            valid(sealed);
+            const get = await this.authorize(wallet, scope, sealed, signal, true);
+            await this.syncAddresses(wallet, scope, sealed, cursor, get, signal);
+        }).catch(() => {});
+    }
+
+    async refreshLocal(wallet: PublicWallet, scope: Scope, nodeUrl: string, signal: AbortSignal): Promise<void> {
+        valid(scope.origin === 'local' && typeof nodeUrl === 'string');
+        const { first, last } = localRange(scope.binding);
+        const receipts: LocalReceipt[] = [];
+        const branch = wallet.branches.find(b => b.fingerprint === scope.binding.source_fingerprint);
+        valid(branch);
+        for (let start = first; start <= last; start += 100) {
+            const end = Math.min(start + 99, last);
+            const boundaries = new Map<number, LocalBoundary>();
+            if (branch.asset === 'ETH' || branch.asset === 'USDT') {
+                for (let i = start; i <= end; i++) {
+                    const previous = this.store.boundary(wallet, scope, derivePublicAddress(branch, i));
+                    if (previous) boundaries.set(i, previous);
+                }
+            }
+            const rows = await this.scan(wallet, scope, nodeUrl, start, end, signal, boundaries);
+            signal.throwIfAborted();
+            valid(rows.length === end - start + 1 && rows.every(({ item }, i) => item.index === start + i));
+            receipts.push(...rows);
+        }
+        this.checkSession?.(this.automatic ? scope.id : undefined);
+        checkRange(scope, this.store.sources(wallet));
+        this.store.commitLocal(wallet, scope, receipts);
     }
 
     private checkPath(receipt: string): string {
@@ -79,6 +123,7 @@ export class WalletSync {
     }
 
     lock(): void {
+        this.nextReport = 0;
         this.pending = undefined;
         this.controller.abort();
         this.controller = new AbortController();
@@ -149,6 +194,11 @@ export class WalletSync {
     async approvalScope(wallet: PublicWallet, id: string): Promise<Scope> {
         const { scope, sealed } = this.store.load(wallet, id);
         const signal = this.controller.signal;
+        if (scope.origin === 'local') {
+            valid(wallet.summary.environment === 'mainnet');
+            await this.requireStorage(signal);
+            return scope;
+        }
         valid(wallet.summary.environment === 'mainnet' && !scope.offline && sealed);
         assertMainnetOwner(scope.binding);
         await this.authorize(wallet, scope, sealed, signal, true);
@@ -193,7 +243,8 @@ export class WalletSync {
     private async authorize(wallet: PublicWallet, scope: Scope, sealed: Buffer, signal: AbortSignal, signing = false,
         status?: (value: 'ready' | 'paused' | 'denied') => void) {
         const deny = (): never => {
-            this.store.remove(wallet, scope.id);
+            signal.throwIfAborted();
+            if (this.store.load(wallet, scope.id).sealed?.equals(sealed)) this.store.remove(wallet, scope.id);
             throw new PairingLost('授权已失效或范围已变化，已移除本地授权和地址。请重新配对。');
         };
         await this.requireStorage(signal);
@@ -247,10 +298,38 @@ export class WalletSync {
         return get;
     }
 
+    // A paired check returns the complete address history. Validate it against the
+    // synchronized snapshot before selecting proofs for this exact transfer.
+    private transferProofs(wallet: PublicWallet, scope: Scope, original: Item, remote: unknown, proofs: unknown): unknown[] {
+        const item = verifyItem(wallet, scope.binding, remote);
+        const [snapshot] = this.store.snapshot(wallet, scope, [original.ref]);
+        if (!isDeepStrictEqual(item, snapshot) || !isDeepStrictEqual(item, { ...original, evidence: item.evidence })) {
+            throw new InputError('平台收款证据已变化，请先同步最新记录。');
+        }
+        valid(Array.isArray(proofs) && proofs.length === item.evidence.length);
+        if (!isDeepStrictEqual(original, this.store.selected(wallet, scope, [original.ref])[0])) {
+            valid(isDeepStrictEqual(original, this.store.settled(wallet, scope, original)));
+        }
+        return original.evidence.map(event => {
+            const i = item.evidence.findIndex(e => isDeepStrictEqual(event, e));
+            valid(i >= 0);
+            return proofs[i];
+        });
+    }
+
     async checkTron(wallet: PublicWallet, scope: Scope, original: Item, target: string, signal: AbortSignal) {
         assertScopeAllowed(scope, this.automatic ? 'auto' : 'sweep');
         const { scope: current, sealed } = this.store.load(wallet, scope.id);
         const { network, environment } = scope.binding;
+        if (scope.origin === 'local') {
+            signal.throwIfAborted();
+            const { proofs, minimum } = this.store.localProof(wallet, scope, original);
+            this.checkSession?.(this.automatic ? scope.id : undefined);
+            const contract = scope.binding.contract_address;
+            valid(contract && network.startsWith('tron-') && target !== feeAccounts(wallet).tronFeeAddress);
+            return { proofs, minimum: Math.max(mainnetDepth(network), minimum), contract,
+                genesis: environment === 'mainnet' ? tronMainnetGenesis : shastaGenesis };
+        }
         valid(sealed && !scope.offline && network === (environment === 'mainnet' ? 'tron-mainnet' : 'tron-shasta') &&
             isDeepStrictEqual(current, scope));
         const get = await this.authorize(wallet, scope, sealed, signal, true);
@@ -262,17 +341,14 @@ export class WalletSync {
         // Both addresses must be clear of other channels' orders and reserved addresses.
         valid(isDeepStrictEqual(data, await get(query + hash(network + ':' + tronFeeAddress))));
         fields(data, ['binding', 'item', 'minimum_confirmations', 'proofs', 'token_contract', 'genesis_hash']);
-        if (!isDeepStrictEqual(verifyItem(wallet, scope.binding, data.item), original)) {
-            throw new InputError('平台收款证据已变化，请先同步最新记录。');
-        }
+        const selectedProofs = this.transferProofs(wallet, scope, original, data.item, data.proofs);
         const { minimum_confirmations: minimum, token_contract: contract, genesis_hash: genesis } = data;
         valid(typeof genesis === 'string' && genesis === (environment === 'mainnet' ? tronMainnetGenesis : shastaGenesis) &&
             typeof contract === 'string' && contract === scope.binding.contract_address);
         valid(typeof minimum === 'number' && Number.isSafeInteger(minimum) && minimum > 0 && minimum <= 100000);
         const proofs: TronProof[] = [];
-        valid(Array.isArray(data.proofs) && data.proofs.length === original.evidence.length);
         for (const [i, event] of original.evidence.entries()) {
-            const proof: unknown = data.proofs[i];
+            const proof = selectedProofs[i];
             fields(proof, ['tx_hash', 'position', 'height', 'block_hash']);
             const { height, block_hash } = proof;
             ref(block_hash);
@@ -290,6 +366,14 @@ export class WalletSync {
         assertScopeAllowed(scope, this.automatic ? 'auto' : 'sweep');
         const { scope: current, sealed } = this.store.load(wallet, scope.id);
         const { network, environment } = scope.binding;
+        if (scope.origin === 'local') {
+            signal.throwIfAborted();
+            const { proofs, minimum } = this.store.localProof(wallet, scope, original);
+            this.checkSession?.(this.automatic ? scope.id : undefined);
+            valid(network.startsWith('ethereum-'));
+            return { proofs, minimum: Math.max(mainnetDepth(network), minimum),
+                contract: environment === 'mainnet' ? contracts('mainnet').ethereum : scope.binding.contract_address };
+        }
         valid(sealed && !scope.offline && network === (environment === 'mainnet' ? 'ethereum-mainnet' : 'ethereum-sepolia') &&
             isDeepStrictEqual(current, scope));
         const get = await this.authorize(wallet, scope, sealed, signal, true);
@@ -302,9 +386,7 @@ export class WalletSync {
                 await get(this.checkPath(original.ref) + hash(network + ':' + feeAddress.toLowerCase()))));
         }
         fields(data, ['binding', 'item', 'minimum_confirmations', 'proofs', 'token_contract']);
-        if (!isDeepStrictEqual(verifyItem(wallet, scope.binding, data.item), original)) {
-            throw new InputError('平台收款证据已变化，请先同步最新记录。');
-        }
+        const selectedProofs = this.transferProofs(wallet, scope, original, data.item, data.proofs);
         const minimum = data.minimum_confirmations;
         valid(typeof minimum === 'number' && Number.isSafeInteger(minimum) && minimum > 0 && minimum <= 100000);
         const contract = data.token_contract;
@@ -314,9 +396,8 @@ export class WalletSync {
             valid(contract && contract.toLowerCase() === scope.binding.contract_address?.toLowerCase());
         }
         const proofs: EvmProof[] = [];
-        valid(Array.isArray(data.proofs) && data.proofs.length === original.evidence.length);
         for (const [i, event] of original.evidence.entries()) {
-            const proof: unknown = data.proofs[i];
+            const proof = selectedProofs[i];
             fields(proof, ['tx_hash', 'position', 'height', 'block_hash']);
             const { height, block_hash } = proof;
             valid(proof.tx_hash === event.tx_hash && proof.position === event.position &&
@@ -331,6 +412,22 @@ export class WalletSync {
     async checkSpend(wallet: PublicWallet, scope: Scope, selected: Item[], target: string, signal: AbortSignal): Promise<FundingProof[]> {
         assertScopeAllowed(scope, this.automatic ? 'auto' : 'sweep');
         assertSingleAssignment(selected);
+        if (scope.origin === 'local') {
+            signal.throwIfAborted();
+            const proofs = selected.flatMap(item => {
+                const local = this.store.localProof(wallet, scope, item);
+                return local.proofs.map((proof, i) => {
+                    const event = item.evidence[i]!;
+                    valid(proof.tx_hash === event.tx_hash && proof.position === event.position &&
+                        /^vout:(0|[1-9]\d{0,9})$/.test(proof.position) && Number.isSafeInteger(proof.height) && proof.height > 0);
+                    ref(proof.block_hash);
+                    return { txid: event.tx_hash, vout: Number(event.position.slice(5)), height: proof.height,
+                        blockHash: proof.block_hash, minimum: Math.max(local.minimum, mainnetDepth(scope.binding.network)) };
+                });
+            });
+            this.checkSession?.(this.automatic ? scope.id : undefined);
+            return proofs;
+        }
         const { scope: current, sealed } = this.store.load(wallet, scope.id);
         valid(sealed && !scope.offline && isDeepStrictEqual(current, scope));
         const get = await this.authorize(wallet, scope, sealed, signal, true);
@@ -340,15 +437,11 @@ export class WalletSync {
             ref(original.ref);
             const data = await get(this.checkPath(original.ref) + destination);
             fields(data, ['binding', 'item', 'minimum_confirmations', 'proofs']);
-            const item = verifyItem(wallet, scope.binding, data.item);
-            if (!isDeepStrictEqual(original, item)) {
-                throw new InputError('平台收款证据已变化。请同步最新变更并重新核对。');
-            }
+            const selectedProofs = this.transferProofs(wallet, scope, original, data.item, data.proofs);
             const minimum = data.minimum_confirmations;
             valid(typeof minimum === 'number' && Number.isSafeInteger(minimum) && minimum > 0 && minimum <= 100000);
-            valid(Array.isArray(data.proofs) && data.proofs.length === item.evidence.length);
-            for (const [i, event] of item.evidence.entries()) {
-                const proof: unknown = data.proofs[i];
+            for (const [i, event] of original.evidence.entries()) {
+                const proof = selectedProofs[i];
                 fields(proof, ['tx_hash', 'position', 'height', 'block_hash']);
                 ref(proof.block_hash);
                 valid(proof.tx_hash === event.tx_hash && proof.position === event.position && event.position.startsWith('vout:')
@@ -386,15 +479,43 @@ export class WalletSync {
         return { kind: 'addresses', data: this.store.page(wallet, scope, action.page) };
     }
 
+    private async syncAddresses(wallet: PublicWallet, scope: Scope, sealed: Buffer, cursor: string | null,
+        get: (path: string) => Promise<unknown>, signal: AbortSignal): Promise<boolean> {
+        const path = '/wallet/v1/addresses?binding=' + scope.binding.ref + '&limit=100';
+        let reset = cursor === null;
+        let data = await get(cursor ? path + '&cursor=' + cursor : path);
+        if (!data && cursor) {
+            reset = true;
+            data = await get(path);
+        }
+        fields(data, ['binding', 'items', 'cursor', 'has_more', 'snapshot']);
+        ref(data.cursor);
+        valid(data.snapshot === reset && typeof data.has_more === 'boolean' && (!data.has_more || data.cursor !== cursor));
+        const items = await checkedItems(wallet, scope, data.items, signal);
+        signal.throwIfAborted();
+        // A background report may race with an explicit refresh, unpairing or device replacement.
+        const latest = this.store.load(wallet, scope.id);
+        valid(latest.sealed?.equals(sealed) && isDeepStrictEqual(latest.scope, scope));
+        if (latest.cursor !== cursor) return false;
+        this.store.commit(scope.id, items, { cursor: data.cursor, reset, more: data.has_more });
+        return reset;
+    }
+
     async execute(wallet: PublicWallet, action: SyncAction): Promise<Result> {
         const signal = this.controller.signal;
         const pending = this.pending;
         this.pending = undefined;
         try {
             fields(action, ['kind', ...inputKeys[action.kind]]);
+            if (action.kind === 'scanLocal') {
+                const scope = localSource(wallet, action);
+                checkRange(scope, this.store.sources(wallet));
+                await this.refreshLocal(wallet, scope, action.nodeUrl, signal);
+                return { kind: 'addresses', data: this.store.page(wallet, scope, 0) };
+            }
             if (action.kind === 'deviceFingerprint') {
                 const { scope } = this.store.load(wallet, action.id);
-                valid(!scope.offline && scope.binding.environment === 'mainnet');
+                valid(scope.origin !== 'local' && !scope.offline && scope.binding.environment === 'mainnet');
                 await this.requireStorage(signal);
                 const device = await this.pairingKey(wallet, scope, false);
                 signal.throwIfAborted();
@@ -430,20 +551,8 @@ export class WalletSync {
                 valid(item.ref === action.ref);
                 this.store.commit(scope.id, [item]);
             } else if (get && action.refresh) {
-                const path = '/wallet/v1/addresses?binding=' + scope.binding.ref + '&limit=100';
-                let reset = cursor === null;
-                let data = await get(cursor ? path + '&cursor=' + cursor : path);
-                if (!data && cursor) {
-                    reset = true;
-                    data = await get(path);
-                }
-                fields(data, ['binding', 'items', 'cursor', 'has_more', 'snapshot']);
-                ref(data.cursor);
-                valid(data.snapshot === reset && typeof data.has_more === 'boolean' && (!data.has_more || data.cursor !== cursor));
-                const items = await checkedItems(wallet, scope, data.items, signal);
-                signal.throwIfAborted();
-                this.store.commit(scope.id, items, { cursor: data.cursor, reset, more: data.has_more });
-                if (reset) page = 0;
+                valid(sealed);
+                if (await this.syncAddresses(wallet, scope, sealed, cursor, get, signal)) page = 0;
             }
             return { kind: 'addresses', data: this.store.page(wallet, scope, page) };
         } catch (error) {

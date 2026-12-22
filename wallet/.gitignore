@@ -13,3 +13,6 @@ release/
 *.p12
 *.key
 *.pem
+*.pk8
+**/windows/password
+github-secrets/

@@ -2,7 +2,7 @@ import { assertScopeAllowed } from './mainnet.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { Scope } from '../contracts.js';
 import { scopeId } from './sync-store.js';
-import { assertSingleAssignment, trustedOrigin, valid, verifyBinding, verifyItem, type Item } from './sync-protocol.js';
+import { assertSingleAssignment, scopeOrigin, sweepEligible, valid, verifyBinding, verifyItem, type Item } from './sync-protocol.js';
 import { quoteSpend, signSpend } from './utxo-sign.js';
 import type { Quote, Signed, Spend } from './utxo.js';
 import { verifiedBackup, InputError, type PublicWallet } from './wallet.js';
@@ -29,8 +29,8 @@ export function checkIntent(wallet: PublicWallet, intent: Intent): Quote {
 
 // Archive integrity and chain status remain available after revocation or expiry.
 export function verifyIntent(wallet: PublicWallet, { scope, items, spend }: Intent): Quote {
-    const binding = verifyBinding(wallet, scope.binding);
-    valid(!scope.offline && scopeId(wallet, trustedOrigin(scope.origin), binding, false) === scope.id);
+    const binding = verifyBinding(wallet, scope.binding, scope.origin);
+    valid(!scope.offline && scopeId(wallet, scopeOrigin(scope), binding, false) === scope.id);
     valid(['bitcoin-testnet', 'litecoin-testnet', 'bitcoin-mainnet', 'litecoin-mainnet'].includes(binding.network));
     valid(isDeepStrictEqual(wallet.branches.find(b => b.fingerprint === binding.source_fingerprint), spend.branch));
     valid(items.length > 0 && items.length <= 5 && new Set(items.map(item => item.ref)).size === items.length &&
@@ -39,7 +39,7 @@ export function verifyIntent(wallet: PublicWallet, { scope, items, spend }: Inte
     const matches = new Set<string>();
     for (const original of items) {
         const item = verifyItem(wallet, binding, original);
-        valid(item.credited && !item.review && ['credited', 'resolved'].includes(item.status) && item.evidence.length);
+        valid(sweepEligible(item));
         for (const proof of item.evidence) {
             const input = spend.inputs.find(i => i.txid === proof.tx_hash && 'vout:' + i.vout === proof.position);
             valid(input && input.units === proof.units && input.index === item.index && input.address === item.address);

@@ -5,7 +5,8 @@ import { computeAddress, getAddress, hexlify, Interface, keccak256, SigningKey, 
 import { assertEvmAllowed, evmChainId } from './evm-network.js';
 import type { EvmIntent, EvmSigned, EvmSignRequest } from './evm.js';
 import { feePath, normalizeMnemonic, type Environment } from './hd.js';
-import { fields, pairingCurrent, ref, scopeExpiry, trustedOrigin, verifyBinding, verifyItem } from './sync-protocol.js';
+import { previousReceipts } from './previous-sweep.js';
+import { fields, pairingCurrent, ref, scopeExpiry, scopeOrigin, sweepEligible, verifyBinding, verifyItem } from './sync-protocol.js';
 import { scopeId } from './sync-store.js';
 import { checkPassphrase, feeAccounts, InputError, verifiedBackup, type PublicWallet } from './wallet.js';
 
@@ -58,7 +59,7 @@ function amount(value: string): bigint {
 
 function approvedUnits(intent: EvmIntent): bigint {
     const { item, proofs } = intent;
-    check(item.credited === true && item.review === false && ['credited', 'resolved'].includes(item.status));
+    check(sweepEligible(item));
     check(Array.isArray(proofs) && proofs.length > 0 && proofs.length <= 20 && proofs.length === item.evidence.length);
     const positions = new Set<string>();
     const blocks = new Map<string, string>();
@@ -94,7 +95,7 @@ function address(value: string): void {
 function transaction(intent: EvmIntent): Transaction {
     fields(intent, ['scope', 'item', 'proofs', 'minimum', 'target', 'feeAddress', 'contract', 'refund',
         'step', 'snapshot', 'gasLimit', 'maxFeePerGas', 'maxPriorityFeePerGas', 'from', 'nonce', 'units',
-        'maxCost', 'maxFunding', 'funded', 'spent']);
+        'maxCost', 'maxFunding', 'funded', 'spent', ...(intent.previousSweep ? ['previousSweep'] : [])]);
     const { scope, step, snapshot, target, item, gasLimit, nonce, from, contract } = intent;
     const { binding } = scope;
     const chainId = evmChainId(intent);
@@ -107,6 +108,7 @@ function transaction(intent: EvmIntent): Transaction {
     if (contract !== null) parties.push(getAddress(contract));
     check(new Set(parties).size === parties.length);
     const approved = approvedUnits(intent);
+    if (intent.previousSweep) previousReceipts(intent.previousSweep, step === 'eth' ? 'eth' : 'erc20', intent.proofs);
     fields(snapshot, ['sourceWei', 'tokenUnits', 'sourceNonce', 'feeWei', 'feeNonce', 'gasLimit', 'maxFeePerGas', 'maxPriorityFeePerGas']);
     const source = amount(snapshot.sourceWei);
     const tokens = amount(snapshot.tokenUnits);
@@ -134,7 +136,9 @@ function transaction(intent: EvmIntent): Transaction {
     let data = '0x';
     let value = units;
     if (step === 'eth') {
-        check(source === approved && tokens === 0n && !funded && units + fee === source && fee * 20n <= source,
+        const previous = intent.previousSweep;
+        check((!previous || previous.nonce === nonce) && source === approved + BigInt(previous?.remainingWei ?? '0') &&
+            tokens === 0n && !funded && units + fee === approved && fee * 20n <= approved,
             'ETH 余额与核准来款不符、有待归集代币，或手续费超过余额的 5%。');
     } else if (step === 'fund') {
         check(tokens === approved && !funded && !spent && source + units === nextFee &&
@@ -156,10 +160,10 @@ function transaction(intent: EvmIntent): Transaction {
 function checkWallet(wallet: PublicWallet, intent: EvmIntent): void {
     guarded(() => {
         const { scope, item } = intent;
-        const binding = verifyBinding(wallet, scope.binding);
+        const binding = verifyBinding(wallet, scope.binding, scope.origin);
         scopeExpiry(scope);
         check(feeAccounts(wallet).feeAddress === intent.feeAddress &&
-            scope.id === scopeId(wallet, trustedOrigin(scope.origin), binding, false));
+            scope.id === scopeId(wallet, scopeOrigin(scope), binding, false));
         verifyItem(wallet, binding, item);
         check(!wallet.branches.some(branch => branch.addresses.includes(intent.target)), '总钱包不能使用本钱包的核对地址。');
     });

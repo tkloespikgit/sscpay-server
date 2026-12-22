@@ -3,6 +3,7 @@
 use App\Services\PlatformMonitoring\MonitorTransport;
 use App\Services\PlatformMonitoring\PaymentStatusDiscrepancies;
 use App\Services\TelegramNotificationSettings;
+use App\Services\WalletReleaseUpload;
 use App\Support\CryptoRuntimeSettings;
 use App\Support\PlatformMonitoringSettings;
 use App\Support\TelegramNotificationKind;
@@ -13,7 +14,10 @@ Schedule::command('exchange:fetch')->hourly();
 
 Schedule::command('db:backup:upload')->everySixHours();
 
-// 每个节点独立保存下载文件，共享缓存时也要分别追赶部署后才就绪的安装包。
+Schedule::call(fn () => app(WalletReleaseUpload::class)->prune())
+    ->name('wallet:prune-uploads')->hourly();
+
+// 每个节点独立复核本地签名包，也兼容私有目录投递。
 Schedule::command('wallet:sync')
     ->everyTenMinutes()->runInBackground()
     ->when(fn (): bool => trim((string) config('wallet-release.public_key')) !== '')

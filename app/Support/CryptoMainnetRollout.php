@@ -14,7 +14,20 @@ final class CryptoMainnetRollout
 
     public static function origin(): ?string
     {
-        $url = rtrim((string) config('app.url'), '/');
+        return self::validatedOrigin((string) config('app.url'));
+    }
+
+    /** Device requests may use a separate host. Checkout and deployment approvals stay pinned to APP_URL. */
+    public static function walletOrigin(): ?string
+    {
+        $url = config('app.wallet_base_url');
+
+        return $url === null || $url === '' ? self::origin() : self::validatedOrigin((string) $url);
+    }
+
+    private static function validatedOrigin(string $url): ?string
+    {
+        $url = rtrim($url, '/');
         if (strlen($url) > 255 || ! function_exists('sodium_crypto_sign_verify_detached')
             || ! preg_match('~^https://([a-z0-9.-]+)(?::([1-9][0-9]{0,4}))?$~D', $url, $matches)
             || str_ends_with($matches[1], '.') || ! filter_var($url, FILTER_VALIDATE_URL)

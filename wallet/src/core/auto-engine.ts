@@ -7,7 +7,6 @@ import { EthereumNode } from './evm-node.js';
 import { canRefund, EvmSweeps } from './evm-sweeps.js';
 import { ManualSweeps } from './manual-sweeps.js';
 import { UneconomicRefund } from './sweep-errors.js';
-import { custodian } from './sweep-journal.js';
 import { assignmentOf, ref, valid, type Item } from './sync-protocol.js';
 import type { SyncStore } from './sync-store.js';
 import type { SecretStorage, WalletSync } from './sync.js';
@@ -103,8 +102,8 @@ export class AutoEngine {
         signal.throwIfAborted();
         checkPolicy(wallet, policy);
         const { scope, sealed } = this.store.load(wallet, policy.scope.id);
-        if (!sealed || !same(scope, policy.scope) || this.store.isOrderAddress(policy.target) ||
-            this.store.sources(wallet).some(s => !s.offline && custodian(s) !== custodian(scope))) {
+        if ((!sealed && scope.origin !== 'local') || !same(scope, policy.scope) || this.store.isOrderAddress(policy.target) ||
+            this.store.conflictingOwner(wallet, scope)) {
             throw new InputError('配对、保管方或目标地址已变化，请重新核对自动归集。');
         }
     }
@@ -223,12 +222,14 @@ export class AutoEngine {
             const leg = await this.leg(wallet, policy, id, signal);
             if (leg.autoPolicy !== undefined || !leg.transfer || leg.target !== policy.target) continue;
             if (scope.binding.merchant_id === 'channel' && leg.items.some(item => !this.store.visible(scope, item.ref))) continue;
-            const current = this.store.selected(wallet, scope, leg.items.map(item => item.ref));
-            if (!current.every((item, index) => item.status === 'credited' && same(item, { ...leg.items[index], version: item.version }))) continue;
+            const current = leg.items.map(item => this.store.settled(wallet, scope, item));
+            if (!current.every((item): item is Item => !!item)) continue;
             const checked = await leg.refresh();
             if (checked.state === 'conflict') throw new InputError('原手动试转出现链上冲突，请暂停并人工复核。');
             if (checked.state !== 'confirmed') continue;
-            await leg.authorize(current);
+            // A local rescan has already replaced the original proofs. The signed
+            // archive and the freshly confirmed outgoing transaction prove the trial.
+            if (scope.origin !== 'local') await leg.authorize(current);
             this.boundary(wallet, policy, signal);
             return id;
         }
@@ -345,8 +346,8 @@ export class AutoEngine {
         const { scope, version, target, nodeUrl, maxCost, maxFunding, maxDelegate, maxRate, confirmations } = policy;
         const [item] = this.store.selected(wallet, scope, [receipt]);
         valid(item);
-        checkAmount(policy, amountOf(item));
         const previous = prior === null ? null : await this.observe(wallet, policy, receipt, prior, signal);
+        if (previous?.next !== 'cleanup') checkAmount(policy, amountOf(item));
         if (previous) valid(previous.state === 'confirmed' && previous.next);
         else await this.checkPending(wallet, policy, signal);
 

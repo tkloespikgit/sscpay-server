@@ -253,6 +253,25 @@ test('elapsed grant, rollback and a conflicting second writer all fail closed', 
     } finally { second.close(); }
 });
 
+test('a confirming top-up keeps the grant idle until a fresh snapshot releases the review', async t => {
+    const f = await setup(t);
+    await f.enable(await f.trial());
+    f.store.commit(f.scope.id, [{ ...f.item, version: 2, review: true, status: 'sweep_pending', evidence: [] }]);
+    for (let n = 0; n < 4; n++) {
+        await f.runner.tick(f.wallet);
+        assert.equal(f.runner.active, true);
+        assert.equal(f.state.signed, 0);
+        const row = (await f.status()).rows[0]!;
+        assert.match(row.message, /等待链上确认/);
+        assert.equal(row.usedAmount, '0');
+        f.advance();
+    }
+    f.store.commit(f.scope.id, [{ ...f.item, version: 3, status: 'confirmed', credited: false }]);
+    await f.runner.tick(f.wallet);
+    assert.equal(f.state.signed, 1);
+    assert.equal(f.state.sent, 1);
+});
+
 test('sealed-journal tampering, unexpected review and unsigned failure cannot silently authorize a new payment', async t => {
     const f = await setup(t);
     f.store.commit(f.scope.id, [{ ...f.item, version: 2, review: true }]);

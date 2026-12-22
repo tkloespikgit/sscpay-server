@@ -116,6 +116,38 @@ test('Sepolia verifies exact native wei and pins confirmed and pending account r
     assert.deepEqual(posted(), []);
 });
 
+for (const asset of ['ETH', 'USDT'] as const) {
+    test('a second ' + asset + ' sweep verifies the canonical debit, isolates prior gas and rejects a replaced block', async t => {
+        const { node, context, state, calls } = fixture(t, asset);
+        const previous = state.outgoingId;
+        const nativeTransfer = asset === 'ETH';
+        const residual = 1_234n;
+        context.previousSweep = { txid: previous, height: 18, blockHash: hashes(18), startHeight: 5,
+            consumed: [id('earlier').slice(2) + (nativeTransfer ? ':native:0' : ':log:7')],
+            ...(nativeTransfer ? { nonce: 1, remainingWei: String(residual) } : {}) };
+        state.spent = { ...location(18), hash: previous, chainId: '0xaa36a7', from: source.address,
+            to: nativeTransfer ? target : contract, nonce: '0x0', input: '0x', value: toQuantity(nativeTransfer ? native : 0n) };
+        state.receipt = { ...state.spent, status: '0x1', transactionHash: previous, gasUsed: toQuantity(21000n), effectiveGasPrice: '0x64',
+            logs: nativeTransfer ? [] : [event(18, previous, source.address, target)] };
+        state.sourceNonce = 1;
+        if (nativeTransfer) state.wei += residual;
+        const observed = await node.inspect(context);
+        assert.equal(observed.sourceWei, String(state.wei));
+        if (nativeTransfer) {
+            const estimate = calls.find(c => c.method === 'eth_estimateGas')?.params[0] as Json;
+            assert.equal(estimate.value, toQuantity(native - 21_000n * 210n));
+            state.wei++;
+            await assert.rejects(node.inspect(context), /余额/);
+            state.wei--;
+            state.sourceNonce++;
+            await assert.rejects(node.inspect(context), /序号/);
+            state.sourceNonce--;
+        }
+        context.previousSweep.blockHash = hashes(19);
+        await assert.rejects(node.inspect(context), /规范区块/);
+    });
+}
+
 test('Sepolia simulates only transfer, pads gas by 20% and estimates funding of the exact shortfall', async t => {
     const { node, context, calls, state } = fixture(t, 'USDT');
     const quote = await node.inspect(context);
@@ -145,6 +177,14 @@ test('Sepolia simulates only transfer, pads gas by 20% and estimates funding of 
     assert.equal(refund.gasLimit, 21000);
     assert.equal(refund.sourceWei, String(state.wei));
     assert.equal((calls.find(c => c.method === 'eth_estimateGas')?.params[0] as Json).to, payer.address);
+    state.sourceNonce = 1;
+    state.tokens = tokens + 1n;
+    calls.length = 0;
+    const afterTopup = await node.inspect(context);
+    assert.equal(afterTopup.tokenUnits, '0');
+    const returnTx = calls.find(c => c.method === 'eth_estimateGas')?.params[0] as Json;
+    assert.equal(returnTx.to, payer.address);
+    assert.equal(returnTx.data, '0x');
 });
 
 test('a later block can change the base fee, but the approved shortfall and both EIP-1559 prices stay fixed', async t => {

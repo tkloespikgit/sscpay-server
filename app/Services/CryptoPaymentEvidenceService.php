@@ -117,6 +117,42 @@ final class CryptoPaymentEvidenceService
     }
 
     /**
+     * Wallet-only check for new deposits on a single approved address. Removing
+     * just the appended events and their receipts must restore the original proof.
+     *
+     * @param  array{hash: string, snapshot: array, request: CryptoPaymentRequest}  $evidence
+     */
+    public function hasResolutionPrefix(CryptoPaymentResolution $resolution, array $evidence): bool
+    {
+        $previous = $resolution->evidence_snapshot;
+        $current = $evidence['snapshot'];
+        if (! is_array($previous) || count($previous) !== 1 || count($current) !== 1
+            || ! is_array($previous[0]['events'] ?? null) || $previous[0]['events'] === []
+            || ! is_array($previous[0]['receipts'] ?? null)) {
+            return false;
+        }
+        $events = array_splice($current[0]['events'], count($previous[0]['events']));
+        if (! $events || $current[0]['events'] !== $previous[0]['events']
+            || array_slice($current[0]['receipts'], 0, count($previous[0]['receipts'])) !== $previous[0]['receipts']) {
+            return false;
+        }
+        $added = array_fill_keys(array_column($events, 1), true);
+        foreach ($current[0]['receipts'] as $key => [, $hash, $status, $error]) {
+            if ($key < count($previous[0]['receipts']) || ! isset($added[$hash])) {
+                continue;
+            }
+            if (($status !== 'verified' || $error !== null) && ($status !== 'review' || $error !== 'manual_review_required')) {
+                return false;
+            }
+            unset($current[0]['receipts'][$key]);
+        }
+        $evidence['snapshot'] = $current;
+        $evidence['hash'] = $this->economicHashV1($current);
+
+        return $this->compareResolution($resolution, $evidence) === 'unchanged';
+    }
+
+    /**
      * Compare the current capture to the immutable resolution. Only receipts added
      * after reconciliation may be set aside. All original rows and chain events
      * still participate in the historical hash, even while a new receipt waits.

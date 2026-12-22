@@ -44,6 +44,31 @@ export interface Item extends Assignment {
     evidence: { tx_hash: string; position: string; units: string }[];
 }
 
+// A local source is constructed by the main process. It has no server, token or order authority.
+export function localRange(binding: Binding): { first: number; last: number } {
+    const range = /^([1-9]\d{0,9})-([1-9]\d{0,9})$/.exec(binding.method_id);
+    valid(/^local:[a-f0-9]{24}$/.test(binding.owner) && binding.merchant_id === 'local' && range);
+    const first = Number(range[1]);
+    const last = Number(range[2]);
+    valid(first >= 2 && last >= first && last <= 2147483647 && last - first < 1000);
+    return { first, last };
+}
+
+export function scopeOrigin(scope: Scope): string {
+    if (scope.origin !== 'local') {
+        valid(scope.binding.merchant_id !== 'local');
+        return trustedOrigin(scope.origin);
+    }
+    valid(!scope.offline && scope.timestamp === null);
+    localRange(scope.binding);
+    return scope.origin;
+}
+
+export function sweepEligible(item: Item): boolean {
+    return !item.review && item.evidence.length > 0 && (item.status === 'confirmed' ||
+        (item.credited && (item.status === 'credited' || item.status === 'resolved')));
+}
+
 export const fileLimit = 8 * 1024 * 1024;
 export function valid(condition: unknown): asserts condition {
     if (!condition) throw new InputError('同步资料不完整或与当前钱包不符，请核对授权、网络和地址。');
@@ -72,6 +97,10 @@ export function timestamp(value: unknown): asserts value is string {
 
 /** A missing or invalid expiry must never promote a timed device to a permanent one. */
 export function scopeExpiry(scope: Scope): number | null {
+    if (scope.origin === 'local') {
+        scopeOrigin(scope);
+        return null;
+    }
     if (scope.timestamp === null) {
         const b = scope.binding;
         valid(scope.offline === false && b.environment === 'mainnet' && b.merchant_id === 'channel');
@@ -107,16 +136,21 @@ export function assertMainnetOwner({ merchant_id, owner }: Pick<Binding, 'mercha
     throw new InputError('平台主网钱包仅允许按支付渠道授权归集。请使用归属人生成的渠道配对码。');
 }
 
-export function verifyBinding(wallet: PublicWallet, data: unknown): Binding {
+export function verifyBinding(wallet: PublicWallet, data: unknown, origin?: string): Binding {
     fields(data, ['ref', 'version', 'owner', 'merchant_id', 'method_id', 'environment', 'network', 'asset',
         'source_fingerprint', 'path', 'script', 'contract_address']);
     ref(data.ref);
-    valid(data.version === 1 && id(data.method_id) && typeof data.owner === 'string');
-    if (data.merchant_id === 'channel') {
+    valid(data.version === 1 && typeof data.owner === 'string');
+    if (origin === 'local') {
+        valid(typeof data.method_id === 'string' && data.owner === 'local:' + wallet.summary.id);
+        localRange(data as unknown as Binding);
+        valid(data.ref === hash(JSON.stringify(['local', wallet.summary.id, data.source_fingerprint, data.method_id, data.contract_address])));
+    } else if (data.merchant_id === 'channel') {
+        valid(id(data.method_id));
         valid(data.environment === 'mainnet');
         assertMainnetOwner({ merchant_id: data.merchant_id, owner: data.owner });
     } else {
-        valid(id(data.merchant_id) && (/^user:[1-9]\d{0,19}$/.test(data.owner) || data.owner === 'merchant:' + data.merchant_id));
+        valid(id(data.method_id) && id(data.merchant_id) && (/^user:[1-9]\d{0,19}$/.test(data.owner) || data.owner === 'merchant:' + data.merchant_id));
     }
     const branch = wallet.branches.find(b => b.fingerprint === data.source_fingerprint);
     valid(branch && wallet.summary.environment === data.environment && branch.network === data.network &&
@@ -144,6 +178,11 @@ export function verifyItem(wallet: PublicWallet, binding: Binding, value: unknow
         value.index <= 2147483647 && typeof value.version === 'number' && Number.isSafeInteger(value.version) &&
         value.version >= 1 && typeof value.status === 'string' && /^[a-z_]{1,24}$/.test(value.status) &&
         typeof value.credited === 'boolean' && typeof value.review === 'boolean' && Array.isArray(value.evidence));
+    if (binding.merchant_id === 'local') {
+        const { first, last } = localRange(binding);
+        valid(value.index >= first && value.index <= last && !value.credited &&
+            (value.status === 'confirmed') === (value.evidence.length > 0));
+    }
     const branch = wallet.branches.find(b => b.fingerprint === binding.source_fingerprint);
     valid(branch && derivePublicAddress(branch, value.index) === value.address);
     const seen = new Set<string>();
@@ -231,15 +270,38 @@ export const httpsTransport: Transport = options => new Promise((resolve, reject
     req.end(options.body);
 });
 
+export interface SweepReport {
+    index: number;
+    address: string;
+    tx_hash: string;
+    amount_units: string;
+    confirmed_at: string;
+}
+
+function reportBody(report: SweepReport): string {
+    fields(report, ['index', 'address', 'tx_hash', 'amount_units', 'confirmed_at']);
+    const { index, address, tx_hash, amount_units, confirmed_at } = report;
+    valid(Number.isSafeInteger(index) && index >= 2 && index <= 2147483647 &&
+        typeof address === 'string' && /^[a-zA-Z0-9]{20,100}$/.test(address) &&
+        typeof amount_units === 'string' && /^[1-9]\d{0,77}$/.test(amount_units) && BigInt(amount_units) < 1n << 256n);
+    ref(tx_hash);
+    valid(!/^0+$/.test(tx_hash));
+    timestamp(confirmed_at);
+    return JSON.stringify({ index, address, tx_hash, amount_units, confirmed_at });
+}
+
 export async function signedRequest(
     transport: Transport, signal: AbortSignal, origin: string, key: string, path: string,
-    auth: { code: string } | { token: string },
+    auth: { code: string } | { token: string } | { token: string; report: SweepReport },
 ) {
     signal.throwIfAborted();
     valid(trustedOrigin(origin) === origin);
     if ('code' in auth) {
         ref(auth.code);
         valid(path === '/wallet/v1/pair');
+    } else if ('report' in auth) {
+        ref(auth.token);
+        valid(path === '/wallet/v1/sweeps');
     } else {
         ref(auth.token);
         valid(path === '/wallet/v1/bindings' || path === '/wallet/v1/bindings?automatic=1' ||
@@ -250,11 +312,11 @@ export async function signedRequest(
     }
     const device = createPrivateKey({ key: Buffer.from(key, 'base64'), format: 'der', type: 'pkcs8' });
     valid(device.asymmetricKeyType === 'ed25519');
-    const method = 'code' in auth ? 'POST' : 'GET';
+    const method = 'code' in auth || 'report' in auth ? 'POST' : 'GET';
     const token = 'token' in auth ? auth.token : '';
     const body = 'code' in auth ? JSON.stringify({
         code: auth.code, public_key: devicePublicKey(device).toString('base64'),
-    }) : '';
+    }) : 'report' in auth ? reportBody(auth.report) : '';
     const time = String(Math.floor(Date.now() / 1000));
     const nonce = randomBytes(16).toString('hex');
     const bytes = Buffer.from([method, origin, path, time, nonce, hash(body), hash(token)].join('\n'));
@@ -263,7 +325,7 @@ export async function signedRequest(
         'X-Wallet-Signature': sign(null, bytes, device).toString('base64'),
     };
     if (token) headers.Authorization = 'Bearer ' + token;
-    else headers['Content-Type'] = 'application/json';
+    if (body) headers['Content-Type'] = 'application/json';
     const result = await transport({ origin, path, method, body, headers, signal });
     signal.throwIfAborted();
     return result;

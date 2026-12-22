@@ -72,8 +72,7 @@ final readonly class CryptoWalletSyncService
     {
         $addressId = $this->changes($scope)->where('address_ref', $reference)->value('address_id');
         abort_unless($addressId, 404);
-        $rows = $this->addresses->addresses($scope)->where('a.id', $addressId)
-            ->addSelect('r.due_units', 'r.created_at as quoted_at', 'r.expires_at')->get();
+        $rows = $this->addresses->addresses($scope)->where('a.id', $addressId)->get();
         abort_unless($rows->count() === 1, 404);
         $items = $this->addresses->items($scope, $rows);
         $item = $items[$addressId];

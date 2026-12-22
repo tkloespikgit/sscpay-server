@@ -204,8 +204,8 @@ class WalletReleaseDownloadTest extends TestCase
         $this->assertStringContainsString('no-store', $response->headers->get('Cache-Control'));
     }
 
-    #[TestWith(['zh_CN', 'building'])]
-    #[TestWith(['en', 'failed'])]
+    #[TestWith(['zh_CN', 'waiting'])]
+    #[TestWith(['en', 'sync_failed'])]
     public function test_test_channel_displays_the_build_status_and_serves_the_full_tree_version(string $locale, string $state): void
     {
         $this->signInForWalletGuide('merchant', $locale);

@@ -121,6 +121,15 @@ test('Shasta binds the fee account, payment branch, owner, using merchant and me
     }
 });
 
+test('Shasta signing excludes each consumed log position from later transfers', () => {
+    const intent = plan('token');
+    intent.previousSweep = { height: 97, blockHash: '0000000000000061' + 'f'.repeat(48), txid: 'a'.repeat(64),
+        startHeight: 50, consumed: ['1'.repeat(64) + ':log:2'] };
+    checkTronIntent(wallet, intent);
+    intent.previousSweep.consumed = [intent.proofs[0]!.tx_hash + ':log:2'];
+    assert.throws(() => checkTronIntent(wallet, intent));
+});
+
 test('Shasta rejects a substituted scope, receipt, target, policy, TAPOS or extra operation before signing', () => {
     const mutations: ((intent: TronIntent) => void)[] = [
         i => i.scope.offline = true, i => i.scope.origin = 'https://other.example.test', i => i.genesis = '0'.repeat(64),

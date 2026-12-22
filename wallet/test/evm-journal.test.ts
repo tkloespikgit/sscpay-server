@@ -115,3 +115,89 @@ test('corrupt public status cannot replace sealed display fields, qualify a depe
     assert.doesNotThrow(() => journal.check(wallet, future, null));
     assert.throws(() => journal.check(wallet, next, original.id));
 });
+
+test('a local range can share custody with exactly one paired owner, without reusing the same receipt', t => {
+    for (const localFirst of [true, false]) {
+        const store = new SyncStore(':memory:');
+        t.after(() => store.close());
+        const local = archive('local', 'local:' + wallet);
+        local.intent.scope.origin = 'local';
+        local.intent.scope.timestamp = null;
+        local.intent.scope.binding.merchant_id = 'local';
+        const paired = archive('paired');
+        paired.intent.target = local.intent.target;
+        const [first, second] = localFirst ? [local, paired] as const : [paired, local] as const;
+        const save = (record: EvmArchive) => store.evm.save(wallet, record, Buffer.from('sealed'), null, Date.now() + 60000);
+        save(first);
+        save(second);
+        assert.throws(() => store.evm.check(wallet, first.intent, null), /已有归集记录/);
+        assert.throws(() => save(archive('another', 'user:8')), /保管方/);
+        assert.throws(() => store.evm.check('other-wallet', local.intent, null));
+    }
+});
+
+test('another round requires completed funding and transfer, a fresh deposit and the exact confirmed transfer boundary', t => {
+    const store = new SyncStore(':memory:');
+    t.after(() => store.close());
+    const first = archive('round one');
+    const { scope, item } = first.intent;
+    item.evidence = [{ tx_hash: hash('deposit 1'), position: 'log:1', units: '123456' }];
+    first.intent.proofs = [{ tx_hash: hash('deposit 1'), position: 'log:1', height: 70, block_hash: '0x' + hash('block 70') }];
+    const save = (record: EvmArchive, parent: string | null = null) =>
+        store.evm.save(wallet, record, Buffer.from('sealed'), parent, Date.now() + 60000);
+    const history = () => store.evm.history(wallet, scope, item.address);
+    save(first);
+    store.evm.record(wallet, first.id, 'observed', finalized);
+    assert.equal(history().busy, true);
+    const transfer = archive('transfer 1');
+    transfer.job = first.job;
+    transfer.intent = { ...first.intent, step: 'token', from: item.address, nonce: 0 };
+    save(transfer, first.id);
+    store.evm.record(wallet, transfer.id, 'observed', { ...finalized, confirmations: 11 });
+    assert.equal(history().busy, true);
+    store.evm.record(wallet, transfer.id, 'observed', finalized);
+    assert.equal(history().busy, false);
+    const { id, fee, ...previousSweep } = history().last!;
+    assert.equal(id, transfer.id);
+    const second = archive('round two');
+    second.intent = { ...transfer.intent, previousSweep, nonce: 1 };
+    assert.throws(() => save(second), /已有归集记录/);
+    second.intent.item = { ...item, evidence: [{ tx_hash: hash('deposit 2'), position: 'log:1', units: '123456' }] };
+    second.intent.proofs = [{ tx_hash: hash('deposit 2'), position: 'log:1', height: 95, block_hash: '0x' + hash('block 95') }];
+    const wrong = { ...previousSweep, txid: first.signed.txid };
+    assert.throws(() => store.evm.check(wallet, { ...second.intent, previousSweep: wrong }, null), /已有归集记录/);
+    save(second);
+    assert.equal(history().busy, true);
+    assert.throws(() => store.evm.check(wallet, { ...transfer.intent, step: 'refund', nonce: 2 }, transfer.id));
+    store.evm.record(wallet, second.id, 'observed', { ...finalized, height: 110, blockHash: '0x' + hash('block 110') });
+    assert.equal(history().consumed.length, 2);
+    store.evm.record(wallet, transfer.id, 'observed', { state: 'unknown' });
+    assert.equal(history().busy, true);
+});
+
+test('opening a previous database preserves signed legs and keeps a record without deposit metadata locked', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'wallet-journal-upgrade-'));
+    const path = join(dir, 'test.sqlite');
+    const original = archive('older');
+    const { scope, item, feeAddress, target } = original.intent;
+    const db = new DatabaseSync(path);
+    db.exec(`CREATE TABLE evm_jobs (
+            id TEXT PRIMARY KEY, wallet TEXT NOT NULL, owner TEXT NOT NULL, scope TEXT NOT NULL,
+            receipt TEXT NOT NULL, source TEXT NOT NULL UNIQUE, target TEXT NOT NULL, payer TEXT NOT NULL, UNIQUE(scope,receipt)
+        );
+        CREATE TABLE evm_legs (
+            id TEXT PRIMARY KEY, job TEXT NOT NULL REFERENCES evm_jobs(id), step TEXT NOT NULL, sender TEXT NOT NULL,
+            nonce INTEGER NOT NULL, txid TEXT NOT NULL UNIQUE, sealed BLOB NOT NULL, status TEXT NOT NULL,
+            UNIQUE(sender,nonce), UNIQUE(job,step)
+        )`);
+    db.prepare('INSERT INTO evm_jobs VALUES (?,?,?,?,?,?,?,?)').run(original.id, wallet,
+        hash(JSON.stringify([scope.origin, scope.binding.owner])), scope.id, item.ref, hash(item.address), hash(target), hash(feeAddress));
+    db.prepare('INSERT INTO evm_legs VALUES (?,?,?,?,?,?,?,?)').run(original.id, original.id, 'fund', hash(feeAddress),
+        original.intent.nonce, original.signed.txid, Buffer.from('sealed'), JSON.stringify(finalized));
+    db.close();
+    const store = new SyncStore(path);
+    t.after(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
+    assert.deepEqual(store.evm.verify(wallet, original), finalized);
+    assert.equal(store.evm.history(wallet, scope, item.address).busy, true);
+    assert.throws(() => store.evm.check(wallet, original.intent, null), /已有归集记录/);
+});

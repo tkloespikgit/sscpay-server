@@ -18,6 +18,7 @@ use App\Services\CryptoAddressAllocationService;
 use App\Services\CryptoAddressDerivationService;
 use App\Services\CryptoPaymentEvidenceService;
 use App\Services\CryptoPaymentRequestService;
+use App\Services\CryptoSettlementService;
 use App\Services\CryptoWalletAccessService;
 use App\Services\CryptoWalletImportService;
 use App\Support\CryptoAssetRegistry;
@@ -162,6 +163,48 @@ class CryptoWalletSyncTest extends TestCase
         Http::assertNothingSent();
     }
 
+    public function test_wallet_pairing_export_and_signed_requests_use_only_the_configured_wallet_site(): void
+    {
+        config(['app.url' => 'https://pay.example.test', 'app.wallet_base_url' => self::ORIGIN.'/']);
+        $this->useMainnetMethod();
+        $issued = $this->issue($this->merchant);
+        $this->assertSame(self::ORIGIN, $issued['origin']);
+        $export = $this->access->export($this->owner, $this->method, $this->merchant->id, $this->code());
+        $this->assertSame(self::ORIGIN, json_decode($export, true, flags: JSON_THROW_ON_ERROR)['origin']);
+
+        $token = $this->exchange($issued['code'])->assertOk()->json('token');
+        $this->getSigned('/wallet/v1/bindings', $token, origin: 'https://pay.example.test')->assertUnauthorized();
+        $this->getSigned('/wallet/v1/bindings', $token)->assertOk();
+        $this->assertSame('https://pay.example.test', config('app.url'));
+    }
+
+    public function test_an_existing_device_cannot_move_to_another_wallet_site_with_its_old_token(): void
+    {
+        $this->useMainnetMethod();
+        $token = $this->pair($this->merchant)['token'];
+        config(['app.wallet_base_url' => 'https://api.example.test']);
+
+        $this->getSigned('/wallet/v1/bindings', $token)->assertUnauthorized();
+        $this->getSigned('/wallet/v1/bindings', $token, origin: 'https://api.example.test')->assertForbidden();
+        $this->assertNotNull(DB::table('crypto_wallet_devices')->sole()->revoked_at);
+    }
+
+    #[TestWith(['http://api.example.test'])]
+    #[TestWith(['https://api.example.test/api'])]
+    #[TestWith(['https://api.example.test?site=1'])]
+    public function test_invalid_wallet_site_prevents_pairing_instead_of_falling_back_to_the_payment_site(string $url): void
+    {
+        config(['app.wallet_base_url' => $url]);
+        $this->useMainnetMethod();
+        try {
+            $this->issue($this->merchant);
+            $this->fail('Pairing requires a valid HTTPS origin.');
+        } catch (ValidationException $exception) {
+            $this->assertSame(['merchant_id' => [__('wallet_access.origin')]], $exception->errors());
+        }
+        $this->assertDatabaseCount('crypto_wallet_devices', 0);
+    }
+
     public function test_a_code_is_single_use_and_tokens_are_bound_to_origin_device_time_query_and_nonce(): void
     {
         $this->useMainnetMethod();
@@ -192,7 +235,7 @@ class CryptoWalletSyncTest extends TestCase
         $pair = sodium_crypto_sign_keypair();
         $publicKey = base64_encode(sodium_crypto_sign_publickey($pair));
         config([
-            'wallet-release.channel' => 'main', 'services.wallet_build.branch' => 'main',
+            'wallet-release.channel' => 'main', 'wallet-release.branch' => 'main',
             'wallet-release.directory' => $disk->path('releases'),
             'wallet-release.public_key' => $publicKey,
         ]);
@@ -217,12 +260,14 @@ class CryptoWalletSyncTest extends TestCase
 
     public function test_wallet_updates_use_the_signed_current_release_without_a_panel_session_or_sweep_authority(): void
     {
+        config(['app.url' => 'https://pay.example.test', 'app.wallet_base_url' => self::ORIGIN]);
         $this->useMainnetMethod();
         $token = $this->pairChannel(allowAutomatic: false)['token'];
         $this->access->pauseChannel($this->owner, $this->method, $this->code());
         $disk = Storage::fake('wallet-device-update');
         $path = '/wallet/v1/updates/linux-x64';
         config(['wallet-release.public_key' => null]);
+        $this->getSigned($path, $token, origin: 'https://pay.example.test')->assertUnauthorized();
         $this->getSigned($path, $token)->assertNoContent();
         $this->publishDeviceUpdateFixtures($disk);
         foreach (WalletReleaseManifest::PLATFORMS as $platform => $extension) {
@@ -284,7 +329,7 @@ class CryptoWalletSyncTest extends TestCase
     {
         $this->useMainnetMethod();
         $token = $this->pair($this->merchant)['token'];
-        config(['wallet-release.channel' => 'dev', 'services.wallet_build.branch' => 'dev']);
+        config(['wallet-release.channel' => 'dev', 'wallet-release.branch' => 'dev']);
         $path = '/wallet/v1/updates/win32-x64';
         $this->getSigned($path, $token)->assertNoContent();
         $this->getSigned($path.'/1.0.2/archive', $token)->assertNotFound();
@@ -467,7 +512,13 @@ class CryptoWalletSyncTest extends TestCase
             'gross_units' => $request->due_units, 'fee_units' => $request->fee_units, 'amount_units' => $request->net_units,
             'balance_before_units' => '0', 'balance_after_units' => $request->net_units, 'fee_snapshot' => $request->quote_snapshot,
         ]);
-        $event = CryptoChainEvent::factory()->create([
+
+        return [$this->deposit($request, $position, $units), $balance];
+    }
+
+    private function deposit(CryptoPaymentRequest $request, string $position, ?string $units = null): CryptoChainEvent
+    {
+        return CryptoChainEvent::factory()->create([
             'merchant_id' => $request->merchant_id, 'crypto_payment_request_id' => $request->id, 'network' => $request->network,
             'asset' => $request->asset, 'event_position' => $position, 'amount_units' => $units ?? $request->due_units,
             'block_height' => 100, 'verified_at' => now(), 'confirmed_at' => now(),
@@ -478,7 +529,6 @@ class CryptoWalletSyncTest extends TestCase
             },
         ]);
 
-        return [$event, $balance];
     }
 
     public function test_unsigned_requests_are_denied_and_pair_attempts_are_throttled(): void
@@ -1074,13 +1124,202 @@ class CryptoWalletSyncTest extends TestCase
         $this->getSigned($this->automaticPath($ref), $token)->assertOk();
     }
 
+    #[TestWith(['underpayment', '-1'])]
+    #[TestWith(['expired_underpayment', '-1'])]
+    #[TestWith(['overpayment', '1'])]
+    #[TestWith(['late_or_mismatched_transfer', '0'])]
+    #[TestWith(['order_not_payable', '0'])]
+    public function test_both_sweep_modes_use_confirmed_discrepancies_without_settling_the_order(string $reason, string $delta): void
+    {
+        $this->useSepoliaMethod('ETH');
+        $request = $this->prepare($this->merchant);
+        $units = bcadd($request->due_units, $delta, 0);
+        $event = $this->deposit($request, 'native:0', $units);
+        if (in_array($reason, ['expired_underpayment', 'late_or_mismatched_transfer'], true)) {
+            $this->travel(16)->minutes();
+        }
+        if ($reason === 'late_or_mismatched_transfer') {
+            $event->update(['block_time' => now()]);
+            CryptoWebhookReceipt::factory()->create(['merchant_id' => $request->merchant_id, 'crypto_payment_request_id' => $request->id,
+                'transaction_hash' => $event->transaction_hash, 'signature_mode' => 'address_history', 'status' => 'review', 'last_error_code' => 'manual_review_required']);
+            $request->update(['status' => 'review', 'review_reason' => $reason]);
+        }
+        if ($reason === 'order_not_payable') {
+            $request->order->update(['status' => 'expired']);
+        }
+        foreach (['verification_enabled', 'history_enabled', 'settlement_enabled'] as $setting) {
+            SystemConfig::set('crypto.'.$setting, true);
+        }
+        $this->assertSame('review', app(CryptoSettlementService::class)->settle($request->merchant_id, $request->id));
+        $this->assertSame($reason, $request->refresh()->review_reason);
+        $order = $request->order->fresh()->getAttributes();
+        [$token, $ref] = $this->sweepSession();
+
+        $manual = $this->getSigned($this->checkPath($ref), $token)->assertOk()
+            ->assertJsonPath('item.status', 'confirmed')->assertJsonPath('item.credited', false)->assertJsonPath('item.review', false)
+            ->assertJsonPath('item.evidence.0.units', $units)->assertJsonPath('proofs.0.tx_hash', $event->transaction_hash)->json();
+        $this->getSigned($this->automaticPath($ref), $token)->assertOk()->assertExactJson($manual);
+        $this->assertSame($order, $request->order->fresh()->getAttributes());
+        $this->assertSame($reason, $request->refresh()->review_reason);
+        $this->assertNull($request->credited_at);
+        $this->assertDatabaseCount('crypto_payment_resolutions', 0);
+        $this->assertDatabaseCount('crypto_ledger_entries', 0);
+        $this->assertDatabaseCount('crypto_asset_balances', 0);
+        $this->assertDatabaseCount('merchant_balance_transactions', 0);
+        Http::assertNothingSent();
+    }
+
+    #[TestWith(['999', false])]
+    #[TestWith(['1000', false])]
+    #[TestWith(['1001', false])]
+    #[TestWith(['1000', true])]
+    public function test_top_up_after_underpayment_refreshes_both_sweep_proofs_without_crediting_the_order(string $units, bool $late): void
+    {
+        $this->useSepoliaMethod('ETH');
+        $request = $this->prepare($this->merchant);
+        $first = $this->deposit($request, 'native:0', bcsub($request->due_units, '1000', 0));
+        foreach (['verification_enabled', 'history_enabled', 'settlement_enabled'] as $setting) {
+            SystemConfig::set('crypto.'.$setting, true);
+        }
+        $settlement = app(CryptoSettlementService::class);
+        $this->assertSame('review', $settlement->settle($request->merchant_id, $request->id));
+        $this->assertSame('underpayment', $request->refresh()->review_reason);
+        $order = $request->order->getAttributes();
+        [$token, $ref] = $this->sweepSession();
+        $version = $this->getSigned($this->automaticPath($ref), $token)->assertOk()->assertJsonCount(1, 'proofs')->json('item.version');
+
+        if ($late) {
+            $this->travel(16)->minutes();
+        }
+        $second = $this->deposit($request, 'native:0', $units);
+        $second->update(['confirmed_at' => null]);
+        $receipt = CryptoWebhookReceipt::factory()->create(['merchant_id' => $request->merchant_id, 'crypto_payment_request_id' => $request->id,
+            'transaction_hash' => $second->transaction_hash, 'signature_mode' => 'address_history', 'status' => 'confirming', 'last_error_code' => null]);
+        $this->getSigned('/wallet/v1/addresses/'.$ref, $token)->assertOk()
+            ->assertJsonPath('item.status', 'sweep_pending')->assertJsonPath('item.review', true);
+        $this->getSigned($this->automaticPath($ref), $token)->assertUnprocessable();
+        $this->getSigned($this->checkPath($ref), $token)->assertUnprocessable();
+        $receipt->update(['last_error_code' => 'canonical_block_changed']);
+        $this->getSigned('/wallet/v1/addresses/'.$ref, $token)->assertOk()
+            ->assertJsonPath('item.status', 'review')->assertJsonPath('item.review', true);
+        $second->update(['confirmed_at' => now()]);
+        if ($late) {
+            $receipt->update(['status' => 'review', 'last_error_code' => 'manual_review_required']);
+        } else {
+            $receipt->update(['status' => 'verified', 'last_error_code' => null]);
+        }
+        $this->assertSame('review', $settlement->settle($request->merchant_id, $request->id));
+        $manual = $this->getSigned($this->checkPath($ref), $token)->assertOk()
+            ->assertJsonPath('item.status', 'confirmed')->assertJsonPath('item.credited', false)->assertJsonPath('item.review', false)
+            ->assertJsonCount(2, 'item.evidence')->assertJsonPath('item.evidence.1.units', $units)
+            ->assertJsonPath('proofs.0.tx_hash', $first->transaction_hash)->assertJsonPath('proofs.1.tx_hash', $second->transaction_hash)->json();
+        $this->assertGreaterThan($version, $manual['item']['version']);
+        $this->getSigned($this->automaticPath($ref), $token)->assertOk()->assertExactJson($manual);
+        $this->assertSame($order, $request->order->fresh()->getAttributes());
+        $this->assertNull($request->refresh()->credited_at);
+        $this->assertDatabaseCount('crypto_ledger_entries', 0);
+        $this->assertDatabaseCount('crypto_asset_balances', 0);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_top_up_after_credit_requires_the_original_income_and_a_distinct_confirmed_deposit(bool $late): void
+    {
+        $this->useSepoliaMethod('ETH');
+        $request = $this->prepare($this->merchant);
+        [$first, $balance] = $this->credit($request, 'native:0');
+        if ($late) {
+            $this->travel(16)->minutes();
+        }
+        $second = $this->deposit($request, 'native:0', '1234');
+        foreach (['verification_enabled', 'history_enabled', 'settlement_enabled'] as $setting) {
+            SystemConfig::set('crypto.'.$setting, true);
+        }
+        $this->assertSame('review', app(CryptoSettlementService::class)->settle($request->merchant_id, $request->id));
+        $this->assertSame($late ? 'late_or_mismatched_transfer' : 'additional_payment', $request->refresh()->review_reason);
+        $order = $request->order->getAttributes();
+        $before = $balance->refresh()->getAttributes();
+        [$token, $ref] = $this->sweepSession();
+        $manual = $this->getSigned($this->checkPath($ref), $token)->assertOk()
+            ->assertJsonPath('item.status', 'confirmed')->assertJsonPath('item.credited', true)->assertJsonPath('item.review', false)
+            ->assertJsonCount(2, 'item.evidence')->assertJsonPath('item.evidence.1.units', '1234')
+            ->assertJsonPath('proofs.0.tx_hash', $first->transaction_hash)->assertJsonPath('proofs.1.tx_hash', $second->transaction_hash)->json();
+        $this->getSigned($this->automaticPath($ref), $token)->assertOk()->assertExactJson($manual);
+        $this->assertSame($order, $request->order->fresh()->getAttributes());
+        $this->assertSame($before, $balance->refresh()->getAttributes());
+        $this->assertDatabaseCount('crypto_ledger_entries', 1);
+
+        $second->update(['confirmed_at' => null]);
+        $this->getSigned($this->automaticPath($ref), $token)->assertUnprocessable();
+        $second->update(['confirmed_at' => now()]);
+        $originalConfirmation = $first->confirmed_at;
+        $first->update(['confirmed_at' => $request->credited_at->addSecond()]);
+        $this->getSigned($this->automaticPath($ref), $token)->assertUnprocessable();
+        $first->update(['confirmed_at' => $originalConfirmation]);
+        DB::table('crypto_chain_events')->where('id', $first->id)->update(['amount_units' => bcsub($request->due_units, '1', 0)]);
+        $this->getSigned($this->checkPath($ref), $token)->assertUnprocessable();
+        DB::table('crypto_chain_events')->where('id', $first->id)->update(['amount_units' => $request->due_units]);
+        $request->update(['review_reason' => 'credited_chain_reorg']);
+        $this->getSigned($this->automaticPath($ref), $token)->assertUnprocessable();
+    }
+
+    public function test_uncredited_sweep_requires_all_received_funds_to_be_confirmed_without_conflicts(): void
+    {
+        $this->useUtxoMethod('bitcoin-testnet', self::TESTNET_3);
+        $request = $this->prepare($this->merchant);
+        $sibling = $this->siblingQuote($request);
+        $request->order->update(['status' => 'expired']);
+        $request->update(['status' => 'expired']);
+        $event = $this->deposit($request, 'vout:1', '100');
+        [$token, $ref] = $this->sweepSession();
+        $this->getSigned($this->automaticPath($ref), $token)->assertOk();
+        $this->assertSame('expired', $request->order->refresh()->status);
+        $request->update(['status' => 'review', 'review_reason' => 'credited_chain_reorg']);
+        $this->getSigned($this->automaticPath($ref), $token)->assertUnprocessable();
+        $request->update(['review_reason' => 'underpayment']);
+        $partial = $this->deposit($request, 'vout:2', '200');
+        foreach ([['confirmed_at' => null], ['verified_at' => null], ['orphaned_at' => now()], ['block_height' => 99],
+            ['block_time' => $request->created_at->copy()->subSecond()]] as $invalid) {
+            $partial->update(['block_height' => 100, 'block_time' => $event->block_time, 'confirmed_at' => now(), 'verified_at' => now(), 'orphaned_at' => null, ...$invalid]);
+            $this->getSigned($this->automaticPath($ref), $token)->assertUnprocessable();
+            $this->getSigned($this->checkPath($ref), $token)->assertUnprocessable();
+        }
+        $partial->update(['block_time' => $event->block_time]);
+        $this->getSigned($this->automaticPath($ref), $token)->assertOk()->assertJsonCount(2, 'proofs');
+        $this->deposit($sibling, 'vout:3', '10');
+        $this->getSigned($this->checkPath($ref), $token)->assertUnprocessable();
+        $this->getSigned($this->automaticPath($ref), $token)->assertUnprocessable();
+        $this->assertDatabaseCount('crypto_ledger_entries', 0);
+    }
+
+    public function test_late_sweep_rejects_unrelated_receipts_and_cancelled_orders(): void
+    {
+        $this->useSepoliaMethod('ETH');
+        $request = $this->prepare($this->merchant);
+        $request->order->update(['status' => 'crypto_review']);
+        $request->update(['status' => 'review', 'review_reason' => 'late_or_mismatched_transfer']);
+        $event = $this->deposit($request, 'native:0');
+        [$token, $ref] = $this->sweepSession();
+        $this->getSigned($this->automaticPath($ref), $token)->assertUnprocessable();
+        $event->update(['block_time' => $request->expires_at->addSecond()]);
+        $other = CryptoWebhookReceipt::factory()->create(['merchant_id' => $request->merchant_id, 'crypto_payment_request_id' => $request->id,
+            'signature_mode' => 'address_history', 'status' => 'review', 'last_error_code' => 'manual_review_required']);
+        $this->getSigned($this->checkPath($ref), $token)->assertUnprocessable();
+        $other->update(['status' => 'ignored', 'last_error_code' => null]);
+        $this->getSigned($this->automaticPath($ref), $token)->assertOk();
+        $request->order->update(['status' => 'cancelled']);
+        $this->getSigned($this->checkPath($ref), $token)->assertUnprocessable();
+        $this->getSigned($this->automaticPath($ref), $token)->assertUnprocessable();
+    }
+
     #[TestWith(['accept'])]
     #[TestWith(['adjust'])]
-    public function test_automatic_check_returns_422_even_for_a_fully_matching_manual_resolution(string $action): void
+    public function test_automatic_check_accepts_only_the_unchanged_manually_approved_evidence(string $action): void
     {
         $this->useShastaMethod();
         $request = $this->prepare($this->merchant);
-        [, $balance] = $this->credit($request, 'log:1');
+        [$event, $balance] = $this->credit($request, 'log:1');
+        $event->update(['block_time' => $request->expires_at->addSecond()]);
         $evidence = app(CryptoPaymentEvidenceService::class)->capture($request->order);
         CryptoPaymentResolution::query()->create([
             ...$request->only('merchant_id', 'order_id', 'network', 'asset'), 'crypto_payment_request_id' => $request->id,
@@ -1094,7 +1333,25 @@ class CryptoWalletSyncTest extends TestCase
         [$token, $ref] = $this->sweepSession();
 
         $this->getSigned($this->checkPath($ref), $token)->assertOk()->assertJsonPath('item.status', 'credited');
+        $this->getSigned($this->automaticPath($ref), $token)->assertOk();
+        $event->update(['confirmed_at' => null]);
         $this->getSigned($this->automaticPath($ref), $token)->assertUnprocessable();
+
+        $event->update(['confirmed_at' => now()]);
+        $request->update(['status' => 'review', 'review_reason' => 'resolved_evidence_changed']);
+        $this->getSigned($this->automaticPath($ref), $token)->assertUnprocessable();
+        $second = $this->deposit($request, 'log:2', '1234');
+        CryptoWebhookReceipt::factory()->create(['merchant_id' => $request->merchant_id, 'crypto_payment_request_id' => $request->id,
+            'transaction_hash' => $second->transaction_hash, 'signature_mode' => 'address_history', 'status' => 'verified', 'last_error_code' => null]);
+        $updated = $this->getSigned($this->automaticPath($ref), $token)->assertOk()
+            ->assertJsonPath('item.status', 'confirmed')->assertJsonPath('item.credited', true)->assertJsonPath('item.review', false)
+            ->assertJsonCount(2, 'proofs')->assertJsonPath('proofs.1.tx_hash', $second->transaction_hash)->json();
+        $this->getSigned($this->checkPath($ref), $token)->assertOk()->assertExactJson($updated);
+        $this->assertDatabaseCount('crypto_payment_resolutions', 1);
+        $this->assertDatabaseCount('crypto_ledger_entries', 1);
+        $event->update(['block_time' => now()]);
+        $this->getSigned($this->automaticPath($ref), $token)->assertUnprocessable();
+        $this->getSigned($this->checkPath($ref), $token)->assertUnprocessable();
     }
 
     public function test_sweep_check_uses_the_stricter_valid_policy_and_refuses_invalid_minimums(): void
@@ -1698,6 +1955,7 @@ class CryptoWalletSyncTest extends TestCase
     public function test_compiled_wallet_obeys_the_current_custodian_and_merchant_scope(
         string $role, string $network, string $asset, string $position,
     ): void {
+        config(['app.url' => 'https://pay.example.test', 'app.wallet_base_url' => self::ORIGIN]);
         $super = $this->owner;
         $permission = match ($network) {
             'ethereum-mainnet', 'ethereum-sepolia' => Permissions::CRYPTO_WALLET_EVM_SWEEP_CHECK,
@@ -1724,7 +1982,8 @@ class CryptoWalletSyncTest extends TestCase
             $this->assertFalse($this->access->canAccess($super, $this->method, Permissions::CRYPTO_WALLET_PAIR));
             $this->assertTrue($this->access->canRevoke($super, $this->method));
         }
-        $this->credit($this->prepare($this->merchant), $position);
+        $primary = $this->prepare($this->merchant);
+        $this->credit($primary, $position);
         $other = null;
         if ($role !== 'merchant') {
             $other = Merchant::create(['name' => 'Sibling', 'status' => true, 'owner_id' => $this->owner->id]);
@@ -1736,9 +1995,16 @@ class CryptoWalletSyncTest extends TestCase
         }
         $ledger = fn (): string => DB::table('crypto_ledger_entries')->orderBy('id')->get()->toJson();
         $before = $ledger();
+        $order = $primary->order->refresh()->getAttributes();
 
         $this->runWalletClient($other, $super, $permission);
 
+        $this->assertDatabaseCount('crypto_wallet_sweeps', 1);
+        $this->assertDatabaseHas('crypto_wallet_sweeps', [
+            'merchant_id' => $primary->merchant_id, 'order_id' => $primary->order_id, 'crypto_address_id' => $primary->crypto_address_id,
+            'transaction_hash' => hash('sha256', 'interop-sweep'), 'amount_units' => bcsub($primary->due_units, '1', 0),
+        ]);
+        $this->assertSame($order, $primary->order->refresh()->getAttributes());
         $this->assertSame($before, $ledger());
         Http::assertNothingSent();
     }
@@ -1873,7 +2139,18 @@ class CryptoWalletSyncTest extends TestCase
                 ],
             ];
         }
-        $this->assertFalse((bool) preg_match('/tpub|xpub|tprv|xprv|extended_public_key|customer|passphrase|mnemonic/i', $response->getContent()));
+        $inspect = $response->getContent();
+        if ($request['path'] === '/wallet/v1/updates/linux-x64' && $response->isOk()) {
+            // A random Base64 signature can contain a key prefix. Verify the signature and inspect the decoded manifest.
+            $metadata = $response->json();
+            $manifest = base64_decode($metadata['manifest'], true);
+            $this->assertTrue(sodium_crypto_sign_verify_detached(base64_decode($metadata['signature'], true),
+                $manifest, base64_decode(config('wallet-release.public_key'), true)));
+            unset($metadata['signature']);
+            $metadata['manifest'] = $manifest;
+            $inspect = json_encode($metadata, JSON_THROW_ON_ERROR);
+        }
+        $this->assertFalse((bool) preg_match('/tpub|xpub|tprv|xprv|extended_public_key|customer|passphrase|mnemonic/i', $inspect));
 
         return ['status' => $response->getStatusCode(), 'json' => $response->getContent()];
     }

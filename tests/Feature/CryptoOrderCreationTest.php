@@ -43,6 +43,7 @@ class CryptoOrderCreationTest extends TestCase
 
     public function test_signed_api_crypto_order_uses_raw_fiat_rate_local_payment_page_and_frozen_fee(): void
     {
+        config(['app.wallet_base_url' => 'https://api.example.test']);
         $method = $this->arrangeChannel();
         ExchangeRate::create(['base_currency' => 'USD', 'target_currency' => 'AUD', 'rate' => '0.650000', 'fetched_at' => now()]);
         SystemConfig::set('exchange.surcharge_type', 'percent');
@@ -421,7 +422,7 @@ class CryptoOrderCreationTest extends TestCase
     {
         $this->setCryptoSettings([
             'app.url' => 'https://pay.example.test', 'app.env' => 'production',
-            'wallet-release.channel' => 'main', 'services.wallet_build.branch' => 'main',
+            'wallet-release.channel' => 'main', 'wallet-release.branch' => 'main',
             'crypto-mainnet.btc_xpub_scopes' => [], 'crypto-mainnet.checkout' => [], 'crypto-mainnet.approvals' => [],
             'crypto.mainnet_checkout_enabled' => true, 'crypto.mainnet_checkout.btc' => true,
             'crypto.utxo_min_confirmations.bitcoin-mainnet' => '6',

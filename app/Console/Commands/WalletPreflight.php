@@ -46,6 +46,12 @@ class WalletPreflight extends Command
             return self::INVALID;
         }
 
+        if (! in_array(config('app.wallet_base_url'), [null, ''], true) && CryptoMainnetRollout::walletOrigin() === null) {
+            $this->error('请检查 WALLET_BASE_URL 是否为有效的 HTTPS 站点根地址，并确认 PHP 已启用 Sodium。');
+
+            return self::FAILURE;
+        }
+
         try {
             $xpubScopes = config('crypto-mainnet.btc_xpub_scopes', []);
             $channel = $merchant !== null ? PaymentMethod::query()->forMerchant((int) $merchant)->find((int) $method) : null;

@@ -6,7 +6,7 @@ import { HDKey } from '@scure/bip32';
 import { bip32Path } from '@scure/btc-signer';
 import { mnemonicToSeedSync } from '@scure/bip39';
 import { feePath, normalizeMnemonic } from './hd.js';
-import { fields, pairingCurrent, ref, scopeExpiry, trustedOrigin, verifyBinding, verifyItem } from './sync-protocol.js';
+import { fields, pairingCurrent, ref, scopeExpiry, scopeOrigin, sweepEligible, verifyBinding, verifyItem } from './sync-protocol.js';
 import { scopeId } from './sync-store.js';
 import { tronAddressBytes, tronRawData, tronWire } from './tron-codec.js';
 import { assertTronAuthority, assertTronPolicy } from './tron-policy.js';
@@ -28,7 +28,7 @@ function guarded<T>(operation: () => T): T {
 
 function checkReceipts({ item, proofs, minimum, snapshot }: TronIntent): void {
     const tip = snapshot.block;
-    check(item.credited === true && item.review === false && ['credited', 'resolved'].includes(item.status));
+    check(sweepEligible(item));
     check(Number.isSafeInteger(minimum) && minimum > 0 && minimum <= 100000);
     check(Array.isArray(item.evidence) && Array.isArray(proofs) && proofs.length > 0 && proofs.length <= 20 &&
         proofs.length === item.evidence.length);
@@ -60,7 +60,7 @@ function transaction(intent: TronIntent): Uint8Array {
     fields(scope, ['id', 'origin', 'binding', 'offline', 'timestamp']);
     ref(scope.id);
     scopeExpiry(scope);
-    trustedOrigin(scope.origin);
+    scopeOrigin(scope);
     check(tx.contract === contract);
     fields(snapshot, ['block', 'source', 'payer', 'tokenUnits', 'energyRequired', 'energyPrice', 'bandwidthPrice',
         'activationFee', 'activationBandwidthFee', 'activationBandwidthRate', 'maxFeeLimit', 'delegatableSun',
@@ -82,9 +82,9 @@ export function checkTronIntent(wallet: PublicWallet, intent: TronIntent): void 
 export function checkTronRecord(wallet: PublicWallet, intent: TronIntent): void {
     guarded(() => {
         const { scope, item } = intent;
-        const binding = verifyBinding(wallet, scope.binding);
+        const binding = verifyBinding(wallet, scope.binding, scope.origin);
         check(wallet.summary.environment === binding.environment && feeAccounts(wallet).tronFeeAddress === intent.feeAddress &&
-            scope.id === scopeId(wallet, trustedOrigin(scope.origin), binding, false));
+            scope.id === scopeId(wallet, scopeOrigin(scope), binding, false));
         verifyItem(wallet, binding, item);
         check(!wallet.branches.some(branch => branch.addresses.includes(intent.target)), '总钱包不能使用本钱包的核对地址。');
         transaction(intent);

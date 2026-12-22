@@ -1,10 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
-import { appendFileSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { releaseName, sha256 } from './verify-release.mjs';
-import { releaseChannel } from './release-ci.mjs';
 
 function run(command, args) {
     // Neither the PFX nor its password belongs in arguments, logs or child environments.
@@ -61,33 +59,5 @@ export function signWindows(files, pfx, password, fingerprint) {
     } finally {
         rmSync(temp, { recursive: true, force: true });
         for (const { stage } of staged) rmSync(stage, { recursive: true, force: true });
-    }
-}
-
-if (import.meta.main) {
-    const { GITHUB_OUTPUT,
-        WALLET_WINDOWS_PFX, WALLET_WINDOWS_PFX_PASSWORD, WALLET_WINDOWS_CERT_SHA256, VERSION, PHASE } = process.env;
-    delete process.env.WALLET_WINDOWS_PFX;
-    delete process.env.WALLET_WINDOWS_PFX_PASSWORD;
-    if (!WALLET_WINDOWS_PFX?.trim() || !WALLET_WINDOWS_PFX_PASSWORD) {
-        console.error('Windows 签名凭据未传入，请检查调用方的 secrets 映射和当前分支的签名环境。');
-        process.exit(1);
-    }
-    try {
-        const pkg = JSON.parse(readFileSync('package.json'));
-        releaseChannel();
-        if (VERSION !== pkg.version || pkg.name !== 'sscpay-wallet' ||
-            !['payload', 'installer'].includes(PHASE)) throw Error();
-        const installer = join('release/stable', releaseName('win32-x64', VERSION));
-        const files = PHASE === 'payload'
-            ? ['release/windows/app/SSCPay Wallet.exe', 'release/windows/Uninstall.exe'] : [installer];
-        signWindows(files, Buffer.from(WALLET_WINDOWS_PFX, 'base64'), WALLET_WINDOWS_PFX_PASSWORD, WALLET_WINDOWS_CERT_SHA256);
-        if (PHASE === 'payload') {
-            appendFileSync(GITHUB_OUTPUT, 'app=' + await sha256(files[0]) + '\nuninstaller=' + await sha256(files[1]) + '\n');
-        }
-        console.log('Windows 自有证书签名及指纹校验通过。');
-    } catch {
-        console.error('未能使用指定证书签名。请核对受保护环境、版本、PFX、密码和证书 SHA-256。');
-        process.exitCode = 1;
     }
 }

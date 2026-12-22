@@ -5,7 +5,8 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, concatBytes, hexToBytes } from '@noble/hashes/utils.js';
 import { Address, NETWORK, TEST_NETWORK, Transaction } from '@scure/btc-signer';
 import { NodeNotFound, nodeReader, parseEsplora } from './balances.js';
-import type { Item } from './sync-protocol.js';
+import type { LocalObservation, LocalPayment } from './local-scan.js';
+import { type Item, sweepEligible } from './sync-protocol.js';
 import type { ChainState, Inspection, Signed, Spend, UtxoInput, UtxoNode } from './utxo.js';
 import { InputError } from './wallet.js';
 
@@ -119,8 +120,7 @@ function approved(profile: Profile, items: Item[]): UtxoInput[] {
     const addresses = new Set<string>();
     const seen = new Set<string>();
     for (const item of items) {
-        check(item.credited === true && item.review === false && ['credited', 'resolved'].includes(item.status) &&
-            item.evidence.length > 0 && item.evidence.length + inputs.length <= 20, '请选择已入账且无复核事项的来款，每次最多 20 个输入。');
+        check(sweepEligible(item) && item.evidence.length + inputs.length <= 20, '请选择已核实的来款，每次最多 20 个输入。');
         checkAddress(profile, item.address);
         check(integer(item.index) >= 2 && item.index <= 2147483647 && !indices.has(item.index) && !addresses.has(item.address));
         indices.add(item.index);
@@ -140,6 +140,54 @@ function approved(profile: Profile, items: Item[]): UtxoInput[] {
     return inputs;
 }
 
+async function unspent(read: Read, profile: Profile, address: string, txid: string, vout: number, value: bigint, block: Location) {
+    await verifyInclusion(read, txid, block);
+    const path = '/tx/' + txid;
+    const raw = (await read(path + '/hex')).trim();
+    const previous = txFromHex(raw, txid);
+    const funding = previous.getOutput(vout);
+    check(funding.amount === value && previous.getOutputAddress(vout, profile.params) === address);
+    const outspend = obj(parseEsplora(await read(path + '/outspend/' + vout)));
+    check(outspend.spent === false && outspend.txid == null && outspend.vin == null, '输入已被占用或花费。');
+    return raw;
+}
+
+async function discoverAddress(read: Read, profile: Profile, tip: Tip, address: string): Promise<LocalObservation> {
+    checkAddress(profile, address);
+    const path = '/address/' + address;
+    const account = obj(parseEsplora(await read(path)));
+    check(account.address === address);
+    if (integer(obj(account.mempool_stats).tx_count) !== 0) return 'pending';
+    const stats = obj(account.chain_stats);
+    const count = integer(stats.funded_txo_count) - integer(stats.spent_txo_count);
+    check(count >= 0 && typeof stats.funded_txo_sum === 'bigint' && typeof stats.spent_txo_sum === 'bigint');
+    const units = stats.funded_txo_sum - stats.spent_txo_sum;
+    check(units >= 0n && units <= (profile.btc ? 2100000000000000n : 8400000000000000n));
+    if (count === 0) {
+        check(units === 0n);
+        return 'empty';
+    }
+    if (count > 20) return 'unsupported';
+    const outputs = parseEsplora(await read(path + '/utxo'));
+    check(Array.isArray(outputs) && outputs.length === count);
+    const payments: LocalPayment[] = [];
+    let total = 0n;
+    for (const output of outputs.map(obj)) {
+        const txid = hash(output.txid);
+        const vout = integer(output.vout);
+        const block = location(output.status, tip);
+        if (block.confirmations < profile.depth) return 'pending';
+        check(typeof output.value === 'bigint' && vout <= 999999999);
+        if (!output.value) return 'unsupported';
+        await unspent(read, profile, address, txid, vout, output.value, block);
+        total += output.value;
+        payments.push({ tx_hash: txid, position: 'vout:' + vout, units: String(output.value),
+            height: block.height, block_hash: block.blockHash });
+    }
+    check(total === units, '地址余额与未花费输出合计不符。');
+    return payments;
+}
+
 async function inspectAddress(read: Read, profile: Profile, tip: Tip, inputs: UtxoInput[], blocks: Location[]): Promise<void> {
     const address = inputs[0]!.address;
     const path = '/address/' + address;
@@ -157,15 +205,8 @@ async function inspectAddress(read: Read, profile: Profile, tip: Tip, inputs: Ut
         check(output && output.value === BigInt(input.units), '未花费输出与核准来款不符。');
         const block = location(output.status, tip);
         check(block.confirmations >= profile.depth, '来款尚未达到归集所需的确认数。');
-        await verifyInclusion(read, input.txid, block);
+        input.raw = await unspent(read, profile, address, input.txid, input.vout, output.value, block);
         blocks.push(block);
-        const path = '/tx/' + input.txid;
-        input.raw = (await read(path + '/hex')).trim();
-        const previous = txFromHex(input.raw, input.txid);
-        const funding = previous.getOutput(input.vout);
-        check(funding.amount === output.value && previous.getOutputAddress(input.vout, profile.params) === address);
-        const outspend = obj(parseEsplora(await read(path + '/outspend/' + input.vout)));
-        check(outspend.spent === false && outspend.txid == null && outspend.vin == null, '输入已被占用或花费。');
     }
 }
 
@@ -188,6 +229,14 @@ export class EsploraNode implements UtxoNode {
 
     private reader(): Read {
         return nodeReader(this.nodeUrl, AbortSignal.any([this.signal, AbortSignal.timeout(60_000)]));
+    }
+
+    async discover(addresses: string[]): Promise<LocalObservation[]> {
+        const read = this.reader();
+        const tip = await head(read, this.profile);
+        const results = await Promise.all(addresses.map(address => discoverAddress(read, this.profile, tip, address)));
+        check((await read('/blocks/tip/hash')).trim() === tip.hash, '链头发生变化，请重新扫描。');
+        return results;
     }
 
     async inspect(items: Item[]): Promise<Inspection> {

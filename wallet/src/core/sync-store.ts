@@ -1,10 +1,13 @@
 import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import type { AddressPage, Scope } from '../contracts.js';
+import { SweepReports } from './sweep-reports.js';
+import { AwaitingConfirmations } from './sweep-errors.js';
+import type { LocalBoundary, LocalReceipt } from './local-scan.js';
 import type { BalanceObservation } from './balances.js';
-import { fields, hash, pairingCurrent, ref, scopeExpiry, timestamp, trustedOrigin, valid, verifyBinding, verifyItem, type Binding, type Item } from './sync-protocol.js';
+import { fields, hash, pairingCurrent, ref, scopeExpiry, scopeOrigin, sweepEligible, timestamp, trustedOrigin, valid, verifyBinding, verifyItem, type Binding, type Item } from './sync-protocol.js';
 import { InputError, type PublicWallet } from './wallet.js';
-import { checkedSweepState, custodian, SweepJournal } from './sweep-journal.js';
+import { checkedSweepState, custodian, SweepJournal, type ReceiptHistory } from './sweep-journal.js';
 import { clearMainnet } from './mainnet.js';
 import { checkedStatus, EvmJournal } from './evm-journal.js';
 import { checked as checkedTron, TronJournal } from './tron-journal.js';
@@ -27,12 +30,30 @@ function checkScope(wallet: PublicWallet, scope: Scope): void {
     valid(scope.id === scopeId(wallet, scope.origin, scope.binding, scope.offline));
 }
 
+type Deposit = Item['evidence'][number];
+
+function depositKey(event: Deposit): string {
+    return event.tx_hash.toLowerCase().replace(/^0x/, '') + ':' + event.position;
+}
+
+// Preserve the full platform snapshot; only the unspent positions belong to this transfer.
+function remaining(item: Item, history: ReceiptHistory): Item['evidence'] {
+    if (!history.consumed.length) return item.evidence;
+    const spent = new Map(history.consumed.map(event => [depositKey(event), event.units]));
+    return item.evidence.filter(event => {
+        const units = spent.get(depositKey(event));
+        if (units !== undefined && units !== event.units) throw new InputError('原来款的链上金额发生变化，请核对归集记录。');
+        return units === undefined;
+    });
+}
+
 const pageSize = 20;
 const freshFor = 15 * 60_000;
 
 /** Credentials and signed transactions are sealed separately from public reconciliation data. */
 export class SyncStore {
     private db: DatabaseSync;
+    readonly reports: SweepReports;
     readonly journal: SweepJournal;
     readonly evm: EvmJournal;
     readonly tron: TronJournal;
@@ -66,6 +87,10 @@ export class SyncStore {
                 balance TEXT, observed TEXT, stale INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(scope, ref), UNIQUE(scope, idx)
             );
+            CREATE TABLE IF NOT EXISTS local_proofs (
+                scope TEXT NOT NULL REFERENCES scopes(id) ON DELETE CASCADE,
+                ref TEXT NOT NULL, proof TEXT NOT NULL, PRIMARY KEY(scope, ref)
+            );
             CREATE INDEX IF NOT EXISTS history ON addresses(scope, seen, attempted, idx);
             CREATE INDEX IF NOT EXISTS address_lookup ON addresses(json_extract(item,'$.address'));
             CREATE INDEX IF NOT EXISTS address_observations ON addresses(scope, seen, observed);
@@ -79,6 +104,7 @@ export class SyncStore {
         this.evm = new EvmJournal(this.db);
         this.tron = new TronJournal(this.db);
         this.auto = new AutoJournal(this.db);
+        this.reports = new SweepReports(this.db);
     }
 
     close(): void { this.db.close(); }
@@ -153,10 +179,10 @@ export class SyncStore {
         return !!this.db.prepare('SELECT 1 FROM addresses WHERE scope=? AND ref=? AND seen=1').get(scope.id, reference);
     }
 
-    selected(wallet: PublicWallet, scope: Scope, refs: string[]): Item[] {
+    snapshot(wallet: PublicWallet, scope: Scope, refs: string[]): Item[] {
         const { scope: current, sealed, cursor, more } = this.load(wallet, scope.id);
-        valid(sealed && !scope.offline && isDeepStrictEqual(scope, current));
-        if (!cursor || more) throw new InputError('请先完成本轮在线地址同步。');
+        valid((sealed || scope.origin === 'local') && !scope.offline && isDeepStrictEqual(scope, current));
+        if (!cursor || more) throw new InputError('请先完成本轮地址扫描或同步。');
         const find = this.db.prepare('SELECT ref,idx,item FROM addresses WHERE scope=? AND ref=? AND seen=1');
         return refs.map(reference => {
             const entry = find.get(scope.id, reference);
@@ -165,46 +191,106 @@ export class SyncStore {
         });
     }
 
+    conflictingOwner(wallet: PublicWallet, scope: Scope): boolean {
+        return scope.origin !== 'local' && this.sources(wallet).some(s =>
+            !s.offline && s.origin !== 'local' && custodian(s) !== custodian(scope));
+    }
+
     isOrderAddress(target: string): boolean {
         return !!this.db.prepare("SELECT 1 FROM addresses WHERE json_extract(item,'$.address')=? LIMIT 1").get(target);
     }
 
-    // A reassignment changes the receipt reference, never the signed source address.
-    private reservedSource(scope: Scope): (item: Item) => boolean {
-        const { network, merchant_id } = scope.binding;
-        const evm = network.startsWith('ethereum-');
-        if (merchant_id !== 'channel' || (!evm && !network.startsWith('tron-'))) return () => false;
-        const find = this.db.prepare(evm ? 'SELECT 1 FROM evm_jobs WHERE source=?' : 'SELECT 1 FROM tron_jobs WHERE source=?');
-        return item => !!find.get(hash(evm ? item.address.toLowerCase() : item.address));
+    history(wallet: PublicWallet, scope: Scope, address: string): ReceiptHistory {
+        const { network } = scope.binding;
+        const journal = network.startsWith('ethereum-') ? this.evm : network.startsWith('tron-') ? this.tron : this.journal;
+        return journal.history(wallet.summary.id, scope, address);
+    }
+
+    boundary(wallet: PublicWallet, scope: Scope, address: string): LocalBoundary | undefined {
+        const { last } = this.history(wallet, scope, address);
+        if (!last) return;
+        const { id, fee, ...boundary } = last;
+        return boundary;
+    }
+
+    private receipt(wallet: PublicWallet, scope: Scope, item: Item) {
+        if (scope.offline) return { item, reserved: false, repeat: false };
+        const history = this.history(wallet, scope, item.address);
+        const fresh = remaining(item, history);
+        const repeat = !!history.last && fresh.length > 0;
+        // After the transfer a fee refund or resource reclaim still needs the preceding receipt.
+        const prior = history.last?.consumed;
+        const evidence = fresh.length ? fresh : prior ?
+            item.evidence.filter(e => prior.includes(e.tx_hash + ':' + e.position)) : item.evidence;
+        // Without a matching source history a signed reference cannot safely be reused.
+        const network = scope.binding.network;
+        const reserved = history.busy || (history.last ? !fresh.length :
+            network.startsWith('ethereum-') ? this.evm.occupied(wallet.summary.id, scope, item.ref) :
+            network.startsWith('tron-') ? this.tron.occupied(wallet.summary.id, scope, item.ref) :
+            this.journal.hasSignedInput(wallet.summary.id, scope, item));
+        return { item: { ...item, evidence }, reserved, repeat };
+    }
+
+    selected(wallet: PublicWallet, scope: Scope, refs: string[]): Item[] {
+        return this.snapshot(wallet, scope, refs).map(item => this.receipt(wallet, scope, item).item);
+    }
+
+    // A settled transfer can still prove the manual trial or authorize fee cleanup.
+    // Match the original assignment and amounts, even if the order is now fully paid.
+    settled(wallet: PublicWallet, scope: Scope, original: Item): Item | undefined {
+        const [current] = this.snapshot(wallet, scope, [original.ref]);
+        if (!current || current.review || current.address !== original.address || current.index !== original.index ||
+            current.request_ref !== original.request_ref || current.merchant_id !== original.merchant_id ||
+            current.assignment_id !== original.assignment_id || !sweepEligible(original)) return;
+        const { consumed } = this.history(wallet, scope, original.address);
+        if (!original.evidence.every(e => consumed.some(c => isDeepStrictEqual(c, e)))) return;
+        if (scope.origin === 'local') return original;
+        if (!sweepEligible(current) || !original.evidence.every(e => current.evidence.some(c => isDeepStrictEqual(c, e)))) return;
+        return { ...current, evidence: original.evidence };
+    }
+
+    assertAvailable(wallet: PublicWallet, scope: Scope, item: Item): void {
+        if (this.receipt(wallet, scope, item).reserved) {
+            throw new InputError('此地址已有归集记录，原来款已签名占用。请查链确认后再扫描新增来款。');
+        }
     }
 
     *automaticReceipts(wallet: PublicWallet, scope: Scope): Generator<Item> {
         this.selected(wallet, scope, []);
-        // An exception anywhere in this source blocks even the first candidate, including on a signed receipt.
-        if (this.db.prepare(`SELECT 1 FROM addresses INDEXED BY address_reviews WHERE scope=? AND seen=1
-            AND json_type(item,'$.review') IS NOT 'false' LIMIT 1`).get(scope.id)) {
-            throw new InputError('当前来源有待复核的订单，请先处理异常款。');
+        // Verified amount and expiry exceptions have status "confirmed". A remaining
+        // review flag can indicate compromised evidence, including on a signed job.
+        const review = this.db.prepare(`SELECT MIN(json_extract(item,'$.status') IS 'sweep_pending') AS waiting
+            FROM addresses INDEXED BY address_reviews WHERE scope=? AND seen=1
+            AND json_type(item,'$.review') IS NOT 'false'`).get(scope.id);
+        if (review?.waiting === 1) {
+            throw new AwaitingConfirmations('来款正在等待链上确认，下一轮会重新核对。');
         }
-        // Exclude durable reservations before HD derivation. Every remaining candidate is still rederived.
+        if (review?.waiting === 0) {
+            throw new InputError('当前来源有待复核的交易，请先核对异常。');
+        }
         const { network } = scope.binding;
         const accountTable = network.startsWith('ethereum-') ? 'evm_jobs' : network.startsWith('tron-') ? 'tron_jobs' : null;
-        const reservedSource = this.reservedSource(scope);
-        // Keep the receipt's short evidence list outside the input lookup, never scan the chain per address.
-        const reserved = accountTable
-            ? `SELECT 1 FROM ${accountTable} j WHERE j.wallet=? AND j.scope=a.scope AND j.receipt=a.ref`
-            : `SELECT 1 FROM json_each(a.item,'$.evidence') e
-                CROSS JOIN sweep_inputs i ON i.network=? AND i.txid=json_extract(e.value,'$.tx_hash')
-                    AND 'vout:' || i.vout=json_extract(e.value,'$.position')
-                JOIN sweep_jobs j ON j.id=i.job WHERE j.wallet=? AND j.scope=a.scope`;
+        // Skip positions already signed across all rounds before deriving each remaining candidate.
+        const available = accountTable
+            ? `EXISTS (SELECT 1 FROM json_each(a.item,'$.evidence') e WHERE NOT EXISTS (
+                SELECT 1 FROM ${accountTable} j WHERE j.wallet=? AND j.scope=a.scope AND j.receipt=a.ref
+                AND (j.deposits IS NULL OR EXISTS (
+                    SELECT 1 FROM json_each(j.deposits,'$.evidence') d
+                    WHERE json_extract(d.value,'$.tx_hash')=json_extract(e.value,'$.tx_hash')
+                    AND json_extract(d.value,'$.position')=json_extract(e.value,'$.position')
+                ))))`
+            : `EXISTS (SELECT 1 FROM json_each(a.item,'$.evidence') e WHERE NOT EXISTS (
+                SELECT 1 FROM sweep_inputs i JOIN sweep_jobs j ON j.id=i.job
+                WHERE i.network=? AND i.txid=json_extract(e.value,'$.tx_hash')
+                AND 'vout:' || i.vout=json_extract(e.value,'$.position') AND j.wallet=?))`;
         const rows = this.db.prepare(`SELECT ref,idx,item FROM addresses a
-            WHERE scope=? AND seen=1 AND json_extract(item,'$.credited')=1
-            AND NOT EXISTS (${reserved}) ORDER BY idx`)
+            WHERE scope=? AND seen=1 AND json_extract(item,'$.review')=0
+            AND (json_extract(item,'$.credited')=1 OR json_extract(item,'$.status')='confirmed')
+            AND ${available} ORDER BY idx`)
             .iterate(scope.id, ...(accountTable ? [] : [network]), wallet.summary.id);
         for (const row of rows) {
-            const item = this.item(wallet, scope, row);
-            valid(!item.review && item.credited);
-            if (reservedSource(item)) continue;
-            if (item.status === 'credited' && item.evidence.length) yield item;
+            const { item, reserved } = this.receipt(wallet, scope, this.item(wallet, scope, row));
+            if (!reserved && sweepEligible(item)) yield item;
         }
     }
 
@@ -222,8 +308,8 @@ export class SyncStore {
     private decode(wallet: PublicWallet, row: Record<string, unknown>): Scope {
         const data: Scope = JSON.parse(String(row.scope));
         scopeExpiry(data);
-        const binding = verifyBinding(wallet, data.binding);
-        const id = scopeId(wallet, trustedOrigin(data.origin), binding, data.offline);
+        const binding = verifyBinding(wallet, data.binding, data.origin);
+        const id = scopeId(wallet, scopeOrigin(data), binding, data.offline);
         valid(id === row.id && id === data.id && typeof data.offline === 'boolean');
         return { id, binding, origin: data.origin, offline: data.offline, timestamp: data.timestamp };
     }
@@ -241,7 +327,7 @@ export class SyncStore {
         if (!scope.offline && row.sealed === null && scope.timestamp === new Date(0).toISOString()) {
             throw new InputError('此来源从迁移备份恢复，请先在原站点重新授权并配对新设备。');
         }
-        valid(scope.offline ? row.sealed === null : row.sealed instanceof Uint8Array);
+        valid(scope.offline || scope.origin === 'local' ? row.sealed === null : row.sealed instanceof Uint8Array);
         const cursor = typeof row.cursor === 'string' && /^[a-f0-9]{64}$/.test(row.cursor) ? row.cursor : null;
         return { scope, sealed: row.sealed ? Buffer.from(row.sealed as Uint8Array) : null, cursor, more: row.more !== 0 };
     }
@@ -259,7 +345,7 @@ export class SyncStore {
         const owner = custodian(scope);
         const pin = this.db.prepare('SELECT owner FROM wallet_imports WHERE wallet=?').get(wallet.summary.id)?.owner;
         if ((row && row.owner !== owner) || (pin && pin !== owner) ||
-            this.sources(wallet).some(source => !source.offline && custodian(source) !== owner)) {
+            this.sources(wallet).some(source => !source.offline && source.origin !== 'local' && custodian(source) !== owner)) {
             throw new InputError('主网钱包已绑定其他站点或保管方。每个保管方必须使用独立钱包和助记词。');
         }
         if (!row) return null;
@@ -269,7 +355,7 @@ export class SyncStore {
 
     register(wallet: PublicWallet, scope: Scope, sealed: Buffer | null, items: Item[], device?: Buffer): void {
         checkScope(wallet, scope);
-        valid(scope.offline === (sealed === null));
+        valid(scope.origin !== 'local' && scope.offline === (sealed === null));
         clearMainnet(scope.id);
         this.transaction(() => {
             if (!scope.offline && wallet.summary.environment === 'mainnet') {
@@ -289,6 +375,50 @@ export class SyncStore {
             if (scope.offline) this.apply(scope.id, items, true);
             else this.db.prepare('UPDATE addresses SET seen=0 WHERE scope=?').run(scope.id);
         });
+    }
+
+    // A failed scan must not replace a complete snapshot. Signed jobs still need their
+    // original funding proof after a top-up, token transfer or fee recovery.
+    commitLocal(wallet: PublicWallet, scope: Scope, receipts: LocalReceipt[]): void {
+        checkScope(wallet, scope);
+        valid(scope.origin === 'local');
+        this.transaction(() => {
+            this.db.prepare(`INSERT INTO scopes(id,wallet,scope,cursor) VALUES (?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor,more=0`)
+                .run(scope.id, wallet.summary.id, JSON.stringify(scope), scope.id);
+            const prior = this.db.prepare('SELECT ref,idx,item FROM addresses WHERE scope=? AND ref=?');
+            const put = this.db.prepare('INSERT OR REPLACE INTO local_proofs(scope,ref,proof) VALUES (?,?,?)');
+            const items: Item[] = [];
+            for (const receipt of receipts) {
+                const item = verifyItem(wallet, scope.binding, receipt.item);
+                const history = this.history(wallet, scope, item.address);
+                const fresh = remaining(item, history);
+                const proofs = receipt.proofs.filter((_, i) => fresh.includes(item.evidence[i]!));
+                const old = prior.get(scope.id, item.ref);
+                if (fresh.length) item.evidence = fresh;
+                if (old) {
+                    const original = this.item(wallet, scope, old);
+                    if (history.busy || (history.last && !fresh.length && original.evidence.length &&
+                        !remaining(original, history).length)) continue;
+                    item.version = original.version;
+                    if (!isDeepStrictEqual(item, original)) item.version++;
+                }
+                items.push(item);
+                put.run(scope.id, item.ref, JSON.stringify({ proofs: fresh.length ? proofs : receipt.proofs, minimum: receipt.minimum }));
+            }
+            this.apply(scope.id, items, false);
+        });
+    }
+
+    localProof(wallet: PublicWallet, scope: Scope, item: Item): Omit<LocalReceipt, 'item'> {
+        valid(scope.origin === 'local' && sweepEligible(item) &&
+            isDeepStrictEqual(this.selected(wallet, scope, [item.ref])[0], item));
+        const row = this.db.prepare('SELECT proof FROM local_proofs WHERE scope=? AND ref=?').get(scope.id, item.ref);
+        valid(row);
+        const data = JSON.parse(String(row.proof));
+        valid(Number.isSafeInteger(data.minimum) && data.minimum >= 1 && data.minimum <= 100000 &&
+            Array.isArray(data.proofs) && data.proofs.length === item.evidence.length);
+        return data;
     }
 
     private apply(id: string, items: Item[], reset: boolean): void {
@@ -364,17 +494,13 @@ export class SyncStore {
             subtotal += BigInt(balance.units);
             fresh++;
         }
-        const reservedSource = this.reservedSource(scope);
         const rows = this.db.prepare(`SELECT * FROM addresses WHERE scope=? AND seen=1 ORDER BY idx LIMIT ? OFFSET ?`)
             .all(scope.id, pageSize, page * pageSize).map(row => {
-                const item = this.item(wallet, scope, row);
+                const { item, reserved, repeat } = this.receipt(wallet, scope, this.item(wallet, scope, row));
                 const balance = row.balance ? this.observation(JSON.parse(String(row.balance)), item.address) : null;
                 const age = balance ? now - Date.parse(balance.observedAt) : 0;
-                const { network } = scope.binding;
-                const reserved = network.startsWith('ethereum-') ? this.evm.occupied(wallet.summary.id, scope, item.ref)
-                    : network.startsWith('tron-') ? this.tron.occupied(wallet.summary.id, scope, item.ref)
-                    : this.journal.hasSignedInput(wallet.summary.id, scope, item);
-                return { item, balance, stale: Boolean(row.stale) || age < 0 || age > freshFor, reserved: reserved || reservedSource(item) };
+                return { item, balance, eligible: sweepEligible(item), stale: Boolean(row.stale) || age < 0 || age > freshFor,
+                    reserved, repeat };
             });
         return { scope, page, next: !!more?.more, total: Number(totals.total), checked: Number(totals.checked), fresh, subtotal: subtotal.toString(),
             oldest: totals.oldest as string | null, rows };

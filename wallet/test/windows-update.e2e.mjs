@@ -8,9 +8,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 const env = process.env;
-assert.ok(process.platform === 'win32' && process.arch === 'x64' && env.GITHUB_ACTIONS === 'true' &&
-    env.RUNNER_ENVIRONMENT === 'github-hosted' && env.WALLET_RELEASE_CHANNEL === 'main' && !env.ACTIONS_ID_TOKEN_REQUEST_URL);
-const [, , current, installer, digest, certificate] = process.argv;
+const [, , current, installer, digest, certificate, channel] = process.argv;
+assert.ok(process.platform === 'win32' && process.arch === 'x64' && channel === 'main');
 assert.equal(current, join(env.LOCALAPPDATA, 'Programs', 'SSCPay Wallet'));
 const app = join(current, 'resources/app');
 const pkg = JSON.parse(readFileSync(join(app, 'package.json')));

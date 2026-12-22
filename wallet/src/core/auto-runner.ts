@@ -8,10 +8,9 @@ import { amountOf, checkAmount, checkPolicy, checkPreview, makePolicy, settingsO
 import type { AutoAction, AutoGrant, AutoGrantRequest, AutoPolicy, AutoQuote, AutoReport, AutoSignRequest,
     AutoTrial, ChainRequest, ChainSigned } from './auto-types.js';
 import { writeNewLocalFile } from './local-file.js';
-import { custodian } from './sweep-journal.js';
-import { AutomaticBlocked } from './sweep-errors.js';
+import { AutomaticBlocked, AwaitingConfirmations } from './sweep-errors.js';
 import { activateMainnet, clearMainnet, mainnetGrant } from './mainnet.js';
-import { fields, ref, valid, type Item } from './sync-protocol.js';
+import { fields, ref, sweepEligible, valid, type Item } from './sync-protocol.js';
 import type { SyncStore } from './sync-store.js';
 import { AutomationUnavailable, PairingLost, SweepDenied, type SecretStorage, type WalletSync } from './sync.js';
 import { openGrant, sealGrant } from './unattended.js';
@@ -65,8 +64,8 @@ function discover(wallet: PublicWallet, store: SyncStore, policy: AutoPolicy) {
 function checkSource(wallet: PublicWallet, store: SyncStore, policy: AutoPolicy): void {
     checkPolicy(wallet, policy);
     const { scope, sealed } = store.load(wallet, policy.scope.id);
-    if (!sealed || !same(scope, policy.scope) || store.isOrderAddress(policy.target) ||
-        store.sources(wallet).some(s => !s.offline && custodian(s) !== custodian(scope))) {
+    if ((!sealed && scope.origin !== 'local') || !same(scope, policy.scope) || store.isOrderAddress(policy.target) ||
+        store.conflictingOwner(wallet, scope)) {
         throw new Pause('配对、保管方或总钱包用途发生变化，请核对原来源。');
     }
 }
@@ -252,6 +251,10 @@ export class AutoRunner {
     }
 
     private async synchronize(wallet: PublicWallet, policy: AutoPolicy, signal: AbortSignal): Promise<void> {
+        if (policy.scope.origin === 'local') {
+            await this.sync.refreshLocal(wallet, policy.scope, policy.nodeUrl, signal);
+            return;
+        }
         // Bound requests even for a large first snapshot. A partial page never authorizes signing.
         const abort = () => this.sync.lock();
         signal.throwIfAborted();
@@ -273,6 +276,10 @@ export class AutoRunner {
         signal: AbortSignal): Promise<Result> {
         fields(action, ['kind', 'id', 'settings']);
         const { scope } = this.store.load(wallet, action.id);
+        if ([...this.enabled.values()].some(({ policy }) => policy.scope.binding.source_fingerprint === scope.binding.source_fingerprint &&
+            (policy.scope.origin === 'local') !== (scope.origin === 'local'))) {
+            throw new InputError('同一收款分支不能同时开启本地和后台来源的自动归集。');
+        }
         if (this.enabled.has(scope.id)) throw new InputError('请先关闭该来源的自动归集，再变更策略。');
         const policy = makePolicy(wallet, scope, action.settings);
         checkSource(wallet, this.store, policy);
@@ -530,8 +537,10 @@ export class AutoRunner {
         }
         const receipt = account.work?.ref ?? first!.ref;
         const [item] = this.store.selected(wallet, scope, [receipt]);
-        if (!item || item.status !== 'credited' || item.review) throw new Pause('收款状态已变化，请人工复核。');
-        const amount = amountOf(item);
+        if (!item || !sweepEligible(item)) throw new Pause('收款状态已变化，请人工复核。');
+        // A deposit arriving during fee recovery belongs to the next budget reservation.
+        const cleanup = account.work?.previous && ['token', 'reclaim', 'refund'].includes(account.work.step);
+        const amount = cleanup ? account.work!.units : amountOf(item);
         if (account.work && account.work.units !== amount) throw new Pause('来款金额发生变化，请人工复核。');
         checkAmount(policy, amount);
         allocation(policy, account, amount);
@@ -632,7 +641,7 @@ export class AutoRunner {
                 if (error instanceof UneconomicRefund && account.work?.previous) {
                     finish(account);
                     account.message = '已完成转出，余费不足以经济回收。';
-                } else if (error instanceof Wait || error instanceof DailyLimit ||
+                } else if (error instanceof Wait || error instanceof AwaitingConfirmations || error instanceof DailyLimit ||
                     (active.credential && error instanceof AutomationUnavailable)) {
                     account.message = error.message;
                 } else {

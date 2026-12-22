@@ -1055,25 +1055,29 @@ HMAC 按实际 API Key 同步。共享缓存记录同步成功的密钥版本摘
 
 ## D-111 钱包随部署自动发布
 
+钱包构建及投递方式已由 [D-128](#d-128-钱包本机打包签名与后台上传) 替代。
+
 2026-12-19 在当前工作区采用。发布渠道和 OSS 上传方式已由 [D-117](#d-117-钱包分渠道构建与部署补建) 更新。平台范围已由 [D-112](#d-112-windows-钱包签名与三平台发布) 扩展，Apple 凭据和公证要求已由 [D-114](#d-114-macos-自有签名与三平台直发) 替代。钱包归档不进 Git，构建与 macOS 公证可能晚于网站部署。分离构建、签名和下载发布，让网站及时恢复，避免手工上传、半成品或回退旧代码造成的版本覆盖。
 
-- 以 [wallet/package.json](../wallet/package.json) 为版本来源。受保护的 [GitHub 工作流](../.github/workflows/wallet-release.yml)只处理高于 0.8.0 的递增正式版本。Apple 凭据、Ed25519 发布私钥和 OSS 写权限由受控环境持有，支付服务器验签只用公钥。
+- 以 [wallet/package.json](../wallet/package.json) 为版本来源。当时受保护的 GitHub 工作流只处理高于 0.8.0 的递增正式版本。Apple 凭据、Ed25519 发布私钥和 OSS 写权限由受控环境持有，支付服务器验签只用公钥。
 - [部署脚本](../deploy.sh)恢复站点后调用 [wallet:sync](../app/Console/Commands/SyncWalletRelease.php)。[调度器](../routes/console.php)补查迟到的签名包。[同步服务](../app/Services/WalletReleaseService.php)用独占锁、[签名清单校验](../app/Support/WalletReleaseManifest.php)、双平台摘要和同卷重命名保证整版切换。失败保留旧版，不进行同版改写或自动降级。
-- [面板下载](../app/Http/Controllers/WalletDownloadController.php)仅对具备支付方式管理权限的用户开放，安装包不携带租户资料。分发不改变钱包签名、设备配对和逐链放行条件。操作及下架见[部署手册](../doc/deployment.md#3211-钱包自动发布)。 已配对设备的更新下载另见 [D-126](#d-126-正式版钱包内置更新)。
+- [面板下载](../app/Http/Controllers/WalletDownloadController.php)仅对具备支付方式管理权限的用户开放，安装包不携带租户资料。分发不改变钱包签名、设备配对和逐链放行条件。操作及下架见[部署手册](../doc/deployment.md#3211-钱包本机打包与后台发布)。 已配对设备的更新下载另见 [D-126](#d-126-正式版钱包内置更新)。
 
 ## D-112 Windows 钱包签名与三平台发布
+
+下述工作流已退役。Windows 原生测试按 [D-128](#d-128-钱包本机打包签名与后台上传) 在独立验收机执行。
 
 2026-12-19 在当前工作区采用。Windows 签名来源已由 [D-113](#d-113-windows-自有签名与后台直发) 替代。扩展 [D-111](#d-111-钱包随部署自动发布) 的平台范围。Windows 纳入同一版本，避免商户从其他渠道寻找可执行文件，或在三个平台之间收到不同的版本。
 
 - [Windows 安装器](../wallet/scripts/windows.nsi)按用户安装。仅清理安装清单所列的程序文件、快捷方式及卸载注册项。使用[本机用户资料目录](../wallet/src/core/windows.ts)保存钱包记录，备份和归集授权不进入分发流程。
-- [Windows 签名任务](../.github/workflows/wallet-windows-sign.yml)使用独立环境，通过 OIDC 访问 Azure Artifact Signing。先签主程序和卸载程序，再签完整安装器。在不具备签名权限的 Windows 节点执行[安装自检](../wallet/scripts/test-windows.ps1)。[发布工作流](../.github/workflows/wallet-release.yml)等待 macOS、Linux、Windows 全部检查通过后，统一签署三份清单。
-- [服务器](../app/Services/WalletReleaseService.php)仅在三个平台的签名、大小、文件名、版本和摘要全部匹配时切换新版。在旧双平台版本的下载目录中不补写 Windows 文件。新目录记录平台列表，缺件时报错。既有后台权限和保管方隔离保持不变。见[签名与发布](../doc/deployment.md#3211-钱包自动发布)。
+- Windows 签名任务使用独立环境，通过 OIDC 访问 Azure Artifact Signing。先签主程序和卸载程序，再签完整安装器。在不具备签名权限的 Windows 节点执行[安装自检](../wallet/scripts/test-windows.ps1)。发布工作流等待 macOS、Linux、Windows 全部检查通过后，统一签署三份清单。
+- [服务器](../app/Services/WalletReleaseService.php)仅在三个平台的签名、大小、文件名、版本和摘要全部匹配时切换新版。在旧双平台版本的下载目录中不补写 Windows 文件。新目录记录平台列表，缺件时报错。既有后台权限和保管方隔离保持不变。见[签名与发布](../doc/deployment.md#3211-钱包本机打包与后台发布)。
 
 ## D-113 Windows 自有签名与后台直发
 
 2026-12-19 在当前工作区采用。按用户指定，Windows 版直接由 SSCPay 后台分发，不向软件商店提交。替代 D-112 的 Azure 签名步骤，保持三平台整版切换与既有下载权限。
 
-- 独立生成带代码签名用途的[自签证书](../wallet/scripts/create-windows-certificate.sh)。[受保护的签名任务](../.github/workflows/wallet-windows-sign.yml)使用加密 PFX，按独立配置的 SHA-256 指纹验签。不再申请云签名权限，凭据不进入网站或安装测试任务。
+- 独立生成带代码签名用途的[自签证书](../wallet/scripts/create-windows-certificate.sh)。签名任务已按 [D-128](#d-128-钱包本机打包签名与后台上传) 迁到本机，继续使用加密 PFX，按独立配置的 SHA-256 指纹验签。不再申请云签名权限，凭据不进入网站或安装测试任务。
 - [安装测试](../wallet/scripts/test-windows.ps1)按上游已验签的文件摘要和证书指纹验证主程序、卸载器、安装器。在最终安装器完成签名后，保留三平台 Ed25519 签名清单。测试不修改系统信任配置。
 - 自签名无法保证 Windows 默认信任。商户需通过独立渠道获取预期信息，核对失败或系统阻止时停止。配置、更新证书和验证见[部署手册](../doc/deployment.md#windows-证书与原生回归)。
 
@@ -1082,7 +1086,7 @@ HMAC 按实际 API Key 同步。共享缓存记录同步成功的密钥版本摘
 2026-12-19 在当前工作区采用。按用户要求，macOS 不再依赖 Apple 开发者证书、公证或 App Store。替代 D-111 中 Apple 身份和公证相关步骤。Windows 继续使用 D-113 的自有证书。
 
 - [构建程序](../wallet/scripts/package.mjs)对 macOS 候选版和正式版统一调用[本地签名](../wallet/scripts/sign-mac.sh)，不传递未签名应用到单独任务。Ad Hoc 无 Team ID，应用进程为加载自带框架需要库验证例外。保留运行时强化，限制授权范围并[验签、检查权限、启动和验证篡改拒绝](../wallet/test/packaged.e2e.mjs)。
-- [发布流程](../.github/workflows/wallet-release.yml)等待三平台检查完成后使用同一独立 Ed25519 发布密钥签署最终包的清单。服务端继续整版验签切换。没有变更商户下载权限、资金密钥、钱包标识和主网开关。
+- 发布流程已按 [D-128](#d-128-钱包本机打包签名与后台上传) 改为本机构建，完成跨平台检查后使用同一独立 Ed25519 发布密钥签署最终包的清单。服务端继续整版验签切换。没有变更商户下载权限、资金密钥、钱包标识和主网开关。
 - 自有发布签名不能提供 Apple 公证或系统默认信任。商户可能遇到系统拦截，升级还可能需要重新授权钥匙串。适用范围及处置见[安装说明](../doc/deployment.md#macos-自有签名与安装)。
 
 ## D-115 逐资产主网准入与原保管方隔离
@@ -1110,14 +1114,14 @@ HMAC 按实际 API Key 同步。共享缓存记录同步成功的密钥版本摘
 
 ## D-117 钱包分渠道构建与部署补建
 
-本节中的 OSS 存储与无令牌读取规则已由 [D-119](#d-119-钱包从-github-直接发布到本机) 替代。分支、签名、验签和补建规则仍有效。
+本节中的 OSS 存储与无令牌读取规则已由 [D-119](#d-119-钱包从-github-直接发布到本机) 替代。自动构建、签名材料托管和补建由 [D-128](#d-128-钱包本机打包签名与后台上传) 替代，保留版本和渠道隔离规则。
 
 2026-12-20 在当前工作区采用，扩展 [D-111](#d-111-钱包随部署自动发布) 的版本规则，并替代由 GitHub 工作流写入 OSS 的做法。原先只有正式分支递增版本才会构建，测试站部署不会得到对应的安装包。两个渠道需要独立的发布身份，测试版不得用于主网。
 
-- [构建流程](../.github/workflows/wallet-release.yml)对 `dev` 使用基础版本与 `wallet/` 的 Git 目录树标识，对 `main` 保留递增正式版本。[初始化工具](../wallet/scripts/init-signing.mjs)分别生成两套签名材料，私钥由各自的 GitHub 环境保管。Windows、macOS、Linux 使用渠道独立的安装及数据位置。
-- 复用站点已有的 OSS 账号，避免向 CI 提供业务存储凭据。GitHub Actions 保留签名制品 90 天，服务器使用仓库 Actions 读取权限[拉取](../app/Services/WalletArtifactDownload.php)，独立验签后写入 OSS。两个渠道分别使用桶根的 `sscpay-wallet/dev` 和 `sscpay-wallet/main`，不改变业务 `OSS_PREFIX`。共享账号时，分目录不能限制账号对另一目录的访问。
+- 当时的构建流程对 `dev` 使用基础版本与 `wallet/` 的 Git 目录树标识，对 `main` 保留递增正式版本。[初始化工具](../wallet/scripts/init-signing.mjs)分别生成两套签名材料，私钥由各自的 GitHub 环境保管。Windows、macOS、Linux 使用渠道独立的安装及数据位置。
+- 复用站点已有的 OSS 账号，避免向 CI 提供业务存储凭据。GitHub Actions 保留签名制品 90 天，服务器使用仓库 Actions 读取权限拉取，独立验签后写入 OSS。两个渠道分别使用桶根的 `sscpay-wallet/dev` 和 `sscpay-wallet/main`，不改变业务 `OSS_PREFIX`。共享账号时，分目录不能限制账号对另一目录的访问。
 - [部署脚本](../deploy.sh)固定分支、提交及源码目录树。[同步服务](../app/Services/WalletReleaseService.php)要求渠道、站点环境、签名、平台与文件匹配。开发版以最后一次完整验签的版本为准，正式版禁止自动降级。测试站和[测试客户端](../wallet/src/core/session.ts)同时限制主网操作，保留原有商户、代理、系统保管方的授权边界。
-- [补建](../app/Services/WalletBuildRequest.php)仅在站点配置具备 Actions 写权限的补建令牌后启用，读取令牌留空时可复用该令牌拉取制品。无令牌仍可发布 OSS 中已有的已签名制品。实际同步发现缺包时按部署提交请求工作流，预检和商户访问均不触发构建。[部署说明](../doc/deployment.md#3211-钱包自动发布)列出凭据权限和重试条件。
+- 当时补建仅在站点配置具备 Actions 写权限的补建令牌后启用，读取令牌留空时可复用该令牌拉取制品。无令牌仍可发布 OSS 中已有的已签名制品。实际同步发现缺包时按部署提交请求工作流，预检和商户访问均不触发构建。当前操作见[部署说明](../doc/deployment.md#3211-钱包本机打包与后台发布)。
 
 ## D-118 手填 BTC xpub 仅收款
 
@@ -1128,10 +1132,12 @@ HMAC 按实际 API Key 同步。共享缓存记录同步成功的密钥版本摘
 
 ## D-119 钱包从 GitHub 直接发布到本机
 
+GitHub 制品下载已由 [D-128](#d-128-钱包本机打包签名与后台上传) 的后台上传替代。保留私有存储、整版验签及历史版本清理规则。
+
 2026-12-21 在当前工作区采用。按用户要求替代 [D-117](#d-117-钱包分渠道构建与部署补建) 的 OSS 中转。减少大文件上传、回读与重复下载，并限制服务器历史包占用。
 
-- [同步服务](../app/Services/WalletReleaseService.php)复用部署和定时入口，直接[下载 GitHub 签名包](../app/Services/WalletArtifactDownload.php)，在同卷私有目录[解包](../app/Services/WalletArtifactPublisher.php)、验签并核对三个安装包的摘要，整版切换。保留原有下载权限、正式版防降级和开发版按源码目录树发布的限制。
-- 在发布锁内按渠道保留最近 4 个完整版本，含当前版。正式版比较数字版本号，开发版记录最近启用顺序。预检、下载失败或验签失败均不得淘汰旧版。保留显式选择的本地离线投递，详见[部署手册](../doc/deployment.md#3211-钱包自动发布)。
+- [同步服务](../app/Services/WalletReleaseService.php)复用部署和定时入口，直接下载 GitHub 签名包，在同卷私有目录[解包](../app/Services/WalletArtifactPublisher.php)、验签并核对三个安装包的摘要，整版切换。保留原有下载权限、正式版防降级和开发版按源码目录树发布的限制。
+- 在发布锁内按渠道保留最近 4 个完整版本，含当前版。正式版比较数字版本号，开发版记录最近启用顺序。预检、下载失败或验签失败均不得淘汰旧版。保留显式选择的本地离线投递，详见[部署手册](../doc/deployment.md#3211-钱包本机打包与后台发布)。
 
 ## D-120 商户自有钱包收款与归集分开验收
 
@@ -1201,3 +1207,34 @@ HMAC 按实际 API Key 同步。共享缓存记录同步成功的密钥版本摘
 
 - [商户建单请求](../app/Http/Requests/Api/CreateOrderRequest.php)允许省略邮编。[地址校验](../app/Support/ShippingAddress.php)继续校验美加州省代码和非空邮编格式。别名优先级、签名及字段级 422 见[接口手册](../doc/api.md#美加收货地址校验)。
 - [下单服务](../app/Services/OrderCreationService.php)按原订单来源复核地址。API 组合父单和原单缺少邮编时可以继续创建子单或补建付款链接。原有非空邮编格式有误时仍拦截，不用重试请求改写原地址。支付渠道仍可独立校验地址。
+
+## D-128 钱包本机打包签名与后台上传
+
+2026-12-22 在当前工作区实现，尚未提交或部署。按用户要求取消钱包 GitHub Actions，减少跨机器传包、重复安装依赖和构建排队。取代 D-111 至 D-114、D-117、D-119 中的钱包工作流、远端签名、制品下载及补建。商城插件发布不变。
+
+- 在受控的 Apple Silicon Mac 上[构建](../wallet/scripts/local-release.mjs)三个平台的安装包。[签名材料](../wallet/scripts/signing-material.mjs)保存在 Git 工作区之外，沿用各渠道已有私钥和 Windows 证书，保留 [D-126](#d-126-正式版钱包内置更新) 的更新信任。跨平台检查不能证明 Windows 安装成功，[原生验收](../wallet/scripts/test-windows.ps1)可在独立 Windows x64 设备上执行。
+- 启用的超级管理员通过[钱包版本发布](../app/Filament/Pages/WalletRelease.php)手动上传一个 ZIP。[解包服务](../app/Services/WalletArtifactPublisher.php)仅接收部署目标对应的三份安装包及各自的清单和签名。[发布服务](../app/Services/WalletReleaseService.php)按渠道加锁，逐一验签并核对摘要，全部通过才切换。每个渠道保留最近四版，不覆盖同版或降级正式版。
+- 网站部署与钱包构建独立。部署及定时同步只复核本地版本及可选的私有目录投递。缺包或验签失败时继续提供原版。原有下载权限、设备授权和主网条件不变。签名迁移、上传限制及操作步骤见[部署手册](../doc/deployment.md#3211-钱包本机打包与后台发布)。
+
+## D-129 钱包独立站点
+
+2026-12-22 在当前工作区实现，尚未提交或部署。为使钱包走 API 域名并保持收款站点不变，服务器可独立配置 `WALLET_BASE_URL`。未设置或留空时继续使用 `APP_URL`，不根据面板 Host 或 `API_DOMAIN` 自动切换。
+
+- [站点校验](../app/Support/CryptoMainnetRollout.php)复用原 HTTPS 规则，显式无效配置会阻止签发配对码和设备访问。收款与原站点的主网验收摘要保持不变。
+- [设备授权](../app/Services/CryptoWalletAccessService.php)及[主网本地身份](../wallet/src/core/sync-store.ts)均绑定钱包站点。已配对主网钱包沿用原站点，换域名需要另行安排迁移。详见[部署说明](../doc/deployment.md#325-钱包只读同步与离线清单)。
+
+## D-130 独立钱包与订单归集记录
+
+2026-12-22 在当前工作区实现，未提交、未部署。少付、多付及过期后的实际来款需要及时归集，商户入账和人工审核继续执行各自的业务判断。
+
+- 钱包可[独立扫描](../wallet/src/core/local-scan.ts)并签名。后台配对改为可选。主网仍需明确授权，自动归集保留手动首笔、目标、额度、费用和查链要求。独立范围的持续运行不跨锁屏，后台撤销无法使本机密钥失效。[D-123](#d-123-平台归集后台授权与钱包换机) 的平台核查及急停只适用于配对来源。
+- [配对地址投影](../app/Services/CryptoWalletAddressService.php)对符合条件的金额或时效异常使用 `confirmed` 标识链上已确认，保持 `credited=false`。证据冲突、确认不足和来源不明仍予拦截。归集不更改订单或商户余额。
+- 仅向已授权且能匹配订单地址的站点[回传](../wallet/src/core/sweep-reports.ts)实际转出记录。后台将设备报告保存在[独立表](database.md#钱包归集回传记录)，不把报告当作收入或取款证据。
+
+## D-131 同一地址的补款归集
+
+2026-12-22 在当前工作区实现，未提交、未部署。补充 [D-130](#d-130-独立钱包与订单归集记录)。客户可以在首次归集后补足货款。按地址永久占用会把未花费的新来款一起锁住。
+
+- [本机归集记录](../wallet/src/core/sweep-journal.ts)按交易哈希和输出或事件位置防重。上轮转出达到确认要求后，手动和自动归集共用[未归集来款](../wallet/src/core/sync-store.ts)，金额和额度按本轮计算。未决、冲突及未完成的资源委托仍阻止新任务。
+- BTC、LTC 复核上轮转出及新输出。ETH、ERC20、TRC20 根据[上次转出](../wallet/src/core/previous-sweep.ts)核对区块、交易、余额和新来款，覆盖上轮等待确认期间收到的补款。ETH 另核对扣除实际费用后的余额和交易序号。
+- [配对地址投影](../app/Services/CryptoWalletAddressService.php)提供累计证据。已入账后再有符合条件的追加付款时使用 `status=confirmed`、`credited=true`，未入账的确认来款仍为 `credited=false`。已人工处理的单报价需能核对原审核快照。历史证据改变、来源冲突或确认不足时不放行。仅在回执正常等待确认时标记 `sweep_pending` 并保留复核限制，运行中的授权可在下一轮同步后重试。每次归集独立回传，按地址和转出哈希去重，不参与订单状态和商户账务处理。

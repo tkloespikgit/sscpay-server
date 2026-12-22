@@ -2,6 +2,33 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策，本文不反推未核实的历史。
 
+## 2026-12-22 原地址补款可再次归集（工作区未提交，未部署）
+
+- 钱包 0.10.1 按 [D-131](decisions.md#d-131-同一地址的补款归集) 支持[原地址补款](../doc/blockchain-local-sweep-guide.md#客户向原地址补款)。[归集记录](../wallet/src/core/sweep-journal.ts)保留每次签名的来款和转出信息。[地址清单](../wallet/src/core/sync-store.ts)从累计证据中排除已归集部分，手动和自动归集只计算新款。五种资产均覆盖手动、连续两次自动、再次手动四轮转出。
+- [后台同步](../app/Services/CryptoWalletAddressService.php)支持少付后补款、过期补款和入账后追加，保留原账务及人工审核约束。正常等待链上确认时仍禁止签名，[自动任务](../wallet/src/core/auto-runner.ts)保留有效授权并复查。冲突或异常证据继续停签。每个转出哈希独立上报，订单按地址分笔展示，无需另加后台迁移。
+- [换机迁移](../wallet/src/core/migration-records.ts)核对前后轮次和交易位置。旧账户链记录缺少来款元数据时保留占用，需通过已核验的归集档案迁移重建。仅恢复助记词不会恢复原设备的归集记录或自动权限。
+- 钱包测试 395 项、Electron 桌面测试 15 项、容量测试 2 项通过。PHP 相关回归 660 项、15091 个断言通过。补充等待确认逻辑后，再次运行相关 303 项、9910 个断言全部通过。后台构建、上传脚本 4 项、Pint、插件协议检查、新增相对链接和 `git diff --check` 通过。使用 SQLite 内存库、模拟链和本地联调，未执行生产 MySQL 迁移、真实转账、正式签名打包或部署。
+
+## 2026-12-22 钱包独立归集及订单归集记录（工作区未提交，未部署）
+
+- 按 [D-130](decisions.md#d-130-独立钱包与订单归集记录) 将桌面钱包版本升至 0.10.0。新增[本机扫描](../wallet/src/core/local-scan.ts)、本机范围授权及[归集回传](../wallet/src/core/sweep-reports.ts)。BTC、LTC、ETH、USDT-ERC20 和 USDT-TRC20 可独立查链，手动首笔确认后可在授权范围内自动归集。换机后须重扫并重新授权。节点要求与操作边界见[独立运行说明](../doc/blockchain-local-sweep-guide.md#独立运行和可选配对)。
+- [地址投影](../app/Services/CryptoWalletAddressService.php)和[凭证核查](../app/Services/CryptoWalletSweepCheckService.php)允许证据完整的少付、多付和迟到款归集。迟到款尚未达到确认数时继续在原轮询上限内核验。订单审核、商户入账和取款保持独立。本阶段对已签名地址的限制由 [D-131](decisions.md#d-131-同一地址的补款归集) 取代。
+- 通过现有部署迁移建立[归集记录表](database.md#钱包归集回传记录)。[设备回传接口](../app/Services/CryptoWalletSweepService.php)验证签名设备的渠道、商户与订单地址关系，按地址和哈希去重。[订单区块链信息](../resources/views/filament/resources/order-resource/crypto-blockchain.blade.php)显示钱包上报的净额、首次确认时间和可复制的交易哈希。独立运行的记录在配对并匹配地址后补传。
+- 验证通过。钱包 375 项测试，Electron 桌面 15 项，PHP 相关回归 652 项、14846 个断言（含 30 项编译钱包与 Laravel 本地联调），后台上传脚本 4 项。前端构建、Pint、插件协议检查、钱包 8 条路由、文档新增相对链接和 `git diff --check` 通过。使用 SQLite 内存库、模拟节点及本地管道，未在生产 MySQL 上迁移，未进行真实资金转账、三平台正式签名发布或线上部署。
+
+## 2026-12-22 钱包支持独立 API 站点（工作区未提交，未部署）
+
+- 按 [D-129](decisions.md#d-129-钱包独立站点) 增加可选的 `WALLET_BASE_URL`。[配对弹窗](../resources/views/filament/resources/payment-method-resource/wallet-pairing.blade.php)显示钱包 HTTPS 地址，[钱包访问服务](../app/Services/CryptoWalletAccessService.php)统一用于配对、导出与设备校验。原 `APP_URL`、收款链接、手填 BTC xpub 和主网验收范围保持不变。既有部署在留空时沿用原站点。
+- [部署预检](../app/Console/Commands/WalletPreflight.php)检查显式配置，并已由 `deploy.sh` 调用。已配对主网钱包不能靠撤销和重新配对切换域名，详见[部署手册](../doc/deployment.md#325-钱包只读同步与离线清单)。
+- SQLite 内存库启用编译版钱包联调，PHPUnit 390 项通过，桌面主网测试 6 项通过。隔离配置缓存核实两个域名独立，Pint、PHP 语法、前端构建与差异检查通过。未修改生产环境或验证线上 Nginx 转发。
+
+## 2026-12-22 钱包改为 Mac 本机签名与后台上传（工作区未提交，未部署）
+
+- 按 [D-128](decisions.md#d-128-钱包本机打包签名与后台上传) 移除钱包的两份 GitHub 工作流和服务器下载、补建逻辑，保留商城插件工作流。双击 [打包钱包.command](../wallet/打包钱包.command) 或使用[本机命令](../wallet/scripts/local-release.mjs)按已提交的分支源码生成一份三平台签名 ZIP。复用原渠道发布密钥与 Windows 证书。桌面功能和版本保持 0.9.6，已发布的正式版本不可覆盖。
+- 「平台管理 → [钱包版本发布](../app/Filament/Pages/WalletRelease.php)」仅启用的超级管理员可用。[分片上传](../app/Services/WalletReleaseUpload.php)绑定操作者、上传 ID、大小与版本，临时文件私有存放并定期清理。[发布服务](../app/Services/WalletReleaseService.php)核对站点版本、三个平台的清单签名及文件摘要，完成后整版切换。部署和调度继续复核本地版本。使用和升级见[部署手册](../doc/deployment.md#3211-钱包本机打包与后台发布)。
+- 隔离环境使用临时签名材料，在 Apple Silicon Mac 上跑通 main 与 dev，每渠道通过钱包测试 351 项、Electron 测试 15 项、Mac 与 Linux 归档检查 2 项和 Windows 安装包静态检查 1 项。另用双击脚本生成约 406 MiB 的正式格式测试包，分 464 片交给真实 PHP 发布服务，在临时目录验证三个平台。PHP 8.3 / SQLite 内存库相关回归 405 项、9,548 个断言通过，含编译客户端联测。前端 76 项通过，Chrome 隔离检查两种宽度及模拟上传。前端构建、Pint、Shell 语法和差异检查通过。
+- 未使用正式私钥，未上传或部署生产版本。Windows 原生安装和 Linux 桌面启动尚未验证。Windows 独立验收使用 [PowerShell 脚本](../wallet/scripts/test-windows.ps1) 和单独保存的检查文件。
+
 ## 2026-12-22 商户 API 邮编选填（工作区未提交，未部署）
 
 - 为支持未采集邮编的商城，[建单请求](../app/Http/Requests/Api/CreateOrderRequest.php)允许省略邮编或提交空值。[地址校验](../app/Support/ShippingAddress.php)继续检查美加州省代码及非空邮编格式。[下单服务](../app/Services/OrderCreationService.php)按原来源复核组合子单和补建地址，不修改历史快照。公开收款页和手工表单保留原有规则。见 [D-127](decisions.md#d-127-商户-api-邮编选填)。
@@ -56,7 +83,7 @@
 ## 2026-12-21 钱包从 GitHub 直接发布到本机（工作区未提交）
 
 - 按 [D-119](decisions.md#d-119-钱包从-github-直接发布到本机) 移除钱包专用 OSS 配置、上传、回读和超时重试。[站点同步](../app/Services/WalletReleaseService.php)从 GitHub 拉取签名 ZIP，在本机暂存、校验三平台后整版发布。原渠道公钥、补建、正式版防降级和下载权限继续生效。业务 OSS 与远端历史对象保持不变。
-- 每个渠道保留最近 4 个完整版本，实际发布或复核当前版本后清理。同步调整[部署说明](../doc/deployment.md#3211-钱包自动发布)、示例配置、[签名配置模板](../wallet/scripts/init-signing.mjs)及跨语言回归。既有部署的 OSS 发布方式在重新部署后自动切换，私有仓库需配置 Actions 读取凭据。
+- 每个渠道保留最近 4 个完整版本，实际发布或复核当前版本后清理。同步调整[部署说明](../doc/deployment.md#3211-钱包本机打包与后台发布)、示例配置、[签名配置模板](../wallet/scripts/init-signing.mjs)及跨语言回归。既有部署的 OSS 发布方式在重新部署后自动切换，私有仓库需配置 Actions 读取凭据。
 - PHP 8.3、隔离 SQLite 内存库，发布、部署、后台下载和预检回归共 204 项、2,111 个断言通过。钱包构建及 295 项测试、Pint、PHP 与部署脚本语法、插件协议、文档相对链接和差异检查通过。使用模拟 GitHub 响应和临时签名包，未执行全量 PHP 测试、真实远端下载、生产部署或线上文件清理。
 
 ## 2026-12-21 恢复手填 BTC xpub 渠道收款（工作区未提交）
@@ -68,28 +95,28 @@
 ## 2026-12-21 Windows 钱包安装后自检超时（工作区未提交）
 
 - [dev #3](https://github.com/tkloespikgit/sscpay-server/actions/runs/50725563610) 的安装后自检等待程序退出超过 120 秒。原日志无法区分正常启动和拒绝指定数据目录两个用例。原实现在应用退出期间同步删除 Chromium 仍可能占用的目录，存在文件锁和未处理异常风险，实际阻塞位置尚未在 Windows 复现。
-- [主进程](../wallet/src/main.ts)在受测试进程管理的自检中记录阶段，失败时退出，避免异常弹窗。[Windows 测试](../wallet/scripts/test-windows.ps1)在子进程结束后清理各自的临时目录，同时核对退出码、完成标记及临时目录和用户目录下的嵌套数据库文件。保持 120 秒限制和原有验签、沙箱、系统加密检查。排查见[部署手册](../doc/deployment.md#3211-钱包自动发布)。
+- [主进程](../wallet/src/main.ts)在受测试进程管理的自检中记录阶段，失败时退出，避免异常弹窗。[Windows 测试](../wallet/scripts/test-windows.ps1)在子进程结束后清理各自的临时目录，同时核对退出码、完成标记及临时目录和用户目录下的嵌套数据库文件。保持 120 秒限制和原有验签、沙箱、系统加密检查。排查见[部署手册](../doc/deployment.md#3211-钱包本机打包与后台发布)。
 - [打包回归](../wallet/test/packaged.e2e.mjs)在旧包上因缺少父进程可核对的标记失败，新 dev 包通过 macOS 隔离启动和 Linux 归档检查。钱包测试 295 项、桌面测试 11 项通过。Windows 交叉打包、静态解包及临时证书验签通过。macOS PowerShell 使用模拟子进程验证 11 种情况，含缩短测试计时的超时清理。原生 Windows 安装和系统加密仍须用新提交验证。
 
 ## 2026-12-21 Windows 签名工作流显式传递环境凭据（提交 caf3bad）
 
 - 按授权更新 GitHub 的两个 dev 环境中已有的 Windows 证书、密码和发布私钥，重跑 [dev #2 的失败任务](https://github.com/tkloespikgit/sscpay-server/actions/runs/50722856292/attempts/2)。原提交 `fc8d7dd` 的签名步骤仍收到空值，未产出可发布的签名包。未更改正式环境或 OSS 凭据。
-- [发布工作流](../.github/workflows/wallet-release.yml)在程序和安装包签名时分别按名称传入证书和密码。[签名工作流](../.github/workflows/wallet-windows-sign.yml)声明两项必填，保留分支对应的环境限制。[签名脚本](../wallet/scripts/sign-windows.mjs)单独报告空值。[部署手册](../doc/deployment.md#3211-钱包自动发布)补充首次升级时识别旧版脚本的办法。
+- 发布工作流在程序和安装包签名时分别按名称传入证书和密码。签名工作流声明两项必填，保留分支对应的环境限制。[签名脚本](../wallet/scripts/sign-windows.mjs)单独报告空值。[部署手册](../doc/deployment.md#3211-钱包本机打包与后台发布)补充首次升级时识别旧版脚本的办法。
 - 部署与钱包发布 PHP 回归通过 181 项、996 个断言，钱包测试通过 295 项。使用临时证书交叉打包，验证 Windows 主程序、卸载程序、安装程序签名和发布清单。Pint 和 actionlint 通过。修复须随新提交在 dev 验证 GitHub 环境凭据传递、Windows 原生安装及站点同步。
 
 ## 2026-12-21 钱包由站点拉取签名包并写入现有 OSS（提交 fc8d7dd，测试站部署状态待核实）
 
-- [发布工作流](../.github/workflows/wallet-release.yml)保留双渠道、三平台签名和安装测试，改为保存完整签名 ZIP。移除 CI 的 OSS 直传脚本及存储凭据依赖。[签名初始化工具](../wallet/scripts/init-signing.mjs)只生成签名配置和不含访问密钥的模板。
-- [站点同步](../app/Services/WalletReleaseService.php)发现缺包时，由服务器[核对 GitHub 仓库、工作流、渠道和摘要](../app/Services/WalletArtifactDownload.php)，验签后上传、回读并拒绝同版覆盖。两站使用站点原有 OSS 连接和各自的桶根目录，不更改业务前缀。共享访问凭据不提供目录级权限隔离。旧专用连接保留读取方式。遇到 OSS 连接超时时，对单次请求做有限重试。上传响应超时先查是否已写入，再决定补传或只做回读。
-- 见[部署手册](../doc/deployment.md#3211-钱包自动发布)。常规发布在服务器添加只读 `WALLET_ARTIFACT_TOKEN` 即可。补建仍须另行启用。首次部署前清理冲突的旧设置，确认当前分支、PHP 扩展及调度器。
+- 发布工作流保留双渠道、三平台签名和安装测试，改为保存完整签名 ZIP。移除 CI 的 OSS 直传脚本及存储凭据依赖。[签名初始化工具](../wallet/scripts/init-signing.mjs)只生成签名配置和不含访问密钥的模板。
+- [站点同步](../app/Services/WalletReleaseService.php)发现缺包时，由服务器核对 GitHub 仓库、工作流、渠道和摘要，验签后上传、回读并拒绝同版覆盖。两站使用站点原有 OSS 连接和各自的桶根目录，不更改业务前缀。共享访问凭据不提供目录级权限隔离。旧专用连接保留读取方式。遇到 OSS 连接超时时，对单次请求做有限重试。上传响应超时先查是否已写入，再决定补传或只做回读。
+- 见[部署手册](../doc/deployment.md#3211-钱包本机打包与后台发布)。常规发布在服务器添加只读 `WALLET_ARTIFACT_TOKEN` 即可。补建仍须另行启用。首次部署前清理冲突的旧设置，确认当前分支、PHP 扩展及调度器。
 - PHP 8.3、隔离 SQLite 内存库、启用编译客户端互操作，钱包、后台下载和部署回归共 382 项、7,989 个断言通过。钱包单元与集成测试 294 项、Electron 桌面测试 11 项通过。Pint、actionlint、部署脚本语法、插件协议和差异检查通过。GitHub HTTP 使用模拟响应，未推送代码、运行远端构建或发布正式安装包。
 - 本机使用临时签名、小型测试文件与真实站点 OSS，在两个渠道各完成 9 个对象的上传、回读、隔离目录发布和重复同步。连接有间歇性超时，整轮重试曾失败，改用测试端逐请求重试后通过。测试对象包括中断时写入的对象均已按内容核对并清理。生产代码对超时的重试次数、读取中断、上传响应丢失和禁止覆盖另有模拟回归。正式网络、大文件和完整远端流水线仍需在首次部署时验证。
 
 ## 2026-12-20 钱包 0.9.1 分渠道自动发布（工作区未提交，未部署）
 
-- 测试站原先只会等待正式版。按 [D-117](decisions.md#d-117-钱包分渠道构建与部署补建) 接入 [dev / main 流水线](../.github/workflows/wallet-release.yml)、[签名初始化](../wallet/scripts/init-signing.mjs)、[按提交补建](../app/Services/WalletBuildRequest.php) 和后台下载状态。开发版独立安装、独立存储、仅限测试网。正式版保留主网默认关闭和原有审批。
+- 测试站原先只会等待正式版。按 [D-117](decisions.md#d-117-钱包分渠道构建与部署补建) 接入 dev / main 流水线、[签名初始化](../wallet/scripts/init-signing.mjs)、按提交补建 和后台下载状态。开发版独立安装、独立存储、仅限测试网。正式版保留主网默认关闭和原有审批。
 - PHP 8.3 隔离 SQLite 内存回归 375 项、7965 个断言通过，开启编译版跨语言测试。钱包单元及集成测试 293 项、Electron 桌面测试 11 项通过。使用临时密钥验证双渠道的 macOS 启动与 Ad Hoc 签名、Linux 归档、Windows 交叉打包与验签。前端构建、插件协议检查、钱包依赖审计、工作流语法和 Pint 通过。
-- 未执行真实 GitHub 或 OSS 发布、Windows / Linux 原生安装或主网转账。首次上线按[部署手册](../doc/deployment.md#3211-钱包自动发布)配置分支保护、四个环境、签名材料与存储权限。留足空间存放测试版历史文件。
+- 未执行真实 GitHub 或 OSS 发布、Windows / Linux 原生安装或主网转账。首次上线按[部署手册](../doc/deployment.md#3211-钱包本机打包与后台发布)配置分支保护、四个环境、签名材料与存储权限。留足空间存放测试版历史文件。
 
 ## 2026-12-19 美加收货地址建单前校验（当前工作区，未部署）
 
@@ -122,29 +149,29 @@
 
 ## 2026-12-19 macOS 取消 Apple 公证，三平台自有签名直发（当前工作区）
 
-- [钱包版本](../wallet/package.json)和锁文件递增至 0.8.1。0.8.0 保持验收版本，不能直接提升为正式包。按 [D-114](decisions.md#d-114-macos-自有签名与三平台直发)，从[发布流程](../.github/workflows/wallet-release.yml)删除单独的 Apple 凭据环境、公证任务和未签名 ZIP 中转。[打包程序](../wallet/scripts/package.mjs)为候选和正式 Mac 包调用同一[本地签名脚本](../wallet/scripts/sign-mac.sh)。三个最终文件仍由同一独立 Ed25519 密钥签署各自的清单，没有改变资金、租户权限或主网限制。
-- 首次实测发现 Ad Hoc 签名缺少 Team ID，原强化运行时下虽然验签通过，应用无法加载 Electron Framework。保留运行时强化，仅对主应用和加载框架的助手程序配置库验证例外。[实包测试](../wallet/test/packaged.e2e.mjs)覆盖签名、授权项、隔离启动和篡改识别。[下载区](../resources/views/filament/resources/payment-method-resource/wallet-guide.blade.php)增加中英文系统要求、校验和升级提示。安装与首次配置见[部署手册](../doc/deployment.md#3211-钱包自动发布)。
+- [钱包版本](../wallet/package.json)和锁文件递增至 0.8.1。0.8.0 保持验收版本，不能直接提升为正式包。按 [D-114](decisions.md#d-114-macos-自有签名与三平台直发)，从发布流程删除单独的 Apple 凭据环境、公证任务和未签名 ZIP 中转。[打包程序](../wallet/scripts/package.mjs)为候选和正式 Mac 包调用同一[本地签名脚本](../wallet/scripts/sign-mac.sh)。三个最终文件仍由同一独立 Ed25519 密钥签署各自的清单，没有改变资金、租户权限或主网限制。
+- 首次实测发现 Ad Hoc 签名缺少 Team ID，原强化运行时下虽然验签通过，应用无法加载 Electron Framework。保留运行时强化，仅对主应用和加载框架的助手程序配置库验证例外。[实包测试](../wallet/test/packaged.e2e.mjs)覆盖签名、授权项、隔离启动和篡改识别。[下载区](../resources/views/filament/resources/payment-method-resource/wallet-guide.blade.php)增加中英文系统要求、校验和升级提示。安装与首次配置见[部署手册](../doc/deployment.md#3211-钱包本机打包与后台发布)。
 - 0.8.1 本机生成三平台候选包，用[临时私钥](../wallet/test/windows-signing.e2e.mjs)对三份清单签名并复核。临时副本另用一次性密钥构建正式格式，实测 Mac 启动、Linux 解包、Windows 内外签名与安装器内容，三包交给 PHP 隔离发布服务预检、同步和重复同步，结果依次为 `ready`、`published` 和 `unchanged`。重新验签全部通过。钱包 244 项、Electron 桌面 10 项、PHP 8.3 SQLite 内存库 146 项 1432 个断言通过。前端构建、Pint、actionlint、版本检查和 Shell 语法检查通过。
 - 未提交或推送，未配置线上凭据、运行远端工作流或上传 OSS。本机站点缺少正式公钥，部署预检跳过。未在 Windows、Linux 原生桌面安装，也未在另一台 Mac 上验证下载后首次启动及升级时的钥匙串授权。自有签名不能保证系统放行。候选包只用于隔离验收，禁止用测试公钥配置生产站点。
 
 ## 2026-12-19 Windows 改用自有签名直接分发（当前工作区）
 
-- 按用户要求从[发布流程](../.github/workflows/wallet-release.yml)移除 Azure 登录、云签名和 OIDC 写权限。保留三平台一起发布及独立的 Ed25519 发行签名。Windows 使用[独立生成的自签证书](../wallet/scripts/create-windows-certificate.sh)，[受保护任务](../.github/workflows/wallet-windows-sign.yml)加签主程序、卸载器和最终安装器，按证书指纹验证。详见 [D-113](decisions.md#d-113-windows-自有签名与后台直发) 与[首次设置](../doc/deployment.md#windows-证书与原生回归)。
+- 按用户要求从发布流程移除 Azure 登录、云签名和 OIDC 写权限。保留三平台一起发布及独立的 Ed25519 发行签名。Windows 使用[独立生成的自签证书](../wallet/scripts/create-windows-certificate.sh)，受保护任务加签主程序、卸载器和最终安装器，按证书指纹验证。详见 [D-113](decisions.md#d-113-windows-自有签名与后台直发) 与[首次设置](../doc/deployment.md#windows-证书与原生回归)。
 - [后台下载区](../resources/views/filament/resources/payment-method-resource/wallet-guide.blade.php)中英文提示说明 Windows 信任限制，提供只读的文件摘要和证书指纹核对方式。未变更支付流程、资金权限和数据库。
 - PHP 8.3、SQLite 内存库 45 项、567 个断言，钱包 244 项，另有[真实 Windows 文件自签回归](../wallet/test/windows-signing.e2e.mjs)通过。用临时证书签署 0.8.0 候选包内外三份程序，重组安装包、解包、比对、Ed25519 验签及篡改拒绝均通过。临时工作区另用 0.8.1 模拟流水线两个签名阶段，核对归档及版本。PowerShell 自签文件校验、前端构建、Pint、actionlint 通过。
 - 自签证书可能触发 Windows 安全警告。未改变系统信任，未执行 Windows 原生安装及卸载。临时密钥已清理，验收包只保留公钥。没有生成或上传正式私钥、触发线上工作流、提交软件商店或生产发布。正式签名环境仍须一次性配置。
 
 ## 2026-12-19 Windows 钱包与三平台自动发布（当前工作区）
 
-- 新增 [Windows x64 安装器](../wallet/scripts/windows.nsi)、[运行目录检查](../wallet/src/core/windows.ts)和[两轮 Authenticode 签名](../.github/workflows/wallet-windows-sign.yml)。主程序与卸载器先签，安装器再签，独立 Windows 任务校验发布者和时间戳并运行安装测试。更新 Apple 证书申请说明（现已由 [macOS 自有签名](../doc/deployment.md#macos-自有签名与安装)替代）及 [Windows 发布配置](../doc/deployment.md#windows-证书与原生回归)。
+- 新增 [Windows x64 安装器](../wallet/scripts/windows.nsi)、[运行目录检查](../wallet/src/core/windows.ts)和两轮 Authenticode 签名。主程序与卸载器先签，安装器再签，独立 Windows 任务校验发布者和时间戳并运行安装测试。更新 Apple 证书申请说明（现已由 [macOS 自有签名](../doc/deployment.md#macos-自有签名与安装)替代）及 [Windows 发布配置](../doc/deployment.md#windows-证书与原生回归)。
 - [后台](../resources/views/filament/resources/payment-method-resource/wallet-guide.blade.php)增加 Windows 下载及中英文验签提示。三份归档、三份清单、三份签名均通过才发布。旧双平台本地目录继续提供原版。新部署仍执行同一条 `wallet:sync`。见 [D-112](decisions.md#d-112-windows-钱包签名与三平台发布)。
 - 本地验证通过。PHP 8.3、SQLite 内存库下 140 项、1232 个断言，钱包 244 项，macOS 桌面回归 6 项。已构建 0.8.0 三平台候选包。macOS 隔离启动，Linux 解包核对，Windows 使用 7-Zip 和 PowerShell 检查实际安装包中的 x64 主程序、卸载器和版本。另在临时副本模拟 0.8.1 两步打包及同版覆盖拒绝。前端构建、Pint、actionlint 和工作流脚本语法检查通过。
 - 本机为 Apple Silicon，未运行原生 Windows 安装、重装、拒绝降级、启动和卸载，未使用 Azure 或 Apple 真实凭据。临时密钥及模拟 OSS 仅用于回归。未推送、上传或生产发布。候选包禁止商户分发。Windows 原生用例须在正式发布前由流水线通过。
 
 ## 2026-12-19 钱包版本检查与自动发布（当前工作区）
 
-- 为消除每次手工发布的步骤，在[受保护的主分支工作流](../.github/workflows/wallet-release.yml)接入递增版本检查、双平台构建、Apple 签名与公证、Ed25519 清单签名、私有 OSS 回读和同名冲突拒绝。服务端支持独立的只读存储配置，未增加数据库迁移或修改资金授权。
-- [部署脚本](../deploy.sh)恢复服务后自动运行[预检与同步](../app/Console/Commands/SyncWalletRelease.php)，[计划任务](../routes/console.php)每十分钟补查。旧版继续服务到新包齐备。[支付方式归集指南](../resources/views/filament/resources/payment-method-resource/wallet-guide.blade.php)显示受权限保护的安装包、清单、签名和 SHA-256。见 [D-111](decisions.md#d-111-钱包随部署自动发布) 和[首次配置](../doc/deployment.md#3211-钱包自动发布)。
+- 为消除每次手工发布的步骤，在受保护的主分支工作流接入递增版本检查、双平台构建、Apple 签名与公证、Ed25519 清单签名、私有 OSS 回读和同名冲突拒绝。服务端支持独立的只读存储配置，未增加数据库迁移或修改资金授权。
+- [部署脚本](../deploy.sh)恢复服务后自动运行[预检与同步](../app/Console/Commands/SyncWalletRelease.php)，[计划任务](../routes/console.php)每十分钟补查。旧版继续服务到新包齐备。[支付方式归集指南](../resources/views/filament/resources/payment-method-resource/wallet-guide.blade.php)显示受权限保护的安装包、清单、签名和 SHA-256。见 [D-111](decisions.md#d-111-钱包随部署自动发布) 和[首次配置](../doc/deployment.md#3211-钱包本机打包与后台发布)。
 - 验证通过。PHP 8.3、SQLite 内存库下的发布、部署、下载权限及既有插件回归共 130 项、1117 个断言。钱包测试 240 项，含临时 Ed25519 密钥、模拟 OSS 中断与冲突以及 Node 签名、PHP 发布、客户端下载验签互操作。候选包两项检查通过，macOS 已隔离启动，Linux 仅检查归档。临时副本递增到 0.8.1，实际完成两平台未签名构建并核对界面及版本。前端构建、两条下载路由、脚本语法及 Pint 均通过。
 - 项目仍为 0.8.0 验收版，预检跳过。未执行线上工作流、Apple 正式签名公证、真实 OSS 上传、生产部署或主网转出。Windows 暂无分发包。使用真实证书和环境前须验证分支保护、凭据、存储授权及多节点切换。
 

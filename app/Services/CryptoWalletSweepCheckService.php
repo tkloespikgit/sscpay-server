@@ -42,17 +42,26 @@ final readonly class CryptoWalletSweepCheckService
         $binding = $scope['binding'];
         $policy = json_decode($row->quote_snapshot, true)['verification_policy'] ?? null;
         $channel = $scope['channel'] ?? false;
+        $confirmed = $item['status'] === 'confirmed' && ($item['credited']
+            ? $row->credited_at !== null && $row->paid_at !== null && ! in_array($row->order_status, Order::NEVER_PAID_STATUSES, true)
+            : in_array($row->order_status, [Order::STATUS_CRYPTO_REVIEW, 'expired'], true));
+        $credited = $item['credited'] && in_array($item['status'], ['credited', 'resolved'], true)
+            && ! in_array($row->order_status, Order::NEVER_PAID_STATUSES, true);
+        $order = ['merchant_id' => $binding['merchant_id'], 'order_id' => $row->order_id];
         if (! $scope['can_sweep_check'] || ! CryptoNetworkPolicy::allowsSweep($binding['network'], $binding['asset'], $automatic, $channel)
             || ! CryptoMainnetRollout::allowsBinding($binding, $automatic, $channel)
-            || ! $item['credited'] || $item['review'] || ! $item['evidence']
-            || ! in_array($item['status'], ['credited', 'resolved'], true)
-            || in_array($row->order_status, Order::NEVER_PAID_STATUSES, true)
+            || (! $credited && ! $confirmed) || $item['review'] || ! $item['evidence']
             || $row->order_method !== (int) $binding['method_id']
-            || DB::table('crypto_address_checks')->where('merchant_id', $binding['merchant_id'])->where('order_id', $row->order_id)
+            || DB::table('crypto_address_checks')->where($order)
                 ->where('kind', 'manual')->whereIn('status', ['pending', 'running'])->exists()
-            || ($automatic && ! $this->ordinaryCredit($binding, $row, $item))
             || (! $channel && ! CryptoNetworkPolicy::exclusiveSource($binding))
             || $this->reservedDestination($scope, $destinationKey)) {
+            $this->reject();
+        }
+
+        $ordinaryAutomatic = $automatic && $credited
+            && ! DB::table('crypto_payment_resolutions')->where($order)->whereIn('action', ['accept', 'adjust'])->exists();
+        if (($automatic || $confirmed) && ! $this->completeHistory($order, $row, $item, $ordinaryAutomatic)) {
             $this->reject();
         }
 
@@ -62,36 +71,39 @@ final readonly class CryptoWalletSweepCheckService
             ...($this->isAccountNetwork($binding['network']) ? ['token_contract' => $contract] : []),
             ...(str_starts_with($binding['network'], 'tron-') ? ['genesis_hash' => $this->tronGenesis($binding['network'])] : []),
             'minimum_confirmations' => $this->minimumConfirmations($binding, $policy, $row->decimals),
-            'proofs' => $this->blockProofs($binding, $row, $item['evidence'], $automatic),
+            'proofs' => $this->blockProofs($binding, $row, $item['evidence'], $ordinaryAutomatic),
         ];
     }
 
     /**
-     * An accepted discrepancy can also give the root request a credited status.
-     * Such receipts require operator review even if the final gross amount matches.
+     * Ordinary credits must still match the full quote. Resolutions and confirmed
+     * discrepancies use the actual verified transfers from the wallet projection.
      *
-     * @param  array<string,mixed>  $binding
+     * @param  array<string,mixed>  $order
      * @param  array<string,mixed>  $item
      */
-    private function ordinaryCredit(array $binding, object $row, array $item): bool
+    private function completeHistory(array $order, object $row, array $item, bool $ordinary): bool
     {
-        if ($item['status'] !== 'credited'
-            || ! $row->quoted_at || ! $row->expires_at || ! $row->credited_at || ! $row->paid_at
+        if (! $row->quoted_at || ! $row->expires_at
             || $row->due_units !== (json_decode($row->quote_snapshot, true)['due_units'] ?? null)) {
             return false;
         }
-        $gross = '0';
-        foreach ($item['evidence'] as $event) {
-            $gross = bcadd($gross, $event['units'], 0);
+        if ($ordinary) {
+            $gross = '0';
+            foreach ($item['evidence'] as $event) {
+                $gross = bcadd($gross, $event['units'], 0);
+            }
+            if ($gross !== $row->due_units || ! $row->credited_at || ! $row->paid_at) {
+                return false;
+            }
         }
-        $order = ['merchant_id' => $binding['merchant_id'], 'order_id' => $row->order_id];
 
-        return $gross === $row->due_units
-            && ! DB::table('crypto_payment_resolutions')->where($order)->exists()
-            && ! DB::table('crypto_address_checks')->where($order)->where('status', 'running')->exists()
-            && ! DB::table('crypto_payment_requests')->where($order)->where(function (Builder $query) use ($row): void {
-                $query->whereNotNull('history_query_state')->orWhereNotNull('history_error_code')
-                    ->orWhere(fn (Builder $other): Builder => $other->where('id', '!=', $row->request_id)->whereNotNull('credited_at'));
+        return ! DB::table('crypto_address_checks')->where($order)->where('status', 'running')->exists()
+            && ! DB::table('crypto_payment_requests')->where($order)->where(function (Builder $query) use ($row, $item): void {
+                $query->whereNotNull('history_query_state')->orWhereNotNull('history_error_code');
+                if ($item['status'] !== 'resolved') {
+                    $query->orWhere(fn (Builder $other): Builder => $other->where('id', '!=', $row->request_id)->whereNotNull('credited_at'));
+                }
             })->exists();
     }
 
@@ -176,7 +188,7 @@ final readonly class CryptoWalletSweepCheckService
      * @param  list<array{tx_hash:string,position:string,units:string}>  $evidence
      * @return list<array{tx_hash:string,position:string,height:int,block_hash:string}>
      */
-    private function blockProofs(array $binding, object $row, array $evidence, bool $automatic): array
+    private function blockProofs(array $binding, object $row, array $evidence, bool $requireOnTime): array
     {
         $events = DB::table('crypto_chain_events')->where('merchant_id', $binding['merchant_id'])
             ->where('crypto_payment_request_id', $row->request_id)->whereNull('orphaned_at')->orderBy('id')->get();
@@ -196,7 +208,7 @@ final readonly class CryptoWalletSweepCheckService
             $height = $event->block_height;
             if ($event->network !== $binding['network'] || $event->asset !== $binding['asset']
                 || ! $event->verified_at || ! $event->confirmed_at || ! $event->block_time
-                || ($automatic && ($event->block_time < $row->quoted_at || $event->block_time > $row->expires_at))
+                || $event->block_time < $row->quoted_at || ($requireOnTime && $event->block_time > $row->expires_at)
                 || $tx !== $approved['tx_hash'] || $position !== $approved['position'] || $event->amount_units !== $approved['units']
                 || $event->event_key !== hash('sha256', $event->network.':'.$tx.':'.$position)
                 || $tx === str_repeat('0', 64) || ! $this->validPosition($event->asset, $position, $tron)

@@ -2,7 +2,6 @@
 
 namespace Tests\Feature;
 
-use App\Services\WalletArtifactDownload;
 use App\Services\WalletArtifactPublisher;
 use App\Support\WalletReleaseManifest as Manifest;
 use Illuminate\Support\Facades\File;
@@ -30,10 +29,11 @@ class WalletArtifactPublisherTest extends TestCase
 
     public function test_stages_only_three_platforms_with_their_manifests_and_signatures(): void
     {
-        $this->fakeBundle();
+        $path = $this->bundle();
 
-        $this->assertTrue(app(WalletArtifactPublisher::class)->stage($this->directory, '0.9.1', 'main'));
+        app(WalletArtifactPublisher::class)->stage($path, $this->directory, '0.9.1', 'main');
 
+        $this->assertFileExists($path);
         $this->assertFileDoesNotExist($this->directory.'/bundle.zip');
         $this->assertCount(9, File::files($this->directory, true));
         foreach (array_keys(Manifest::PLATFORMS) as $platform) {
@@ -44,19 +44,32 @@ class WalletArtifactPublisherTest extends TestCase
         }
     }
 
-    public function test_missing_artifact_leaves_the_staging_directory_empty(): void
+    #[TestWith(['missing'])]
+    #[TestWith(['symlink'])]
+    #[TestWith(['oversize'])]
+    public function test_rejects_invalid_upload_before_writing_any_files(string $fault): void
     {
-        $this->mock(WalletArtifactDownload::class)->shouldReceive('download')->once()->andReturnFalse();
-
-        $this->assertFalse(app(WalletArtifactPublisher::class)->stage($this->directory, '0.9.1', 'main'));
-
-        $this->assertSame(['.', '..'], scandir($this->directory));
+        $path = dirname($this->directory).'/upload.zip';
+        if ($fault === 'symlink') {
+            symlink($this->bundle(), $path);
+        } elseif ($fault === 'oversize') {
+            $file = fopen($path, 'xb');
+            $this->assertTrue(ftruncate($file, WalletArtifactPublisher::MAX_BUNDLE_BYTES + 1));
+            fclose($file);
+        }
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('钱包签名包路径或大小无效');
+        try {
+            app(WalletArtifactPublisher::class)->stage($path, $this->directory, '0.9.1', 'main');
+        } finally {
+            $this->assertSame(['.', '..'], scandir($this->directory));
+        }
     }
 
     #[TestWith(['existing'])]
     #[TestWith(['symlink'])]
     #[TestWith(['wrong-channel'])]
-    public function test_rejects_invalid_staging_target_before_downloading(string $fault): void
+    public function test_rejects_invalid_staging_target_before_extracting(string $fault): void
     {
         $target = $this->directory;
         if ($fault === 'existing') {
@@ -66,10 +79,10 @@ class WalletArtifactPublisherTest extends TestCase
             $target = dirname($this->directory).'/link';
             symlink($this->directory, $target);
         }
-        $this->mock(WalletArtifactDownload::class)->shouldNotReceive('download');
+        $path = $this->bundle();
 
         $this->expectException(RuntimeException::class);
-        app(WalletArtifactPublisher::class)->stage($target, '0.9.1', $fault === 'wrong-channel' ? 'dev' : 'main');
+        app(WalletArtifactPublisher::class)->stage($path, $target, '0.9.1', $fault === 'wrong-channel' ? 'dev' : 'main');
     }
 
     #[TestWith(['bad-zip'])]
@@ -79,60 +92,61 @@ class WalletArtifactPublisherTest extends TestCase
     #[TestWith(['symlink'])]
     #[TestWith(['empty'])]
     #[TestWith(['oversize'])]
+    #[TestWith(['compression-ratio'])]
     #[TestWith(['short-signature'])]
     #[TestWith(['long-signature'])]
-    public function test_rejects_incomplete_or_malformed_bundles_and_removes_temporary_zip(string $fault): void
+    public function test_rejects_incomplete_or_malformed_bundles_before_extraction(string $fault): void
     {
-        $this->fakeBundle($fault);
+        $path = $this->bundle($fault);
 
         $this->expectException(RuntimeException::class);
         try {
-            app(WalletArtifactPublisher::class)->stage($this->directory, '0.9.1', 'main');
+            app(WalletArtifactPublisher::class)->stage($path, $this->directory, '0.9.1', 'main');
         } finally {
-            $this->assertFileDoesNotExist($this->directory.'/bundle.zip');
+            $this->assertSame(['.', '..'], scandir($this->directory));
             $this->assertFileDoesNotExist(dirname($this->directory).'/outside');
         }
     }
 
-    private function fakeBundle(?string $fault = null): void
+    private function bundle(?string $fault = null): string
     {
-        $this->mock(WalletArtifactDownload::class)->shouldReceive('download')->once()
-            ->with('0.9.1', 'main', $this->directory.'/bundle.zip')
-            ->andReturnUsing(function (string $version, string $channel, string $path) use ($fault): bool {
-                if ($fault === 'bad-zip') {
-                    File::put($path, 'not a zip');
+        $path = dirname($this->directory).'/bundle.zip';
+        if ($fault === 'bad-zip') {
+            File::put($path, 'not a zip');
 
-                    return true;
-                }
-                $zip = new ZipArchive;
-                $this->assertTrue($zip->open($path, ZipArchive::CREATE | ZipArchive::EXCL));
-                foreach (array_keys(Manifest::PLATFORMS) as $platform) {
-                    $file = Manifest::filename($version, $platform);
-                    $payload = 'test-'.$platform;
-                    $json = '{"test":true}';
-                    $sig = str_repeat('s', SODIUM_CRYPTO_SIGN_BYTES);
-                    if ($platform === 'win32-x64') {
-                        match ($fault) {
-                            'extra' => $zip->addFromString('extra', 'unexpected'),
-                            'traversal' => $file = '../outside',
-                            'empty' => $payload = '',
-                            'oversize' => $json = str_repeat('a', Manifest::MAX_MANIFEST + 1),
-                            'short-signature' => $sig = substr($sig, 1),
-                            'long-signature' => $sig .= 's',
-                            default => null,
-                        };
-                    }
-                    $zip->addFromString($file, $payload);
-                    $zip->addFromString($file.'.json', $json);
-                    if ($fault !== 'missing' || $platform !== 'win32-x64') {
-                        $zip->addFromString($file.'.sig', $sig);
-                    }
-                    if ($fault === 'symlink' && $platform === 'win32-x64') {
-                        $zip->setExternalAttributesName($file, ZipArchive::OPSYS_UNIX, 0120777 << 16);
-                    }
-                }
+            return $path;
+        }
+        $zip = new ZipArchive;
+        $this->assertTrue($zip->open($path, ZipArchive::CREATE | ZipArchive::EXCL));
+        foreach (array_keys(Manifest::PLATFORMS) as $platform) {
+            $file = Manifest::filename('0.9.1', $platform);
+            $payload = 'test-'.$platform;
+            $json = '{"test":true}';
+            $sig = str_repeat('s', SODIUM_CRYPTO_SIGN_BYTES);
+            if ($platform === 'win32-x64') {
+                match ($fault) {
+                    'extra' => $zip->addFromString('extra', 'unexpected'),
+                    'traversal' => $file = '../outside',
+                    'empty' => $payload = '',
+                    'compression-ratio' => $payload = str_repeat('a', 65536),
+                    'oversize' => $json = str_repeat('a', Manifest::MAX_MANIFEST + 1),
+                    'short-signature' => $sig = substr($sig, 1),
+                    'long-signature' => $sig .= 's',
+                    default => null,
+                };
+            }
+            $zip->addFromString($file, $payload);
+            $zip->addFromString($file.'.json', $json);
+            if ($fault !== 'missing' || $platform !== 'win32-x64') {
+                $zip->addFromString($file.'.sig', $sig);
+            }
+            if ($fault === 'symlink' && $platform === 'win32-x64') {
+                $zip->setExternalAttributesName($file, ZipArchive::OPSYS_UNIX, 0120777 << 16);
+            }
+        }
 
-                return $zip->close();
-            });
+        $this->assertTrue($zip->close());
+
+        return $path;
     }
 }

@@ -1,18 +1,35 @@
 #Requires -Version 7.4
-# Run installed code only on a fresh, unprivileged CI job.
+# Run on a clean, non-administrator Windows account. Transfer the check file independently from the ZIP.
 param(
-    [Parameter(Mandatory)][ValidatePattern('\A(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}\z')][string] $Version,
-    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string] $CertificateSha256,
-    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string] $InstallerSha256,
-    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string] $AppSha256,
-    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string] $UninstallerSha256
+    [Parameter(Mandatory)][string] $Installer,
+    [Parameter(Mandatory)][string] $Checks
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$channel = $env:WALLET_RELEASE_CHANNEL
-if ($channel -cnotin @('main', 'dev') -or $env:GITHUB_REF -cne "refs/heads/$channel") {
-    throw 'Unexpected release channel.'
+if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64' -or
+    [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64' -or
+    ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Use an isolated, non-administrator Windows x64 session.'
+}
+$installer = (Get-Item -LiteralPath $Installer).FullName
+$expected = Get-Content -LiteralPath $Checks -Raw | ConvertFrom-Json
+$channel = $expected.channel
+$Version = $expected.version
+$CertificateSha256 = $expected.certificateSha256
+$InstallerSha256 = $expected.installerSha256
+$AppSha256 = $expected.appSha256
+$UninstallerSha256 = $expected.uninstallerSha256
+foreach ($hash in @($CertificateSha256, $InstallerSha256, $AppSha256, $UninstallerSha256)) {
+    if ($hash -isnot [string] -or $hash -notmatch '\A[0-9a-fA-F]{64}\z') { throw 'Invalid release digest.' }
+}
+if ($channel -cnotin @('main', 'dev') -or $Version -isnot [string] -or
+    $Version -notmatch '\A(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}\z' -or
+    ($channel -ceq 'main' -and $expected.release -cne $Version) -or
+    ($channel -ceq 'dev' -and $expected.release -cnotmatch ('\A' + [regex]::Escape($Version) + '-dev\.[a-f0-9]{40}\z')) -or
+    [IO.Path]::GetFileName($installer) -cne "SSCPay-Wallet-$($expected.release)-win32-x64.exe") {
+    throw 'Unexpected version, installer or release channel.'
 }
 $dev = $channel -ceq 'dev'
 $product = if ($dev) { 'SSCPay Wallet Dev' } else { 'SSCPay Wallet' }
@@ -151,15 +168,9 @@ function Invoke-WalletProcess(
     }
 }
 
-if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-    $env:RUNNER_ARCH -ne 'X64' -or ![Environment]::Is64BitProcess) {
-    throw 'Use an isolated GitHub-hosted Windows x64 runner.'
-}
-if ($env:ACTIONS_ID_TOKEN_REQUEST_URL) { throw 'Do not run the installer in an OIDC-enabled job.' }
 if ([version]$Version -le [version]'0.8.0' -or ($Version.Split('.') | Where-Object { [int]$_ -gt 65535 })) {
     throw 'A release version compatible with Windows is required.'
 }
-$installer = Join-Path $wallet "release\stable\SSCPay-Wallet-$Version-win32-x64.exe"
 Assert-WalletSignature $installer $InstallerSha256
 $metadata = [Diagnostics.FileVersionInfo]::GetVersionInfo($installer)
 if ($metadata.ProductName -cne $product -or $metadata.ProductVersion -cnotin @($Version, "$Version.0")) {
@@ -206,7 +217,7 @@ Invoke-WalletProcess $installer $InstallerSha256 @('/S')
 Assert-WalletPayload $directory $uninstaller
 if (!$dev) {
     # Run the packaged helper against the signed installer, then cancel before any file replacement.
-    node (Join-Path $wallet 'test\windows-update.e2e.mjs') $directory $installer $InstallerSha256 $CertificateSha256
+    node (Join-Path $wallet 'test\windows-update.e2e.mjs') $directory $installer $InstallerSha256 $CertificateSha256 $channel
     if ($LASTEXITCODE -ne 0) { throw 'Windows in-app update preflight failed.' }
     Assert-WalletPayload $directory $uninstaller
 }

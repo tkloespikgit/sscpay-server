@@ -4,8 +4,7 @@ import type { Result, TronAction, TronPreview, TronRecord, TronView } from '../c
 import type { AutomaticRun } from './auto-engine.js';
 import { assertScopeAllowed, mainnetDepth } from './mainnet.js';
 import { AutomaticBlocked } from './sweep-errors.js';
-import { custodian } from './sweep-journal.js';
-import { assignmentOf, fields, ref, scopeExpiry, valid } from './sync-protocol.js';
+import { assignmentOf, fields, ref, scopeExpiry, sweepEligible, valid } from './sync-protocol.js';
 import type { SyncStore } from './sync-store.js';
 import type { SecretStorage, WalletSync } from './sync.js';
 import { tronAddressBytes } from './tron-codec.js';
@@ -58,7 +57,7 @@ function progress(initialSun: string): TronProgress {
 function matches(a: TronContext, b: TronContext): boolean {
     return a.scope.id === b.scope.id && same(a.scope.binding, b.scope.binding) &&
         same({ ...a.item, version: b.item.version }, b.item) && same(a.proofs, b.proofs) && a.minimum === b.minimum &&
-        a.target === b.target && a.feeAddress === b.feeAddress && a.contract === b.contract && a.genesis === b.genesis;
+        same(a.previousSweep, b.previousSweep) && a.target === b.target && a.feeAddress === b.feeAddress && a.contract === b.contract && a.genesis === b.genesis;
 }
 
 // Only settled receipts affect the running budget. An expired attempt consumes neither funds nor a step.
@@ -142,8 +141,9 @@ export class TronSweeps {
             signal.throwIfAborted();
             try {
                 const entry = await this.load(wallet, id);
-                records.push({ ...view(entry), ...entry.status, txid: entry.signed.txid, ...tronOptions(entry, !seen.has(entry.job)) });
-                seen.add(entry.job);
+                const source = entry.intent.scope.binding.network + ':' + entry.intent.item.address;
+                records.push({ ...view(entry), ...entry.status, txid: entry.signed.txid, ...tronOptions(entry, !seen.has(source)) });
+                seen.add(source);
             } catch {
                 warning = '部分记录无法核验，请保留原设备和交易档案。未解除任何占用。';
             }
@@ -153,25 +153,30 @@ export class TronSweeps {
     }
 
     private async authorize(wallet: PublicWallet, id: string, receipt: string, target: string, signal: AbortSignal,
-        transferred: boolean, cleanup: boolean, floor = 1): Promise<TronContext> {
+        transferred: boolean, cleanup: boolean, floor = 1, original?: TronContext): Promise<TronContext> {
         const feeAddress = feeAccounts(wallet).tronFeeAddress;
         ref(receipt);
         const { scope, sealed } = this.store.load(wallet, id);
         assertScopeAllowed(scope, this.automatic ? 'auto' : 'sweep');
-        if (!sealed || scope.offline || wallet.summary.environment !== scope.binding.environment ||
+        if ((!sealed && scope.origin !== 'local') || scope.offline || wallet.summary.environment !== scope.binding.environment ||
             scope.binding.network !== (wallet.summary.environment === 'mainnet' ? 'tron-mainnet' : 'tron-shasta') ||
-            this.store.sources(wallet).some(s => !s.offline && custodian(s) !== custodian(scope))) {
-            throw new InputError('只允许在线配对的单一保管方操作 TRON 账户。');
+            this.store.conflictingOwner(wallet, scope)) {
+            throw new InputError('请使用同一保管方的本地或配对来源操作 TRON 账户。');
         }
-        const [item] = this.store.selected(wallet, scope, [receipt]);
-        valid(item && item.credited && !item.review && item.evidence.length > 0 && item.evidence.length <= 20);
+        const item = transferred && original ? this.store.settled(wallet, scope, original.item)
+            : this.store.selected(wallet, scope, [receipt])[0];
+        valid(item && sweepEligible(item) && item.evidence.length <= 20);
         try {
             tronAddressBytes(target);
             valid(!wallet.branches.some(b => b.addresses.includes(target)) && target !== feeAddress &&
                 target !== scope.binding.contract_address && !this.store.isOrderAddress(target) && !this.store.isOrderAddress(feeAddress));
         } catch { throw new InputError('请使用独立、完整的 TRON 总钱包地址。'); }
-        const proof = await this.sync.checkTron(wallet, scope, item, target, signal);
-        return { scope, item, target, feeAddress, transferred, cleanup, ...proof,
+        const previousSweep = transferred ? original?.previousSweep : this.store.boundary(wallet, scope, item.address);
+        const proof = transferred && scope.origin === 'local' && original
+            ? { proofs: original.proofs, minimum: original.minimum, contract: original.contract, genesis: original.genesis }
+            : await this.sync.checkTron(wallet, scope, item, target, signal);
+        return { scope, item: transferred ? original!.item : item, target, feeAddress, transferred, cleanup, ...proof,
+            ...(previousSweep ? { previousSweep } : {}),
             minimum: Math.max(proof.minimum, mainnetDepth(scope.binding.network), floor, this.automatic?.confirmations ?? 1) };
     }
 
@@ -214,7 +219,7 @@ export class TronSweeps {
             valid(cleanup ? can.cleanup || (prior.intent.cleanup && can.next) : can.next);
         }
         const floor = locked?.minimum ?? prior?.intent.minimum;
-        const context = await this.authorize(wallet, base.id, base.ref, base.target, signal, transferred, cleanup || stopped, floor);
+        const context = await this.authorize(wallet, base.id, base.ref, base.target, signal, transferred, cleanup || stopped, floor, prior?.intent);
         if (prior && !matches(context, prior.intent)) throw new InputError('保管方、收款证据或确认要求已变化，请人工复核。');
         const snapshot = await node.inspect(context, locked?.snapshot);
         const fresh = buildTronIntent(context, snapshot, limits, p ?? progress(snapshot.source.sun), locked?.tx.timestamp ?? Date.now());
@@ -230,7 +235,7 @@ export class TronSweeps {
                 throw new InputError('账户余额、资源需求或本次交易已变化，请重新核对。');
             }
             // The server may revoke the assignment or the separate authorization while the node is responding.
-            valid(same(context, await this.authorize(wallet, base.id, base.ref, base.target, signal, transferred, cleanup || stopped, floor)));
+            valid(same(context, await this.authorize(wallet, base.id, base.ref, base.target, signal, transferred, cleanup || stopped, floor, prior?.intent)));
         }
         checkTronIntent(wallet, fresh);
         assertTronAuthority(fresh, Boolean(this.automatic));
@@ -259,7 +264,9 @@ export class TronSweeps {
         if (action.kind === 'tronPlan') {
             fields(action, ['kind', 'id', 'ref', 'nodeUrl', 'target', 'maxCost', 'maxFunding', 'maxDelegate']);
             const { scope } = this.store.load(wallet, action.id);
-            if (this.store.tron.occupied(key, scope, action.ref)) throw new InputError('该地址已签名，请从 TRON 记录继续。');
+            const [item] = this.store.selected(wallet, scope, [action.ref]);
+            valid(item);
+            this.store.assertAvailable(wallet, scope, item);
             intent = await this.derive(wallet, action, job, null, false, node, signal);
         } else {
             fields(action, ['kind', 'id', 'nodeUrl']);
@@ -333,7 +340,7 @@ export class TronSweeps {
             await node.broadcast(entry.signed, expires, async () => {
                 alive(plan, signal);
                 const latest = await this.authorize(wallet, intent.scope.id, intent.item.ref, intent.target, signal,
-                    intent.transferred, intent.cleanup, intent.minimum);
+                    intent.transferred, intent.cleanup, intent.minimum, intent);
                 valid(matches(latest, intent));
                 alive(plan, signal);
                 assertTronAuthority(intent, Boolean(this.automatic));
