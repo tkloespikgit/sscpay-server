@@ -35,8 +35,9 @@ final readonly class CryptoWalletDeviceService
         $this->authenticate($signed, $pairing ? $signed['key'] : $device->public_key, $pairing);
 
         $result = DB::transaction(function () use ($device, $operation, $signed, $column, $digest, $params): array|int {
+            $sweepGrant = $device->merchant_id === null || $device->sweep_mode !== null;
             try {
-                $scope = $device->merchant_id === null
+                $scope = $sweepGrant
                     ? $this->access->channelScope($device->actor_id, $device->payment_method_id)
                     : $this->access->scope($device->actor_id, $device->payment_method_id, $device->merchant_id, Permissions::CRYPTO_WALLET_PAIR);
             } catch (AuthorizationException|ValidationException) {
@@ -47,8 +48,9 @@ final readonly class CryptoWalletDeviceService
             abort_unless($locked, 401);
             if (! $scope || $locked->merchant_id !== $device->merchant_id || $locked->actor_id !== $device->actor_id
                 || $locked->payment_method_id !== $device->payment_method_id || $locked->public_key !== $device->public_key
-                || $locked->paired_at !== $device->paired_at
-                || ($locked->merchant_id === null && (! in_array($locked->sweep_mode, ['manual', 'automatic'], true)
+                || $locked->paired_at !== $device->paired_at || $locked->sweep_mode !== $device->sweep_mode
+                || ($locked->merchant_id === null ? 'channel' : (string) $locked->merchant_id) !== $scope['binding']['merchant_id']
+                || ($sweepGrant && (! in_array($locked->sweep_mode, ['manual', 'automatic'], true)
                     || ($locked->expires_at === null) !== ($locked->paired_at !== null)
                     || ($operation === 'pair' && $scope['paused'])))
                 || $scope['id'] !== $locked->binding_id || $scope['assignment_id'] !== $locked->assignment_id
@@ -84,11 +86,11 @@ final readonly class CryptoWalletDeviceService
                 } elseif ($merchantId === null && in_array($operation, ['address', 'sweep-check'], true)) {
                     $scope = $this->channels->forAddress($scope, $locked->actor_id, $params['ref']);
                     $merchantId = (int) $scope['binding']['merchant_id'];
-                    if ($automatic && $locked->sweep_mode !== 'automatic') {
-                        throw ValidationException::withMessages(['ref' => __('wallet_access.unverified')]);
-                    }
                 }
                 if ($operation === 'sweep-check' && $binding['environment'] === 'mainnet') {
+                    if ($automatic && $locked->sweep_mode !== 'automatic') {
+                        $scope['can_sweep_check'] = false;
+                    }
                     $this->requireExclusiveDevice($locked);
                 }
                 $result = match ($operation) {
@@ -130,8 +132,7 @@ final readonly class CryptoWalletDeviceService
     private function automaticStatus(array $scope, object $device): string
     {
         $binding = $scope['binding'];
-        if ($device->merchant_id !== null || $device->expires_at !== null || $device->sweep_mode !== 'automatic'
-            || $binding['merchant_id'] !== 'channel' || $binding['environment'] !== 'mainnet') {
+        if ($device->expires_at !== null || $device->sweep_mode !== 'automatic' || $binding['environment'] !== 'mainnet') {
             return 'denied';
         }
         try {
@@ -140,14 +141,21 @@ final readonly class CryptoWalletDeviceService
             return 'denied';
         }
 
-        if ($scope['paused'] || ! CryptoNetworkPolicy::allowsSweep($binding['network'], $binding['asset'], automatic: true, channel: true)
-            || ! CryptoMainnetRollout::platformReleaseReady()) {
+        $channel = $device->merchant_id === null;
+        if ($scope['paused'] || ! CryptoNetworkPolicy::allowsSweep($binding['network'], $binding['asset'], automatic: true, channel: $channel)
+            || ! CryptoMainnetRollout::platformReleaseReady(merchantOwned: ! $channel)) {
             return 'paused';
         }
         $slug = CryptoNetworkPolicy::MAINNET_ASSETS[$binding['network'].':'.$binding['asset']] ?? null;
 
-        return $scope['can_sweep_check'] && $slug !== null && CryptoMainnetRollout::platformChannelReady($device->payment_method_id, $slug)
-            ? 'ready' : 'denied';
+        if (! $scope['can_sweep_check'] || $slug === null) {
+            return 'denied';
+        }
+        $ready = $channel
+            ? CryptoMainnetRollout::platformChannelReady($device->payment_method_id, $slug)
+            : CryptoMainnetRollout::merchantReady($device->payment_method_id, $slug, $device->merchant_id);
+
+        return $ready ? 'ready' : 'denied';
     }
 
     /**
@@ -188,9 +196,10 @@ final readonly class CryptoWalletDeviceService
     {
         DB::table('crypto_wallet_devices')->where('actor_id', $device->actor_id)->where('merchant_id', $device->merchant_id)
             ->where('binding_id', $device->binding_id)->where('id', '!=', $device->id)->whereNull('revoked_at')
+            ->whereNull('sweep_mode', not: $device->sweep_mode !== null)
             ->update(['token_hash' => null, 'code_hash' => null, 'revoked_at' => now()]);
         $token = bin2hex(random_bytes(32));
-        $expires = $device->merchant_id === null ? null : now()->addDays(30)->startOfSecond();
+        $expires = $device->sweep_mode !== null ? null : now()->addDays(30)->startOfSecond();
         $changes = [
             'public_key' => $key, 'code_hash' => null, 'token_hash' => hash('sha256', $token),
             'paired_at' => now(), 'expires_at' => $expires?->toDateTimeString(),

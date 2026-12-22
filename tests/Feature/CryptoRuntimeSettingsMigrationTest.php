@@ -78,7 +78,6 @@ class CryptoRuntimeSettingsMigrationTest extends TestCase
         SystemConfig::where('config_key', $key)->delete();
         Cache::put('system_config:'.$key, 'true');
         SystemConfig::set('crypto.mainnet_sweep_enabled', true);
-        config(['crypto-mainnet.automatic' => ['btc']]);
         $migration->up();
         $this->assertFalse(CryptoRuntimeSettings::get($name));
 

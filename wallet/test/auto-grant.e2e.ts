@@ -10,8 +10,8 @@ import type { EvmSigned } from '../src/core/evm.js';
 import { fixture } from './auto-grant-fixture.js';
 import { clearMainnet, mainnetGrant } from '../src/core/mainnet.js';
 
-for (const mainnet of [false, true]) {
-    test((mainnet ? 'Mainnet' : 'Testnet') + ' Electron utilities require the approved scope and reject a changed merchant',
+for (const [network, owner] of [['Testnet', 'channel'], ['Mainnet', 'channel'], ['Mainnet', 'merchant']] as const) {
+    test(network + ' ' + owner + ' Electron utilities require the approved scope and reject a changed merchant',
     { timeout: 60000 }, async t => {
         const dir = await mkdtemp(join(tmpdir(), 'sscpay-auto-'));
         let application: ElectronApplication | undefined;
@@ -26,7 +26,8 @@ for (const mainnet of [false, true]) {
         });
         await application.firstWindow();
         t.after(() => clearMainnet());
-        const f = fixture(3, mainnet);
+        const mainnet = network === 'Mainnet';
+        const f = fixture(3, mainnet, owner === 'merchant' ? 'unattended' : 15, owner);
         const request = f.ethereum(true);
         const result = await application.evaluate(async ({ utilityProcess }, { path, grant, payment, permission }) => {
             function run<T>(request: unknown, capability = permission): Promise<T> {

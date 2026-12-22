@@ -2,6 +2,13 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策，本文不反推未核实的历史。
 
+## 2026-12-22 钱包 0.11.0 后台授权与虚拟币支付方式（工作区未提交，未部署）
+
+- 商户和代理按原保管范围自行授权，取消五项主网部署配置。后台分别控制收款、主网归集与自动权限，签名和无人值守由本机决定。[设备服务](../app/Services/CryptoWalletDeviceService.php)区分临时查账和长期归集，角色失权、暂停、撤销与换机均复查范围。商户自有配对归集需 0.11.0 及以上签名正式版，原平台归集保留 0.9.5 下限。详见 [D-132](decisions.md#d-132-钱包后台授权和商户长期配对)。
+- [升级迁移](../database/migrations/2026_12_22_234342_create_crypto_btc_xpub_authorizations_table.php)由既有 `deploy.sh` 执行。首次部署时保留原收款限制和有效的手填 BTC 授权，核对后再移除旧配置。原部署报告不创建归集设备。参见[上线说明](../doc/deployment.md#3212-钱包主网准入与停签)。本次不改变账务，[正常收款入账](../app/Services/CryptoBalanceService.php)未按钱包归属排除商户自管渠道。
+- [支付方式列表](../app/Filament/Resources/PaymentMethodResource/Pages/ListPaymentMethods.php)默认法币，[虚拟币列表](../app/Filament/Support/CryptoPaymentMethodTable.php)按资产、归属和商户显示收款、授权与操作。[图文教程](assets/sscpay-wallet-tutorial.png)中英文同步，更新 3 张并新增 5 张演示截图，共 46 张，补充代理与商户的操作分支、试运行、恢复和停签。
+- 隔离 SQLite 及钱包互通相关回归 1,353 项、20,977 个断言通过。批量查询与标注调整后复跑 190 项，最后对迁移、预检、教程定向复跑 45 项均通过。钱包核心与发布测试 399 项，Electron 17 项通过。Pint、前端构建、插件协议检查与差异空白检查通过。用模拟数据在桌面和 390 像素视口验证教程导航、标注和大图。未使用 MySQL 业务库、真实链上签名或广播，未制作和发布正式安装包，仍须在各目标系统验证密钥库及登录恢复。
+
 ## 2026-12-22 原地址补款可再次归集（工作区未提交，未部署）
 
 - 钱包 0.10.1 按 [D-131](decisions.md#d-131-同一地址的补款归集) 支持[原地址补款](../doc/blockchain-local-sweep-guide.md#客户向原地址补款)。[归集记录](../wallet/src/core/sweep-journal.ts)保留每次签名的来款和转出信息。[地址清单](../wallet/src/core/sync-store.ts)从累计证据中排除已归集部分，手动和自动归集只计算新款。五种资产均覆盖手动、连续两次自动、再次手动四轮转出。

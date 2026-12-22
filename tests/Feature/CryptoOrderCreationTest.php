@@ -154,7 +154,7 @@ class CryptoOrderCreationTest extends TestCase
         $method = $this->arrangeBitcoinXpub();
         $scope = BitcoinXpubCheckout::scope($this->merchant->id, $method->id);
         $this->assertNotNull($scope);
-        config(['crypto-mainnet.btc_xpub_scopes' => [$scope]]);
+        $this->grantBitcoinScope($scope);
         Http::fake(['https://api.tatum.io/v4/data/rate/symbol*' => Http::response([
             'value' => '100000', 'symbol' => 'BTC', 'basePair' => 'USD', 'timestamp' => now()->getTimestampMs(),
         ])]);
@@ -189,7 +189,7 @@ class CryptoOrderCreationTest extends TestCase
         Http::preventStrayRequests();
         $method = $this->arrangeBitcoinXpub();
         $this->sendOrder()->assertConflict()->assertJsonPath('error_code', 'NO_AVAILABLE_PAYMENT_METHOD');
-        config(['crypto-mainnet.btc_xpub_scopes' => [BitcoinXpubCheckout::scope($this->merchant->id, $method->id)]]);
+        $this->grantBitcoinScope(BitcoinXpubCheckout::scope($this->merchant->id, $method->id));
 
         foreach (['crypto.mainnet_checkout_enabled' => false, 'crypto.mainnet_checkout.btc' => false,
             'crypto.utxo_min_confirmations.bitcoin-mainnet' => '5', 'crypto.webhook_base_url' => 'http://hook.example.test'] as $key => $value) {
@@ -217,10 +217,10 @@ class CryptoOrderCreationTest extends TestCase
         $method->assignedMerchants()->attach([$this->merchant->id, $other->id]);
         $foreign = BitcoinXpubCheckout::scope($other->id, $method->id);
         $this->assertNotNull($foreign);
-        config(['crypto-mainnet.btc_xpub_scopes' => [$foreign]]);
+        $this->grantBitcoinScope($foreign);
 
         $this->sendOrder()->assertConflict()->assertJsonPath('error_code', 'NO_AVAILABLE_PAYMENT_METHOD');
-        config(['crypto-mainnet.btc_xpub_scopes' => [BitcoinXpubCheckout::scope($this->merchant->id, $method->id)]]);
+        $this->grantBitcoinScope(BitcoinXpubCheckout::scope($this->merchant->id, $method->id));
         $this->sendOrder()->assertOk();
         $method->assignedMerchants()->detach($this->merchant->id);
         $this->sendOrder(['merchant_order_no' => 'bitcoin-revoked'])->assertConflict();
@@ -233,8 +233,6 @@ class CryptoOrderCreationTest extends TestCase
         Http::preventStrayRequests();
         $method = $this->arrangeBitcoinXpub();
         $this->enableMainnet($method);
-        config(['crypto-mainnet.checkout' => [], 'crypto-mainnet.approvals' => [],
-            'crypto-mainnet.sweep' => [], 'crypto-mainnet.automatic' => []]);
 
         $this->sendOrder()->assertOk()->assertJsonPath('data.payment_type', 'crypto');
         $this->sendOrder(['merchant_order_no' => 'wallet-designated', 'payment_method_key' => $method->method_code])
@@ -279,7 +277,7 @@ class CryptoOrderCreationTest extends TestCase
         Http::preventStrayRequests();
         $method = $this->arrangeManagedWallet();
         $method->assignedMerchants()->attach($this->merchant);
-        config(['crypto-mainnet.checkout' => ['eth']]);
+        SystemConfig::set('crypto.mainnet_merchant_checkout.btc', false);
         $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method, $this->merchant->id));
 
         foreach (['crypto.checkout_enabled' => false, 'crypto.mainnet_checkout_enabled' => false,
@@ -310,7 +308,6 @@ class CryptoOrderCreationTest extends TestCase
         Http::preventStrayRequests();
         $method = $this->arrangeBitcoinXpub();
         $this->enableMainnet($method);
-        config(['crypto-mainnet.checkout' => [], 'crypto-mainnet.approvals' => []]);
 
         config(['app.url' => 'http://pay.example.test']);
         $this->sendOrder()->assertConflict()->assertJsonPath('error_code', 'NO_AVAILABLE_PAYMENT_METHOD');
@@ -336,7 +333,7 @@ class CryptoOrderCreationTest extends TestCase
         $scope = BitcoinXpubCheckout::scope($this->merchant->id, $method->id);
         $this->assertNotNull($scope);
         $this->enableMainnet($method);
-        config(['crypto-mainnet.approvals' => [], 'crypto-mainnet.btc_xpub_scopes' => [$scope]]);
+        $this->grantBitcoinScope($scope);
         DB::table('crypto_wallet_bindings')->where('payment_method_id', $method->id)
             ->update(['ownership_scope' => 'user:1']);
 
@@ -423,7 +420,6 @@ class CryptoOrderCreationTest extends TestCase
         $this->setCryptoSettings([
             'app.url' => 'https://pay.example.test', 'app.env' => 'production',
             'wallet-release.channel' => 'main', 'wallet-release.branch' => 'main',
-            'crypto-mainnet.btc_xpub_scopes' => [], 'crypto-mainnet.checkout' => [], 'crypto-mainnet.approvals' => [],
             'crypto.mainnet_checkout_enabled' => true, 'crypto.mainnet_checkout.btc' => true,
             'crypto.utxo_min_confirmations.bitcoin-mainnet' => '6',
             'crypto.genesis_hashes.bitcoin-mainnet' => CryptoNetworkPolicy::GENESIS['bitcoin-mainnet'],

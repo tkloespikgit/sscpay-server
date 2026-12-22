@@ -3,7 +3,7 @@ import type { Scope } from '../contracts.js';
 import type { AutoPolicy, AutoSettings } from './auto-types.js';
 import { nodeReader } from './balances.js';
 import { contracts } from './payment-config.js';
-import { fields, hash, ref, scopeExpiry, scopeOrigin, sweepEligible, valid, verifyBinding, type Item } from './sync-protocol.js';
+import { assertMainnetOwner, fields, hash, ref, scopeExpiry, scopeOrigin, sweepEligible, valid, verifyBinding, type Item } from './sync-protocol.js';
 import { scopeId } from './sync-store.js';
 import { tronAddressBytes } from './tron-codec.js';
 import { scriptFor } from './utxo-sign.js';
@@ -37,7 +37,7 @@ function version(scope: Scope, settings: AutoSettings): string {
 function expiry(scope: Scope, issuedAt: number, duration: AutoSettings['durationMinutes']): number | null {
     const pairedUntil = scopeExpiry(scope);
     if (duration === 'continuous' || duration === 'unattended') {
-        if (pairedUntil !== null) throw new InputError('持续运行适用于独立主网钱包和永久配对的主网渠道。');
+        if (pairedUntil !== null) throw new InputError('持续运行适用于独立主网钱包和永久配对的主网钱包。');
         return null;
     }
     range(duration, 5, 1440);
@@ -90,8 +90,9 @@ export function verifySettings(wallet: PublicWallet, scope: Scope, settings: Aut
     if (settings.durationMinutes === 'continuous' || settings.durationMinutes === 'unattended') {
         // Restored online records are deliberately expired until the new device pairs.
         const end = scopeExpiry(scope);
-        valid(!scope.offline && b.environment === 'mainnet' && (b.merchant_id === 'channel' ||
-            (scope.origin === 'local' && settings.durationMinutes === 'continuous')) && (end === null || end === 0));
+        valid(!scope.offline && b.environment === 'mainnet' && (end === null || end === 0));
+        if (scope.origin === 'local') valid(settings.durationMinutes === 'continuous');
+        else assertMainnetOwner(b);
     } else range(settings.durationMinutes, 5, 1440);
     range(policy.intervalMinutes, 1, 60);
     range(policy.confirmations, Math.max(1, mainnetDepth(b.network)), 100000);

@@ -61,6 +61,10 @@ function discover(wallet: PublicWallet, store: SyncStore, policy: AutoPolicy) {
     return { count, units: String(total), first };
 }
 
+function needsDeviceCheck({ scope }: AutoPolicy): boolean {
+    return scope.origin !== 'local' && scope.binding.environment === 'mainnet';
+}
+
 function checkSource(wallet: PublicWallet, store: SyncStore, policy: AutoPolicy): void {
     checkPolicy(wallet, policy);
     const { scope, sealed } = store.load(wallet, policy.scope.id);
@@ -283,10 +287,10 @@ export class AutoRunner {
         if (this.enabled.has(scope.id)) throw new InputError('请先关闭该来源的自动归集，再变更策略。');
         const policy = makePolicy(wallet, scope, action.settings);
         checkSource(wallet, this.store, policy);
-        if (policy.durationMinutes === 'unattended') {
-            if (!this.services.startup) throw new InputError('只有支持登录启动的正式版才能启用无人值守。');
-            await this.requireReady(wallet, policy, signal);
+        if (policy.durationMinutes === 'unattended' && !this.services.startup) {
+            throw new InputError('只有支持登录启动的正式版才能启用无人值守。');
         }
+        if (needsDeviceCheck(policy)) await this.requireReady(wallet, policy, signal);
         const book = await this.store.auto.read(wallet.summary.id, this.secrets);
         const previous = book.accounts[scope.id];
         const account = accountFor(policy, previous);
@@ -364,8 +368,8 @@ export class AutoRunner {
             verify();
             book.accounts[id] = account;
             let credential: Buffer | undefined;
+            if (needsDeviceCheck(policy)) await this.requireReady(wallet, policy, signal);
             if (policy.durationMinutes === 'unattended') {
-                await this.requireReady(wallet, policy, signal);
                 credential = await sealGrant(this.store, this.secrets, wallet, policy, book.revision + 1, key, sealed);
                 verify();
             }
@@ -478,7 +482,7 @@ export class AutoRunner {
             checkSource(wallet, this.store, policy);
             if (active.credential && !active.credential.equals(this.store.auto.credential(scope.id))) throw new JournalError();
         };
-        if (active.credential) {
+        if (needsDeviceCheck(policy)) {
             guard();
             await this.requireReady(wallet, policy, signal);
             guard();
@@ -632,7 +636,7 @@ export class AutoRunner {
                 // A pause can race the earlier ready response. Only a confirmed pause before
                 // signing may wait. Ambiguous proof failures and signed work stay blocked.
                 let paused = false;
-                if (active.credential && failure instanceof SweepDenied && !account.work?.pending) {
+                if (needsDeviceCheck(policy) && failure instanceof SweepDenied && !account.work?.pending) {
                     try {
                         paused = await this.sync.automaticStatus(wallet, policy.scope, signal) === 'paused';
                     } catch { signal.throwIfAborted(); }

@@ -65,7 +65,7 @@ async function fixture(t: TestContext, mainnet = false, automatic = false) {
             source_fingerprint: branch.fingerprint, path: branch.path, contract_address: contract,
         };
         const id = scopeId(active, origin, binding, false);
-        const scope = { id, binding, offline: false, origin, timestamp: new Date(Date.now() + lifetime).toISOString() };
+        const scope = { id, binding, offline: false, origin, timestamp: mainnet ? null : new Date(Date.now() + lifetime).toISOString() };
         const item: Item = {
             ...(binding.merchant_id === 'channel' ? { merchant_id: merchant, assignment_id: '45' } : {}),
             index, ref: hash('item' + index), request_ref: hash('req' + index), address: derivePublicAddress(branch, index),

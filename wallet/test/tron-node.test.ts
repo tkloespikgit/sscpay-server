@@ -49,7 +49,7 @@ function fixture(t: TestContext, mainnet = false) {
         path: branch.path, script: branch.script, contract_address: contract };
     const context: TronContext = {
         scope: { id: scopeId(wallet, origin, binding, false), binding, origin, offline: false,
-            timestamp: new Date(now + 3600_000).toISOString() },
+            timestamp: mainnet ? null : new Date(now + 3600_000).toISOString() },
         item: { ref: 'a'.repeat(64), request_ref: 'b'.repeat(64), index: 8, address: source, status: 'credited',
             credited: true, review: false, version: 1, evidence: [{ tx_hash: incoming.txID, position: 'log:1', units: String(units) }] },
         proofs: [{ tx_hash: incoming.txID, position: 'log:1', height: 70, block_hash: blockHash(70) }],

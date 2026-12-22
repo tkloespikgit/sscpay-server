@@ -123,9 +123,9 @@ final class WalletAccessAction
 
                 return array_map(function (array $device): TextEntry {
                     $mode = match (true) {
-                        $device['merchant_id'] !== null => __('wallet_access_ui.device.readonly', ['id' => $device['merchant_id']]),
                         $device['mode'] === 'automatic' => __('wallet_access_ui.device.automatic'),
                         $device['mode'] === 'manual' => __('wallet_access_ui.device.manual'),
+                        $device['merchant_id'] !== null => __('wallet_access_ui.device.readonly', ['id' => $device['merchant_id']]),
                         default => '—',
                     };
 
@@ -167,7 +167,10 @@ final class WalletAccessAction
                         ->hidden(fn (ListPaymentMethods $livewire): bool => $livewire->walletPairingIssued),
                     Checkbox::make('include_future_merchants')
                         ->label(__('wallet_access_ui.channel_confirm'))->accepted()->required()
-                        ->hidden(fn (ListPaymentMethods $livewire): bool => $livewire->walletPairingIssued),
+                        ->hidden(fn (PaymentMethod $record, ListPaymentMethods $livewire): bool => ! $record->isSystemLevel() || $livewire->walletPairingIssued),
+                    Checkbox::make('confirm_merchant')
+                        ->label(__('wallet_access_ui.merchant_confirm'))->accepted()->required()
+                        ->hidden(fn (PaymentMethod $record, ListPaymentMethods $livewire): bool => $record->isSystemLevel() || $livewire->walletPairingIssued),
                     Checkbox::make('allow_automatic')
                         ->label(__('wallet_access_ui.channel_auto'))->default(false)->rules(['boolean'])
                         ->hidden(fn (ListPaymentMethods $livewire): bool => $livewire->walletPairingIssued),
@@ -202,7 +205,8 @@ final class WalletAccessAction
                 }
                 try {
                     $payload = $channel
-                        ? $service->pairChannel(auth()->user(), $record, $data['mfa_code'], $data['include_future_merchants'] === true,
+                        ? $service->pairChannel(auth()->user(), $record, $data['mfa_code'],
+                            ($data[$record->isSystemLevel() ? 'include_future_merchants' : 'confirm_merchant'] ?? false) === true,
                             allowAutomatic: ($data['allow_automatic'] ?? false) === true, replaceDevice: $replace,
                             deviceName: $data['device_name'] ?? null)
                         : $service->pair(auth()->user(), $record, (int) $data['merchant_id'], $data['mfa_code']);

@@ -671,36 +671,50 @@ class CryptoWalletSyncTest extends TestCase
         Http::assertNothingSent();
     }
 
-    public function test_merchant_wallet_accepts_checkout_but_returns_422_for_both_sweep_modes_without_approval(): void
+    public function test_merchant_mainnet_devices_need_explicit_manual_and_automatic_consent_even_when_site_switches_are_on(): void
     {
-        $this->owner = User::factory()->create(['merchant_id' => $this->merchant->id, 'is_super_admin' => false, 'status' => true]);
-        $this->owner->saveAppAuthenticationSecret(app(AppAuthentication::class)->generateSecret());
-        $this->owner->givePermissionTo(Permissions::PAYMENT_METHODS_MANAGE, Permissions::CRYPTO_WALLET_IMPORT,
-            Permissions::CRYPTO_WALLET_PAIR, Permissions::CRYPTO_WALLET_SWEEP_CHECK);
+        $this->useMerchantOwner();
         $this->useMainnetMethod('bitcoin-mainnet', 'BTC');
         $this->credit($this->prepare($this->merchant), 'vout:0');
-        [$token, $ref] = $this->sweepSession();
-        config(['crypto-mainnet.checkout' => [], 'crypto-mainnet.approvals' => []]);
-
         $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($this->method, $this->merchant->id));
         $this->allowMainnetSweep('btc');
-        $this->getSigned($this->checkPath($ref), $token)->assertUnprocessable()->assertJsonMissingPath('proofs');
-        $this->getSigned($this->automaticPath($ref), $token)->assertUnprocessable()->assertJsonMissingPath('proofs');
+        $status = '/wallet/v1/bindings?automatic=1';
+        $reader = $this->pair($this->merchant);
+        $ref = $this->getSigned('/wallet/v1/addresses?binding='.$reader['binding']['ref'], $reader['token'])
+            ->assertOk()->json('items.0.ref');
+        $this->getSigned($status, $reader['token'])->assertOk()->assertJsonPath('automatic', 'denied');
+        $this->getSigned($this->checkPath($ref), $reader['token'])->assertUnprocessable()->assertJsonMissingPath('proofs');
+        $this->getSigned($this->automaticPath($ref), $reader['token'])->assertUnprocessable()->assertJsonMissingPath('proofs');
 
-        $this->approveWalletRollout($this->method, $this->merchant->id);
-        $this->getSigned($this->checkPath($ref), $token)->assertOk()->assertJsonCount(1, 'proofs');
-        $this->getSigned($this->automaticPath($ref), $token)->assertOk()->assertJsonCount(1, 'proofs');
+        $manual = $this->pairChannel(allowAutomatic: false);
+        $this->getSigned($status, $manual['token'])->assertOk()->assertJsonPath('automatic', 'denied');
+        $this->getSigned($this->checkPath($ref), $manual['token'])->assertOk()->assertJsonCount(1, 'proofs');
+        $this->getSigned($this->automaticPath($ref), $manual['token'])->assertUnprocessable();
+
+        $automatic = $this->pairChannel();
+        $this->getSigned($status, $automatic['token'])->assertOk()->assertJsonPath('automatic', 'ready');
+        $this->getSigned($this->automaticPath($ref), $automatic['token'])->assertOk()->assertJsonCount(1, 'proofs');
+        $this->allowMainnetSweep('btc', automatic: false);
+        $this->getSigned($status, $automatic['token'])->assertOk()->assertJsonPath('automatic', 'paused');
+        $this->getSigned($this->automaticPath($ref), $automatic['token'])->assertUnprocessable();
+        $this->getSigned($this->checkPath($ref), $automatic['token'])->assertOk();
+
+        $this->access->pairChannel($this->owner, $this->method, $this->code(), true);
+        $this->getSigned($status, $automatic['token'])->assertUnauthorized();
+        $this->getSigned('/wallet/v1/bindings', $reader['token'])->assertOk();
+        $this->assertDatabaseHas('crypto_wallet_access_logs', [
+            'operation' => 'disable-automatic', 'merchant_id' => $this->merchant->id, 'item_count' => 1,
+        ]);
     }
 
     public function test_platform_sweeps_require_a_verified_release_and_independent_automatic_consent_without_deployment_pins(): void
     {
         $this->useMainnetMethod('bitcoin-mainnet', 'BTC');
         $this->setCryptoSettings([
-            'crypto-mainnet.checkout' => [], 'crypto-mainnet.approvals' => [],
             'crypto.webhook_base_url' => 'https://hook.example.test', 'crypto.history_max_head_age_seconds' => '3600',
             'crypto.api_key' => 'local-test-only', 'crypto.mainnet_hmac_secret' => 'fake-mainnet-local-testing-only',
         ]);
-        $request = $this->prepare($this->merchant, approveRollout: false);
+        $request = $this->prepare($this->merchant, mockRelease: false);
         $this->credit($request, 'vout:0');
         [$token, $ref] = $this->sweepSession();
         $this->allowMainnetSweep('btc');
@@ -710,9 +724,6 @@ class CryptoWalletSyncTest extends TestCase
         $other = Merchant::create(['name' => 'Other merchant', 'status' => true]);
         $this->method->assignedMerchants()->attach($other);
         $this->mockPlatformWalletRelease();
-        foreach (['sweep', 'automatic', 'approvals'] as $key) {
-            $this->assertSame([], config('crypto-mainnet.'.$key));
-        }
         $this->getSigned($this->checkPath($ref), $token)->assertOk();
         $this->getSigned($this->automaticPath($ref), $token)->assertOk();
 
@@ -726,8 +737,13 @@ class CryptoWalletSyncTest extends TestCase
         Http::assertNothingSent();
     }
 
-    public function test_signed_automatic_status_distinguishes_a_pause_from_revocation_without_issuing_any_proofs(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_signed_automatic_status_distinguishes_a_pause_from_revocation_without_issuing_any_proofs(bool $merchantOwned): void
     {
+        if ($merchantOwned) {
+            $this->useMerchantOwner();
+        }
         $this->useMainnetMethod();
         $this->allowMainnetSweep('eth');
         $this->mockPlatformWalletRelease();
@@ -784,7 +800,6 @@ class CryptoWalletSyncTest extends TestCase
         $this->allowMainnetSweep('btc');
         $this->method->assignedMerchants()->detach($this->merchant->id);
         $this->mockPlatformWalletRelease();
-        $approved = config('crypto-mainnet.approvals');
         $device = $this->pairChannel();
         $token = $device['token'];
         $addresses = '/wallet/v1/addresses?binding='.$device['binding']['ref'];
@@ -792,10 +807,10 @@ class CryptoWalletSyncTest extends TestCase
         $empty = $this->getSigned($path, $token)->assertOk()->assertJsonCount(0, 'items')->json('cursor');
 
         $this->method->assignedMerchants()->attach($this->merchant);
-        $this->credit($this->prepare($this->merchant, approveRollout: false), 'vout:0');
+        $this->credit($this->prepare($this->merchant, mockRelease: false), 'vout:0');
         $other = Merchant::create(['name' => 'New merchant', 'status' => true]);
         $this->method->assignedMerchants()->attach($other);
-        $this->credit($this->prepare($other, approveRollout: false), 'vout:1');
+        $this->credit($this->prepare($other, mockRelease: false), 'vout:1');
         $this->getSigned($path.'&cursor='.$empty, $token)->assertConflict();
         $first = $this->getSigned($path, $token)->assertOk()->assertJsonPath('has_more', true)
             ->assertJsonPath('items.0.merchant_id', (string) $this->merchant->id)->json();
@@ -826,14 +841,18 @@ class CryptoWalletSyncTest extends TestCase
         $this->getSigned($this->automaticPath($fresh['ref']), $token)->assertUnprocessable();
         $this->getSigned($path, $token)->assertOk()->assertJsonPath('has_more', false)
             ->assertJsonPath('items.0.merchant_id', (string) $this->merchant->id);
-        $this->assertSame($approved, config('crypto-mainnet.approvals'));
         $this->assertDatabaseCount('crypto_wallet_devices', 1);
         $this->assertDatabaseCount('crypto_ledger_entries', 2);
         Http::assertNothingSent();
     }
 
-    public function test_replacement_immediately_invalidates_channel_and_read_only_access_before_new_key_activation(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_replacement_immediately_invalidates_channel_and_read_only_access_before_new_key_activation(bool $merchantOwned): void
     {
+        if ($merchantOwned) {
+            $this->useMerchantOwner();
+        }
         $this->useMainnetMethod('ethereum-mainnet', 'ETH');
         $unrelated = $this->pairChannel();
         $this->useMainnetMethod('bitcoin-mainnet', 'BTC');
@@ -872,13 +891,18 @@ class CryptoWalletSyncTest extends TestCase
         $this->assertSame(1, DB::table('crypto_wallet_devices')->where('payment_method_id', $this->method->id)->whereNull('revoked_at')->count());
     }
 
-    public function test_channel_authorization_mode_cannot_be_changed_on_either_a_pending_code_or_a_paired_device(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_channel_authorization_mode_cannot_be_changed_on_either_a_pending_code_or_a_paired_device(bool $merchantOwned): void
     {
+        if ($merchantOwned) {
+            $this->useMerchantOwner();
+        }
         $this->useMainnetMethod('bitcoin-mainnet', 'BTC');
         $this->allowMainnetSweep('btc');
         $this->credit($this->prepare($this->merchant), 'vout:0');
         $package = json_decode($this->access->pairChannel($this->owner, $this->method, $this->code(), true), true, flags: JSON_THROW_ON_ERROR);
-        $devices = DB::table('crypto_wallet_devices')->whereNull('merchant_id')->whereNull('revoked_at');
+        $devices = DB::table('crypto_wallet_devices')->where('merchant_id', $this->method->merchant_id)->whereNull('revoked_at');
         $this->assertSame(1, $devices->update(['sweep_mode' => 'automatic']));
         $this->exchange($package['code'])->assertForbidden();
         $this->assertFalse($devices->exists());
@@ -929,8 +953,13 @@ class CryptoWalletSyncTest extends TestCase
         $this->assertSame(['pending', 'revoked'], array_column($devices, 'status'));
     }
 
-    public function test_only_paired_mainnet_channel_devices_remain_valid_after_thirty_days(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_only_paired_mainnet_channel_devices_remain_valid_after_thirty_days(bool $merchantOwned): void
     {
+        if ($merchantOwned) {
+            $this->useMerchantOwner();
+        }
         $this->useMainnetMethod('bitcoin-mainnet', 'BTC');
         $this->allowMainnetSweep('btc');
         $this->credit($this->prepare($this->merchant), 'vout:0');
@@ -1080,6 +1109,26 @@ class CryptoWalletSyncTest extends TestCase
         $this->getSigned($this->automaticPath($ref), $token)->assertUnprocessable();
         $this->getSigned($this->checkPath($siblingRef), $sameDevice['token'])->assertUnprocessable();
         $this->getSigned('/wallet/v1/addresses/'.$siblingRef, $sameDevice['token'])->assertOk();
+    }
+
+    public function test_merchant_mainnet_consent_cannot_be_resumed_or_transferred_to_another_operator(): void
+    {
+        $this->useMerchantOwner();
+        $this->useMainnetMethod();
+        $device = $this->pairChannel();
+        $this->access->pauseChannel($this->owner, $this->method, $this->code());
+        $this->useMerchantOwner();
+        $this->assertFalse($this->access->canResumeChannel($this->owner, $this->method));
+        try {
+            $this->access->resumeChannel($this->owner, $this->method, $this->code());
+            $this->fail('A second operator must not restore another operator’s signing device.');
+        } catch (ValidationException $error) {
+            $this->assertArrayHasKey('mfa_code', $error->errors());
+            $this->assertNotNull(DB::table('crypto_wallet_bindings')->sole()->sweep_paused_at);
+        }
+        DB::table('crypto_wallet_devices')->update(['actor_id' => $this->owner->id]);
+        $this->getSigned('/wallet/v1/bindings?automatic=1', $device['token'])->assertForbidden();
+        $this->getSigned('/wallet/v1/bindings', $device['token'])->assertUnauthorized();
     }
 
     public function test_two_merchant_operators_on_different_devices_cannot_share_mainnet_signing_access(): void
@@ -1430,7 +1479,7 @@ class CryptoWalletSyncTest extends TestCase
             $this->useUtxoMethod();
         }
         $this->credit($this->prepare($this->merchant), $required === Permissions::CRYPTO_WALLET_SWEEP_CHECK ? 'vout:0' : 'log:0');
-        $channel = ! $merchantOwned && $required === Permissions::CRYPTO_WALLET_SWEEP_CHECK;
+        $channel = $required === Permissions::CRYPTO_WALLET_SWEEP_CHECK;
         if ($channel) {
             $this->assertFalse($this->access->canAuthorizeChannel($this->owner, $this->method));
             $reader = $this->pair($this->merchant);
@@ -1988,7 +2037,7 @@ class CryptoWalletSyncTest extends TestCase
         if ($role !== 'merchant') {
             $other = Merchant::create(['name' => 'Sibling', 'status' => true, 'owner_id' => $this->owner->id]);
             $this->method->assignedMerchants()->attach($other);
-            $this->credit($this->prepare($other, approveRollout: false), $position);
+            $this->credit($this->prepare($other, mockRelease: false), $position);
             if (str_ends_with($network, '-mainnet')) {
                 $this->method->assignedMerchants()->detach($other->id);
             }
@@ -2015,7 +2064,7 @@ class CryptoWalletSyncTest extends TestCase
         $this->assertFileExists(base_path('wallet/dist/src/core/sync.js'), 'Run npm run build in wallet/ first.');
         $environment = str_ends_with($this->method->config['network'], '-mainnet') ? 'mainnet' : 'testnet';
         $channel = $other && $environment === 'mainnet';
-        // The mainnet cases already mock the published version for individual rollout decisions.
+        // Mainnet cases already have a verified release fixture.
         $pin = $environment === 'testnet' ? $this->publishDeviceUpdateFixtures(Storage::fake('wallet-interop-release')) : '';
         $process = proc_open(['node', 'test/laravel-interop.mjs', $environment, $pin], [
             ['pipe', 'r'], ['pipe', 'w'], ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'w'],
@@ -2031,10 +2080,11 @@ class CryptoWalletSyncTest extends TestCase
                 $reply = [];
                 switch ($message['op']) {
                     case 'issue':
-                        if ($channel) {
+                        if ($environment === 'mainnet') {
                             $reply = [
                                 'primary' => $this->access->pairChannel($this->owner, $this->method, $this->code(), true, allowAutomatic: true),
-                                'owner' => 'user:'.$this->owner->id, 'channel' => true,
+                                'owner' => $channel ? 'user:'.$this->owner->id : 'merchant:'.$this->merchant->id,
+                                'channel' => $channel, 'sibling' => null,
                             ];
                             break;
                         }
@@ -2055,12 +2105,12 @@ class CryptoWalletSyncTest extends TestCase
                         $this->owner->givePermissionTo($permission);
                         break;
                     case 'pauseChannel':
-                        $this->assertTrue($channel);
+                        $this->assertSame('mainnet', $environment);
                         $this->assertSame(0, $this->access->pauseChannel($this->owner, $this->method, $this->code()));
                         $this->assertTrue($this->access->canResumeChannel($this->owner, $this->method));
                         break;
                     case 'resumeChannel':
-                        $this->assertTrue($channel);
+                        $this->assertSame('mainnet', $environment);
                         $this->access->resumeChannel($this->owner, $this->method, $this->code());
                         $this->assertFalse($this->access->canResumeChannel($this->owner, $this->method));
                         break;
@@ -2155,10 +2205,16 @@ class CryptoWalletSyncTest extends TestCase
         return ['status' => $response->getStatusCode(), 'json' => $response->getContent()];
     }
 
+    private function useMerchantOwner(): void
+    {
+        $this->owner = User::factory()->create(['merchant_id' => $this->merchant->id, 'is_super_admin' => false, 'status' => true]);
+        $this->owner->saveAppAuthenticationSecret(app(AppAuthentication::class)->generateSecret());
+        $this->owner->givePermissionTo(Permissions::PAYMENT_METHODS_MANAGE, Permissions::wallet());
+    }
+
     private function useMainnetMethod(string $network = 'ethereum-mainnet', string $asset = 'ETH'): void
     {
         $slug = CryptoNetworkPolicy::MAINNET_ASSETS[$network.':'.$asset];
-        config(['crypto-mainnet.checkout' => [], 'crypto-mainnet.sweep' => [], 'crypto-mainnet.automatic' => [], 'crypto-mainnet.approvals' => []]);
         SystemConfig::set('crypto.mainnet_checkout_enabled', true);
         SystemConfig::set('crypto.mainnet_checkout.'.$slug, true);
         $family = explode('-', $network)[0];
@@ -2177,11 +2233,7 @@ class CryptoWalletSyncTest extends TestCase
 
     private function allowMainnetSweep(string $slug, bool $automatic = true): void
     {
-        if ($this->method->isSystemLevel()) {
-            SystemConfig::set('crypto.mainnet_platform_automatic_enabled', $automatic);
-        } else {
-            config(['crypto-mainnet.sweep' => [$slug], 'crypto-mainnet.automatic' => $automatic ? [$slug] : []]);
-        }
+        SystemConfig::set('crypto.mainnet_platform_automatic_enabled', $automatic);
         SystemConfig::set('crypto.mainnet_sweep_enabled', true);
         SystemConfig::set('crypto.mainnet_sweep.'.$slug, true);
     }
@@ -2265,7 +2317,7 @@ class CryptoWalletSyncTest extends TestCase
     /** @return array{string,string} */
     private function sweepSession(): array
     {
-        $session = $this->method->isSystemLevel() && str_ends_with($this->method->config['network'], '-mainnet')
+        $session = str_ends_with($this->method->config['network'], '-mainnet')
             ? $this->pairChannel()
             : $this->pair($this->merchant);
         $reference = $this->getSigned('/wallet/v1/addresses?binding='.$session['binding']['ref'], $session['token'])
@@ -2317,14 +2369,10 @@ class CryptoWalletSyncTest extends TestCase
         return app(AppAuthentication::class)->getCurrentCode($this->owner, $this->owner->getAppAuthenticationSecret());
     }
 
-    private function prepare(Merchant $merchant, bool $approveRollout = true): CryptoPaymentRequest
+    private function prepare(Merchant $merchant, bool $mockRelease = true): CryptoPaymentRequest
     {
-        if ($approveRollout && str_ends_with($this->method->config['network'], '-mainnet')) {
-            if ($this->method->isSystemLevel()) {
-                $this->mockPlatformWalletRelease();
-            } else {
-                $this->approveWalletRollout($this->method, $merchant->id);
-            }
+        if ($mockRelease && str_ends_with($this->method->config['network'], '-mainnet')) {
+            $this->mockPlatformWalletRelease();
         }
         $number = bin2hex(random_bytes(12));
         $order = $this->makeOrder($number, $number, ['merchant_id' => $merchant->id, 'payment_type' => 'crypto', 'payment_method_id' => $this->method->id]);
@@ -2351,7 +2399,9 @@ class CryptoWalletSyncTest extends TestCase
     {
         $package = json_decode($this->access->pairChannel($this->owner, $this->method, $this->code(), true, $allowAutomatic), true, flags: JSON_THROW_ON_ERROR);
 
-        return $this->exchange($package['code'])->assertOk()->assertJsonPath('binding.merchant_id', 'channel')->json();
+        return $this->exchange($package['code'])->assertOk()
+            ->assertJsonPath('binding.merchant_id', $this->method->isSystemLevel() ? 'channel' : (string) $this->merchant->id)
+            ->assertJsonPath('expires_at', null)->json();
     }
 
     private function exchange(string $code): TestResponse

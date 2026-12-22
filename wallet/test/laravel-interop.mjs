@@ -78,7 +78,7 @@ async function pair(payload, expectedOwner, expectedIndex) {
     await sync.execute(wallet, { kind: 'confirmScope', id });
     const { scope, sealed } = store.load(wallet, id);
     assert.deepEqual(scope.binding, binding);
-    assert.equal(scope.timestamp === null, binding.merchant_id === 'channel');
+    assert.equal(scope.timestamp === null, binding.environment === 'mainnet');
     assert.equal(binding.owner, expectedOwner);
     if (binding.environment === 'mainnet') activateMainnet(scope, { auto: true, fund: true, delegate: true });
     const page = await sync.execute(wallet, { kind: 'syncPage', id, refresh: true, page: 0 });
@@ -156,9 +156,13 @@ async function verifySharedChannel(primary, sibling, owner) {
     assert.ok(store.sources(wallet).every(s => s.id !== sibling.id));
 }
 
-async function verifyMainnetChannel(primary) {
+async function verifyMainnet(primary, channel) {
     const { id, item, scope } = primary;
-    assert.equal(scope.binding.merchant_id, 'channel');
+    if (channel) assert.equal(scope.binding.merchant_id, 'channel');
+    else {
+        assert.equal(scope.binding.owner, 'merchant:' + scope.binding.merchant_id);
+        assert.ok(!('merchant_id' in item) && !('assignment_id' in item));
+    }
     const automatic = () => sync.forAutomation().automaticStatus(wallet, scope, new AbortController().signal);
     assert.equal(await automatic(), 'ready');
     const refresh = async () => {
@@ -173,6 +177,12 @@ async function verifyMainnetChannel(primary) {
     await exchange({ op: 'resumeChannel' });
     assert.equal(await automatic(), 'ready');
     await verifyActive(primary);
+    if (!channel) {
+        await exchange({ op: 'emergency' });
+        await expectDenied(primary, true, 401);
+        assert.equal(store.sources(wallet).length, 0);
+        return;
+    }
     await exchange({ op: 'attach' });
     const pair = await refresh();
     assert.equal(pair.length, 2);
@@ -207,8 +217,8 @@ try {
         assert.equal(reply.status, 200);
         assert.deepEqual(JSON.parse(reply.json), { recorded: true });
     }
-    if (start.channel) {
-        await verifyMainnetChannel(primary);
+    if (setup.environment === 'mainnet') {
+        await verifyMainnet(primary, start.channel);
     } else if (start.sibling) {
         await verifySharedChannel(primary, await pair(start.sibling, start.owner, 3), start.owner);
     } else {

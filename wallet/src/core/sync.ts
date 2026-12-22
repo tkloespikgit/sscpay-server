@@ -8,7 +8,7 @@ import { reportSweeps } from './sweep-reports.js';
 import { observeBalances } from './balances.js';
 import { readLocalFile } from './local-file.js';
 import {
-    assertMainnetOwner, assertSingleAssignment, deviceFingerprint, deviceKey, fields, fileLimit, hash, httpsTransport, pairingCurrent, parseJson, ref,
+    assertMainnetPairing, assertSingleAssignment, deviceFingerprint, deviceKey, fields, fileLimit, hash, httpsTransport, pairingCurrent, parseJson, ref,
     localRange, signedRequest, timestamp, trustedOrigin, valid, verifyBinding, verifyItem, type Item, type Transport,
 } from './sync-protocol.js';
 import { scopeId, SyncStore } from './sync-store.js';
@@ -200,7 +200,7 @@ export class WalletSync {
             return scope;
         }
         valid(wallet.summary.environment === 'mainnet' && !scope.offline && sealed);
-        assertMainnetOwner(scope.binding);
+        assertMainnetPairing(scope);
         await this.authorize(wallet, scope, sealed, signal, true);
         this.checkSession?.();
         signal.throwIfAborted();
@@ -220,8 +220,10 @@ export class WalletSync {
         fields(data, ['token', 'expires_at', 'binding']);
         valid(isDeepStrictEqual(scope.binding, data.binding));
         ref(data.token);
-        valid((scope.binding.merchant_id === 'channel') === (data.expires_at === null));
-        if (data.expires_at !== null) timestamp(data.expires_at);
+        if (data.expires_at !== null) {
+            valid(scope.binding.merchant_id !== 'channel');
+            timestamp(data.expires_at);
+        }
         scope.timestamp = data.expires_at;
         valid(pairingCurrent(scope));
         const device: Device = { id: scope.id, token: data.token, key, expires: data.expires_at };
@@ -232,8 +234,8 @@ export class WalletSync {
 
     async automaticStatus(wallet: PublicWallet, scope: Scope, signal: AbortSignal): Promise<'ready' | 'paused' | 'denied'> {
         const current = this.store.load(wallet, scope.id);
-        valid(this.automatic && current.sealed && isDeepStrictEqual(current.scope, scope) &&
-            scope.timestamp === null && scope.binding.merchant_id === 'channel' && scope.binding.environment === 'mainnet');
+        valid(this.automatic && current.sealed && isDeepStrictEqual(current.scope, scope));
+        assertMainnetPairing(scope);
         let status: 'ready' | 'paused' | 'denied' = 'denied';
         await this.authorize(wallet, scope, current.sealed, signal, true, value => { status = value; });
         signal.throwIfAborted();

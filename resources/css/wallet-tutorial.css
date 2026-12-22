@@ -40,6 +40,18 @@
 }
 .wt-notice strong { color: var(--ink); margin-inline-end: .5rem; }
 .wt-notice .fi-icon { color: var(--accent); }
+.wt-routes {
+    @apply mb-4 flex flex-wrap gap-x-5 gap-y-2 text-sm font-semibold;
+}
+.wt-routes button {
+    @apply inline-flex items-center gap-1;
+    color: var(--accent);
+}
+.wt-routes button:hover, .wt-routes button[aria-current] {
+    text-decoration: underline;
+    text-underline-offset: .24em;
+}
+.wt-routes .fi-icon { width: .95rem; height: .95rem; }
 .wt-assets {
     @apply mb-4 grid items-center gap-y-3 rounded-xl px-4 py-3 text-sm;
     grid-template-columns: 1fr auto;

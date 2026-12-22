@@ -31,9 +31,9 @@ import type { UtxoInput, UtxoNode } from '../src/core/utxo.js';
 import { restoreBackup } from '../src/core/wallet.js';
 import { fixture } from './auto-grant-fixture.js';
 
-async function setup(t: TestContext, coin: number, mainnet = false, path = ':memory:') {
+async function setup(t: TestContext, coin: number, mainnet = false, path = ':memory:', owner: 'channel' | 'merchant' = 'channel') {
     if (mainnet) t.after(() => clearMainnet());
-    const f = fixture(coin, mainnet);
+    const f = fixture(coin, mainnet, 15, owner);
     const { grant, key } = f;
     const { backup, password, passphrase } = grant;
     const wallet = await restoreBackup(Buffer.from(backup), password, passphrase);
@@ -70,7 +70,7 @@ async function setup(t: TestContext, coin: number, mainnet = false, path = ':mem
             inputs.set(reference, { txid: tx.id, raw: tx.hex, vout: 0, units, address, index });
         }
         return { address, index, ref: reference, request_ref: hash('request' + index), version: 1,
-            ...(mainnet ? { merchant_id: String(5 + index), assignment_id: String(29 + index) } : {}),
+            ...(binding.merchant_id === 'channel' ? { merchant_id: String(5 + index), assignment_id: String(29 + index) } : {}),
             status: 'credited', credited: true, review: false,
             evidence: [{ tx_hash, units, position: utxo ? 'vout:0' : coin === 2 ? 'native:0' : 'log:1' }] };
     }
@@ -231,11 +231,11 @@ async function setup(t: TestContext, coin: number, mainnet = false, path = ':mem
         evmNode, tronNode, signedUtxo, vault, close, backup: Buffer.from(backup) };
 }
 
-async function unattended(t: TestContext, coin = 2, path = ':memory:') {
+async function unattended(t: TestContext, coin = 2, path = ':memory:', owner: 'channel' | 'merchant' = 'channel') {
     const now = Date.UTC(2026, 11, 23, 12);
     t.mock.timers.enable({ apis: ['Date'], now });
     t.mock.method(performance, 'now', () => Date.now() - now);
-    const f = await setup(t, coin, true, path);
+    const f = await setup(t, coin, true, path, owner);
     const { store, secrets, sync, wallet, scope, policy, password, passphrase, backup } = f;
     const log = { starts: [] as boolean[], denyStartup: false, approvals: 0, signatures: 0 };
     const create = () => {
@@ -263,9 +263,9 @@ async function unattended(t: TestContext, coin = 2, path = ':memory:') {
     };
     const { runner, session } = create();
     await f.trial();
-    const enable = async () => {
+    const enable = async (durationMinutes: AutoPolicy['durationMinutes'] = 'unattended') => {
         const trial = await runner.execute(wallet, backup, { kind: 'autoTrial', id: scope.id,
-            settings: { ...settingsOf(policy), durationMinutes: 'unattended' } });
+            settings: { ...settingsOf(policy), durationMinutes } });
         assert.ok(trial.kind === 'autoTrial' && trial.trial.verified);
         await runner.execute(wallet, backup, { kind: 'autoEnable', id: trial.trial.id, target: policy.target, password, passphrase });
     };
@@ -301,8 +301,9 @@ test('original login restores only guarded unattended collection, including whil
     assert.deepEqual(f.log.starts, [true, false]);
 });
 
-test('unattended startup and each cycle require a live status, with retry for pauses or offline and final removal on revoke', async t => {
-    const f = await unattended(t);
+for (const owner of ['channel', 'merchant'] as const) test(owner +
+    ' unattended collection checks live permissions, retries after pauses and stops on revoke', async t => {
+    const f = await unattended(t, 2, ':memory:', owner);
     f.state.device = 'denied';
     await assert.rejects(f.enable(), /无自动归集权限/);
     f.state.device = 'ready';
@@ -331,6 +332,35 @@ test('unattended startup and each cycle require a live status, with retry for pa
     assert.equal(runner.recoverable, false);
     assert.equal(f.store.sources(f.wallet).length, 0);
     assert.equal(await f.create().session.resume(), false);
+});
+
+test('merchant continuous collection obeys live device permissions and requires fresh authorization after migration', async t => {
+    const f = await unattended(t, 0, ':memory:', 'merchant');
+    f.state.device = 'denied';
+    await assert.rejects(f.enable(15), /无自动归集权限/);
+    f.state.device = 'ready';
+    await f.enable('continuous');
+    assert.deepEqual(f.log.starts, []);
+    assert.deepEqual(f.store.auto.unattended(), []);
+    t.mock.timers.tick(25 * 3600000);
+    f.state.device = 'paused';
+    await f.runner.tick(f.wallet);
+    assert.equal(f.log.signatures, 0);
+    f.state.device = 'ready';
+    f.advance();
+    await f.runner.tick(f.wallet);
+    assert.equal(f.log.signatures, 1);
+    f.runner.lock();
+
+    const migration = await f.store.exportMigration(f.wallet, f.secrets);
+    const destination = new SyncStore(':memory:');
+    t.after(() => destination.close());
+    const summary = destination.inspectMigration(f.wallet, migration);
+    assert.deepEqual(summary.pairedMethods, [f.scope.binding.method_id]);
+    await destination.importMigration(f.wallet, migration, f.secrets);
+    assert.throws(() => destination.load(f.wallet, f.scope.id), /重新授权/);
+    const archived = await destination.exportMigration(f.wallet, f.secrets);
+    assert.equal(destination.inspectMigration(f.wallet, archived).policies, 1);
 });
 
 test('an interrupted token transfer resumes at the next step without repeating its top-up or exporting a login grant', async t => {

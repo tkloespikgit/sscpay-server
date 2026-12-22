@@ -563,7 +563,7 @@ test('Electron UI with stubbed IPC: only eligible independent or paired testnet 
     assert.match(channelRows, /订单商户 #8 · 分配 #52/);
 });
 
-async function platformAutoSetup(t: TestContext, mode: 'continuous' | 'unattended') {
+async function pairedAutoSetup(t: TestContext, mode: 'continuous' | 'unattended', owner: 'channel' | 'merchant' = 'channel') {
     const dir = await mkdtemp(join(tmpdir(), 'sscpay-' + mode + '-'));
     let app: ElectronApplication | undefined;
     t.after(async () => {
@@ -576,7 +576,8 @@ async function platformAutoSetup(t: TestContext, mode: 'continuous' | 'unattende
         timeout: 20000,
     });
     const { summary, data: { scope } } = sweepFixture('mainnet');
-    scope.binding.merchant_id = 'channel';
+    if (owner === 'channel') scope.binding.merchant_id = 'channel';
+    else scope.binding.owner = 'merchant:' + scope.binding.merchant_id;
     scope.timestamp = null;
     const target = newDraft({ environment: 'mainnet', name: '总钱包', passphrase: '' }).branches[0]!.addresses[0]!;
     // Simulate the platform and signer. No login item or persistent grant is created on the test host.
@@ -635,7 +636,7 @@ async function platformAutoSetup(t: TestContext, mode: 'continuous' | 'unattende
 }
 
 test('Electron UI: permanent pairing and an explicit continuous run have separate controls', async t => {
-    const { page, click, fill, target } = await platformAutoSetup(t, 'continuous');
+    const { page, click, fill, target } = await pairedAutoSetup(t, 'continuous');
     const option = page.getByRole('radio', { name: '持续运行' });
     assert.equal(await option.isChecked(), false);
     assert.equal(await page.locator('#durationMinutes').inputValue(), '60');
@@ -658,19 +659,34 @@ test('Electron UI: permanent pairing and an explicit continuous run have separat
     await page.getByText('自动归集已关闭', { exact: true }).waitFor();
 });
 
-test('Electron UI: unattended mode requires explicit consent and can be stopped from the protected login screen', async t => {
-    const { app, page, click, fill, target, summary } = await platformAutoSetup(t, 'unattended');
+for (const owner of ['channel', 'merchant'] as const) test('Electron UI: ' + owner +
+    ' unattended mode requires consent and can be stopped from the protected login screen', async t => {
+    const { app, page, click, fill, target, summary } = await pairedAutoSetup(t, 'unattended', owner);
+    const preview = async (name: string, sensitive: string) => {
+        const directory = process.env.WALLET_PREVIEW_DIR;
+        if (owner !== 'merchant' || !directory) return;
+        await page.mouse.move(0, 0);
+        await page.locator('.sheet').screenshot({ path: join(directory, name + '.png'), scale: 'css',
+            mask: [page.locator(sensitive)], maskColor: '#e1e7ef' });
+    };
+    if (owner === 'merchant') {
+        const info = await page.locator('#scopeInfo').innerText();
+        assert.match(info, /钱包归属 商户 #7.*订单商户 #7/);
+        assert.doesNotMatch(info, /全渠道|新增商户|仅供核对/);
+    }
     const option = page.getByRole('radio', { name: '无人值守' });
     assert.equal(await option.isChecked(), false);
     await option.check();
     assert.equal(await page.locator('#durationMinutes').isVisible(), false);
     assert.match(await page.locator('#modeHint').innerText(), /专用电脑.*锁屏.*登录.*无需再输入钱包密码/);
+    await preview('merchant-settings', '#target');
     await click('trial');
     await page.getByText(/无人值守 · 后台常驻/).waitFor();
     await click('back');
     assert.equal(await option.isChecked(), true);
     await click('trial');
     assert.match(await page.locator('#storageRisk').innerText(), /系统密钥库.*资金损失/);
+    await preview('merchant-review', '#preview .tron-resources > div:first-child dd');
     await fill('target', target);
     await fill('backupKey', 'local-test-password');
     await click('enableAuto');
@@ -679,6 +695,7 @@ test('Electron UI: unattended mode requires explicit consent and can be stopped 
     await consent.check();
     await click('enableAuto');
     await page.getByText(/无人值守已开启 · 登录后自动恢复/).waitFor();
+    await preview('merchant-enabled', '#autoRows .scope > code');
     assert.doesNotMatch(await page.locator('#autoRows').innerText(), /持续运行中|1970|Invalid Date|null/);
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.webContents.send('wallet:guarded', true));
     await page.getByRole('button', { name: '停止全部归集并清除自动恢复授权' }).waitFor();

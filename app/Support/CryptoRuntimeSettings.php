@@ -21,6 +21,7 @@ final class CryptoRuntimeSettings
         }
         foreach (CryptoNetworkPolicy::MAINNET_ASSETS as $asset) {
             $settings['mainnet_checkout.'.$asset] = ['type' => 'boolean', 'default' => 'false'];
+            $settings['mainnet_merchant_checkout.'.$asset] = ['type' => 'boolean', 'default' => 'true'];
             $settings['mainnet_sweep.'.$asset] = ['type' => 'boolean', 'default' => 'false'];
         }
         foreach (['api_key', 'testnet_key', 'mainnet_hmac_secret', 'testnet_hmac_secret'] as $name) {
@@ -69,6 +70,7 @@ final class CryptoRuntimeSettings
 
         return $enabled && $record?->config_value !== 'true'
             && (str_starts_with($record?->config_key ?? '', 'crypto.mainnet_checkout')
+                || str_starts_with($record?->config_key ?? '', 'crypto.mainnet_merchant_checkout.')
                 || str_starts_with($record?->config_key ?? '', 'crypto.mainnet_sweep')
                 || $record?->config_key === 'crypto.mainnet_platform_automatic_enabled');
     }

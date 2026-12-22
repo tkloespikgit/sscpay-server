@@ -95,6 +95,13 @@ export function timestamp(value: unknown): asserts value is string {
         new Date(value).toISOString() === value);
 }
 
+/** A site grants signing access only through an explicitly permanent mainnet device. */
+export function assertMainnetPairing(scope: Scope): void {
+    valid(scope.origin !== 'local' && scope.offline === false && scope.binding.environment === 'mainnet');
+    assertMainnetOwner(scope.binding);
+    if (scope.timestamp !== null) throw new InputError('临时设备仅供核对。请使用钱包归属人生成的主网归集配对码。');
+}
+
 /** A missing or invalid expiry must never promote a timed device to a permanent one. */
 export function scopeExpiry(scope: Scope): number | null {
     if (scope.origin === 'local') {
@@ -102,9 +109,7 @@ export function scopeExpiry(scope: Scope): number | null {
         return null;
     }
     if (scope.timestamp === null) {
-        const b = scope.binding;
-        valid(scope.offline === false && b.environment === 'mainnet' && b.merchant_id === 'channel');
-        assertMainnetOwner(b);
+        assertMainnetPairing(scope);
         return null;
     }
     timestamp(scope.timestamp);

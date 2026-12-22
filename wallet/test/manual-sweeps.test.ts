@@ -57,7 +57,7 @@ async function fixture(t: TestContext, coin = 0, owner = 'user:10', mainnet = fa
             source_fingerprint: branch.fingerprint, path: branch.path, script: branch.script, contract_address: null,
         };
         const id = scopeId(wallet, origin, binding, offline);
-        const scope: Scope = { id, origin, offline, binding, timestamp: new Date(Date.now() + 3600000).toISOString() };
+        const scope: Scope = { id, origin, offline, binding, timestamp: mainnet ? null : new Date(Date.now() + 3600000).toISOString() };
         const address = derivePublicAddress(branch, index);
         const tx = Transaction.fromRaw(RawTx.encode({
             version: 2, lockTime: 0, segwitFlag: false, witnesses: undefined,

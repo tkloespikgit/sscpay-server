@@ -27,9 +27,7 @@ Schedule::command('wallet:sync')
 
 Schedule::command('wallet:preflight --deployed')
     ->everyFifteenMinutes()->runInBackground()
-    ->when(fn (): bool => (bool) (config('crypto-mainnet.btc_xpub_scopes') || config('crypto-mainnet.checkout')
-        || config('crypto-mainnet.sweep') || config('crypto-mainnet.automatic')
-        || CryptoRuntimeSettings::get('mainnet_checkout_enabled') || CryptoRuntimeSettings::get('mainnet_sweep_enabled')))
+    ->when(fn (): bool => CryptoRuntimeSettings::get('mainnet_checkout_enabled') || CryptoRuntimeSettings::get('mainnet_sweep_enabled'))
     ->createMutexNameUsing('wallet-preflight-'.hash('sha256', (string) gethostname()))
     ->withoutOverlapping(20)
     ->onFailure(fn () => Log::warning('钱包主网预检未通过，请逐资产检查发行包、授权范围和运行开关。'));

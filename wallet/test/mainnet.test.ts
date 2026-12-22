@@ -50,7 +50,8 @@ function binding(i: number, merchant = 'channel', owner = 'user:31'): Binding {
 }
 
 function paired(t: TestContext, read?: Transport,
-    expiry = (scope: Binding): string | null => scope.merchant_id === 'channel' ? null : '2099-01-01T00:00:00.000Z') {
+    expiry = (scope: Binding): string | null => scope.merchant_id === 'channel' || scope.owner.startsWith('merchant:')
+        ? null : '2099-01-01T00:00:00.000Z') {
     const store = new SyncStore(':memory:');
     t.after(() => { store.close(); clearMainnet(); });
     const keys = new Set<string>();
@@ -83,12 +84,13 @@ function paired(t: TestContext, read?: Transport,
         await sync.execute(wallet, { kind: 'confirmScope', id });
         return store.load(wallet, id).scope;
     }
-    return { store, sync, pair, keys };
+    return { store, sync, pair, keys, secrets };
 }
 
-test('only a mainnet platform channel can pair permanently, without carrying a signing session across lock', async t => {
+for (const source of [binding(0), binding(0, '7', 'merchant:7')]) test(source.owner +
+    ' permanent mainnet pairing survives lock without carrying a signing session', async t => {
     const { pair, sync, store } = paired(t);
-    const channel = await pair(binding(0));
+    const channel = await pair(source);
     assert.equal(channel.timestamp, null);
     activateMainnet(channel, { ...options, auto: true });
     const future = Date.now() + 365 * 86400000;
@@ -99,16 +101,25 @@ test('only a mainnet platform channel can pair permanently, without carrying a s
     assert.throws(() => assertScopeAllowed(channel));
     assert.deepEqual(await sync.approvalScope(wallet, channel.id), channel);
     assert.deepEqual(store.sources(wallet), [channel]);
+    assert.throws(() => activateMainnet({ ...channel, offline: true }, options));
+});
+
+test('temporary merchant devices and single-merchant channel views cannot obtain mainnet signing rights', async t => {
     const merchant = binding(0, '7', 'merchant:7');
     const invalid = paired(t, undefined, () => null);
-    await assert.rejects(invalid.pair(merchant));
+    await assert.rejects(invalid.pair(binding(0, '7', 'merchant:8')));
     await assert.rejects(invalid.pair(binding(0, '7')));
     assert.deepEqual(invalid.store.sources(wallet), []);
     const timed = paired(t, undefined, () => '2099-01-01T00:00:00.000Z');
     await assert.rejects(timed.pair(binding(0)));
-    assert.equal((await timed.pair(merchant)).timestamp, '2099-01-01T00:00:00.000Z');
-    assert.throws(() => activateMainnet({ ...channel, binding: merchant }, options));
-    assert.throws(() => activateMainnet({ ...channel, offline: true }, options));
+    const scope = await timed.pair(merchant);
+    assert.equal(scope.timestamp, '2099-01-01T00:00:00.000Z');
+    await assert.rejects(timed.sync.approvalScope(wallet, scope.id), /临时设备/);
+    assert.throws(() => activateMainnet(scope, { ...options, auto: true }), /临时设备/);
+    await assert.rejects(timed.sync.forAutomation().automaticStatus(wallet, scope, new AbortController().signal), /临时设备/);
+    assert.deepEqual(timed.store.sources(wallet), [scope]);
+    const transfer = await timed.store.exportMigration(wallet, timed.secrets);
+    assert.deepEqual(timed.store.inspectMigration(wallet, transfer).pairedMethods, []);
 });
 
 function channelItem(index: number): Item {

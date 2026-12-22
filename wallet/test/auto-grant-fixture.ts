@@ -26,7 +26,8 @@ const test = await prepare('testnet');
 const live = await prepare('mainnet');
 const origin = 'https://pay.example.test';
 
-export function fixture(number: number, mainnet = false, durationMinutes: AutoSettings['durationMinutes'] = 15) {
+export function fixture(number: number, mainnet = false, durationMinutes: AutoSettings['durationMinutes'] = 15,
+    owner: 'channel' | 'merchant' = 'channel') {
     const { wallet, targetWallet, backup } = mainnet ? live : test;
     const { feeAddress, tronFeeAddress } = feeAccounts(wallet);
     const branch = wallet.branches[number]!;
@@ -38,9 +39,10 @@ export function fixture(number: number, mainnet = false, durationMinutes: AutoSe
     const maxFunding = token ? tron ? '9000000' : '200000000000000' : '0';
     const nativePrice = token ? tron ? '100000' : '3000000000' : '0';
     const units = utxo ? '100000' : token ? '100000000' : '1000000000000000000';
+    const merchantOwned = mainnet ? owner === 'merchant' : utxo;
     const binding: Binding = {
-        ref: 'c'.repeat(64), version: 1, owner: !mainnet && utxo ? 'merchant:7' : 'user:42',
-        merchant_id: mainnet ? 'channel' : '7', method_id: '21',
+        ref: 'c'.repeat(64), version: 1, owner: merchantOwned ? 'merchant:7' : 'user:42',
+        merchant_id: mainnet && owner === 'channel' ? 'channel' : '7', method_id: '21',
         environment: wallet.summary.environment, network: branch.network, asset: branch.asset, path: branch.path,
         script: branch.script, source_fingerprint: branch.fingerprint,
         contract_address: token ? mainnet ? contracts('mainnet')[tron ? 'tron' : 'ethereum'] : targetWallet.branches[number]!.addresses[1]! : null,
@@ -61,7 +63,7 @@ export function fixture(number: number, mainnet = false, durationMinutes: AutoSe
     const tx_hash = '1'.repeat(64);
     const position = token ? 'log:6' : 'native:0';
     const item: Item = { address, index: 2, ref: '2'.repeat(64), request_ref: '3'.repeat(64), version: 1,
-        ...(mainnet ? { merchant_id: '7', assignment_id: '31' } : {}),
+        ...(binding.merchant_id === 'channel' ? { merchant_id: '7', assignment_id: '31' } : {}),
         status: 'credited', credited: true, review: false, evidence: [{ tx_hash, position, units }] };
     const common = { backup: Buffer.alloc(0), password: '', passphrase: '', expires: Date.now() + 120000 };
     const proof = { tx_hash, position, height: 123 };

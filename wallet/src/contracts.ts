@@ -137,7 +137,7 @@ export interface Scope {
     origin: string;
     binding: Binding;
     offline: boolean;
-    /** Local sources and permanently paired channels have no pairing expiry. */
+    /** Local sources and permanent mainnet pairings have no pairing expiry. */
     timestamp: string | null;
 }
 

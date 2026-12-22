@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { isDeepStrictEqual as same } from 'node:util';
 import type { AutoPolicy } from './auto-types.js';
-import { fields, valid } from './sync-protocol.js';
+import { assertMainnetPairing, fields, valid } from './sync-protocol.js';
 import type { SyncStore } from './sync-store.js';
 import type { SecretStorage } from './sync.js';
 import { feeAccounts, type PublicWallet } from './wallet.js';
@@ -10,10 +10,10 @@ import { feeAccounts, type PublicWallet } from './wallet.js';
 // same computer may have the same scope and device key, but must never inherit an old approval.
 function binding(store: SyncStore, wallet: PublicWallet, policy: AutoPolicy, revision: number): Buffer {
     const { scope, sealed } = store.load(wallet, policy.scope.id);
+    assertMainnetPairing(scope);
     const device = store.mainnetDevice(wallet, scope);
     valid(sealed && device && same(scope, policy.scope) && policy.durationMinutes === 'unattended' &&
-        policy.expires === null && scope.timestamp === null && scope.binding.merchant_id === 'channel' &&
-        scope.binding.environment === 'mainnet' && wallet.summary.id === policy.walletId);
+        policy.expires === null && wallet.summary.id === policy.walletId);
     return Buffer.from(JSON.stringify(['sscpay-unattended-v1', revision, policy, wallet,
         sealed.toString('base64'), device.toString('base64')]));
 }

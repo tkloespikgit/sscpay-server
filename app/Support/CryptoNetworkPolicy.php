@@ -64,14 +64,9 @@ final class CryptoNetworkPolicy
         }
         $slug = self::MAINNET_ASSETS[$pair] ?? null;
 
-        if ($channel) {
-            return $slug !== null && WalletReleaseService::activeChannel() === 'main'
-                && self::switchesEnabled('sweep', $slug, $flags)
-                && (! $automatic || ($flags['crypto.mainnet_platform_automatic_enabled'] ?? null) === 'true');
-        }
-
-        return $slug !== null && self::enabled('sweep', $slug, $flags)
-            && (! $automatic || self::deployed('automatic', $slug));
+        return $slug !== null && WalletReleaseService::activeChannel() === 'main'
+            && self::switchesEnabled('sweep', $slug, $flags)
+            && (! $automatic || ($flags['crypto.mainnet_platform_automatic_enabled'] ?? null) === 'true');
     }
 
     /**
@@ -79,7 +74,7 @@ final class CryptoNetworkPolicy
      *
      * @return array<string,bool> Asset slug => whether automatic execution was requested.
      */
-    public static function platformSweepRequests(): array
+    public static function sweepRequests(): array
     {
         $flags = self::flags('sweep');
         $requests = [];
@@ -124,7 +119,7 @@ final class CryptoNetworkPolicy
     {
         $accepted = [];
         $mainnet = [];
-        $xpubScopes = [];
+        $bitcoinMethods = [];
         foreach ($methods as $method) {
             if ($method->payment_type === 'fiat') {
                 $accepted[$method->id] = true;
@@ -141,11 +136,11 @@ final class CryptoNetworkPolicy
             }
             if (self::testnet($pair)) {
                 $accepted[$method->id] = true;
-            } elseif ($pair === 'bitcoin-mainnet:BTC' && ($scope = BitcoinXpubCheckout::configuredScope($merchantId, $method)) !== null) {
-                $xpubScopes[$method->id] = $scope;
-                $mainnet[$method->id] = $method;
             } elseif (isset(self::MAINNET_ASSETS[$pair])) {
                 $mainnet[$method->id] = $method;
+                if ($pair === 'bitcoin-mainnet:BTC') {
+                    $bitcoinMethods[] = $method->id;
+                }
             }
         }
         if ($mainnet !== [] && CryptoMainnetRollout::origin() !== null && self::providerReady('mainnet')) {
@@ -153,11 +148,14 @@ final class CryptoNetworkPolicy
                 ->loadMissing('configMap:id,is_active,payment_type');
             $flags = self::flags('checkout');
             $networks = [];
+            $xpubScopes = BitcoinXpubCheckout::grantsForMerchant($merchantId, $bitcoinMethods);
             if ($xpubScopes !== [] && self::bitcoinXpubEnabled($flags) && self::validVerification('bitcoin-mainnet')) {
                 $networks['bitcoin-mainnet'] = true;
                 $manual = $current->only(array_keys($xpubScopes));
                 foreach ($manual as $method) {
-                    if (BitcoinXpubCheckout::configuredScope($merchantId, $method) === $xpubScopes[$method->id]
+                    $scope = $xpubScopes[$method->id];
+                    if (BitcoinXpubCheckout::matchesScope($merchantId, $mainnet[$method->id], $scope)
+                        && BitcoinXpubCheckout::matchesScope($merchantId, $method, $scope)
                         && BitcoinXpubCheckout::eligibleSource($method)) {
                         $accepted[$method->id] = true;
                     }
@@ -276,16 +274,11 @@ final class CryptoNetworkPolicy
     /** @param array<string,string|null>|null $flags */
     public static function checkoutEnabled(string $slug, bool $merchantOwned = false, ?array $flags = null): bool
     {
-        // Platform wallets use the current merchant assignment. Only merchant-owned wallets have an optional asset list.
-        if ($merchantOwned) {
-            $list = config('crypto-mainnet.checkout');
-            if (! is_array($list) || ($list !== [] && ! in_array($slug, $list, true))) {
-                return false;
-            }
-        }
+        $flags ??= self::flags('checkout');
 
         return in_array($slug, self::MAINNET_ASSETS, true) && WalletReleaseService::activeChannel() === 'main'
-            && self::switchesEnabled('checkout', $slug, $flags ?? self::flags('checkout'));
+            && (! $merchantOwned || ($flags['crypto.mainnet_merchant_checkout.'.$slug] ?? null) === 'true')
+            && self::switchesEnabled('checkout', $slug, $flags);
     }
 
     /** @param array<string,string|null>|null $flags */
@@ -321,19 +314,6 @@ final class CryptoNetworkPolicy
         return in_array(config('app.env'), ['local', 'testing', 'staging'], true) && isset(self::TESTNET_ASSETS[$pair]);
     }
 
-    private static function deployed(string $operation, string $slug): bool
-    {
-        $list = config('crypto-mainnet.'.$operation);
-
-        return WalletReleaseService::activeChannel() === 'main' && is_array($list) && in_array($slug, $list, true);
-    }
-
-    /** @param array<string,string|null> $flags */
-    private static function enabled(string $operation, string $slug, array $flags): bool
-    {
-        return self::deployed($operation, $slug) && self::switchesEnabled($operation, $slug, $flags);
-    }
-
     /** @param array<string,string|null> $flags */
     private static function switchesEnabled(string $operation, string $slug, array $flags): bool
     {
@@ -347,6 +327,11 @@ final class CryptoNetworkPolicy
     private static function flags(string $operation): array
     {
         $keys = ['crypto.mainnet_'.$operation.'_enabled', ...array_map(fn (string $slug): string => 'crypto.mainnet_'.$operation.'.'.$slug, array_values(self::MAINNET_ASSETS))];
+        if ($operation === 'checkout') {
+            foreach (self::MAINNET_ASSETS as $slug) {
+                $keys[] = 'crypto.mainnet_merchant_checkout.'.$slug;
+            }
+        }
         if ($operation === 'sweep') {
             $keys[] = 'crypto.sweep_paused';
             $keys[] = 'crypto.mainnet_platform_automatic_enabled';

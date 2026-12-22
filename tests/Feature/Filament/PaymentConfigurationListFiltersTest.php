@@ -128,23 +128,26 @@ class PaymentConfigurationListFiltersTest extends TestCase
         $page = Livewire::actingAs($agent)->test(ListPaymentMethods::class)
             ->assertSeeHtmlInOrder([
                 'data-order-header-filter="merchant_id"',
-                'data-order-header-filter="payment_type"',
                 'data-order-header-filter="ownership"',
                 'data-order-header-filter="product_sync"',
                 'data-order-header-filter="is_active"',
             ])
             ->assertSeeHtml('data-dropdown-autofocus')
             ->assertDontSeeHtml('sortTable(&#039;merchant.name&#039;)')
-            ->assertCanSeeTableRecords([$system, $synced, $crypto])
+            ->assertSet('activeTab', 'fiat')
+            ->assertCanSeeTableRecords([$system, $synced])
+            ->assertCanNotSeeTableRecords([$crypto])
             ->call('applyOrderHeaderFilter', 'merchant_id', (string) $this->merchant->id)
-            ->assertCanSeeTableRecords([$synced, $crypto])
-            ->assertCanNotSeeTableRecords([$system])
+            ->assertCanSeeTableRecords([$synced])
+            ->assertCanNotSeeTableRecords([$system, $crypto])
             ->call('applyOrderHeaderFilter', 'merchant_id', '')
             ->assertCanSeeTableRecords([$system])
-            ->call('applyOrderHeaderFilter', 'payment_type', 'crypto')
+            ->set('activeTab', 'crypto')
+            ->assertSeeHtml('data-order-header-filter="wallet_asset"')
+            ->assertDontSeeHtml('data-order-header-filter="product_sync"')
             ->assertCanSeeTableRecords([$crypto])
             ->assertCanNotSeeTableRecords([$system, $synced])
-            ->filterTable('payment_type', null)
+            ->set('activeTab', 'fiat')
             ->call('applyOrderHeaderFilter', 'product_sync', 'synced')
             ->assertCanSeeTableRecords([$synced])
             ->assertCanNotSeeTableRecords([$system, $crypto])

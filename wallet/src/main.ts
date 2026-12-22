@@ -384,8 +384,7 @@ function createWindow(): void {
                 ...(b.network === 'tron-mainnet' ? ['能量委托 ' + (permissions.delegate ? '允许' : '禁止')] : []),
                 '手动签名和广播 · 每次确认', permissions.auto ? '允许另外申请自动归集授权' : '禁止自动归集',
                 scope.origin === 'local' ? '独立钱包仅授权所选范围。锁定后权限失效。自动归集须另行确认。'
-                    : scope.timestamp === null ? '设备配对长期有效。手动权限限本次解锁。无人值守须另行确认，撤销或换机后停止。'
-                    : '授权仅本次解锁有效，最迟在配对失效时结束。请核实真实资金风险和所有归属信息。',
+                    : '设备配对长期有效。手动权限限本次解锁。无人值守须另行确认，撤销或换机后停止。',
             ].join('\n'),
             buttons: ['取消', '允许此主网来源'], defaultId: 0, cancelId: 0,
         });

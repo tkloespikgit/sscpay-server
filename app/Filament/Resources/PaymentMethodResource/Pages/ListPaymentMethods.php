@@ -12,6 +12,7 @@ use App\Services\CryptoWalletImportService;
 use Filament\Actions\Action;
 use Filament\Actions\CreateAction;
 use Filament\Resources\Pages\ListRecords;
+use Filament\Schemas\Components\Tabs\Tab;
 use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\Computed;
 use Livewire\Attributes\Locked;
@@ -22,6 +23,34 @@ class ListPaymentMethods extends ListRecords
     use HasOrderHeaderFilters;
 
     protected static string $resource = PaymentMethodResource::class;
+
+    /** @return array<string,Tab> */
+    public function getTabs(): array
+    {
+        return [
+            'fiat' => Tab::make(__('crypto.methods.fiat'))->icon('heroicon-o-banknotes'),
+            'crypto' => Tab::make(__('crypto.methods.crypto'))->icon('heroicon-o-wallet'),
+        ];
+    }
+
+    public function isCryptoTab(): bool
+    {
+        return $this->activeTab === 'crypto';
+    }
+
+    public function updatedActiveTab(): void
+    {
+        $this->tableSearch = '';
+        $this->tableSort = null;
+        $this->tableColumns = [];
+        $this->cachedDefaultTableColumnState = null;
+        $this->resetTable();
+    }
+
+    public function getTableColumnsSessionKey(): string
+    {
+        return parent::getTableColumnsSessionKey().($this->isCryptoTab() ? '_crypto' : '');
+    }
 
     /** @var array{json: string, templates: array<string,int>}|null */
     #[Locked]
@@ -61,7 +90,10 @@ class ListPaymentMethods extends ListRecords
     {
         return [
             'merchant.name' => 'merchant_id',
-            'payment_type' => 'payment_type',
+            'wallet_asset' => 'wallet_asset',
+            'wallet_owner' => 'ownership',
+            'wallet_assignment' => 'merchant_id',
+            'wallet_checkout' => 'is_active',
             'is_active' => 'is_active',
             'ownership' => 'ownership',
             'site_products_exists' => 'product_sync',
@@ -127,8 +159,13 @@ class ListPaymentMethods extends ListRecords
                 ->visible(fn (): bool => WalletTutorial::canAccess())
                 ->url(fn (): string => PaymentMethodResource::getUrl('wallet-tutorial')),
             WalletAccessAction::guide(),
-            ImportWalletAction::make(),
-            CreateAction::make(),
+            ImportWalletAction::make()->after(function (): void {
+                if (! $this->isCryptoTab()) {
+                    $this->activeTab = 'crypto';
+                    $this->updatedActiveTab();
+                }
+            }),
+            CreateAction::make()->url(fn (): string => PaymentMethodResource::getUrl('create', $this->isCryptoTab() ? ['type' => 'crypto'] : [])),
         ];
     }
 }

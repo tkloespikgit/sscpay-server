@@ -4,9 +4,10 @@ namespace App\Filament\Resources;
 
 use App\Filament\Resources\PaymentMethodResource\Pages;
 use App\Filament\Resources\PaymentMethodResource\RelationManagers\PurchaseOrdersRelationManager;
+use App\Filament\Support\BitcoinXpubAuthorizationAction;
+use App\Filament\Support\CryptoPaymentMethodTable;
 use App\Filament\Support\GeneratePurchaseOrderAction;
 use App\Filament\Support\WalletAccessAction;
-use App\Filament\Support\WalletCheckoutStatus;
 use App\Jobs\SyncSiteProductsJob;
 use App\Models\Merchant;
 use App\Models\MerchantPaymentSetting;
@@ -16,7 +17,6 @@ use App\Models\PaymentMethodConfigMap;
 use App\Models\Scopes\MerchantScope;
 use App\Models\User;
 use App\Services\CryptoPaymentConfigurationService;
-use App\Services\CryptoWalletAccessService;
 use App\Services\PaymentGateway\Exceptions\PaymentGatewayException;
 use App\Services\PaymentGateway\PaymentGatewayService;
 use App\Services\PaymentMethodMerchantAssignmentService;
@@ -25,6 +25,7 @@ use App\Services\WooCommerceAuthorizationService;
 use App\Support\Permissions;
 use Closure;
 use Filament\Actions\Action;
+use Filament\Actions\ActionGroup;
 use Filament\Actions\DeleteAction;
 use Filament\Actions\EditAction;
 use Filament\Actions\RestoreAction;
@@ -207,7 +208,7 @@ class PaymentMethodResource extends Resource
                     Radio::make('payment_type')
                         ->label(__('crypto.payment_type'))
                         ->options(['fiat' => __('crypto.fiat'), 'crypto' => __('crypto.crypto')])
-                        ->default('fiat')->required()->in(['fiat', 'crypto'])->inline()->live()
+                        ->default(fn (): string => request()->query('type') === 'crypto' ? 'crypto' : 'fiat')->required()->in(['fiat', 'crypto'])->inline()->live()
                         ->disabled(fn (?PaymentMethod $record): bool => $record !== null)
                         ->dehydrated()
                         ->afterStateUpdated(function (Set $set): void {
@@ -525,11 +526,12 @@ class PaymentMethodResource extends Resource
 
     public static function table(Table $table): Table
     {
+        $crypto = $table->getLivewire()->isCryptoTab();
         $columns = [];
 
         // 商户用户在全局 Scope 下只能看到自己的支付方式，商户列没有意义；
         // 平台侧账号（超管、商户级管理员）看到的是多个商户的数据，才需要展示归属商户。
-        if ((bool) auth()->user()?->isPlatformStaff()) {
+        if (! $crypto && auth()->user()?->isPlatformStaff()) {
             $columns[] = TextColumn::make('merchant.name')
                 ->label(__('admin.payment_method.fields.merchant_or_owner'))
                 ->state(fn (PaymentMethod $record): ?string => $record->isSystemLevel()
@@ -549,33 +551,17 @@ class PaymentMethodResource extends Resource
 
         return $table
             ->arguments(fn (Pages\ListPaymentMethods $livewire): array => [
-                'toolbarDescription' => $livewire->financialMerchant
+                'toolbarDescription' => $livewire->isCryptoTab() ? __('crypto.methods.help') : ($livewire->financialMerchant
                     ? __('payment_finance.selected_merchant_description', ['merchant' => $livewire->financialMerchant->name])
-                    : __('payment_finance.platform_default_description'),
+                    : __('payment_finance.platform_default_description')),
             ])
             ->modifyQueryUsing(function (Builder $query, Pages\ListPaymentMethods $livewire): Builder {
-                $query->with('owner');
-                $hasWallet = DB::getSchemaBuilder()->hasTable('crypto_wallet_devices');
-                foreach (['wallet_binding_id' => 'id', 'wallet_binding_environment' => 'environment'] as $alias => $column) {
-                    $query->addSelect([$alias => $hasWallet
-                        ? DB::table('crypto_wallet_bindings')->select($column)->whereColumn('payment_method_id', 'payment_methods.id')->limit(1)
-                        : DB::query()->selectRaw('null')]);
-                }
                 $actor = auth()->user();
-                if ($actor instanceof User && $actor->isPlatformStaff()) {
+                $query->where('payment_methods.payment_type', $livewire->isCryptoTab() ? 'crypto' : 'fiat');
+                if ($livewire->isCryptoTab() && $actor instanceof User && $actor->isMerchantManager()) {
+                    $query->withCount(['assignedMerchants' => fn (Builder $assigned): Builder => $assigned->where('merchants.owner_id', $actor->id)]);
+                } elseif ($actor instanceof User && $actor->isPlatformStaff()) {
                     $query->withCount('assignedMerchants');
-                    if ($hasWallet) {
-                        $query->addSelect([
-                            'wallet_sweep_paused_at' => DB::table('crypto_wallet_bindings')->select('sweep_paused_at')
-                                ->whereColumn('payment_method_id', 'payment_methods.id')->limit(1),
-                            'wallet_channel_pairing' => CryptoWalletAccessService::activeDevices()
-                                ->whereColumn('payment_method_id', 'payment_methods.id')->whereColumn('actor_id', 'payment_methods.owner_id')
-                                ->whereNull('merchant_id')
-                                ->whereIn('sweep_mode', ['manual', 'automatic'])
-                                ->selectRaw("case when paired_at is null then 'pending' else sweep_mode end")
-                                ->orderByDesc('paired_at')->limit(1),
-                        ]);
-                    }
                 }
 
                 if ($actor instanceof User && $actor->isMerchantManager()) {
@@ -588,13 +574,18 @@ class PaymentMethodResource extends Resource
                     return $query->whereRaw('1 = 0');
                 }
 
+                if ($livewire->isCryptoTab()) {
+                    return CryptoPaymentMethodTable::withWalletStatus($query, $livewire->financialMerchant);
+                }
+
+                $query->with('owner');
                 if ($merchant = $livewire->financialMerchant) {
                     $query->with(['merchantPaymentSettings' => fn (HasMany $settings) => $settings->forMerchant($merchant->id)]);
                 }
 
                 return $query;
             })
-            ->columns(array_merge($columns, [
+            ->columns(array_merge($columns, $crypto ? CryptoPaymentMethodTable::columns() : [
                 TextColumn::make('payment_type')->label(__('crypto.payment_type'))->badge()
                     ->formatStateUsing(fn (string $state): string => $state === 'crypto' ? __('crypto.crypto') : __('crypto.fiat')),
                 TextColumn::make('ownership')
@@ -602,8 +593,7 @@ class PaymentMethodResource extends Resource
                     ->state(fn (PaymentMethod $record): string => $record->isSystemLevel()
                         ? __('admin.payment_method.columns.system_level')
                         : __('admin.payment_method.filters.merchant_owned')),
-                TextColumn::make('method_name')->label(__('admin.payment_method.fields.method_name'))->searchable()
-                    ->description(fn (PaymentMethod $record, Pages\ListPaymentMethods $livewire): ?string => WalletCheckoutStatus::describe($record, $livewire->financialMerchant)),
+                TextColumn::make('method_name')->label(__('admin.payment_method.fields.method_name'))->searchable(),
                 TextColumn::make('display_name')->label(__('admin.payment_method.fields.display_name'))->searchable()
                     ->placeholder('—'),
                 TextColumn::make('method_code')->label(__('admin.payment_method.columns.code'))->searchable()->badge(),
@@ -658,6 +648,7 @@ class PaymentMethodResource extends Resource
                 IconColumn::make('sync_logistics')->label(__('admin.payment_method.columns.sync_logistics'))->boolean()->toggleable(isToggledHiddenByDefault: true),
                 IconColumn::make('allow_returned_source')->label(__('admin.payment_method.columns.allow_returned_source'))->boolean()->toggleable(isToggledHiddenByDefault: true),
                 IconColumn::make('is_active')->label(__('admin.payment_method.fields.is_active'))->boolean(),
+            ], [
                 TextColumn::make('deleted_at')
                     ->label(__('admin.payment_method.columns.deleted_at'))
                     ->dateTime()
@@ -674,7 +665,7 @@ class PaymentMethodResource extends Resource
             ]))
             ->filters([
                 SelectFilter::make('merchant_id')
-                    ->label(__('payment_finance.merchant_filter'))
+                    ->label($crypto ? __('crypto.methods.merchant_filter') : __('payment_finance.merchant_filter'))
                     ->visible(fn (): bool => auth()->user() instanceof User && auth()->user()->isPlatformStaff())
                     ->options(function (): array {
                         $actor = auth()->user();
@@ -702,14 +693,12 @@ class PaymentMethodResource extends Resource
                             ? $query->forMerchant($merchant->id)
                             : $query;
                     }),
-                SelectFilter::make('payment_type')
-                    ->label(__('crypto.payment_type'))
-                    ->options(['fiat' => __('crypto.fiat'), 'crypto' => __('crypto.crypto')]),
+                ...($crypto ? [CryptoPaymentMethodTable::assetFilter()] : []),
                 TernaryFilter::make('is_active')
                     ->label(__('admin.payment_method.filters.status'))
                     ->trueLabel(__('admin.payment_method.filters.enabled'))
                     ->falseLabel(__('admin.payment_method.filters.disabled')),
-                SelectFilter::make('ownership')
+                $crypto ? CryptoPaymentMethodTable::ownerFilter() : SelectFilter::make('ownership')
                     ->label(__('admin.payment_method.filters.ownership'))
                     ->options([
                         'system' => __('admin.payment_method.columns.system_level'),
@@ -721,6 +710,7 @@ class PaymentMethodResource extends Resource
                         default => $query,
                     }),
                 SelectFilter::make('product_sync')
+                    ->hidden($crypto)
                     ->label(__('admin.payment_method.columns.sync_status'))
                     ->options([
                         'synced' => __('admin.payment_method.sync_statuses.synced'),
@@ -734,15 +724,26 @@ class PaymentMethodResource extends Resource
                 TrashedFilter::make()
                     ->visible(fn (): bool => static::viewerIsSuperAdmin()),
             ])
-            ->recordActions([
+            ->recordActions($crypto ? [
                 WalletAccessAction::make(),
+                BitcoinXpubAuthorizationAction::make(),
+                ActionGroup::make(static::managementActions())->label(__('crypto.methods.manage'))->link()->color('gray'),
+            ] : [
                 static::syncProductsAction(),
-                static::duplicateAction(),
-                EditAction::make()->visible(fn (PaymentMethod $record): bool => ! $record->trashed() && static::canManageRecord($record)),
-                DeleteAction::make()->visible(fn (PaymentMethod $record): bool => ! $record->trashed() && static::canManageRecord($record)),
-                static::restoreAction(),
+                ...static::managementActions(),
             ])
             ->defaultSort('sort_order');
+    }
+
+    /** @return list<Action> */
+    private static function managementActions(): array
+    {
+        return [
+            static::duplicateAction(),
+            EditAction::make()->visible(fn (PaymentMethod $record): bool => ! $record->trashed() && static::canManageRecord($record)),
+            DeleteAction::make()->visible(fn (PaymentMethod $record): bool => ! $record->trashed() && static::canManageRecord($record)),
+            static::restoreAction(),
+        ];
     }
 
     protected static function displayFinancialSetting(PaymentMethod $record, string $field, ?Merchant $merchant): string|int|null
@@ -1007,7 +1008,7 @@ class PaymentMethodResource extends Resource
                 // 表字段，不能出现在 INSERT 里，replicate 默认会把它们复制过来，必须显式排除。
                 $copy = $record->replicate([
                     'method_code_uniq', 'assigned_merchants_count', 'site_products_count', 'site_products_exists', 'wallet_binding_id',
-                    'wallet_binding_environment', 'wallet_sweep_paused_at', 'wallet_channel_pairing',
+                    'wallet_binding_environment', 'wallet_sweep_paused_at', 'wallet_channel_pairing', 'wallet_channel_actor_id', 'wallet_xpub_scope', 'wallet_xpub_grant',
                     'sender_email', 'sender_name', 'mail_driver', 'mail_credentials', 'payment_link_mail_template',
                     'consecutive_failed_times',
                 ]);
@@ -1264,6 +1265,11 @@ class PaymentMethodResource extends Resource
     public static function canManageRecord(PaymentMethod $record): bool
     {
         $viewer = auth()->user();
+
+        if ($viewer instanceof User && $viewer->isMerchantManager() && $record->payment_type === 'crypto'
+            && ! $record->isSystemLevel() && $record->relationLoaded('merchant')) {
+            return $record->merchant?->id === $record->merchant_id && $record->merchant->owner_id === $viewer->id;
+        }
 
         return $viewer instanceof User && $record->canBeManagedBy($viewer);
     }

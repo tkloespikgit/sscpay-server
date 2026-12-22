@@ -30,7 +30,7 @@ class WalletTutorial extends Page
                 ->label(__('wallet_tutorial.back'))
                 ->icon('heroicon-o-arrow-left')
                 ->color('gray')
-                ->url(fn (): string => $this->getResourceUrl('index')),
+                ->url(fn (): string => $this->getResourceUrl('index', ['tab' => 'crypto'])),
             WalletAccessAction::guide()
                 ->label(__('wallet_tutorial.download'))
                 ->icon('heroicon-o-arrow-down-tray')
@@ -82,15 +82,17 @@ class WalletTutorial extends Page
         'import' => [
             'overview' => ['desktop', 1100, 878, [[81, 474, 191, 56], [317, 366, 686, 141], [890, 135, 144, 44]]],
             'export' => ['desktop', 1100, 768, [[273, 339, 554, 46], [273, 430, 554, 46], [273, 533, 554, 49]]],
-            'list' => ['web', 1358, 642, [[16, 250, 288, 40, 'right'], [1072, 54, 134, 36, 'top'], [482, 181, 306, 337]]],
+            'list' => ['web', 1376, 816, [[682, 133, 98, 41], [1117, 56, 145, 44], [415, 648, 258, 69], [709, 648, 143, 69], [894, 648, 224, 69]]],
             'upload' => ['web', 768, 232, [[18, 99, 197, 54, 'right'], [19, 168, 118, 44, 'right']]],
             'confirm' => ['web', 768, 520, [[18, 9, 643, 149, 'right'], [20, 178, 729, 73, 'right'], [392, 335, 292, 77], [21, 456, 116, 44, 'right']]],
             'enable-on' => ['web', 1064, 558, [[559, 112, 486, 170], [19, 20, 69, 65, 'right'], [2, 492, 58, 42, 'top']]],
         ],
         'pairing' => [
-            'menu' => ['web', 793, 247, [[6, 74, 163, 34, 'top'], [500, 76, 95, 31, 'top'], [370, 114, 212, 35]]],
-            'web-pair' => ['web', 896, 392, [[19, 141, 858, 50, 'right'], [19, 231, 291, 55, 'right'], [19, 328, 146, 45, 'right']]],
+            'menu' => ['web', 664, 387, [[492, 24, 96, 32], [362, 101, 141, 32], [362, 248, 143, 33], [362, 139, 143, 104, 'right']]],
+            'web-pair' => ['web', 896, 508, [[19, 226, 494, 38, 'right'], [19, 272, 726, 38, 'right'], [19, 346, 290, 55, 'right'], [19, 443, 146, 45, 'right']]],
+            'agent-pair' => ['web', 896, 508, [[19, 49, 851, 47, 'right'], [19, 226, 553, 38, 'right'], [19, 272, 726, 38, 'right'], [19, 443, 146, 45, 'right']]],
             'pair' => ['desktop', 1100, 785, [[175, 371, 750, 46], [175, 463, 750, 86], [175, 568, 120, 44]]],
+            'device' => ['web', 896, 272, [[19, 111, 225, 33, 'right'], [19, 146, 701, 21, 'right'], [236, 168, 340, 24, 'right']]],
             'paid' => ['checkout', 1008, 826, [[90, 147, 425, 72], [90, 284, 248, 91], [91, 409, 825, 94]]],
             'check' => ['desktop', 1100, 977, [[175, 229, 750, 137], [173, 421, 162, 90], [190, 645, 432, 93], [194, 593, 712, 44]]],
         ],
@@ -119,6 +121,9 @@ class WalletTutorial extends Page
             'auto' => ['desktop', 1100, 768, [[171, 245, 128, 26], [189, 459, 442, 83], [807, 553, 105, 44]]],
             'policy' => ['desktop', 1100, 1466, [[170, 381, 760, 169], [170, 566, 760, 110], [170, 691, 760, 406], [170, 1136, 760, 110], [175, 1296, 750, 49]]],
             'trial' => ['desktop', 1100, 1607, [[188, 435, 640, 147], [188, 843, 728, 147], [170, 1061, 756, 263], [175, 1433, 750, 53]]],
+            'merchant-settings' => ['desktop', 840, 1244, [[44, 111, 751, 114], [42, 451, 756, 311], [550, 849, 249, 54], [42, 1154, 756, 56]]],
+            'merchant-review' => ['desktop', 840, 1185, [[61, 264, 718, 305], [530, 624, 143, 57], [43, 769, 754, 165], [41, 1025, 485, 34, 'right'], [42, 1091, 756, 60]]],
+            'merchant-enabled' => ['desktop', 840, 790, [[56, 485, 236, 46], [56, 692, 167, 36], [677, 486, 105, 43], [699, 65, 101, 52]]],
             'stop' => ['desktop', 1100, 955, [[188, 591, 726, 217], [803, 537, 107, 49], [824, 171, 109, 58], [893, 20, 164, 37]]],
             'utxo-policy' => ['desktop', 1100, 1233, [[171, 319, 758, 172], [175, 530, 750, 81], [175, 656, 750, 81], [175, 783, 241, 46], [175, 1062, 750, 49]]],
             'eth-policy' => ['desktop', 1100, 1141, [[171, 319, 758, 172], [175, 530, 750, 81], [175, 656, 750, 81], [175, 832, 750, 81], [175, 970, 750, 49]]],
@@ -139,7 +144,7 @@ class WalletTutorial extends Page
                 'import' => array_keys(self::CHAPTERS['import']),
                 'pairing' => array_keys(self::CHAPTERS['pairing']),
                 'manual' => $settings['manual'],
-                'auto' => ['auto', $settings['policy'], 'trial', 'stop'],
+                'auto' => ['auto', $settings['policy'], 'trial', 'merchant-settings', 'merchant-review', 'merchant-enabled', 'stop'],
             ];
         }
 
@@ -148,7 +153,7 @@ class WalletTutorial extends Page
             'assets' => self::ASSETS,
             'labels' => array_map(fn (array $asset): string => $asset['label'], self::ASSETS),
             'paths' => $paths,
-            'shortcuts' => ['manual' => 'transfer', 'erc20-setup' => 'erc20-transfer', 'erc20-recover' => 'auto'],
+            'shortcuts' => ['web-pair' => 'pair', 'trial' => 'stop', 'manual' => 'transfer', 'erc20-setup' => 'erc20-transfer', 'erc20-recover' => 'auto'],
             'titles' => array_map(fn (array $step): string => $step['title'], __('wallet_tutorial.steps')),
             'screens' => array_merge(...array_values(self::CHAPTERS)),
         ];

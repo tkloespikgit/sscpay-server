@@ -173,24 +173,37 @@ class MerchantRoleProvisioningService
             DB::table($pivotTable)->insert($rows);
         }
 
-        $required = [Permissions::CRYPTO_WALLET_PAIR, Permissions::PAYMENT_METHODS_MANAGE];
         $affected = [];
-        foreach ($required as $name) {
+        foreach ([Permissions::PAYMENT_METHODS_MANAGE, Permissions::CRYPTO_WALLET_PAIR, Permissions::CRYPTO_WALLET_SWEEP_CHECK,
+            Permissions::CRYPTO_WALLET_EVM_SWEEP_CHECK, Permissions::CRYPTO_WALLET_TRON_SWEEP_CHECK] as $name) {
             $affected = array_merge($affected, $removals[$permissionIds[$name]] ?? []);
         }
-        if ($affected === [] || ! DB::getSchemaBuilder()->hasTable('crypto_wallet_devices')) {
+        $this->recheckWalletAccess($merchantIds, $affected);
+    }
+
+    /**
+     * @param  list<int>  $merchantIds
+     * @param  list<int>  $roleIds
+     */
+    private function recheckWalletAccess(array $merchantIds, array $roleIds): void
+    {
+        if ($roleIds === [] || ! DB::getSchemaBuilder()->hasTable('crypto_wallet_devices')) {
             return;
         }
 
         // 角色同步直接修改中间表，需绕开旧权限缓存，保留其他角色和直授仍有效的设备。
+        $required = [Permissions::CRYPTO_WALLET_PAIR, Permissions::PAYMENT_METHODS_MANAGE];
         User::query()->whereIntegerInRaw('merchant_id', $merchantIds)
-            ->whereHas('roles', fn (Builder $query) => $query->whereKey($affected))
+            ->whereHas('roles', fn (Builder $query) => $query->whereKey($roleIds))
             ->whereIn('id', DB::table('crypto_wallet_devices')->select('actor_id')->whereNull('revoked_at'))
             ->with(['roles.permissions', 'permissions'])->lockForUpdate()
             ->chunkById(100, function (Collection $users) use ($required): void {
                 foreach ($users as $user) {
-                    if (array_diff($required, $user->getAllPermissions()->pluck('name')->all())) {
+                    $permissions = $user->getAllPermissions()->pluck('name')->all();
+                    if (array_diff($required, $permissions)) {
                         app(CryptoWalletAccessService::class)->revokeActor($user->id);
+                    } else {
+                        app(CryptoWalletAccessService::class)->revokeUnauthorizedChannels($user, $permissions);
                     }
                 }
             });
@@ -309,6 +322,7 @@ class MerchantRoleProvisioningService
     private function provisionRoles(Merchant $merchant, array $definitions): array
     {
         $roles = [];
+        $refreshed = [];
 
         foreach ($definitions as $key => $definition) {
             $role = Role::query()->firstOrCreate([
@@ -318,9 +332,14 @@ class MerchantRoleProvisioningService
             ]);
 
             $role->syncPermissions($definition['permissions']);
+            if (! $role->wasRecentlyCreated) {
+                $refreshed[] = $role->id;
+            }
 
             $roles[$key] = $role;
         }
+
+        $this->recheckWalletAccess([$merchant->id], $refreshed);
 
         return $roles;
     }

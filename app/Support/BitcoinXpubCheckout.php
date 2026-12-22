@@ -6,13 +6,14 @@ use App\Models\PaymentMethod;
 use App\Services\CryptoAddressAllocationService;
 use App\Services\CryptoPaymentConfigurationService;
 use DomainException;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use InvalidArgumentException;
 
-/** A deployment may authorize one existing public branch for receipts only. */
+/** A super administrator may authorize one public branch per merchant for receipts only. */
 final class BitcoinXpubCheckout
 {
-    /** Only preflight derives the two recovery addresses here. Allocation rechecks them on its frozen snapshot. */
+    /** Authorization and preflight derive the two recovery addresses here. Allocation rechecks them on its frozen snapshot. */
     public static function scope(int $merchantId, int $methodId): ?string
     {
         $method = CryptoNetworkPolicy::currentMethods($merchantId, [$methodId])->get($methodId);
@@ -32,13 +33,37 @@ final class BitcoinXpubCheckout
 
     public static function configuredScope(int $merchantId, PaymentMethod $method): ?string
     {
-        $scopes = config('crypto-mainnet.btc_xpub_scopes');
-        if (! is_array($scopes) || $scopes === []) {
-            return null;
-        }
-        $scope = self::reference($merchantId, $method);
+        $granted = self::grantsForMerchant($merchantId, [$method->id])[$method->id] ?? null;
 
-        return $scope !== null && in_array($scope, $scopes, true) ? $scope : null;
+        return self::matchesScope($merchantId, $method, $granted) ? $granted : null;
+    }
+
+    /**
+     * @param  list<int>  $methodIds
+     * @return array<int,string>
+     */
+    public static function grantsForMerchant(int $merchantId, array $methodIds): array
+    {
+        if ($methodIds === []) {
+            return [];
+        }
+
+        return DB::table('crypto_btc_xpub_authorizations')->useWritePdo()
+            ->where('merchant_id', $merchantId)->whereIn('payment_method_id', $methodIds)->whereNull('revoked_at')
+            ->orderBy('payment_method_id')->when(DB::transactionLevel() > 0, fn ($query) => $query->sharedLock())
+            ->pluck('scope', 'payment_method_id')->all();
+    }
+
+    public static function matchesScope(int $merchantId, PaymentMethod $method, ?string $scope): bool
+    {
+        return $scope !== null && self::reference($merchantId, $method) === $scope;
+    }
+
+    /** @return list<int> */
+    public static function authorizedMerchantIds(int $methodId): array
+    {
+        return DB::table('crypto_btc_xpub_authorizations')->useWritePdo()->where('payment_method_id', $methodId)
+            ->whereNull('revoked_at')->pluck('merchant_id')->all();
     }
 
     /** No desktop binding (including a damaged or obsolete one) can fall back to this path. */

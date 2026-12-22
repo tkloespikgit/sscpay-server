@@ -42,7 +42,7 @@ class PlatformRoleProvisioningService
         if (! $actor->status || $account->wasChanged(['merchant_id', 'is_super_admin'])
             || ! $actor->can(Permissions::PAYMENT_METHODS_MANAGE) || ! $actor->can(Permissions::CRYPTO_WALLET_PAIR)) {
             app(CryptoWalletAccessService::class)->revokeActor($actor->id);
-        } elseif ($actor->isPlatformStaff()) {
+        } else {
             app(CryptoWalletAccessService::class)->revokeUnauthorizedChannels($actor);
         }
     }

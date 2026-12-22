@@ -37,7 +37,7 @@ function fixture(t: TestContext, asset: 'ETH' | 'USDT' = 'ETH', mainnet = false)
     const position = token ? 'log:7' : 'native:0';
     const evidence = { tx_hash: incomingId.slice(2), position, units: String(token ? tokens : native) };
     const context: EvmContext = {
-        scope: { id: '1'.repeat(64), origin: 'https://pay.example.test', timestamp: new Date(Date.now() + 3600_000).toISOString(),
+        scope: { id: '1'.repeat(64), origin: 'https://pay.example.test', timestamp: mainnet ? null : new Date(Date.now() + 3600_000).toISOString(),
             offline: false, binding: { ref: '2'.repeat(64), method_id: '42', owner: 'merchant:1', merchant_id: '1',
                 version: 1, network: mainnet ? 'ethereum-mainnet' : 'ethereum-sepolia', asset,
                 environment: mainnet ? 'mainnet' : 'testnet', source_fingerprint: '3'.repeat(64),

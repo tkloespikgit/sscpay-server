@@ -41,12 +41,13 @@ class WalletReleaseDownloadTest extends TestCase
     ): void {
         $this->signInForWalletGuide($role, $locale);
         $index = PaymentMethodResource::getUrl('index');
+        $cryptoIndex = PaymentMethodResource::getUrl('index', ['tab' => 'crypto']);
         $tutorial = PaymentMethodResource::getUrl('wallet-tutorial');
 
         $this->get($index)->assertOk()->assertSeeText($title)->assertSeeHtml('href="'.$tutorial.'"');
         $this->get($tutorial)->assertOk()->assertSeeText($title)
             ->assertSeeText(__('wallet_access_ui.guide.custody.'.$role))
-            ->assertSeeText(__('wallet_tutorial.download'))->assertSeeHtml('href="'.$index.'"')
+            ->assertSeeText(__('wallet_tutorial.download'))->assertSeeHtml('href="'.$cryptoIndex.'"')
             ->assertDontSee('wallet_tutorial.');
     }
 
@@ -78,6 +79,10 @@ class WalletReleaseDownloadTest extends TestCase
             $path = 'images/wallet-tutorial/'.$key.'.png';
             $this->assertSame($key, $screen->getAttribute('data-screen'));
             $this->assertFileExists(public_path($path));
+            [$width, $height] = getimagesize(public_path($path));
+            $cssWidth = (int) $xpath->evaluate('string(.//img/@width)', $screen);
+            $cssHeight = (int) $xpath->evaluate('string(.//img/@height)', $screen);
+            $this->assertSame($width * $cssHeight, $height * $cssWidth, $key);
             $this->assertSame(asset($path), $xpath->evaluate('string(.//img/@src)', $screen));
             $this->assertSame($steps[$key]['title'], $xpath->evaluate('string(.//img/@alt)', $screen));
             $instructions = $steps[$key]['instructions'];
@@ -102,7 +107,7 @@ class WalletReleaseDownloadTest extends TestCase
             foreach (['setup', 'import', 'pairing'] as $chapter) {
                 $this->assertSame($paths['trc20'][$chapter], $path[$chapter]);
             }
-            $this->assertSame(['auto', $policy, 'trial', 'stop'], $path['auto']);
+            $this->assertSame(['auto', $policy, 'trial', 'merchant-settings', 'merchant-review', 'merchant-enabled', 'stop'], $path['auto']);
             $steps = array_merge(...array_values($path));
             $this->assertSame($steps, array_unique($steps), $asset);
             $visited = array_merge($visited, $steps);

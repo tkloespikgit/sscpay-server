@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { contracts } from '../src/core/payment-config.js';
 import { hash } from '../src/core/sync-protocol.js';
-import { approval, networks, review, template } from './evidence.js';
+import { checkReports, networks, review, template } from './evidence.js';
 
 const build = hash('local test only');
 
@@ -27,21 +27,18 @@ for (const asset of Object.keys(networks) as (keyof typeof networks)[]) {
         };
         review(asset, build, JSON.stringify(row, null, 2));
         const scopeDigest = hash('merchant and channel');
-        const scope = '17.42.' + scopeDigest;
         const testnet = JSON.stringify(row);
         const live = template(asset, build, true);
         const canary = { ...row, format: live.format, network: live.network, chainIdOrGenesis: live.chainIdOrGenesis,
             testContract: live.testContract, scopeDigest, orderDigest: hash('live-order'), receiptTx: id('live-receipt'),
             sweepTx: id('live-sweep'), withdrawalTx: id('live-withdrawal'), independentReviewDigest: hash('canary-review') };
-        const prefix = ['v1', row.version, asset.toLowerCase().replace('-', '_'), scope, build, hash(testnet)].join(':');
-        assert.equal(approval(asset, build, scope, testnet), prefix + ':-');
-        assert.equal(approval(asset, build, scope, testnet, JSON.stringify(canary)), prefix + ':' + hash(JSON.stringify(canary)));
-        assert.throws(() => approval(asset, build, 'channel.42.' + hash('assigned platform channel'), testnet));
-        assert.throws(() => approval(asset, build, scope, testnet, testnet));
-        assert.throws(() => approval(asset, build, '18.42.' + hash('another merchant'), testnet, JSON.stringify(canary)));
-        for (const patch of [{ testContract: row.testContract || 'other' }, { sweepTx: row.sweepTx }, { chainIdOrGenesis: data.chainIdOrGenesis },
+        checkReports(asset, build, testnet);
+        checkReports(asset, build, testnet, JSON.stringify(canary));
+        assert.throws(() => checkReports(asset, build, testnet, testnet));
+        for (const patch of [{ scopeDigest: row.scopeDigest }, { testContract: row.testContract || 'other' },
+            { sweepTx: row.sweepTx }, { chainIdOrGenesis: data.chainIdOrGenesis },
             { result: 'pending' }, { independentReviewDigest: row.independentReviewDigest }, { unresolvedFindings: '1' }]) {
-            assert.throws(() => approval(asset, build, scope, testnet, JSON.stringify({ ...canary, ...patch })));
+            assert.throws(() => checkReports(asset, build, testnet, JSON.stringify({ ...canary, ...patch })));
         }
         assert.throws(() => review(asset, hash('other build'), JSON.stringify(row)));
         assert.throws(() => review(asset, build, JSON.stringify(row).replace('{', '{"asset":"BTC",')));

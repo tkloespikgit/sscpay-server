@@ -60,6 +60,15 @@
             <p><strong>{{ __('wallet_tutorial.test') }}</strong> {{ __('wallet_tutorial.notice') }}</p>
         </div>
 
+        <nav class="wt-routes" aria-label="{{ __('wallet_tutorial.quick') }}">
+            @foreach (__('wallet_tutorial.routes') as $target => $label)
+                <button type="button" x-on:click="go('{{ $target }}')" x-bind:aria-current="screen === '{{ $target }}' ? 'step' : null">
+                    {{ $label }}
+                    <x-filament::icon icon="heroicon-m-arrow-right" />
+                </button>
+            @endforeach
+        </nav>
+
         <div class="wt-assets">
             <div class="wt-options" role="group" aria-label="{{ __('wallet_tutorial.asset') }}">
                 <strong>{{ __('wallet_tutorial.asset') }}</strong>
@@ -96,7 +105,7 @@
             <div class="wt-fee" aria-live="polite">
                 @foreach ($assets as $code => $settings)
                     <p x-show="asset === '{{ $code }}'" @if (! $loop->first) x-cloak @endif>
-                        <strong>{{ $settings['network'] }}</strong> · {{ __('wallet_tutorial.fees.'.$code.'.cost') }}
+                        <strong>{{ __('wallet_tutorial.fee_example') }} · {{ $settings['network'] }}</strong> · {{ __('wallet_tutorial.fees.'.$code.'.cost') }}
                     </p>
                 @endforeach
                 <button type="button" x-on:click="go(chapters.manual[0])">
@@ -152,12 +161,18 @@
                     aria-labelledby="wt-{{ $key }}" data-screen="{{ $key }}">
                     <div class="wt-visual">
                         <div class="wt-label">
-                            <strong x-text="labels[asset]"></strong>
+                            @if (str_starts_with($key, 'merchant-'))
+                                <strong>{{ __('wallet_tutorial.main_btc') }}</strong>
+                            @elseif (in_array($key, ['menu', 'web-pair', 'agent-pair', 'device', 'list'], true))
+                                <strong>{{ __('wallet_tutorial.main') }}</strong>
+                            @else
+                                <strong x-text="labels[asset]"></strong>
+                            @endif
                             <x-filament::icon :icon="$surface === 'desktop' ? 'heroicon-o-computer-desktop' : 'heroicon-o-globe-alt'" />
                             {{ __('wallet_tutorial.'.$surface) }} · {{ __('wallet_tutorial.sample') }}
                             @if (str_starts_with($key, 'utxo-'))
                                 · {{ __('wallet_tutorial.btc_sample') }}
-                            @elseif (in_array($key, ['overview', 'confirm', 'enable-on', 'menu', 'web-pair', 'paid', 'check', 'auto', 'trial', 'stop'], true))
+                            @elseif (in_array($key, ['overview', 'confirm', 'enable-on', 'paid', 'check', 'auto', 'trial', 'stop'], true))
                                 · {{ __('wallet_tutorial.shared') }}
                             @endif
                         </div>

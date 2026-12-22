@@ -65,7 +65,7 @@ class CryptoWalletAccessActionTest extends TestCase
         $manager->givePermissionTo(Permissions::PAYMENT_METHODS_MANAGE);
         $staff->givePermissionTo(Permissions::PAYMENT_METHODS_MANAGE, Permissions::wallet());
 
-        $page = Livewire::test(ListPaymentMethods::class)
+        $page = Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')
             ->mountAction('walletSweepGuide')->assertActionMounted('walletSweepGuide');
         (new TestView($page->instance()->getMountedAction()->getModalContent()))
             ->assertSee($super)->assertSee($status)->assertSee($stop)->assertSee('verify:release')
@@ -75,12 +75,12 @@ class CryptoWalletAccessActionTest extends TestCase
             ->assertDontSee('wallet_access_ui.guide.');
 
         $this->actingAs($manager);
-        $page = Livewire::test(ListPaymentMethods::class)->mountAction('walletSweepGuide');
+        $page = Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')->mountAction('walletSweepGuide');
         (new TestView($page->instance()->getMountedAction()->getModalContent()))->assertSee($agent)->assertDontSee($super);
 
         $this->actingAs($staff);
         Filament::setCurrentPanel('merchant');
-        $page = Livewire::test(ListPaymentMethods::class)
+        $page = Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')
             ->assertCanSeeTableRecords([$method])
             ->assertActionHidden(TestAction::make('pairWallet')->table($method))
             ->assertActionHidden(TestAction::make('exportWallet')->table($method))
@@ -103,7 +103,7 @@ class CryptoWalletAccessActionTest extends TestCase
         $pair = TestAction::make('pairWallet')->table($method);
         $export = TestAction::make('exportWallet')->table($method);
         $revoke = TestAction::make('revokeWallet')->table($method);
-        $page = Livewire::test(ListPaymentMethods::class)
+        $page = Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')
             ->assertActionVisible($pair)->assertActionHidden($export)
             ->mountAction($pair)->assertActionMounted($pair)
             ->assertActionDataSet(['merchant_id' => $this->merchant->id])
@@ -129,7 +129,7 @@ class CryptoWalletAccessActionTest extends TestCase
 
         $this->actingAs($this->super);
         Filament::setCurrentPanel('admin');
-        Livewire::test(ListPaymentMethods::class)
+        Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')
             ->assertActionHidden($pair)->assertActionHidden($export)->assertActionVisible($revoke)
             ->callAction($revoke, data: ['mfa_code' => $this->code($this->super)])
             ->assertHasNoActionErrors()->assertNotified();
@@ -145,7 +145,7 @@ class CryptoWalletAccessActionTest extends TestCase
         $actor->givePermissionTo(Permissions::PAYMENT_METHODS_MANAGE, Permissions::CRYPTO_WALLET_EXPORT);
         $this->actingAs($actor);
         Filament::setCurrentPanel('merchant');
-        Livewire::test(ListPaymentMethods::class)
+        Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')
             ->assertActionHidden(TestAction::make('pairWallet')->table($method))
             ->assertActionVisible(TestAction::make('revokeWallet')->table($method))
             ->callAction(TestAction::make('exportWallet')->table($method), data: [
@@ -161,7 +161,7 @@ class CryptoWalletAccessActionTest extends TestCase
         $method = $this->importWallet($this->super, 'system');
         $method->assignedMerchants()->attach($this->merchant);
         $pair = TestAction::make('pairWallet')->table($method);
-        $page = Livewire::test(ListPaymentMethods::class)->mountAction($pair)
+        $page = Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')->mountAction($pair)
             ->assertActionDataSet(['merchant_id' => null])
             ->setActionData(['mfa_code' => $this->code($this->super)])->callMountedAction()
             ->assertHasActionErrors(['merchant_id' => 'required'])
@@ -181,13 +181,61 @@ class CryptoWalletAccessActionTest extends TestCase
         $this->assertNotNull(DB::table('crypto_wallet_devices')->sole()->revoked_at);
     }
 
+    public function test_merchant_can_authorize_only_its_own_mainnet_wallet_with_explicit_consent(): void
+    {
+        $method = $this->importWallet($this->super, $this->merchant->id);
+        $method->update(['is_active' => true]);
+        $pair = TestAction::make('pairWalletChannel')->table($method);
+        $actor = $this->operator($this->merchant->id);
+        $actor->givePermissionTo(Permissions::PAYMENT_METHODS_MANAGE, Permissions::CRYPTO_WALLET_PAIR);
+        Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')->assertActionHidden($pair);
+        $this->actingAs($actor);
+        Filament::setCurrentPanel('merchant');
+        Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')->assertActionHidden($pair);
+        $actor->givePermissionTo(Permissions::CRYPTO_WALLET_TRON_SWEEP_CHECK);
+        $page = Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')
+            ->mountAction($pair)->assertActionMounted($pair)
+            ->assertMountedActionModalSee(__('wallet_access_ui.merchant_confirm'))
+            ->assertMountedActionModalDontSee(__('wallet_access_ui.channel_confirm'))
+            ->setActionData(['include_future_merchants' => true, 'allow_automatic' => true, 'mfa_code' => $this->code($actor)])
+            ->callMountedAction()->assertHasActionErrors(['confirm_merchant'])->assertNotDispatched('wallet-pairing-issued');
+        $this->assertDatabaseCount('crypto_wallet_devices', 0);
+
+        $page->setActionData(['confirm_merchant' => true, 'allow_automatic' => true, 'mfa_code' => $this->code($actor)])
+            ->callMountedAction()->assertHasNoActionErrors()
+            ->assertDispatched('wallet-pairing-issued', function (string $event, array $params) use (&$payload): bool {
+                $payload = json_decode($params['payload'], true, flags: JSON_THROW_ON_ERROR);
+
+                return $payload['binding']['owner'] === 'merchant:'.$this->merchant->id
+                    && $payload['binding']['merchant_id'] === (string) $this->merchant->id;
+            })->call('unmountAction');
+        $this->activateChannelDevice($payload['code']);
+        $this->assertDatabaseHas('crypto_wallet_devices', [
+            'actor_id' => $actor->id, 'merchant_id' => $this->merchant->id, 'assignment_id' => null,
+            'payment_method_id' => $method->id, 'sweep_mode' => 'automatic', 'expires_at' => null,
+        ]);
+        $page = Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')
+            ->mountAction(TestAction::make('walletDevices')->table($method))
+            ->assertMountedActionModalSee(__('wallet_access_ui.device.automatic'))
+            ->assertMountedActionModalSee(__('wallet_access_ui.device.no_expiry'))
+            ->call('unmountAction');
+        $page->callAction(TestAction::make('pauseWalletChannel')->table($method), data: ['mfa_code' => $this->code($actor)])
+            ->assertHasNoActionErrors()->assertNotified();
+        Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')
+            ->callAction(TestAction::make('resumeWalletChannel')->table($method), data: ['mfa_code' => $this->code($actor)])
+            ->assertHasNoActionErrors()->assertNotified();
+        $this->assertDatabaseHas('crypto_wallet_access_logs', [
+            'operation' => 'resume-channel', 'actor_id' => $actor->id, 'merchant_id' => $this->merchant->id,
+        ]);
+    }
+
     public function test_channel_authorization_requires_explicit_consent_and_is_distinct_from_per_merchant_pairing(): void
     {
         $method = $this->importWallet($this->super, 'system');
         $pair = TestAction::make('pairWalletChannel')->table($method);
-        Livewire::test(ListPaymentMethods::class)->assertActionHidden($pair);
+        Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')->assertActionHidden($pair);
         $method->update(['is_active' => true]);
-        $page = Livewire::test(ListPaymentMethods::class)->mountAction($pair)->assertActionMounted($pair)
+        $page = Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')->mountAction($pair)->assertActionMounted($pair)
             ->setActionData(['include_future_merchants' => false, 'mfa_code' => $this->code($this->super)])
             ->callMountedAction()->assertHasActionErrors(['include_future_merchants'])
             ->setActionData(['include_future_merchants' => true, 'mfa_code' => 'invalid'])
@@ -225,7 +273,7 @@ class CryptoWalletAccessActionTest extends TestCase
         $this->assertTrue($channel['can_sweep_check']);
         $this->assertSame('manual', $device->sweep_mode);
         $this->assertSame($device->binding_hash, $access->deviceHash($channel['binding'], $device));
-        Livewire::test(ListPaymentMethods::class)->mountAction(TestAction::make('walletDevices')->table($method))
+        Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')->mountAction(TestAction::make('walletDevices')->table($method))
             ->assertMountedActionModalSee('#'.$device->id.' · '.$name)->assertMountedActionModalDontSee($name, false)
             ->assertMountedActionModalSee(__('wallet_access_ui.device.manual'))->assertMountedActionModalSee(__('wallet_access_ui.device.pending'))
             ->assertMountedActionModalDontSee($payload['code'])->assertMountedActionModalDontSee($device->code_hash);
@@ -248,7 +296,7 @@ class CryptoWalletAccessActionTest extends TestCase
         $access = app(CryptoWalletAccessService::class);
         $access->pairChannel($this->super, $method, $this->code($this->super), true);
         $access->pair($this->super, $method, $this->merchant->id, $this->code($this->super));
-        $page = Livewire::test(ListPaymentMethods::class)
+        $page = Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')
             ->mountAction(TestAction::make('replaceWalletDevice')->table($method))
             ->setActionData(['include_future_merchants' => true, 'confirm_replacement' => false, 'mfa_code' => $this->code($this->super)])
             ->callMountedAction()->assertHasActionErrors(['confirm_replacement'])
@@ -264,7 +312,7 @@ class CryptoWalletAccessActionTest extends TestCase
         ]);
         $this->assertDatabaseCount('crypto_wallet_devices', 3);
         $this->assertSame('automatic', DB::table('crypto_wallet_devices')->whereNull('revoked_at')->sole()->sweep_mode);
-        Livewire::test(ListPaymentMethods::class)->mountAction(TestAction::make('walletDevices')->table($method))
+        Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')->mountAction(TestAction::make('walletDevices')->table($method))
             ->assertMountedActionModalSee('财务室新机')
             ->assertMountedActionModalSee(__('wallet_access_ui.device.automatic'))->assertMountedActionModalSee(__('wallet_access_ui.device.revoked'));
     }
@@ -291,7 +339,7 @@ class CryptoWalletAccessActionTest extends TestCase
         $pair = TestAction::make('pairWalletChannel')->table($method);
         $devices = TestAction::make('walletDevices')->table($method);
         $pairedLabel = __('crypto.wallet_checkout.'.($automatic ? 'channel_automatic' : 'channel_paired'));
-        Livewire::test(ListPaymentMethods::class)->assertSee($pairedLabel)->assertActionHidden($resume)
+        Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')->assertSee($pairedLabel)->assertActionHidden($resume)
             ->callAction($pause, data: ['mfa_code' => $this->code($this->super)])
             ->assertHasNoActionErrors()->assertActionHidden($resume)->assertActionHidden($pause)
             ->assertActionVisible($revoke)->assertActionHidden($devices)->assertActionHidden($pair);
@@ -300,7 +348,7 @@ class CryptoWalletAccessActionTest extends TestCase
         ]);
 
         $this->actingAs($owner);
-        $page = Livewire::test(ListPaymentMethods::class)->assertSee(__('crypto.wallet_checkout.channel_paused'))
+        $page = Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')->assertSee(__('crypto.wallet_checkout.channel_paused'))
             ->assertSee(__('crypto.wallet_checkout.resume_'.($automatic ? 'automatic' : 'manual')))
             ->assertActionHidden($pair)->assertActionVisible(TestAction::make('replaceWalletDevice')->table($method))
             ->mountAction($devices)->assertMountedActionModalSee(__('wallet_access_ui.device.paused'))
@@ -323,7 +371,7 @@ class CryptoWalletAccessActionTest extends TestCase
 
         $access->pauseChannel($this->super, $method, $this->code($this->super));
         $access->revokeChannel($this->super, $method, $this->code($this->super));
-        Livewire::test(ListPaymentMethods::class)->assertActionHidden($resume)->assertActionVisible($pair)
+        Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')->assertActionHidden($resume)->assertActionVisible($pair)
             ->mountAction($devices)->assertMountedActionModalSee(__('wallet_access_ui.device.revoked'))
             ->assertMountedActionModalDontSee(__('wallet_access_ui.device.no_expiry'));
         $this->assertDatabaseMissing('crypto_wallet_devices', ['revoked_at' => null]);
@@ -341,7 +389,7 @@ class CryptoWalletAccessActionTest extends TestCase
         $pause = TestAction::make('pauseWalletChannel')->table($method);
         $pair = TestAction::make('pairWalletChannel')->table($method);
         $revoke = TestAction::make('revokeWalletChannel')->table($method);
-        $page = Livewire::test(ListPaymentMethods::class)->assertActionHidden($pair)
+        $page = Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')->assertActionHidden($pair)
             ->assertActionHidden(TestAction::make('replaceWalletDevice')->table($method))
             ->assertActionHidden(TestAction::make('walletDevices')->table($method))
             ->assertActionVisible($revoke)->mountAction($pause)
@@ -367,14 +415,14 @@ class CryptoWalletAccessActionTest extends TestCase
         }
 
         $this->actingAs($owner);
-        Livewire::test(ListPaymentMethods::class)->assertActionHidden(TestAction::make('resumeWalletChannel')->table($method))->callAction($pair, data: [
+        Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')->assertActionHidden(TestAction::make('resumeWalletChannel')->table($method))->callAction($pair, data: [
             'include_future_merchants' => true, 'mfa_code' => $this->code($owner),
         ])->assertHasNoActionErrors()->assertDispatched('wallet-pairing-issued');
         $this->assertNull(DB::table('crypto_wallet_bindings')->sole()->sweep_paused_at);
         $this->assertDatabaseHas('crypto_wallet_access_logs', ['operation' => 'resume-channel', 'actor_id' => $owner->id]);
         $this->assertNotNull(DB::table('crypto_wallet_devices')->where('id', $old->id)->sole()->revoked_at);
         $this->actingAs($this->super);
-        Livewire::test(ListPaymentMethods::class)->callAction($revoke, data: ['mfa_code' => $this->code($this->super)])
+        Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')->callAction($revoke, data: ['mfa_code' => $this->code($this->super)])
             ->assertHasNoActionErrors()->assertSee(__('crypto.wallet_checkout.channel_unpaired'));
         $this->assertDatabaseHas('crypto_wallet_access_logs', ['operation' => 'revoke-channel', 'actor_id' => $this->super->id, 'item_count' => 1]);
         $this->assertDatabaseMissing('crypto_wallet_devices', ['revoked_at' => null]);
@@ -397,7 +445,7 @@ class CryptoWalletAccessActionTest extends TestCase
             'mfa_code' => $this->code($this->super),
         ]);
         $this->actingAs($owner->fresh());
-        Livewire::test(ListPaymentMethods::class)->assertActionHidden(TestAction::make('pairWalletChannel')->table($method))
+        Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')->assertActionHidden(TestAction::make('pairWalletChannel')->table($method))
             ->assertActionVisible(TestAction::make('pairWallet')->table($method));
         $roles->syncWalletPermissions($this->super, $owner, [
             'permissions' => Permissions::wallet(), 'mfa_code' => $this->code($this->super),
@@ -432,6 +480,26 @@ class CryptoWalletAccessActionTest extends TestCase
         };
     }
 
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function test_agent_and_other_merchants_cannot_grant_or_manage_the_merchants_own_sweeps(bool $agent): void
+    {
+        $method = $this->importWallet($this->super, $this->merchant->id);
+        $method->update(['is_active' => true]);
+        $operator = $this->operator($agent ? null : Merchant::query()->create(['name' => 'Another merchant', 'status' => true])->id);
+        if ($agent) {
+            $this->merchant->update(['owner_id' => $operator->id]);
+        }
+        $operator->givePermissionTo(Permissions::PAYMENT_METHODS_MANAGE, Permissions::wallet());
+        $this->actingAs($operator);
+        $access = app(CryptoWalletAccessService::class);
+        $this->assertFalse($access->canViewDevices($operator, $method));
+        $this->assertFalse($access->canStopChannel($operator, $method));
+        $this->assertFalse($access->canRevoke($operator, $method));
+        $this->expectException(AuthorizationException::class);
+        $access->pairChannel($operator, $method, $this->code($operator), true, allowAutomatic: true);
+    }
+
     public function test_super_grants_only_one_manager_then_removing_pair_revokes_existing_devices(): void
     {
         $manager = $this->operator();
@@ -463,7 +531,7 @@ class CryptoWalletAccessActionTest extends TestCase
         app(CryptoWalletAccessService::class)->pair($manager, $method, $this->merchant->id, $this->code($manager));
 
         $this->actingAs($this->super);
-        Livewire::test(ListPaymentMethods::class)
+        Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')
             ->assertActionHidden(TestAction::make('pairWallet')->table($method))
             ->assertActionHidden(TestAction::make('exportWallet')->table($method))
             ->assertActionVisible(TestAction::make('revokeWallet')->table($method));
@@ -476,21 +544,28 @@ class CryptoWalletAccessActionTest extends TestCase
 
     #[TestWith([Permissions::PAYMENT_METHODS_MANAGE])]
     #[TestWith([Permissions::CRYPTO_WALLET_PAIR])]
+    #[TestWith([Permissions::CRYPTO_WALLET_TRON_SWEEP_CHECK])]
     public function test_removing_required_role_permissions_revokes_devices_unless_other_grants_remain(string $permission): void
     {
         $roles = app(MerchantRoleProvisioningService::class);
         $templates = array_map(fn (array $definition): array => $definition['permissions'], $roles->definitions());
         $templates['payment_channel_admin'][] = Permissions::CRYPTO_WALLET_PAIR;
+        $templates['payment_channel_admin'][] = Permissions::CRYPTO_WALLET_TRON_SWEEP_CHECK;
         $roles->saveAndSync($templates);
         $role = Role::query()->where('merchant_id', $this->merchant->id)
             ->where('name', MerchantRoleProvisioningService::PAYMENT_CHANNEL_ADMIN_LABEL)->sole();
         $method = $this->importWallet($this->super, $this->merchant->id);
+        $method->update(['is_active' => true]);
         $actor = $this->operator($this->merchant->id);
         $other = $this->operator($this->merchant->id);
         $other->givePermissionTo($permission);
         foreach ([$actor, $other] as $operator) {
             $operator->assignRole($role);
-            app(CryptoWalletAccessService::class)->pair($operator, $method, $this->merchant->id, $this->code($operator));
+            if ($permission === Permissions::CRYPTO_WALLET_TRON_SWEEP_CHECK) {
+                app(CryptoWalletAccessService::class)->pairChannel($operator, $method, $this->code($operator), true);
+            } else {
+                app(CryptoWalletAccessService::class)->pair($operator, $method, $this->merchant->id, $this->code($operator));
+            }
         }
 
         $original = $templates;
@@ -499,6 +574,29 @@ class CryptoWalletAccessActionTest extends TestCase
         $roles->saveAndSync($original);
         $this->assertNotNull(DB::table('crypto_wallet_devices')->where('actor_id', $actor->id)->sole()->revoked_at);
         $this->assertNull(DB::table('crypto_wallet_devices')->where('actor_id', $other->id)->sole()->revoked_at);
+    }
+
+    public function test_reprovisioning_merchant_roles_revokes_only_the_lost_network_grant_before_permissions_return(): void
+    {
+        $method = $this->importWallet($this->super, $this->merchant->id);
+        $method->update(['is_active' => true]);
+        $actor = $this->operator($this->merchant->id);
+        $actor->givePermissionTo(Permissions::CRYPTO_WALLET_PAIR, Permissions::PAYMENT_METHODS_MANAGE);
+        $role = Role::query()->where('merchant_id', $this->merchant->id)
+            ->where('name', MerchantRoleProvisioningService::PAYMENT_CHANNEL_ADMIN_LABEL)->sole();
+        $role->givePermissionTo(Permissions::CRYPTO_WALLET_TRON_SWEEP_CHECK);
+        $actor->assignRole($role);
+        $access = app(CryptoWalletAccessService::class);
+        $grant = $access->pairChannel($actor, $method, $this->code($actor), true, allowAutomatic: true);
+        $this->activateChannelDevice(json_decode($grant, true, flags: JSON_THROW_ON_ERROR)['code']);
+        $access->pair($actor, $method, $this->merchant->id, $this->code($actor));
+
+        $this->artisan('merchants:provision-roles', ['merchant_id' => $this->merchant->id])->assertSuccessful();
+        $role->givePermissionTo(Permissions::CRYPTO_WALLET_TRON_SWEEP_CHECK);
+
+        $this->assertDatabaseHas('crypto_wallet_devices', ['sweep_mode' => 'automatic', 'token_hash' => null]);
+        $this->assertNotNull(DB::table('crypto_wallet_devices')->where('sweep_mode', 'automatic')->sole()->revoked_at);
+        $this->assertDatabaseHas('crypto_wallet_devices', ['sweep_mode' => null, 'revoked_at' => null]);
     }
 
     #[TestWith(['roles'])]

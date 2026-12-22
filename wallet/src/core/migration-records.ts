@@ -25,7 +25,7 @@ import { InputError, type PublicWallet } from './wallet.js';
 
 export interface MigrationSummary {
     sources: number;
-    platformMethods: string[];
+    pairedMethods: string[];
     addresses: number;
     transactions: number;
     pending: number;
@@ -372,10 +372,10 @@ function validateRecords(wallet: PublicWallet, raw: unknown) {
         const work = account.work;
         if (work) activeJobs.add(transfers.get(work.pending ?? '')?.job ?? transfers.get(work.previous ?? '')?.job ?? id);
     }
-    const platformMethods = [...new Set([...scopes.values()]
-        .filter(s => !s.offline && s.binding.environment === 'mainnet' && s.binding.owner.startsWith('user:'))
+    const pairedMethods = [...new Set([...scopes.values()]
+        .filter(s => !s.offline && s.origin !== 'local' && s.binding.environment === 'mainnet' && s.timestamp === null)
         .map(s => s.binding.method_id))].sort();
-    const summary = { sources: data.sources.length, platformMethods, addresses, transactions: transfers.size, pending: activeJobs.size,
+    const summary = { sources: data.sources.length, pairedMethods, addresses, transactions: transfers.size, pending: activeJobs.size,
         policies: Object.keys(data.book.accounts).length, targets: [...targets.values()] };
     return { summary, localProofs };
 }

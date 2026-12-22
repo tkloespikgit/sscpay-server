@@ -3,7 +3,7 @@
 import { readFileSync } from 'node:fs';
 import { contracts } from '../src/core/payment-config.js';
 import { readLocalFile } from '../src/core/local-file.js';
-import { fields, hash, valid } from '../src/core/sync-protocol.js';
+import { fields, valid } from '../src/core/sync-protocol.js';
 import { mainnetGenesis, tronMainnetGenesis } from '../src/core/mainnet.js';
 import { shastaGenesis } from '../src/core/tron.js';
 
@@ -85,39 +85,31 @@ export function review(asset: Asset, expectedDigest: string, text: string, mainn
     return row;
 }
 
-// Only merchant-owned wallets use deployment pins. It never writes config, contacts the server or enables funds movement.
-export function approval(asset: Asset, archive: string, scope: string, testnet: string, canary?: string): string {
-    valid(/^[1-9][0-9]{0,17}\.[1-9][0-9]{0,17}\.[0-9a-f]{64}$/.test(scope));
-    const scopeDigest = scope.split('.')[2];
-    digest(scopeDigest);
+// Optional offline comparison. Report digests never authorize a device or change server settings.
+export function checkReports(asset: Asset, archive: string, testnet: string, canary?: string): void {
     const baseline = review(asset, archive, testnet);
     if (canary !== undefined) {
         const live = review(asset, archive, canary, true);
-        valid(live.scopeDigest === scopeDigest && live.scopeDigest !== baseline.scopeDigest &&
+        valid(live.scopeDigest !== baseline.scopeDigest &&
             live.orderDigest !== baseline.orderDigest && live.independentReviewDigest !== baseline.independentReviewDigest &&
             live.receiptTx !== baseline.receiptTx && live.sweepTx !== baseline.sweepTx && live.withdrawalTx !== baseline.withdrawalTx);
     }
-    return ['v1', version, asset.toLowerCase().replace('-', '_'), scope, archive, hash(testnet),
-        canary === undefined ? '-' : hash(canary)].join(':');
 }
 
 if (import.meta.main) {
-    const [command, asset, sha, path, testnetPath, canaryPath] = process.argv.slice(2);
+    const [command, asset, sha, testnetPath, canaryPath] = process.argv.slice(2);
     try {
         valid(asset && sha && Object.hasOwn(networks, asset));
         const read = async (file: string) => (await readLocalFile(file, 16384)).toString('utf8');
         if (['template', 'canary-template'].includes(command ?? '') && process.argv.length === 5) {
             console.log(JSON.stringify(template(asset as Asset, sha, command === 'canary-template'), null, 2));
-        } else if (command === 'approve') {
-            valid(path && testnetPath && [7, 8].includes(process.argv.length) && canaryPath !== '');
-            console.log(approval(asset as Asset, sha, path, await read(testnetPath), canaryPath ? await read(canaryPath) : undefined));
         } else {
-            valid(command === 'check' && path && process.argv.length === 6);
-            review(asset as Asset, sha, await read(path));
-            console.log(asset, '测试网证据字段及金额核对通过。仍需独立核实原件、链上事实与复核人身份。主网保持关闭。');
+            valid(command === 'check' && testnetPath && [6, 7].includes(process.argv.length) && canaryPath !== '');
+            checkReports(asset as Asset, sha, await read(testnetPath), canaryPath ? await read(canaryPath) : undefined);
+            console.log(asset, '报告字段及金额核对通过。仍需独立核实原件、链上事实与复核人身份。本工具不会更改设备授权。');
         }
     } catch {
-        console.error('未通过。请核对资产、候选包摘要、测试链证据、费用、账务和独立复核。主网保持关闭。');
+        console.error('未通过。请核对资产、候选包摘要、链上证据、费用、账务和独立复核。');
         process.exitCode = 1;
     }
 }

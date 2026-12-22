@@ -53,7 +53,7 @@ function plan(step: EvmStep, selected = wallet): EvmIntent {
     const tokenUnits = '5000056';
     return {
         scope: { binding, id: scopeId(selected, origin, binding, false), origin, offline: false,
-            timestamp: new Date(Date.now() + 3600000).toISOString() },
+            timestamp: environment === 'mainnet' ? null : new Date(Date.now() + 3600000).toISOString() },
         item: { address, index: 8, ref: 'c'.repeat(64), request_ref: 'd'.repeat(64), version: 1, credited: true,
             ...(binding.merchant_id === 'channel' ? { merchant_id: '8', assignment_id: '35' } : {}),
             review: false, status: 'credited', evidence: [{ tx_hash, position, units: native ? sourceWei : tokenUnits }] },

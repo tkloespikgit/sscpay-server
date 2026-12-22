@@ -144,7 +144,7 @@ test('one order per automatic UTXO signature with the exact fee ceiling and payo
     await assert.rejects(autoSign(f.input({ ...request, items: [...request.items, ...request.items] })), InputError);
 });
 
-test('only an explicitly selected continuous policy on a permanent platform wallet may omit its expiry', async t => {
+test('a permanent channel pairing requires an explicit continuous or unattended policy to omit its expiry', async t => {
     t.after(() => clearMainnet());
     const f = fixture(2, true);
     const { backup, password, passphrase, policy } = f.grant;

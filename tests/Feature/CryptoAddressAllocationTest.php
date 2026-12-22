@@ -60,9 +60,9 @@ class CryptoAddressAllocationTest extends TestCase
             'recovery_address_0' => CryptoPublicAccountFactory::ETH_ADDRESSES[0], 'recovery_address_1' => CryptoPublicAccountFactory::ETH_ADDRESSES[1]]);
         $this->enableMainnet($method);
         $this->assertFalse(CryptoNetworkPolicy::allowsSweep('ethereum-mainnet', 'ETH', false));
-        config(['crypto-mainnet.checkout' => ['usdt_erc20']]);
+        SystemConfig::set('crypto.mainnet_merchant_checkout.eth', false);
         $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method));
-        config(['crypto-mainnet.checkout' => ['eth']]);
+        SystemConfig::set('crypto.mainnet_merchant_checkout.eth', true);
         foreach (['crypto.evm_min_confirmations.ethereum-mainnet' => '11', 'crypto.mainnet_checkout_enabled' => false,
             'crypto.mainnet_checkout.eth' => false] as $key => $value) {
             $previous = SystemConfig::get($key);

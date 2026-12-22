@@ -77,7 +77,8 @@ class CryptoWalletImportTest extends TestCase
             'merchant_id' => $this->merchant->id, 'prefix' => 'Office',
             'fee_percent' => '1.2501', 'fee_fixed' => '0.33', 'max_amount_per_transaction' => '200.01',
             'mfa_code' => $this->code(),
-        ])->callMountedAction()->assertHasNoActionErrors()->assertActionNotMounted('importWallet');
+        ])->callMountedAction()->assertHasNoActionErrors()->assertActionNotMounted('importWallet')
+            ->assertSet('activeTab', 'crypto')->assertCountTableRecords(5);
 
         $this->assertDatabaseCount('payment_methods', 5);
         $this->assertDatabaseCount('crypto_wallet_bindings', 5);
@@ -170,7 +171,7 @@ class CryptoWalletImportTest extends TestCase
         }
 
         $this->assertCount(5, CryptoNetworkPolicy::eligible($methods, $this->merchant->id));
-        config(['crypto-mainnet.checkout' => ['eth']]);
+        SystemConfig::set('crypto.mainnet_merchant_checkout.btc', false);
         $this->assertCount(5, CryptoNetworkPolicy::eligible($methods, $this->merchant->id));
         Http::assertNothingSent();
     }
@@ -184,7 +185,7 @@ class CryptoWalletImportTest extends TestCase
         $method->update(['is_active' => true]);
         $this->configureMainnetReceipts();
 
-        $page = Livewire::test(ListPaymentMethods::class)->assertSee(__('crypto.wallet_checkout.managed'))
+        $page = Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')->assertSee(__('crypto.wallet_checkout.managed'))
             ->toggleAllTableColumns(false)
             ->filterTable('merchant_id', $this->merchant->id)
             ->assertSee(__('crypto.wallet_checkout.ready'))->assertSee(__('crypto.wallet_checkout.sweep_off'));
@@ -222,8 +223,7 @@ class CryptoWalletImportTest extends TestCase
         ] + $shared->config])->save();
         $this->enableMainnet($own);
 
-        config(['crypto-mainnet.approvals' => []]);
-        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('商户自有钱包仅收款 · 配置核对通过')
+        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('商户自有钱包后台收款 · 配置核对通过')
             ->expectsOutputToContain('平台钱包后台收款 · 配置核对通过')->assertSuccessful();
         Http::assertNothingSent();
     }
@@ -269,7 +269,7 @@ class CryptoWalletImportTest extends TestCase
         $this->assertDatabaseHas('crypto_wallet_imports', ['actor_id' => $this->actor->id, 'result' => 'mfa_failed']);
         $this->assertDatabaseCount('payment_methods', 1);
 
-        Livewire::test(ListPaymentMethods::class)
+        Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')
             ->callAction(TestAction::make('duplicate')->table($method))->assertHasNoActionErrors();
         $copy = PaymentMethod::query()->whereKeyNot($method->id)->sole();
         $this->assertFalse($copy->is_active);
@@ -445,8 +445,6 @@ class CryptoWalletImportTest extends TestCase
     {
         $this->setCryptoSettings([
             'app.url' => 'https://pay.example.test', 'wallet-release.channel' => 'main', 'wallet-release.branch' => 'main',
-            'crypto-mainnet.checkout' => [], 'crypto-mainnet.sweep' => [], 'crypto-mainnet.automatic' => [],
-            'crypto-mainnet.approvals' => [], 'crypto-mainnet.btc_xpub_scopes' => [],
             'crypto.checkout_enabled' => true, 'crypto.subscriptions_enabled' => true,
             'crypto.history_enabled' => true, 'crypto.verification_enabled' => true, 'crypto.settlement_enabled' => true,
             'crypto.webhook_base_url' => 'https://hook.example.test', 'crypto.history_max_head_age_seconds' => '3600',

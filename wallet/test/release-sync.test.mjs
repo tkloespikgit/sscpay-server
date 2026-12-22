@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash, generateKeyPairSync } from 'node:crypto';
+import { generateKeyPairSync } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,14 +11,13 @@ import { releaseName, verifyRelease } from '../scripts/verify-release.mjs';
 // Mount the real publisher on an isolated local filesystem without loading a site, .env or database.
 const publish = String.raw`
     require 'vendor/autoload.php';
-    [$dir, $key, $pins, $tree] = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
+    [$dir, $key, $tree] = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
     $app = new Illuminate\Foundation\Application(getcwd());
     $app->useStoragePath($dir);
     $app->bind(Illuminate\Contracts\Foundation\MaintenanceMode::class, Illuminate\Foundation\FileBasedMaintenanceMode::class);
     $app->instance('config', new Illuminate\Config\Repository([
         'app.url' => 'https://wallet.example.test',
         'app.env' => $tree ? 'staging' : 'production',
-        'crypto-mainnet.approvals' => $pins,
         'wallet-release' => [
             'channel' => $tree ? 'dev' : 'main', 'tree' => $tree,
             'package' => $dir.'/package.json',
@@ -30,11 +29,6 @@ const publish = String.raw`
     $app->register(Illuminate\Filesystem\FilesystemServiceProvider::class);
     $wallet = $app->make(App\Services\WalletReleaseService::class);
     $result = [$wallet->sync(true), $wallet->sync(), $wallet->sync(), $wallet->current(true)];
-    foreach ($pins as $pin) {
-        [, , $slug, $scope] = explode(':', $pin);
-        $result[] = [App\Support\CryptoMainnetRollout::approved($slug, $scope, false),
-            App\Support\CryptoMainnetRollout::approved($slug, $scope, true)];
-    }
     echo json_encode($result, JSON_THROW_ON_ERROR);
 `;
 
@@ -55,35 +49,10 @@ test('Local signing, PHP promotion and end-user verification agree on all three 
     writeFileSync(trusted, publicKey.export({ format: 'pem', type: 'spki' }));
     await prepareManifests(incoming, version);
     await sealRelease(incoming, version, privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64'), key);
-    // Exercise the actual offline review CLI against this build and PHP's signed release check.
-    const hash = text => createHash('sha256').update(text).digest('hex');
-    const archive = hash('synthetic archive linux-x64');
-    const run = (...args) => execFileSync(process.execPath, ['dist/test/evidence.js', ...args], {
-        cwd: new URL('../', import.meta.url), encoding: 'utf8', timeout: 15000,
-    }).trim();
-    const report = (type, scopeDigest) => {
-        const data = JSON.parse(run(type, 'ETH', archive));
-        for (const name of Object.keys(data)) if (name.endsWith('Digest')) data[name] = hash(type + name);
-        const id = name => '0x' + hash(type + name);
-        const file = join(dir, type + '.json');
-        writeFileSync(file, JSON.stringify({ ...data, scopeDigest, receiptTx: id('receipt'), receiptBlock: id('first'),
-            sweepTx: id('sweep'), sweepBlock: id('second'), withdrawalTx: id('withdrawal'), receiptHeight: '100',
-            sweepHeight: '120', networkFee: '2', sourceBefore: '100', sourceAfter: '0', treasuryBefore: '0', treasuryAfter: '98',
-            ledgerAfterDigest: data.ledgerBeforeDigest, notificationsBefore: '1', notificationsAfter: '1',
-            result: 'reviewed', unresolvedFindings: '0' }));
-        return file;
-    };
-    const baseline = report('template', hash('testnet'));
-    const live = report('canary-template', hash('reviewed mainnet scope'));
-    const pins = [
-        run('approve', 'ETH', archive, '1.2.' + hash('manual only'), baseline),
-        run('approve', 'ETH', archive, '3.4.' + hash('reviewed mainnet scope'), baseline, live),
-    ];
     const result = execFileSync('php', ['-r', publish], {
-        cwd: new URL('../../', import.meta.url), input: JSON.stringify([dir, key, pins, null]), encoding: 'utf8', timeout: 15000,
+        cwd: new URL('../../', import.meta.url), input: JSON.stringify([dir, key, null]), encoding: 'utf8', timeout: 15000,
     });
-    const [preflight, first, second, current, ...permissions] = JSON.parse(result);
-    assert.deepEqual(permissions, [[true, false], [true, true]]);
+    const [preflight, first, second, current] = JSON.parse(result);
     assert.deepEqual([preflight.status, first.status, second.status], ['ready', 'published', 'unchanged']);
     assert.equal(current.version, version);
     assert.deepEqual(Object.keys(current.platforms), platforms);
@@ -113,8 +82,8 @@ test('tested dev bytes retain their own tree, channel and download path through 
         await finalizeTestedFiles(incoming, base, version, group);
     }
     await sealRelease(incoming, version, privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64'), key);
-    const upload = (tree, pins = []) => JSON.parse(execFileSync('php', ['-r', publish], {
-        cwd: new URL('../../', import.meta.url), input: JSON.stringify([dir, key, pins, tree]), encoding: 'utf8',
+    const upload = tree => JSON.parse(execFileSync('php', ['-r', publish], {
+        cwd: new URL('../../', import.meta.url), input: JSON.stringify([dir, key, tree]), encoding: 'utf8',
     }));
     const [preview, first, second, current] = upload(tree);
     assert.deepEqual([preview.status, first.status, second.status], ['ready', 'published', 'unchanged']);

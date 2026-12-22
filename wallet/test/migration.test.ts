@@ -76,7 +76,7 @@ test('offline move authenticates both layers, preserves the original wallet and 
     const saved = await old.session.request(save);
     assert.ok(saved.kind === 'migrationSaved', JSON.stringify(saved));
     assert.equal(saved.info.sources, 1);
-    assert.deepEqual(saved.info.platformMethods, ['42']);
+    assert.deepEqual(saved.info.pairedMethods, ['42']);
     assert.equal(old.session.unlocked, false);
     const file = await readFile(move);
     assert.equal(saved.info.digest, createHash('sha256').update(file).digest('hex'));

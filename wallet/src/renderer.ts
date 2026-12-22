@@ -26,21 +26,22 @@ let unattendedActive = false;
 // Display state only. Every authorization, signature and publication is guarded outside the renderer.
 const mainnetAccess = new Map<string, MainnetPermissions & { expires: number | null }>();
 
-function permanentChannel(scope: Scope): boolean {
-    return scope.timestamp === null && !scope.offline && scope.binding.environment === 'mainnet' &&
-        scope.binding.merchant_id === 'channel' && scope.binding.owner.startsWith('user:');
+function permanentPairing(scope: Scope): boolean {
+    const { binding: b } = scope;
+    return scope.origin !== 'local' && scope.timestamp === null && !scope.offline && b.environment === 'mainnet' &&
+        (b.merchant_id === 'channel' ? b.owner.startsWith('user:') : b.owner === 'merchant:' + b.merchant_id);
 }
 
 function paired(scope: Scope): boolean {
     if (scope.origin === 'local') return true;
-    return permanentChannel(scope) || (!scope.offline && scope.timestamp !== null && Date.parse(scope.timestamp) > Date.now());
+    return permanentPairing(scope) || (!scope.offline && scope.timestamp !== null && Date.parse(scope.timestamp) > Date.now());
 }
 
 function scopeTiming(scope: Scope): string {
     if (scope.origin === 'local') return '本机独立扫描 · 签名前再次查链';
-    if (permanentChannel(scope)) return '设备配对 · 永久有效，撤销或换机后失效';
+    if (permanentPairing(scope)) return '设备配对 · 永久有效，撤销或换机后失效';
     if (!scope.offline && scope.timestamp === new Date(0).toISOString()) return '迁移记录 · 请在原站点重新配对新设备';
-    return (scope.offline ? '离线清单 · 导出于 ' : '在线授权 · 到期于 ') + scope.timestamp;
+    return (scope.offline ? '离线清单 · 导出于 ' : readOnlyMainnet(scope) ? '仅供核对 · 到期于 ' : '在线授权 · 到期于 ') + scope.timestamp;
 }
 
 function mainnetLabel(): void {
@@ -266,7 +267,7 @@ function migrationForm(summary?: Summary): void {
         exporting ? '选择位置并导出' : '选择迁移包并核对', exporting ? '换机 · 旧电脑' : '换机 · 新电脑');
     node('moveNote').textContent = summary
         ? '钱包 ' + summary.id + ' · ' + (summary.environment === 'mainnet' ? '正式网络' : '测试网络')
-        : testnetOnly ? '测试发布版只支持测试钱包。' : '先停止旧机签名。平台主网钱包需在后台「钱包管理 → 更换设备」作废旧机授权。';
+        : testnetOnly ? '测试发布版只支持测试钱包。' : '先停止旧机签名。长期配对的主网钱包需在后台「钱包管理 → 更换设备」作废旧机授权。';
     if (summary) {
         node('back').textContent = '返回钱包';
         node('back').onclick = () => wallet(summary);
@@ -320,9 +321,9 @@ function migrationDetails(info: MigrationInfo, phase: 'saved' | 'preview' | 'res
     }
     node('movePending').textContent = info.pending + ' 条待核对。请按原交易哈希核实转账、补费和委托状态，未确认前切勿重复操作。';
     node('movePending').classList.toggle('attention', info.pending > 0);
-    if (info.platformMethods.length) {
+    if (info.pairedMethods.length) {
         node('moveMethods').hidden = false;
-        node('moveMethods').textContent = '本机记录涉及平台渠道 #' + info.platformMethods.join('、#')
+        node('moveMethods').textContent = '本机记录涉及主网渠道 #' + info.pairedMethods.join('、#')
             + '。请对照后台「授权设备」，逐个渠道更换设备，检查是否还有未列出的旧机授权。';
     }
     if (!info.targets.length) node('moveTargets').append(textElement('p', '未记录归集目标。授权前请在可信设备核对完整地址。'));
@@ -335,7 +336,7 @@ function migrationDetails(info: MigrationInfo, phase: 'saved' | 'preview' | 'res
             textElement('code', item.target));
         node('moveTargets').append(card);
     }
-    const replacement = info.platformMethods.length ? '由归属人逐个渠道选择「钱包管理 → 更换设备」。' : '';
+    const replacement = info.pairedMethods.length ? '由归属人逐个渠道选择「钱包管理 → 更换设备」。' : '';
     node('moveNext').textContent = replacement + (saved
         ? '新电脑选择「恢复迁移备份」，随后重新配对。确认恢复完成前保留旧机及备份。'
         : '在新机重新扫描或配对并同步。先核对历史和在途交易，再在本机小额试转，最后按需授权自动归集。');
@@ -563,8 +564,8 @@ function merchantLabel(scope: Scope, item?: Assignment): string {
     return '订单商户 #' + merchant + (item?.assignment_id ? ' · 分配 #' + item.assignment_id : '');
 }
 
-function readOnlyPlatformScope({ binding: b }: Scope): boolean {
-    return b.environment === 'mainnet' && b.owner.startsWith('user:') && b.merchant_id !== 'channel';
+function readOnlyMainnet(scope: Scope): boolean {
+    return scope.binding.environment === 'mainnet' && scope.origin !== 'local' && !permanentPairing(scope);
 }
 
 function scopeInfo(scope: Scope, item?: Assignment): HTMLElement {
@@ -579,7 +580,8 @@ function scopeInfo(scope: Scope, item?: Assignment): HTMLElement {
     card.append(textElement('strong', label(b.network, b.asset) + ' · ' + b.network + ' · ' + scope.origin),
         textElement('span', '钱包归属 ' + (b.owner.startsWith('merchant:') ? '商户 #' : '渠道管理员 #') + b.owner.split(':')[1]
             + '　支付渠道 #' + b.method_id + '　' + merchantLabel(scope, item) + '　绑定 v' + b.version));
-    if (readOnlyPlatformScope(scope)) card.append(textElement('small', '此来源仅供核对。归集请向支付方式归属人获取渠道配对码。'));
+    if (b.environment === 'mainnet' && b.owner.startsWith('user:') && b.merchant_id !== 'channel')
+        card.append(textElement('small', '此来源仅供核对。归集请向支付方式归属人获取渠道配对码。'));
     return card;
 }
 
@@ -738,6 +740,8 @@ function sources(summary: Summary, scopes: Scope[]): void {
         const b = scope.binding;
         if (b.merchant_id === 'channel') card.append(textElement('strong',
             '本渠道设备配对永久有效，新配对将替换原归集设备。新增商户的地址自动纳入同步。归集须另行在本机确认。'));
+        if (!offline && b.environment === 'mainnet' && b.owner.startsWith('merchant:')) card.append(textElement('strong',
+            '仅配对此商户的自有渠道。归集设备配对长期有效，重新配对将替换原设备。临时配对只供核对。归集须另行在本机确认。'));
         if (!offline && b.environment === 'mainnet') card.append(textElement('small',
             '本机首次主网配对将固定站点和保管方。移除来源后仍保留设备身份。其他保管方请创建独立钱包。'));
         card.append(textElement('code', '接收分支 ' + b.path + ' · ' + b.script),
@@ -751,8 +755,11 @@ function sources(summary: Summary, scopes: Scope[]): void {
             mainnetAccess.delete(scope.id);
             if (response?.kind === 'sources') {
                 sources(summary, response.sources);
+                const saved = response.sources.find(source => source.id === scope.id);
                 notify(offline ? '已保存离线清单。' : b.merchant_id === 'channel'
-                    ? '已配对整个渠道。请先同步地址，主网签名还需在本机单独授权。' : '只读设备已配对。', true);
+                    ? '已配对整个渠道。请先同步地址，主网签名还需在本机单独授权。'
+                    : saved && permanentPairing(saved) ? '已长期配对商户自有钱包。请先同步地址，再在本机授权主网交易。'
+                    : '只读设备已配对。', true);
             }
         };
     }
@@ -966,7 +973,7 @@ function renderMainnet(summary: Summary, status: MainnetStatus): void {
         card.append(textElement('code', b.source_fingerprint));
         if (b.contract_address) card.append(textElement('code', 'USDT 合约 ' + b.contract_address));
         card.append(textElement('small', scopeTiming(scope)));
-        const allowed = !readOnlyPlatformScope(scope) && status.available && paired(scope);
+        const allowed = !readOnlyMainnet(scope) && status.available && paired(scope);
         const options = document.createElement('div');
         options.className = 'sync-actions';
         const values = { auto: false, fund: false, delegate: false };
@@ -1755,7 +1762,7 @@ function renderAuto(summary: Summary, data: AutoStatus): void {
         <div class="sheet-top"><button id="back" class="link">返回钱包</button><span class="tag">${summary.environment === 'mainnet' ? '主网真实资金' : '仅测试网'}</span></div>
         <div class="sheet-top"><h1 tabindex="-1">自动归集</h1><button class="secondary stop" id="stopAll">全部关闭</button></div>
         <strong id="autoSummary" role="status"></strong>
-        <p>每个来源默认关闭。独立钱包只扫描授权范围，后台无法停止独立归集。已配对的平台主网渠道下的现有和新增商户共用总钱包与每日额度。先向同一总钱包成功手动归集，再试运行并授权。手动转出或更换配对前请全部关闭，已广播的交易无法撤回。</p>
+        <p>每个来源默认关闭。独立钱包只扫描授权范围，后台无法停止独立归集。代理与商户的主网钱包长期配对后，还需在后台允许自动归集。先向同一总钱包成功手动归集，再试运行并授权。手动转出或更换配对前请全部关闭，已广播的交易无法撤回。</p>
         <div class="sync-actions"><button id="refreshAuto" class="secondary">刷新状态</button>
             <button id="autoSources" class="link">管理地址来源</button><button id="exportAuto" class="link">导出脱敏异常清单</button>
         </div>
@@ -1816,7 +1823,7 @@ function renderAuto(summary: Summary, data: AutoStatus): void {
             card.append(textElement('small', '告警引用 #' + scope.id.slice(0, 10)));
             const title = label(network, asset) + (scope.origin === 'local' ? ' 索引 ' : ' 渠道 #') + method_id + ' ' + merchantLabel(scope) + ' 自动归集';
             const toggle = autoSwitch(enabled ? '已开启' : '已关闭', enabled, title);
-            toggle.disabled = !enabled && readOnlyPlatformScope(scope);
+            toggle.disabled = !enabled && readOnlyMainnet(scope);
             toggle.onclick = () => enabled ? stop('scope', scope.id) : autoSetup(summary, scope, settings);
             const status = document.createElement('div');
             status.className = 'sheet-top';
@@ -1918,6 +1925,7 @@ function autoSetup(summary: Summary, scope: Scope, saved: AutoSettings | null): 
     </section>`, 'open');
     node('back').onclick = () => autoCenter(summary);
     const info = scopeInfo(scope);
+    if (permanentPairing(scope)) info.append(textElement('small', scopeTiming(scope)));
     if (scope.binding.merchant_id === 'channel') info.append(textElement('strong', '全渠道共用一个总钱包和每日额度。授权期内新增商户自动纳入。'));
     if (contract_address) info.append(textElement('small', '登记代币合约'), textElement('code', contract_address));
     node('scopeInfo').append(info);
@@ -1973,11 +1981,11 @@ function autoSetup(summary: Summary, scope: Scope, saved: AutoSettings | null): 
     const continuous = node<HTMLInputElement>('continuous');
     const unattended = node<HTMLInputElement>('unattended');
     const duration = node<HTMLInputElement>('durationMinutes');
-    const eligible = permanentChannel(scope) || (scope.origin === 'local' && summary.environment === 'mainnet');
-    unattended.parentElement!.hidden = unattended.disabled = scope.origin === 'local';
+    const eligible = permanentPairing(scope) || (scope.origin === 'local' && summary.environment === 'mainnet');
+    unattended.parentElement!.hidden = unattended.disabled = !permanentPairing(scope);
     modes.hidden = modes.disabled = !eligible;
     if (eligible && saved?.durationMinutes === 'continuous') continuous.checked = true;
-    if (permanentChannel(scope) && saved?.durationMinutes === 'unattended') unattended.checked = true;
+    if (permanentPairing(scope) && saved?.durationMinutes === 'unattended') unattended.checked = true;
     function updateDuration(): void {
         duration.disabled = eligible && (continuous.checked || unattended.checked);
         duration.parentElement!.hidden = duration.disabled;

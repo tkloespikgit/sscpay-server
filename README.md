@@ -544,6 +544,8 @@ BAIDU_TRANSLATE_SECRET_KEY=…
 
 > 📘 更完整的上线运维配置（www-data 运行身份、目录权限、Crontab、Supervisor、logrotate、Nginx/PHP-FPM、发布流程与检查清单）见 [`doc/deployment.md`](doc/deployment.md)。
 
+**钱包授权**　0.11.0 起，主网收款与归集在后台管理。进入「支付方式 → 虚拟币」查看商户和代理的长期配对、手动或自动归集授权。无人值守须在本机另行确认。升级前请阅读[主网配置及停签](doc/deployment.md#3212-钱包主网准入与停签)，首次迁移后再移除旧配置。
+
 **独立钱包**　从 0.10.0 起可在钱包首页[扫描收款地址](doc/blockchain-local-sweep-guide.md#独立运行和可选配对)，按链上实际确认金额手动或自动归集。后台配对可选。0.10.1 支持[同一地址多次补款](doc/blockchain-local-sweep-guide.md#客户向原地址补款)，每次只归集新确认且尚未转出的来款。配对并同步地址后，已确认的归集分笔显示在订单详情的区块链信息中，不影响订单状态和商户余额。
 
 **钱包发布**　按[首次配置与验收说明](doc/deployment.md#3211-钱包本机打包与后台发布)在 Apple Silicon Mac 上准备工具和签名材料。提交钱包改动后，双击 [打包钱包.command](wallet/打包钱包.command)，或在 `wallet/` 目录执行 `npm run release -- main`（测试分支用 `npm run release -- dev`）。站点部署到对应版本后，由超级管理员到「平台管理 → 钱包版本发布」上传 `wallet/release/sscpay-wallet-signed-<完整版本>.zip`。三平台验签通过后统一发布。普通网站更新无需重新打包钱包。

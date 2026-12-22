@@ -152,6 +152,11 @@ test('unsafe storage, insecure origins, forged bindings, wrong wallet or scope a
     assert.equal(calls, 0);
     await assert.rejects(pair(sync));
     assert.equal(calls, 1);
+    const merchant = { ...binding, owner: 'merchant:' + binding.merchant_id };
+    for (const expires_at of [null, '', undefined]) {
+        const invalid = new WalletSync(store, secrets, noFile, async () => reply({ token, expires_at, binding: merchant }));
+        await assert.rejects(pair(invalid, merchant));
+    }
     assert.deepEqual(store.sources(wallet), []);
     const validSync = new WalletSync(store, secrets, noFile, async () => paired());
     const id = await pair(validSync);

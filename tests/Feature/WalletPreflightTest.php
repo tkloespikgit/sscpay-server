@@ -13,7 +13,6 @@ use App\Support\CryptoMainnetRollout;
 use App\Support\CryptoNetworkPolicy;
 use App\Support\CryptoPublicKey;
 use Database\Factories\CryptoPublicAccountFactory;
-use Database\Seeders\CryptoPaymentTemplatesSeeder;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
@@ -32,7 +31,6 @@ class WalletPreflightTest extends TestCase
     public function test_default_deployment_stays_off_and_an_invalid_rollout_never_changes_the_switches(): void
     {
         Http::preventStrayRequests();
-        config(['crypto-mainnet.checkout' => [], 'crypto-mainnet.sweep' => [], 'crypto-mainnet.automatic' => [], 'crypto-mainnet.btc_xpub_scopes' => []]);
         $event = collect(app(Schedule::class)->events())->sole(fn ($task): bool => str_contains($task->command ?? '', 'wallet:preflight'));
         $this->assertFalse($event->filtersPass($this->app));
         $this->assertTrue($event->withoutOverlapping && $event->runInBackground);
@@ -42,13 +40,9 @@ class WalletPreflightTest extends TestCase
         $this->artisan('wallet:preflight --asset=btc --method=0')->assertExitCode(2);
         $this->artisan('wallet:preflight --asset=btc --method=1 --deployed')->assertExitCode(2);
         $this->artisan('wallet:preflight --asset=btc --method=1 --environment=testnet')->assertExitCode(2);
-        config(['crypto-mainnet.checkout' => ['eth']]);
-        $this->artisan('wallet:preflight --deployed --verify-archives')->expectsOutputToContain('保持只读')->assertSuccessful();
-        config(['crypto-mainnet.checkout' => [], 'crypto-mainnet.automatic' => ['eth']]);
+        SystemConfig::set('crypto.mainnet_checkout_enabled', true);
         $this->assertTrue($event->filtersPass($this->app));
-        $this->artisan('wallet:preflight --deployed')->assertFailed();
-        config(['crypto-mainnet.sweep' => ['eth']]);
-        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('三平台发行')->assertFailed();
+        $this->artisan('wallet:preflight --deployed --verify-archives')->expectsOutputToContain('保持只读')->assertSuccessful();
         $this->assertFalse(CryptoNetworkPolicy::allowsSweep('ethereum-mainnet', 'ETH', true));
         $this->assertSame('false', SystemConfig::get('crypto.mainnet_sweep_enabled'));
         Http::assertNothingSent();
@@ -60,7 +54,7 @@ class WalletPreflightTest extends TestCase
         $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('WALLET_BASE_URL')->assertFailed();
     }
 
-    public function test_bitcoin_xpub_preflight_prints_the_required_scope_and_rechecks_it_without_wallet_archives(): void
+    public function test_bitcoin_xpub_preflight_checks_existing_grants_and_hides_the_scope_without_wallet_archives(): void
     {
         Http::preventStrayRequests();
         $method = $this->unboundBitcoinMethod();
@@ -68,25 +62,26 @@ class WalletPreflightTest extends TestCase
         $scope = BitcoinXpubCheckout::scope($this->merchant->id, $method->id);
         $this->assertNotNull($scope);
         $this->artisan('wallet:preflight', ['--asset' => 'btc', '--method' => $method->id])
-            ->doesntExpectOutputToContain('SSCPAY_MAINNET_BTC_XPUB_SCOPES=')->assertFailed();
+            ->doesntExpectOutputToContain($scope)->assertFailed();
         $this->artisan('wallet:preflight', $args)
-            ->expectsOutput('SSCPAY_MAINNET_BTC_XPUB_SCOPES='.$scope)
+            ->doesntExpectOutputToContain($scope)
             ->doesntExpectOutputToContain(substr($method->config['extended_public_key'], 0, 12))
             ->assertFailed();
         $this->artisan('wallet:preflight', ['--merchant' => $this->merchant->id + 1] + $args)
-            ->doesntExpectOutputToContain('SSCPAY_MAINNET_BTC_XPUB_SCOPES=')
+            ->doesntExpectOutputToContain($scope)
             ->assertFailed();
 
-        config(['crypto-mainnet.btc_xpub_scopes' => [$scope], 'app.wallet_base_url' => 'https://api.example.test']);
+        $this->grantBitcoinScope($scope);
+        config(['app.wallet_base_url' => 'https://api.example.test']);
         $event = collect(app(Schedule::class)->events())->sole(fn ($task): bool => str_contains($task->command ?? '', 'wallet:preflight'));
         $this->assertTrue($event->filtersPass($this->app));
         $this->artisan('wallet:preflight', $args)->assertSuccessful();
         $this->artisan('wallet:preflight --asset=btc')->expectsOutputToContain('配置核对通过')->assertSuccessful();
         $this->artisan('wallet:preflight --deployed --verify-archives')->expectsOutputToContain('配置核对通过')->assertSuccessful();
 
-        config(['crypto-mainnet.btc_xpub_scopes' => [$scope, 'invalid']]);
+        DB::table('crypto_btc_xpub_authorizations')->update(['scope' => 'invalid']);
         $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('收款授权范围')->assertFailed();
-        config(['crypto-mainnet.btc_xpub_scopes' => [$scope]]);
+        DB::table('crypto_btc_xpub_authorizations')->update(['scope' => $scope]);
         SystemConfig::set('crypto.mainnet_checkout.btc', false);
         $this->artisan('wallet:preflight', $args)->assertFailed();
         $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('主网收款总开关')->assertFailed();
@@ -104,14 +99,14 @@ class WalletPreflightTest extends TestCase
         $method = $this->unboundBitcoinMethod();
         $scope = BitcoinXpubCheckout::scope($this->merchant->id, $method->id);
         $this->assertNotNull($scope);
-        config(['crypto-mainnet.btc_xpub_scopes' => [$scope], 'crypto-mainnet.checkout' => ['btc']]);
+        $this->grantBitcoinScope($scope);
         $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('手填 xpub 仅收款 · 配置核对通过')
             ->doesntExpectOutputToContain('三平台发行')->assertSuccessful();
 
-        config(['crypto-mainnet.btc_xpub_scopes' => []]);
+        DB::table('crypto_btc_xpub_authorizations')->update(['revoked_at' => now()]);
         $this->enableMainnet($method);
         $this->artisan('wallet:preflight --deployed')->assertSuccessful();
-        config(['crypto-mainnet.btc_xpub_scopes' => [$scope]]);
+        $this->grantBitcoinScope($scope);
         $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('收款授权范围')->assertFailed();
         Http::assertNothingSent();
     }
@@ -121,32 +116,29 @@ class WalletPreflightTest extends TestCase
         Http::preventStrayRequests();
         $method = $this->unboundBitcoinMethod();
         $this->enableMainnet($method);
-        config(['crypto-mainnet.checkout' => [], 'crypto-mainnet.approvals' => []]);
         $this->mock(WalletReleaseService::class)->shouldNotReceive('current');
         $args = ['--asset' => 'btc', '--merchant' => $this->merchant->id, '--method' => $method->id];
 
         $this->artisan('wallet:preflight', ['--asset' => 'btc', '--method' => $method->id])
             ->doesntExpectOutputToContain('scopeRef=')->assertFailed();
-        $this->artisan('wallet:preflight', $args)->expectsOutputToContain('scopeRef=')
-            ->expectsOutputToContain('商户自有钱包仅收款 · 配置核对通过')->assertSuccessful();
+        $this->artisan('wallet:preflight', $args)->doesntExpectOutputToContain('scopeRef=')
+            ->expectsOutputToContain('商户自有钱包后台收款 · 配置核对通过')->assertSuccessful();
         $event = collect(app(Schedule::class)->events())->sole(fn ($task): bool => str_contains($task->command ?? '', 'wallet:preflight'));
         $this->assertTrue($event->filtersPass($this->app));
         $this->artisan('wallet:preflight --deployed --verify-archives')
-            ->expectsOutputToContain('商户自有钱包仅收款 · 配置核对通过')->assertSuccessful();
-        config(['crypto-mainnet.checkout' => ['btc']]);
-        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('商户自有钱包仅收款')->assertSuccessful();
+            ->expectsOutputToContain('商户自有钱包后台收款 · 配置核对通过')->assertSuccessful();
+        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('商户自有钱包后台收款')->assertSuccessful();
         SystemConfig::set('crypto.mainnet_checkout.btc', false);
         $this->artisan('wallet:preflight', $args)->expectsOutputToContain('未通过 钱包主网收款')->assertFailed();
-        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('商户自有钱包仅收款 · 未通过 钱包主网收款')
-            ->doesntExpectOutputToContain('钱包验收范围')->assertFailed();
+        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('保持只读')->assertSuccessful();
         SystemConfig::set('crypto.mainnet_checkout.btc', true);
-        config(['crypto-mainnet.checkout' => ['eth']]);
+        SystemConfig::set('crypto.mainnet_merchant_checkout.btc', false);
         $this->artisan('wallet:preflight', $args)->expectsOutputToContain('未通过 钱包主网收款')->assertFailed();
 
-        config(['crypto-mainnet.checkout' => [], 'crypto-mainnet.sweep' => ['btc']]);
+        $this->setCryptoSettings(['crypto.mainnet_merchant_checkout.btc' => true, 'crypto.mainnet_sweep_enabled' => true, 'crypto.mainnet_sweep.btc' => true]);
         $this->mock(WalletReleaseService::class)->shouldReceive('current')->once()->andReturnNull();
-        $this->artisan('wallet:preflight', $args)->expectsOutputToContain('商户自有钱包仅收款 · 配置核对通过')
-            ->expectsOutputToContain('归集验收 · 未通过 钱包三平台发行、钱包验收范围、主网归集')->assertFailed();
+        $this->artisan('wallet:preflight', $args)->expectsOutputToContain('商户自有钱包后台收款 · 配置核对通过')
+            ->expectsOutputToContain('归集验收 · 未通过 钱包正式版三平台验签')->assertFailed();
         $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method));
         Http::assertNothingSent();
     }
@@ -161,7 +153,7 @@ class WalletPreflightTest extends TestCase
 
         $this->artisan('wallet:preflight --deployed --verify-archives')
             ->expectsOutputToContain('平台钱包后台收款 · 配置核对通过')->assertSuccessful();
-        config(['crypto-mainnet.checkout' => ['eth']]);
+        SystemConfig::set('crypto.mainnet_merchant_checkout.btc', false);
         $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('平台钱包后台收款 · 配置核对通过')
             ->doesntExpectOutputToContain('ethereum-mainnet')->assertSuccessful();
         $this->artisan('wallet:preflight', $args)->doesntExpectOutputToContain('scopeRef=')
@@ -169,7 +161,6 @@ class WalletPreflightTest extends TestCase
         SystemConfig::set('crypto.mainnet_checkout.btc', false);
         $this->artisan('wallet:preflight', $args)->expectsOutputToContain('未通过 钱包主网收款')->assertFailed();
         SystemConfig::set('crypto.mainnet_checkout.btc', true);
-        config(['crypto-mainnet.checkout' => []]);
         SystemConfig::set('crypto.history_enabled', false);
         $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('平台钱包后台收款 · 未通过 收款服务')->assertFailed();
         SystemConfig::set('crypto.history_enabled', true);
@@ -204,10 +195,6 @@ class WalletPreflightTest extends TestCase
         $method = $this->unboundBitcoinMethod();
         $this->bindPlatformBitcoin($method);
         $this->mockPlatformWalletRelease();
-        $scope = 'channel.'.$method->id.'.'.hash('sha256', 'previous scope');
-        $pin = implode(':', ['v1', '0.9.5', 'btc', $scope, hash('sha256', 'mocked wallet release'), hash('sha256', 'testnet'), hash('sha256', 'canary')]);
-        config(['crypto-mainnet.sweep' => ['btc'], 'crypto-mainnet.automatic' => ['btc'], 'crypto-mainnet.approvals' => [$pin]]);
-        $this->assertFalse(CryptoMainnetRollout::approved('btc', $scope, false));
         $this->assertFalse(CryptoNetworkPolicy::allowsSweep('bitcoin-mainnet', 'BTC', false, channel: true));
         SystemConfig::set('crypto.mainnet_sweep_enabled', true);
         $this->assertFalse(CryptoNetworkPolicy::allowsSweep('bitcoin-mainnet', 'BTC', false, channel: true));
@@ -215,17 +202,16 @@ class WalletPreflightTest extends TestCase
         $this->assertTrue(CryptoNetworkPolicy::allowsSweep('bitcoin-mainnet', 'BTC', false, channel: true));
         $this->assertFalse(CryptoNetworkPolicy::allowsSweep('bitcoin-mainnet', 'BTC', true, channel: true));
         $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('归集验收 · 配置核对通过')->assertSuccessful();
-        config(['crypto-mainnet.sweep' => [], 'crypto-mainnet.automatic' => [], 'crypto-mainnet.approvals' => []]);
         SystemConfig::set('crypto.mainnet_platform_automatic_enabled', true);
         $this->assertTrue(CryptoNetworkPolicy::allowsSweep('bitcoin-mainnet', 'BTC', true, channel: true));
-        $this->assertFalse(CryptoNetworkPolicy::allowsSweep('bitcoin-mainnet', 'BTC', true));
+        $this->assertTrue(CryptoNetworkPolicy::allowsSweep('bitcoin-mainnet', 'BTC', true));
         SystemConfig::set('crypto.mainnet_checkout_enabled', false);
         $event = collect(app(Schedule::class)->events())->sole(fn ($task): bool => str_contains($task->command ?? '', 'wallet:preflight'));
         $this->assertTrue($event->filtersPass($this->app));
         $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('仅检查归集 · 配置核对通过')->assertSuccessful();
         SystemConfig::set('crypto.sweep_paused', true);
         $this->assertFalse(CryptoNetworkPolicy::allowsSweep('bitcoin-mainnet', 'BTC', true, channel: true));
-        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('未通过 平台钱包主网归集、平台钱包自动归集')->assertFailed();
+        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('未通过 主网归集、自动归集')->assertFailed();
         Http::assertNothingSent();
     }
 
@@ -254,7 +240,6 @@ class WalletPreflightTest extends TestCase
         $other->update(['status' => false]);
         $this->artisan('wallet:preflight', ['--merchant' => $other->id] + $args)->assertFailed();
         $this->artisan('wallet:preflight --deployed')->assertSuccessful();
-        $this->assertSame([], config('crypto-mainnet.approvals'));
         Http::assertNothingSent();
     }
 
@@ -297,7 +282,7 @@ class WalletPreflightTest extends TestCase
         $this->mockPlatformWalletRelease('0.9.4');
         $this->assertFalse(CryptoMainnetRollout::platformReleaseReady());
         $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('归集验收 · 未通过 钱包正式版三平台验签')->assertFailed();
-        $this->mockPlatformWalletRelease();
+        $this->mockPlatformWalletRelease('0.9.5');
         $this->assertTrue(CryptoMainnetRollout::platformReleaseReady());
         config(['wallet-release.channel' => 'dev', 'wallet-release.branch' => 'dev']);
         $this->assertFalse(CryptoMainnetRollout::platformReleaseReady());
@@ -368,10 +353,9 @@ class WalletPreflightTest extends TestCase
         $own->config = collect($entries)->firstWhere('template_tag', 'crypto_ethereum_eth')['config'];
         $own->saveOrFail();
         $this->enableMainnet($own);
-        $this->setCryptoSettings(['crypto-mainnet.sweep' => ['btc'], 'crypto-mainnet.automatic' => ['btc'],
-            'crypto-mainnet.approvals' => [], 'crypto.mainnet_sweep_enabled' => true, 'crypto.mainnet_sweep.btc' => true]);
+        $this->setCryptoSettings(['crypto.mainnet_sweep_enabled' => true, 'crypto.mainnet_sweep.btc' => true]);
         $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('归集验收 · 配置核对通过')
-            ->expectsOutputToContain('商户自有钱包仅收款 · 配置核对通过')->assertSuccessful();
+            ->expectsOutputToContain('商户自有钱包后台收款 · 配置核对通过')->assertSuccessful();
         Http::assertNothingSent();
     }
 
@@ -384,25 +368,24 @@ class WalletPreflightTest extends TestCase
         $method->method_code = 'platform_btc';
         $method->config = collect($entries)->firstWhere('template_tag', 'crypto_bitcoin_btc')['config'];
         $this->bindPlatformBitcoin($method);
-        config(['crypto-mainnet.btc_xpub_scopes' => ['invalid']]);
+        $this->grantBitcoinScope($this->merchant->id.'.'.$own->id.'.invalid');
 
         $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('手填 xpub 仅收款 · 未通过 手填 xpub 收款授权范围')
             ->expectsOutputToContain('平台钱包后台收款 · 配置核对通过')->assertFailed();
-        config(['crypto-mainnet.btc_xpub_scopes' => []]);
+        DB::table('crypto_btc_xpub_authorizations')->update(['revoked_at' => now()]);
         $this->enableMainnet($own);
-        config(['crypto-mainnet.checkout' => ['eth']]);
-        $this->artisan('wallet:preflight --asset=btc')->expectsOutputToContain('商户自有钱包仅收款 · 未通过 钱包主网收款')
+        SystemConfig::set('crypto.mainnet_merchant_checkout.btc', false);
+        $this->artisan('wallet:preflight --asset=btc')->expectsOutputToContain('商户自有钱包后台收款 · 未通过 钱包主网收款')
             ->expectsOutputToContain('平台钱包后台收款 · 配置核对通过')->assertFailed();
 
-        $this->setCryptoSettings(['crypto-mainnet.checkout' => [], 'crypto-mainnet.sweep' => ['btc'],
+        $this->setCryptoSettings(['crypto.mainnet_merchant_checkout.btc' => true,
             'crypto.mainnet_sweep_enabled' => true, 'crypto.mainnet_sweep.btc' => true]);
         $this->artisan('wallet:preflight --deployed --verify-archives')->expectsOutputToContain('归集验收 · 配置核对通过')->assertSuccessful();
-        config(['crypto-mainnet.approvals' => []]);
-        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('归集验收 · 未通过 钱包验收范围')->assertFailed();
+        DB::table('crypto_wallet_bindings')->where('payment_method_id', $own->id)->update(['sweep_paused_at' => now()]);
         $this->artisan('wallet:preflight', ['--asset' => 'btc', '--method' => $method->id])
             ->expectsOutputToContain('归集验收 · 配置核对通过')->assertSuccessful();
         $this->artisan('wallet:preflight', ['--asset' => 'btc', '--method' => $own->id, '--merchant' => $this->merchant->id])
-            ->expectsOutputToContain('归集验收 · 未通过 钱包验收范围')->assertFailed();
+            ->expectsOutputToContain('归集验收 · 未通过 渠道归属人权限或暂停状态')->assertFailed();
         Http::assertNothingSent();
     }
 
@@ -430,7 +413,7 @@ class WalletPreflightTest extends TestCase
         $merchant = $this->merchant->id;
         $scope = BitcoinXpubCheckout::scope($merchant, $method->id);
         $this->assertNotNull($scope);
-        config(['crypto-mainnet.btc_xpub_scopes' => [$scope]]);
+        $this->grantBitcoinScope($scope);
         $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method));
         $original = $method->config;
         foreach (['extended_public_key' => CryptoPublicAccountFactory::EXAMPLE_TPUB,
@@ -450,36 +433,6 @@ class WalletPreflightTest extends TestCase
         $this->assertNull(BitcoinXpubCheckout::scope($merchant, $method->id));
         $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method));
         Http::assertNothingSent();
-    }
-
-    private function unboundBitcoinMethod(): PaymentMethod
-    {
-        $this->createMerchantAndApplication();
-        $this->seed(CryptoPaymentTemplatesSeeder::class);
-        $map = PaymentMethodConfigMap::query()->where('payment_config_tag', 'crypto_bitcoin_btc')->sole();
-        $addresses = CryptoAddressAllocationTest::mainnetTemplates()['BTC'][2];
-        $this->setCryptoSettings([
-            'app.url' => 'https://pay.example.test', 'wallet-release.public_key' => null,
-            'wallet-release.channel' => 'main', 'wallet-release.branch' => 'main',
-            'crypto-mainnet.checkout' => [], 'crypto-mainnet.sweep' => [], 'crypto-mainnet.automatic' => [],
-            'crypto-mainnet.approvals' => [], 'crypto-mainnet.btc_xpub_scopes' => [],
-            'crypto.checkout_enabled' => true, 'crypto.subscriptions_enabled' => true, 'crypto.history_enabled' => true,
-            'crypto.verification_enabled' => true, 'crypto.settlement_enabled' => true,
-            'crypto.mainnet_checkout_enabled' => true, 'crypto.mainnet_checkout.btc' => true,
-            'crypto.utxo_min_confirmations.bitcoin-mainnet' => '6',
-            'crypto.genesis_hashes.bitcoin-mainnet' => CryptoNetworkPolicy::GENESIS['bitcoin-mainnet'],
-            'crypto.webhook_base_url' => 'https://hook.example.test', 'crypto.api_key' => 'local-test-only',
-            'crypto.mainnet_hmac_secret' => 'fake-mainnet-local-testing-only', 'crypto.history_max_head_age_seconds' => '3600',
-        ]);
-
-        return PaymentMethod::create([
-            'merchant_id' => $this->merchant->id, 'method_code' => 'btc', 'method_name' => 'BTC', 'payment_type' => 'crypto',
-            'is_active' => true, 'config_map_id' => $map->id,
-            'config' => array_replace(array_column($map->fields, 'default', 'key'), [
-                'extended_public_key' => CryptoPublicAccountFactory::EXAMPLE_XPUB,
-                'recovery_address_0' => $addresses[0], 'recovery_address_1' => $addresses[1],
-            ]),
-        ]);
     }
 
     public function test_testnet_probe_reads_only_the_selected_chain_and_detects_wrong_network(): void
@@ -506,64 +459,58 @@ class WalletPreflightTest extends TestCase
         $method = PaymentMethod::findOrFail($checkout->payment_method_id);
         $method->update(['config' => array_replace($method->config, ['network' => 'ethereum-mainnet'])]);
         $this->enableMainnet($method);
-        $scope = $this->approveWalletRollout($method, $this->merchant->id);
+        $this->approveWalletRollout($method, $this->merchant->id);
         $this->setCryptoSettings(['crypto.mainnet_sweep_enabled' => true, 'crypto.mainnet_sweep.eth' => true,
-            'crypto-mainnet.sweep' => ['eth'], 'crypto-mainnet.automatic' => ['eth']]);
-        $this->assertTrue(CryptoMainnetRollout::approved('eth', $scope, true));
+            'crypto.mainnet_platform_automatic_enabled' => true]);
+        $this->assertTrue(CryptoMainnetRollout::platformReleaseReady());
         $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method));
         $this->assertTrue(CryptoNetworkPolicy::allowsSweep('ethereum-mainnet', 'ETH', true));
 
         config(['wallet-release.channel' => 'dev']);
-        $this->assertFalse(CryptoMainnetRollout::approved('eth', $scope, false));
+        $this->assertFalse(CryptoMainnetRollout::platformReleaseReady());
         $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method));
         $this->assertFalse(CryptoNetworkPolicy::allowsSweep('ethereum-mainnet', 'ETH', false));
         $this->assertFalse(CryptoNetworkPolicy::allowsSweep('ethereum-mainnet', 'ETH', true));
         $this->assertTrue(CryptoNetworkPolicy::allowsSweep('ethereum-sepolia', 'ETH', true));
         $this->artisan('wallet:preflight --deployed --verify-archives')->expectsOutputToContain('发布渠道')->assertFailed();
         config(['wallet-release.channel' => 'main', 'wallet-release.branch' => 'dev']);
-        $this->assertFalse(CryptoMainnetRollout::approved('eth', $scope, true));
+        $this->assertFalse(CryptoMainnetRollout::platformReleaseReady());
         $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method));
         $this->assertFalse(CryptoNetworkPolicy::allowsSweep('ethereum-mainnet', 'ETH', true));
         $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('发布渠道')->assertFailed();
         Http::assertNothingSent();
     }
 
-    public function test_release_and_scope_pins_separate_manual_trial_from_automatic_and_never_follow_a_changed_site(): void
+    public function test_merchant_automation_uses_backend_switches_and_the_exact_live_binding(): void
     {
         Http::preventStrayRequests();
         [$checkout] = $this->checkoutFixture();
         $method = PaymentMethod::findOrFail($checkout->payment_method_id);
         $method->update(['config' => array_replace($method->config, ['network' => 'ethereum-mainnet'])]);
+        $method->configMap->update(['payment_config_tag' => 'crypto_ethereum_eth']);
         $this->enableMainnet($method);
         $id = $this->merchant->id;
         $args = ['--asset' => 'eth', '--merchant' => $id, '--method' => $method->id];
-        $scope = $this->approveWalletRollout($method, $id, false);
+        $this->approveWalletRollout($method, $id, false);
         config(['app.wallet_base_url' => 'https://api.example.test']);
         $this->setCryptoSettings(['crypto.mainnet_sweep_enabled' => true, 'crypto.mainnet_sweep.eth' => true,
-            'crypto-mainnet.sweep' => ['eth']]);
-        $this->artisan('wallet:preflight', $args)->expectsOutputToContain($scope)->assertSuccessful();
-        $this->assertFalse(CryptoMainnetRollout::approved('eth', $scope, true));
-        config(['crypto-mainnet.automatic' => ['eth']]);
-        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('验收范围')->assertFailed();
-        $this->approveWalletRollout($method, $id);
+            'crypto.mainnet_platform_automatic_enabled' => false]);
+        $this->artisan('wallet:preflight', $args)->expectsOutputToContain('归集验收 · 配置核对通过')->assertSuccessful();
+        $this->assertFalse(CryptoNetworkPolicy::allowsSweep('ethereum-mainnet', 'ETH', true));
+        $this->mockPlatformWalletRelease('0.10.1');
+        $this->assertTrue(CryptoMainnetRollout::platformReleaseReady());
+        $this->assertFalse(CryptoMainnetRollout::platformReleaseReady(merchantOwned: true));
+        $this->artisan('wallet:preflight', $args)->expectsOutputToContain('0.11.0')->assertFailed();
+        $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method));
+        $this->mockPlatformWalletRelease();
+        SystemConfig::set('crypto.mainnet_platform_automatic_enabled', true);
+        $this->assertTrue(CryptoNetworkPolicy::allowsSweep('ethereum-mainnet', 'ETH', true));
         $this->artisan('wallet:preflight --deployed --verify-archives')->assertSuccessful();
-        $this->artisan('wallet:preflight', ['--merchant' => $id + 1] + $args)->doesntExpectOutputToContain($scope)->assertFailed();
-        $this->assertFalse(CryptoMainnetRollout::approved('usdt_erc20', $scope, true));
-        $pin = config('crypto-mainnet.approvals')[$scope];
-        foreach ([$pin.':extra', str_replace('0.9.5', '0.9.1', $pin), str_replace(hash('sha256', 'mocked wallet release'), hash('sha256', 'other'), $pin)] as $invalid) {
-            config(['crypto-mainnet.approvals' => [$invalid]]);
-            $this->assertFalse(CryptoMainnetRollout::approved('eth', $scope, false));
-            $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method));
-        }
-        config(['crypto-mainnet.approvals' => [$pin, $pin]]);
-        $this->assertFalse(CryptoMainnetRollout::approved('eth', $scope, false));
-        $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method));
-        config(['crypto-mainnet.approvals' => [$pin]]);
-        $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method));
-        config(['crypto-mainnet.checkout' => []]);
+        $this->artisan('wallet:preflight', ['--merchant' => $id + 1] + $args)->assertFailed();
+        $this->assertFalse(CryptoMainnetRollout::merchantReady($method->id, 'usdt_erc20', $id));
+        $this->assertTrue(CryptoMainnetRollout::merchantReady($method->id, 'eth', $id));
         SystemConfig::set('crypto.mainnet_checkout_enabled', false);
         $this->artisan('wallet:preflight', $args)->expectsOutputToContain('仅检查归集')->assertSuccessful();
-        config(['crypto-mainnet.checkout' => ['eth']]);
         SystemConfig::set('crypto.mainnet_checkout_enabled', true);
         foreach (['http://wallet.test', 'https://wallet.test:443', 'https://wallet.test.', 'https://wallet.test:70001'] as $invalid) {
             config(['app.url' => $invalid]);
@@ -571,7 +518,7 @@ class WalletPreflightTest extends TestCase
             $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method));
         }
         config(['app.url' => 'https://another.example.test']);
-        $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('验收范围')->assertFailed();
+        $this->artisan('wallet:preflight --deployed')->assertSuccessful();
         $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method));
         Http::assertNothingSent();
     }

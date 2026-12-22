@@ -140,6 +140,7 @@ class CryptoRuntimeSettingsTest extends TestCase
     public function test_switch_service_checks_totp_even_if_the_form_is_bypassed(string $name): void
     {
         $actor = User::factory()->create(['is_super_admin' => true, 'status' => true]);
+        SystemConfig::set('crypto.'.$name, false);
         $record = SystemConfig::where('config_key', 'crypto.'.$name)->sole();
         $this->expectException(ValidationException::class);
         $this->expectExceptionMessage(__('admin.finance.security.not_bound'));
@@ -152,6 +153,7 @@ class CryptoRuntimeSettingsTest extends TestCase
             'checkout master' => ['mainnet_checkout_enabled'],
             'sweep master' => ['mainnet_sweep_enabled'],
             'platform automation' => ['mainnet_platform_automatic_enabled'],
+            'merchant checkout' => ['mainnet_merchant_checkout.eth'],
             'asset checkout' => ['mainnet_checkout.eth'],
             'asset sweep' => ['mainnet_sweep.usdt_erc20'],
         ];
@@ -195,6 +197,7 @@ class CryptoRuntimeSettingsTest extends TestCase
     public function test_runtime_settings_validate_at_the_save_boundary(string $name, mixed $value): void
     {
         $actor = User::factory()->create(['is_super_admin' => true, 'status' => true]);
+        SystemConfig::set('crypto.'.$name, false);
         $record = SystemConfig::where('config_key', 'crypto.'.$name)->sole();
         $this->expectException(ValidationException::class);
         app(CryptoRuntimeSettingsService::class)->save($actor, $record, [
