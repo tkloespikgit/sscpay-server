@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmS
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { archiveName, manifest, releaseName, sha256 } from '../scripts/verify-release.mjs';
-import { releaseUi } from '../scripts/release-ci.mjs';
+import { releaseUi, updateTrust } from '../scripts/release-ci.mjs';
 
 const { version } = JSON.parse(readFileSync('package.json'));
 const host = process.platform + '-' + process.arch;
@@ -45,6 +45,9 @@ async function inspect(t, platform) {
     assert.equal(pkg.name, packageName);
     assert.equal(pkg.releaseChannel, channel);
     assert.equal(pkg.mainnetEligible, channel === 'main');
+    const pins = updateTrust(channel);
+    assert.equal(pkg.updatePublicKey, pins.updatePublicKey);
+    assert.equal(pkg.windowsCertSha256, pins.windowsCertSha256);
     const sources = readdirSync('src', { recursive: true })
         .filter(file => file.endsWith('.ts') || file.endsWith('.cts'))
         .map(file => join('dist/src', file.replace(/ts$/, 'js')));

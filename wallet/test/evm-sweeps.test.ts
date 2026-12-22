@@ -55,13 +55,14 @@ async function fixture(t: TestContext, token = true, mainnet = false) {
     };
     const register = async (index = 2, merchant = '7', owner = 'user:42', lifetime = 3600000) => {
         const binding: Binding = {
-            ref: hash(owner + merchant), owner, merchant_id: merchant, method_id: '22', version: 1,
+            ref: hash(owner + merchant), owner, merchant_id: mainnet && owner.startsWith('user:') ? 'channel' : merchant, method_id: '22', version: 1,
             asset: branch.asset, network: branch.network, script: branch.script, environment: currentWallet.summary.environment,
             source_fingerprint: branch.fingerprint, path: branch.path, contract_address: token ? tokenAddress : null,
         };
         const id = scopeId(currentWallet, origin, binding, false);
         const scope = { id, binding, offline: false, origin, timestamp: new Date(Date.now() + lifetime).toISOString() };
         const item: Item = {
+            ...(binding.merchant_id === 'channel' ? { merchant_id: merchant, assignment_id: '45' } : {}),
             index, ref: hash('item' + index), request_ref: hash('req' + index), address: derivePublicAddress(branch, index),
             credited: true, review: false, status: 'credited', version: 1,
             evidence: [{ tx_hash: hash('tx' + index), position: token ? 'log:7' : 'native:0', units: token ? '98000001' : '100000000000000000' }],

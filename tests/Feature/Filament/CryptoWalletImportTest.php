@@ -150,23 +150,62 @@ class CryptoWalletImportTest extends TestCase
         Http::assertNothingSent();
     }
 
-    public function test_assigned_system_wallet_still_requires_approval_for_the_order_merchant(): void
+    public function test_new_platform_wallet_receives_all_five_assets_by_assignment_without_deployment_settings(): void
+    {
+        Http::preventStrayRequests();
+        $preview = $this->preview();
+        $this->imports->import($this->actor, $preview, ['merchant_id' => 'system'] + $this->importData(array_keys($preview['templates'])));
+        $this->configureMainnetReceipts();
+        $methods = PaymentMethod::query()->get();
+        $this->assertCount(5, $methods);
+
+        foreach ($methods as $method) {
+            $this->assertFalse($method->is_active);
+            $method->update(['is_active' => true]);
+        }
+        $this->assertCount(0, CryptoNetworkPolicy::eligible($methods, $this->merchant->id));
+        foreach ($methods as $method) {
+            Livewire::test(EditPaymentMethod::class, ['record' => $method->id])
+                ->call('setMerchantAuthorization', $this->merchant->id, true);
+        }
+
+        $this->assertCount(5, CryptoNetworkPolicy::eligible($methods, $this->merchant->id));
+        config(['crypto-mainnet.checkout' => ['eth']]);
+        $this->assertCount(5, CryptoNetworkPolicy::eligible($methods, $this->merchant->id));
+        Http::assertNothingSent();
+    }
+
+    public function test_platform_wallet_displays_independent_receipt_and_sweep_status_for_the_selected_merchant(): void
     {
         Http::preventStrayRequests();
         $this->imports->import($this->actor, $this->preview(), ['merchant_id' => 'system'] + $this->importData(['crypto_bitcoin_btc']));
         $method = PaymentMethod::query()->sole();
+        $method->assignedMerchants()->attach($this->merchant);
         $method->update(['is_active' => true]);
-        $method->assignedMerchants()->attach($this->merchant->id);
         $this->configureMainnetReceipts();
-        config(['crypto-mainnet.checkout' => ['btc']]);
 
-        $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method, $this->merchant->id));
-        $this->approveWalletRollout($method, $this->merchant->id);
-        $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method, $this->merchant->id));
+        $page = Livewire::test(ListPaymentMethods::class)->assertSee(__('crypto.wallet_checkout.managed'))
+            ->toggleAllTableColumns(false)
+            ->filterTable('merchant_id', $this->merchant->id)
+            ->assertSee(__('crypto.wallet_checkout.ready'))->assertSee(__('crypto.wallet_checkout.sweep_off'));
+        $this->setCryptoSettings(['crypto.mainnet_sweep_enabled' => true, 'crypto.mainnet_sweep.btc' => true]);
+        $page->call('$refresh')->assertSee(__('crypto.wallet_checkout.sweep_pending'));
+        $this->mockPlatformWalletRelease('0.9.4');
+        $page->call('$refresh')->assertSee(__('crypto.wallet_checkout.ready'))->assertSee(__('crypto.wallet_checkout.sweep_pending'));
+        $this->mockPlatformWalletRelease();
+        $page->call('$refresh')->assertSee(__('crypto.wallet_checkout.sweep_approved'))
+            ->assertSee(__('crypto.wallet_checkout.channel_unpaired'));
+        $other = Merchant::create(['name' => 'Second merchant', 'status' => true]);
+        $method->assignedMerchants()->attach($other);
+        $page->filterTable('merchant_id', null)
+            ->assertSee(__('crypto.wallet_checkout.sweep_approved'))
+            ->filterTable('merchant_id', $other->id)
+            ->assertSee(__('crypto.wallet_checkout.ready'))->assertSee(__('crypto.wallet_checkout.sweep_approved'))
+            ->assertSee(__('crypto.wallet_checkout.channel_unpaired'));
         Http::assertNothingSent();
     }
 
-    public function test_deployed_preflight_does_not_count_a_merchants_approval_for_a_shared_wallet_of_the_same_asset(): void
+    public function test_deployed_preflight_checks_platform_and_merchant_wallets_without_sweep_approval(): void
     {
         Http::preventStrayRequests();
         $this->imports->import($this->actor, $this->preview(), ['merchant_id' => 'system'] + $this->importData(['crypto_bitcoin_btc']));
@@ -183,10 +222,9 @@ class CryptoWalletImportTest extends TestCase
         ] + $shared->config])->save();
         $this->enableMainnet($own);
 
+        config(['crypto-mainnet.approvals' => []]);
         $this->artisan('wallet:preflight --deployed')->expectsOutputToContain('商户自有钱包仅收款 · 配置核对通过')
-            ->expectsOutputToContain('未通过 钱包验收范围')->assertFailed();
-        $this->approveWalletRollout($shared, $this->merchant->id);
-        $this->artisan('wallet:preflight --deployed')->assertSuccessful();
+            ->expectsOutputToContain('平台钱包后台收款 · 配置核对通过')->assertSuccessful();
         Http::assertNothingSent();
     }
 

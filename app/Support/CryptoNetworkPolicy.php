@@ -51,7 +51,7 @@ final class CryptoNetworkPolicy
         'tron-shasta' => '0000000000000000de1aa88295e1fcf982742f773e0419c5a9c134c994a9059e',
     ];
 
-    public static function allowsSweep(string $network, string $asset, bool $automatic): bool
+    public static function allowsSweep(string $network, string $asset, bool $automatic, bool $channel = false): bool
     {
         $flags = self::flags('sweep');
         if (($flags['crypto.sweep_paused'] ?? null) !== 'false') {
@@ -60,12 +60,36 @@ final class CryptoNetworkPolicy
 
         $pair = $network.':'.$asset;
         if (self::testnet($pair)) {
-            return true;
+            return ! $channel;
         }
         $slug = self::MAINNET_ASSETS[$pair] ?? null;
 
+        if ($channel) {
+            return $slug !== null && WalletReleaseService::activeChannel() === 'main'
+                && self::switchesEnabled('sweep', $slug, $flags)
+                && (! $automatic || ($flags['crypto.mainnet_platform_automatic_enabled'] ?? null) === 'true');
+        }
+
         return $slug !== null && self::enabled('sweep', $slug, $flags)
             && (! $automatic || self::deployed('automatic', $slug));
+    }
+
+    /**
+     * Site preflight must also detect missing releases or an emergency pause.
+     *
+     * @return array<string,bool> Asset slug => whether automatic execution was requested.
+     */
+    public static function platformSweepRequests(): array
+    {
+        $flags = self::flags('sweep');
+        $requests = [];
+        foreach (self::MAINNET_ASSETS as $slug) {
+            if (self::switchesEnabled('sweep', $slug, $flags)) {
+                $requests[$slug] = ($flags['crypto.mainnet_platform_automatic_enabled'] ?? null) === 'true';
+            }
+        }
+
+        return $requests;
     }
 
     /**
@@ -120,7 +144,7 @@ final class CryptoNetworkPolicy
             } elseif ($pair === 'bitcoin-mainnet:BTC' && ($scope = BitcoinXpubCheckout::configuredScope($merchantId, $method)) !== null) {
                 $xpubScopes[$method->id] = $scope;
                 $mainnet[$method->id] = $method;
-            } elseif (isset(self::MAINNET_ASSETS[$pair]) && self::checkoutListed(self::MAINNET_ASSETS[$pair], ! $method->isSystemLevel())) {
+            } elseif (isset(self::MAINNET_ASSETS[$pair])) {
                 $mainnet[$method->id] = $method;
             }
         }
@@ -157,13 +181,6 @@ final class CryptoNetworkPolicy
                     continue;
                 }
                 $networks[$network] ??= self::validVerification($network);
-                if (! $merchantOwned) {
-                    $scope = CryptoMainnetRollout::scope($merchantId, $method->id, $binding->ownership_scope,
-                        $binding->binding_version, $binding->source_fingerprint, $slug);
-                    if (! CryptoMainnetRollout::approved($slug, $scope, false)) {
-                        continue;
-                    }
-                }
                 $accepted[$method->id] = $networks[$network]
                     && self::exclusiveSource(['source_fingerprint' => $binding->source_fingerprint, 'owner' => $binding->ownership_scope,
                         'method_id' => $method->id, 'network' => $network]);
@@ -259,17 +276,16 @@ final class CryptoNetworkPolicy
     /** @param array<string,string|null>|null $flags */
     public static function checkoutEnabled(string $slug, bool $merchantOwned = false, ?array $flags = null): bool
     {
-        return in_array($slug, self::MAINNET_ASSETS, true) && self::checkoutListed($slug, $merchantOwned)
+        // Platform wallets use the current merchant assignment. Only merchant-owned wallets have an optional asset list.
+        if ($merchantOwned) {
+            $list = config('crypto-mainnet.checkout');
+            if (! is_array($list) || ($list !== [] && ! in_array($slug, $list, true))) {
+                return false;
+            }
+        }
+
+        return in_array($slug, self::MAINNET_ASSETS, true) && WalletReleaseService::activeChannel() === 'main'
             && self::switchesEnabled('checkout', $slug, $flags ?? self::flags('checkout'));
-    }
-
-    /** An explicit asset list still limits merchant wallets. Shared wallets always require a listing. */
-    private static function checkoutListed(string $slug, bool $merchantOwned): bool
-    {
-        $list = config('crypto-mainnet.checkout');
-
-        return WalletReleaseService::activeChannel() === 'main' && is_array($list)
-            && (($merchantOwned && $list === []) || in_array($slug, $list, true));
     }
 
     /** @param array<string,string|null>|null $flags */
@@ -333,6 +349,7 @@ final class CryptoNetworkPolicy
         $keys = ['crypto.mainnet_'.$operation.'_enabled', ...array_map(fn (string $slug): string => 'crypto.mainnet_'.$operation.'.'.$slug, array_values(self::MAINNET_ASSETS))];
         if ($operation === 'sweep') {
             $keys[] = 'crypto.sweep_paused';
+            $keys[] = 'crypto.mainnet_platform_automatic_enabled';
         }
 
         return SystemConfig::query()->useWritePdo()->where('value_type', SystemConfig::TYPE_BOOLEAN)->whereIn('config_key', $keys)

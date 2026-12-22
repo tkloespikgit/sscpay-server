@@ -1,7 +1,7 @@
 {
   "name": "sscpay-wallet",
   "productName": "SSCPay Wallet",
-  "version": "0.9.1",
+  "version": "0.9.6",
   "private": true,
   "type": "module",
   "main": "dist/src/main.js",

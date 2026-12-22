@@ -14,6 +14,18 @@
   </header>
   <main id="view"></main>
   <div class="feedback" role="alert" id="notice" hidden></div>
-  <footer><span>SSCPay Wallet　·　v0.9.1</span><span>验收候选版　·　主网交易默认关闭</span></footer>
+  <aside id="updatePanel" aria-label="钱包更新" hidden>
+    <div>
+      <strong id="updateTitle" role="status"></strong>
+      <div id="updateDetail"></div>
+      <progress id="updateProgress" aria-label="下载进度" max="100" hidden></progress>
+    </div>
+    <div class="update-actions">
+      <button type="button" id="postponeUpdate" hidden>稍后提醒</button>
+      <button type="button" class="primary" id="installUpdate" hidden>立即安装</button>
+      <button type="button" id="cancelUpdate" hidden>取消更新</button>
+    </div>
+  </aside>
+  <footer><span>SSCPay Wallet　·　v0.9.6</span><button id="checkUpdate" type="button" hidden>检查更新</button><span>验收候选版　·　主网交易默认关闭</span></footer>
 </body>
 </html>

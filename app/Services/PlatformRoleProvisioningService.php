@@ -42,6 +42,8 @@ class PlatformRoleProvisioningService
         if (! $actor->status || $account->wasChanged(['merchant_id', 'is_super_admin'])
             || ! $actor->can(Permissions::PAYMENT_METHODS_MANAGE) || ! $actor->can(Permissions::CRYPTO_WALLET_PAIR)) {
             app(CryptoWalletAccessService::class)->revokeActor($actor->id);
+        } elseif ($actor->isPlatformStaff()) {
+            app(CryptoWalletAccessService::class)->revokeUnauthorizedChannels($actor);
         }
     }
 
@@ -76,6 +78,10 @@ class PlatformRoleProvisioningService
             }
             if (in_array(Permissions::CRYPTO_WALLET_PAIR, $removed, true)) {
                 app(CryptoWalletAccessService::class)->revokeActor($account->id);
+            } elseif (array_intersect($removed, [
+                Permissions::CRYPTO_WALLET_SWEEP_CHECK, Permissions::CRYPTO_WALLET_EVM_SWEEP_CHECK, Permissions::CRYPTO_WALLET_TRON_SWEEP_CHECK,
+            ])) {
+                app(CryptoWalletAccessService::class)->revokeUnauthorizedChannels($account->refresh());
             }
         });
     }

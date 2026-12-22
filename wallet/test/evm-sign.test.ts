@@ -39,7 +39,8 @@ function plan(step: EvmStep, selected = wallet): EvmIntent {
     const paymentToken = environment === 'mainnet' ? contracts('mainnet').ethereum : contract;
     const payer = feeAccounts(selected).feeAddress;
     const binding: Binding = {
-        ref: 'b'.repeat(64), version: 1, owner: native ? 'merchant:8' : 'user:42', merchant_id: '8', method_id: '4',
+        ref: 'b'.repeat(64), version: 1, owner: native ? 'merchant:8' : 'user:42',
+        merchant_id: !native && environment === 'mainnet' ? 'channel' : '8', method_id: '4',
         environment, network: branch.network, asset: branch.asset, path: branch.path, script: branch.script,
         source_fingerprint: branch.fingerprint, contract_address: native ? null : paymentToken,
     };
@@ -54,6 +55,7 @@ function plan(step: EvmStep, selected = wallet): EvmIntent {
         scope: { binding, id: scopeId(selected, origin, binding, false), origin, offline: false,
             timestamp: new Date(Date.now() + 3600000).toISOString() },
         item: { address, index: 8, ref: 'c'.repeat(64), request_ref: 'd'.repeat(64), version: 1, credited: true,
+            ...(binding.merchant_id === 'channel' ? { merchant_id: '8', assignment_id: '35' } : {}),
             review: false, status: 'credited', evidence: [{ tx_hash, position, units: native ? sourceWei : tokenUnits }] },
         proofs: [{ tx_hash, position, height: 1234, block_hash: '0x' + 'a'.repeat(64) }], minimum: 12, step,
         target, contract: paymentToken, feeAddress: payer, from: funding ? payer : address, refund,

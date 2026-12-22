@@ -14,6 +14,19 @@ export function releaseChannel(env = process.env) {
     return channel;
 }
 
+// The signing jobs hold the private keys. Only these public pins travel with the installed main release.
+export function updateTrust(channel, env = process.env) {
+    if (channel !== 'main') return {};
+    const { WALLET_RELEASE_PUBLIC_KEY: updatePublicKey, WALLET_WINDOWS_CERT_SHA256: certificate } = env;
+    if (typeof updatePublicKey !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(updatePublicKey) ||
+        Buffer.from(updatePublicKey, 'base64').toString('base64') !== updatePublicKey ||
+        !Buffer.from(updatePublicKey, 'base64').some(Boolean) ||
+        typeof certificate !== 'string' || !/^[a-fA-F0-9]{64}$/.test(certificate) || /^0+$/.test(certificate)) {
+        throw Error('正式包缺少独立更新验签公钥或 Windows 证书指纹。');
+    }
+    return { updatePublicKey, windowsCertSha256: certificate.toLowerCase() };
+}
+
 // Stamp the disposable staging tree only. The development UI always identifies itself as a candidate.
 export function releaseUi(path, text, version, stable, channel = 'main') {
     versionNumber(version);

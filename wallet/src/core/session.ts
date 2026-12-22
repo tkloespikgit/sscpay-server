@@ -12,13 +12,17 @@ import type { EvmSweeps } from './evm-sweeps.js';
 import type { TronSweeps } from './tron-sweeps.js';
 import type { AutoRunner } from './auto-runner.js';
 import { feeAccounts, InputError, newDraft, restoreBackup, verifyWords, type Draft, type PublicWallet } from './wallet.js';
-import type { Action, MainnetStatus, Result, Scope } from '../contracts.js';
+import type { Action, MainnetStatus, MigrationInfo, Result, Scope } from '../contracts.js';
+import type { WalletMigration } from './migration.js';
 
 export interface FilePicker {
     readonly testnetOnly?: boolean;
     open(): Promise<string | undefined>;
     save(id: string): Promise<string | undefined>;
     saveConfig(): Promise<string | undefined>;
+    saveMigration?(walletId: string): Promise<string | undefined>;
+    openMigration?(): Promise<string | undefined>;
+    confirmMigration?(info: MigrationInfo): Promise<boolean>;
     approveMainnet?(scope: Scope, permissions: MainnetPermissions, walletId: string, payer: string | null): Promise<boolean>;
 }
 
@@ -35,7 +39,8 @@ export class WalletSession {
     private guarded = false;
 
     constructor(private readonly picker: FilePicker, private readonly sync?: WalletSync, private readonly sweeps?: ManualSweeps,
-        private readonly evm?: EvmSweeps, private readonly tron?: TronSweeps, private readonly auto?: AutoRunner) {}
+        private readonly evm?: EvmSweeps, private readonly tron?: TronSweeps, private readonly auto?: AutoRunner,
+        private readonly migration?: WalletMigration) {}
 
     lock(): void {
         clearMainnet();
@@ -43,6 +48,45 @@ export class WalletSession {
         this.guarded = false;
         this.clearManual();
         this.opened = undefined;
+    }
+
+    // A power transition must not be interpreted as the owner revoking automatic signing.
+    suspend(): void {
+        clearMainnet();
+        this.auto?.suspend();
+        this.guarded = false;
+        this.clearManual();
+        this.opened = undefined;
+    }
+
+    get unattended(): boolean { return this.auto?.unattended === true; }
+
+    get needsScreenLock(): boolean { return !this.guarded || this.auto?.sessionOnly === true; }
+
+    screenLock(): boolean {
+        if (!this.opened || !this.unattended) {
+            this.suspend();
+            return false;
+        }
+        this.auto?.protect();
+        this.guarded = true;
+        this.clearManual();
+        return true;
+    }
+
+    async resume(): Promise<boolean> {
+        if (this.busy || this.background || this.unlocked || !this.auto || !this.picker.approveMainnet) return false;
+        const generation = this.generation;
+        this.busy = true;
+        try {
+            const wallet = await this.auto.restore();
+            if (generation !== this.generation || !wallet) return false;
+            this.opened = wallet;
+            this.guarded = true;
+            return true;
+        } finally {
+            this.busy = false;
+        }
     }
 
     private async mainnetStatus(wallet: PublicWallet): Promise<MainnetStatus> {
@@ -57,6 +101,7 @@ export class WalletSession {
     }
 
     private clearManual(): void {
+        this.migration?.clear();
         this.tron?.lock();
         this.evm?.lock();
         this.sweeps?.lock();
@@ -77,9 +122,15 @@ export class WalletSession {
         return true;
     }
 
-    get unlocked(): boolean { return Boolean(this.draft || this.opened || this.busy); }
+    get unlocked(): boolean { return Boolean(this.draft || this.opened || this.busy || this.migration?.reviewing); }
 
     get finished(): boolean { return this.guarded && !this.auto?.active; }
+
+    // Do not stack an install prompt on top of another operation or lose a pending backup.
+    // An existing automatic task can finish reconciliation in the separate waiting phase.
+    get canPrepareUpdate(): boolean { return !this.busy && !this.draft && !this.migration?.reviewing; }
+
+    get working(): boolean { return this.busy || this.background; }
 
     async tick(): Promise<void> {
         this.auto?.expire();
@@ -93,7 +144,7 @@ export class WalletSession {
             this.lock();
             return { kind: 'locked' };
         }
-        if (this.guarded) return { kind: 'guarded' };
+        if (this.guarded) return this.unattended ? { kind: 'guarded', unattended: true } : { kind: 'guarded' };
         if (action?.kind === 'autoStop' && this.opened && this.auto) {
             try { this.auto.stop(action); } catch { return { kind: 'error', message: '关闭范围不正确。' }; }
             return this.request({ kind: 'autoStatus' });
@@ -106,7 +157,9 @@ export class WalletSession {
         const generation = this.generation;
         try {
             const result = await this.execute(action, generation);
-            return generation === this.generation ? result : { kind: 'locked' };
+            if (generation !== this.generation) return { kind: 'locked' };
+            if (result.kind === 'migrationSaved' || result.kind === 'migrationRestored' || result.kind === 'locked') this.lock();
+            return result;
         } catch (error) {
             if (generation !== this.generation) return { kind: 'locked' };
             if (error instanceof InputError || error instanceof BackupFileExistsError) {
@@ -125,12 +178,28 @@ export class WalletSession {
         const active = () => this.generation === generation;
         const draft = this.draft;
         const opened = this.opened;
-        if (this.auto?.active && !['mainnetStatus', 'mainnetDisable', 'sources', 'syncPage', 'syncItem', 'checkBalances', 'sweepHistory',
+        if (this.migration?.reviewing && action.kind !== 'migrationRestore') {
+            throw new InputError('请先完成本次换机确认或退出并清除。');
+        }
+        if (this.auto?.active && !['mainnetStatus', 'mainnetDisable', 'sources', 'deviceFingerprint', 'syncPage', 'syncItem', 'checkBalances', 'sweepHistory',
             'evmHistory', 'tronHistory', 'checkSweep', 'evmCheck', 'tronCheck', 'evmFeeAddress', 'tronFeeAddress', 'address',
             'autoStatus', 'autoExport', 'autoTrial', 'autoEnable'].includes(action.kind)) {
             throw new InputError('请先关闭自动归集，再执行手动操作或变更配对。');
         }
         switch (action.kind) {
+            case 'migrationExport':
+            case 'migrationPreview':
+            case 'migrationRestore': {
+                if (!this.migration) throw new InputError('本机记录库不可用，无法安全迁移。请保留原设备及备份。');
+                if (action.kind === 'migrationExport') {
+                    if (!opened || !this.encrypted) break;
+                    return this.migration.save(opened, this.encrypted, action, this.picker, active);
+                }
+                if (opened || draft) break;
+                if (action.kind === 'migrationPreview') return this.migration.preview(action, this.picker, active);
+                fields(action, ['kind', 'id', 'confirmed']);
+                return this.migration.restore(action.id, action.confirmed, this.picker, active);
+            }
             case 'mainnetStatus':
             case 'mainnetDisable':
             case 'mainnetAuthorize': {
@@ -218,6 +287,7 @@ export class WalletSession {
                 return this.sweeps.execute(opened, this.encrypted, action);
             }
             case 'sources':
+            case 'deviceFingerprint':
             case 'pairPreview':
             case 'manifestPreview':
             case 'confirmScope':

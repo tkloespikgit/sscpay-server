@@ -111,6 +111,9 @@ jobs:
             curl -fsSL --retry 3 "https://github.com/electron/electron/releases/download/v$version/$asset" -o "release/cache/$asset"
           done
       - id: windows
+        env:
+          WALLET_RELEASE_PUBLIC_KEY: ${{ vars.WALLET_RELEASE_PUBLIC_KEY }}
+          WALLET_WINDOWS_CERT_SHA256: ${{ vars.WALLET_WINDOWS_CERT_SHA256 }}
         run: |
           brew install makensis
           node scripts/package.mjs win32-x64 --stage-release
@@ -126,6 +129,9 @@ jobs:
           if-no-files-found: error
           path: wallet/release/windows.tar.gz
       - id: stage
+        env:
+          WALLET_RELEASE_PUBLIC_KEY: ${{ vars.WALLET_RELEASE_PUBLIC_KEY }}
+          WALLET_WINDOWS_CERT_SHA256: ${{ vars.WALLET_WINDOWS_CERT_SHA256 }}
         run: |
           node scripts/package.mjs linux-x64 --stage-release
           node scripts/package.mjs darwin-arm64 --stage-release
@@ -186,6 +192,8 @@ jobs:
         env:
           ORIGINAL: ${{ needs.build.outputs.winhash }}
           SIGNED: ${{ needs.sign-payload.outputs.digest }}
+          WALLET_RELEASE_PUBLIC_KEY: ${{ vars.WALLET_RELEASE_PUBLIC_KEY }}
+          WALLET_WINDOWS_CERT_SHA256: ${{ vars.WALLET_WINDOWS_CERT_SHA256 }}
         run: |
           test "$(shasum -a 256 release/windows.tar.gz | cut -d' ' -f1)" = "$ORIGINAL"
           test "$(shasum -a 256 release/signed.tar | cut -d' ' -f1)" = "$SIGNED"

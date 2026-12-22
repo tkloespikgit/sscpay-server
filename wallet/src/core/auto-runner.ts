@@ -4,19 +4,21 @@ import type { Result } from '../contracts.js';
 import { AutoEngine, UneconomicRefund } from './auto-engine.js';
 import { accountFor, allocation, DailyLimit, JournalError, today, usageOf,
     type AutoAccount, type AutoBook } from './auto-journal.js';
-import { amountOf, checkAmount, checkPolicy, makePolicy, settingsOf } from './auto-policy.js';
+import { amountOf, checkAmount, checkPolicy, checkPreview, makePolicy, settingsOf } from './auto-policy.js';
 import type { AutoAction, AutoGrant, AutoGrantRequest, AutoPolicy, AutoQuote, AutoReport, AutoSignRequest,
     AutoTrial, ChainRequest, ChainSigned } from './auto-types.js';
 import { writeNewLocalFile } from './local-file.js';
 import { custodian } from './sweep-journal.js';
 import { AutomaticBlocked } from './sweep-errors.js';
-import { mainnetGrant } from './mainnet.js';
+import { activateMainnet, clearMainnet, mainnetGrant } from './mainnet.js';
 import { fields, ref, valid, type Item } from './sync-protocol.js';
 import type { SyncStore } from './sync-store.js';
-import type { SecretStorage, WalletSync } from './sync.js';
+import { AutomationUnavailable, PairingLost, SweepDenied, type SecretStorage, type WalletSync } from './sync.js';
+import { openGrant, sealGrant } from './unattended.js';
 import { feeAccounts, InputError, type PublicWallet } from './wallet.js';
 
 interface AutoServices {
+    startup?(enabled: boolean): Promise<void>;
     approve(trial: AutoTrial): Promise<boolean>;
     grant(request: AutoGrantRequest, signal: AbortSignal): Promise<AutoGrant>;
     sign(request: AutoSignRequest, signal: AbortSignal): Promise<ChainSigned>;
@@ -25,6 +27,9 @@ interface AutoServices {
 }
 
 interface Active extends AutoGrant {
+    awaiting: boolean;
+    recheck: number;
+    credential?: Buffer;
     policy: AutoPolicy;
     key: Buffer;
     controller: AbortController;
@@ -84,6 +89,15 @@ export class AutoRunner {
     private walletId = '';
     private lastError = '';
     private running = false;
+    private startupChange = Promise.resolve();
+    private draining = false;
+
+    setUpdating(value: boolean): void {
+        if (value && !this.draining) for (const active of this.enabled.values()) active.recheck = 0;
+        this.draining = value;
+    }
+
+    get unsettled(): boolean { return this.running || [...this.enabled.values()].some(a => a.awaiting); }
 
     constructor(private readonly store: SyncStore, private readonly secrets: SecretStorage, sync: WalletSync,
         private readonly services: AutoServices, engine?: Engine) {
@@ -93,14 +107,94 @@ export class AutoRunner {
 
     get active(): boolean { return this.enabled.size !== 0; }
 
-    private drop(id: string, message: string): void {
+    get unattended(): boolean { return [...this.enabled.values()].some(a => a.credential); }
+
+    get sessionOnly(): boolean { return [...this.enabled.values()].some(a => !a.credential); }
+
+    allowsLocked(id: string): boolean { return !!this.enabled.get(id)?.credential; }
+
+    get recoverable(): boolean { return !!this.services.startup && this.store.auto.unattended().length > 0; }
+
+    private startup(enabled: boolean): Promise<void> {
+        const change = this.startupChange.then(() => this.services.startup!(enabled));
+        this.startupChange = change.catch(() => this.services.alert('无法调整系统登录启动项，请检查本机权限。'));
+        return change;
+    }
+
+    private disarm(): void {
+        if (!this.recoverable) void this.startup(false);
+    }
+
+    private drop(id: string, message: string, preserve = false): void {
         const active = this.enabled.get(id);
         if (!active) return;
         this.enabled.delete(id);
         active.controller.abort();
         active.key.fill(0);
         active.sealed.fill(0);
+        if (active.credential && !preserve) {
+            this.store.auto.forget(id);
+            this.disarm();
+        }
         this.notices.set(id, message);
+    }
+
+    // A screen lock may keep only previously committed unattended policies.
+    protect(): void {
+        this.pending.abort();
+        this.pending = new AbortController();
+        this.trial = undefined;
+        for (const [id, active] of this.enabled) {
+            if (!active.credential) this.drop(id, stopped);
+        }
+    }
+
+    // Power-off and sleep discard all live keys, preserving only explicit login approvals.
+    suspend(): void {
+        this.protect();
+        for (const id of this.enabled.keys()) this.drop(id, stopped, true);
+        this.reset();
+    }
+
+    async restore(): Promise<PublicWallet | undefined> {
+        if (this.active || !this.recoverable) return;
+        const signal = this.pending.signal;
+        if (!await this.secrets.available()) throw new InputError('等待本机系统密钥库。');
+        signal.throwIfAborted();
+        let wallet: PublicWallet | undefined;
+        for (const id of this.store.auto.unattended()) {
+            let grant: Awaited<ReturnType<typeof openGrant>> | undefined;
+            try {
+                const credential = this.store.auto.credential(id);
+                grant = await openGrant(this.store, this.secrets, id, credential);
+                signal.throwIfAborted();
+                const { policy, key, sealed } = grant;
+                valid(!wallet || same(wallet, grant.wallet));
+                const book = await this.store.auto.read(policy.walletId, this.secrets);
+                signal.throwIfAborted();
+                const account = book.accounts[id];
+                valid(account && account.version === policy.version && same(account.settings, settingsOf(policy)) &&
+                    credential.equals(this.store.auto.credential(id)));
+                activateMainnet(policy.scope, { auto: true, fund: policy.maxFunding !== '0', delegate: policy.maxDelegate !== '0' });
+                checkSource(grant.wallet, this.store, policy);
+                wallet = grant.wallet;
+                this.walletId = wallet.summary.id;
+                this.enabled.set(id, { policy, key, sealed, credential, awaiting: !!account.work?.pending, recheck: 0,
+                    next: Date.now(), controller: new AbortController(),
+                    wall: Date.now(), monotonic: performance.now() });
+                grant = undefined;
+            } catch {
+                signal.throwIfAborted();
+                clearMainnet(id);
+                this.store.auto.forget(id);
+                this.disarm();
+                this.services.alert('本机无人值守授权、设备或归集档案无法核实。已停止该来源，请重新核对。');
+            } finally {
+                grant?.key.fill(0);
+                grant?.sealed.fill(0);
+            }
+        }
+        return wallet;
     }
 
     stop(action: Stop): void {
@@ -114,10 +208,18 @@ export class AutoRunner {
                 this.drop(id, stopped);
             }
         }
+        if (action.level === 'all' && this.recoverable) {
+            this.store.auto.forget();
+            this.disarm();
+        }
     }
 
     lock(): void {
         this.stop({ kind: 'autoStop', id: '', level: 'all' });
+        this.reset();
+    }
+
+    private reset(): void {
         this.sync.lock();
         this.notices.clear();
         this.lastError = '';
@@ -136,7 +238,7 @@ export class AutoRunner {
                 continue;
             }
             const drift = Math.abs((now - active.wall) - (performance.now() - active.monotonic));
-            if (now >= active.policy.expires || now < active.wall || drift > 5000) {
+            if ((active.policy.expires !== null && now >= active.policy.expires) || now < active.wall || drift > 5000) {
                 const message = drift > 5000 ? '设备时间异常，已停签。' : '自动授权已到期，请重新试运行并开启。';
                 this.drop(id, message);
                 this.services.alert(message);
@@ -174,6 +276,10 @@ export class AutoRunner {
         if (this.enabled.has(scope.id)) throw new InputError('请先关闭该来源的自动归集，再变更策略。');
         const policy = makePolicy(wallet, scope, action.settings);
         checkSource(wallet, this.store, policy);
+        if (policy.durationMinutes === 'unattended') {
+            if (!this.services.startup) throw new InputError('只有支持登录启动的正式版才能启用无人值守。');
+            await this.requireReady(wallet, policy, signal);
+        }
         const book = await this.store.auto.read(wallet.summary.id, this.secrets);
         const previous = book.accounts[scope.id];
         const account = accountFor(policy, previous);
@@ -227,7 +333,8 @@ export class AutoRunner {
         const verify = () => {
             signal.throwIfAborted();
             checkSource(wallet, this.store, policy);
-            if (Date.now() - policy.issuedAt > 3 * minute || this.enabled.has(id)) throw new InputError('试运行已失效，请重新核对。');
+            checkPreview(policy);
+            if (this.enabled.has(id)) throw new InputError('试运行已失效，请重新核对。');
         };
         verify();
         if (!await this.services.approve(structuredClone(trial))) return { kind: 'cancelled' };
@@ -249,10 +356,27 @@ export class AutoRunner {
             valid(sealed instanceof Uint8Array && sealed.length > 32);
             verify();
             book.accounts[id] = account;
-            await this.store.auto.commit(book, id, 'enabled', this.secrets, signal);
-            verify();
-            this.enabled.set(id, { policy, sealed, key, next: Date.now(), controller: new AbortController(),
-                wall: Date.now(), monotonic: performance.now() });
+            let credential: Buffer | undefined;
+            if (policy.durationMinutes === 'unattended') {
+                await this.requireReady(wallet, policy, signal);
+                credential = await sealGrant(this.store, this.secrets, wallet, policy, book.revision + 1, key, sealed);
+                verify();
+            }
+            try {
+                if (credential && !this.recoverable) await this.startup(true);
+                verify();
+                await this.store.auto.commit(book, id, 'enabled', this.secrets, signal, credential);
+                verify();
+                this.enabled.set(id, { policy, sealed, key, ...(credential ? { credential } : {}), awaiting: !!account.work?.pending, recheck: 0,
+                    next: Date.now(), controller: new AbortController(), wall: Date.now(), monotonic: performance.now() });
+            } catch (error) {
+                if (credential) {
+                    this.store.auto.forget(id);
+                    this.disarm();
+                    sealed.fill(0);
+                }
+                throw error;
+            }
             this.notices.delete(id);
         } finally {
             if (!this.enabled.has(id)) key.fill(0);
@@ -261,7 +385,7 @@ export class AutoRunner {
         }
         return this.report(wallet, book);
     }
-private report(wallet: PublicWallet, book: AutoBook): Result {
+    private report(wallet: PublicWallet, book: AutoBook): Result {
         this.expire();
         const online = this.store.sources(wallet).filter(s => !s.offline);
         for (const [id, active] of this.enabled) {
@@ -276,7 +400,7 @@ private report(wallet: PublicWallet, book: AutoBook): Result {
             const usage = usageOf(a);
             const message = this.notices.get(scope.id) ?? (active ? a?.message : a?.work
                 ? '自动归集已关闭，原任务待核对。请按原策略重新授权。' : '自动归集已关闭。');
-            return { scope, settings: a?.settings ?? null, enabled: Boolean(active), expires: active?.policy.expires ?? 0,
+            return { scope, settings: a?.settings ?? null, enabled: Boolean(active), expires: active ? active.policy.expires : 0,
                 next: active?.next ?? 0, checked: a?.checked ?? 0, lastConfirmed: a?.lastConfirmed ?? 0,
                 pending: a?.count ?? 0, pendingUnits: a?.units ?? '0', oldest: a?.work?.opened ?? 0,
                 funded: a?.work?.funded ? 1 : 0, failures: a?.failures ?? 0, message: message ?? '',
@@ -328,6 +452,12 @@ private report(wallet: PublicWallet, book: AutoBook): Result {
         this.services.alert(this.lastError);
     }
 
+    private async requireReady(wallet: PublicWallet, policy: AutoPolicy, signal: AbortSignal): Promise<void> {
+        const status = await this.sync.automaticStatus(wallet, policy.scope, signal);
+        if (status === 'paused') throw new Wait('后台已暂停或未开放自动归集，保留授权并等待复核。');
+        if (status !== 'ready') throw new Pause('设备无自动归集权限，请重新核对授权。');
+    }
+
     private async process(wallet: PublicWallet, active: Active, book: AutoBook, account: AutoAccount): Promise<void> {
         const { policy } = active;
         const { scope } = policy;
@@ -339,7 +469,13 @@ private report(wallet: PublicWallet, book: AutoBook): Result {
             valid(this.enabled.get(scope.id) === active && account.version === policy.version && same(settingsOf(policy), account.settings));
             this.store.auto.assertCurrent(book);
             checkSource(wallet, this.store, policy);
+            if (active.credential && !active.credential.equals(this.store.auto.credential(scope.id))) throw new JournalError();
         };
+        if (active.credential) {
+            guard();
+            await this.requireReady(wallet, policy, signal);
+            guard();
+        }
         const work = account.work;
         // Inspect any old hash before sync or new funding, including after an offline interval.
         if (work?.pending && !this.engine.has(wallet, policy, work.pending)) {
@@ -377,8 +513,10 @@ private report(wallet: PublicWallet, book: AutoBook): Result {
             await save('confirmed');
         }
         guard();
+        if (this.draining) return;
         await this.synchronize(wallet, policy, signal);
         guard();
+        if (this.draining) return;
         account.checked = Date.now();
         const { first, count, units } = discover(wallet, this.store, policy);
         account.count = count;
@@ -399,6 +537,7 @@ private report(wallet: PublicWallet, book: AutoBook): Result {
         allocation(policy, account, amount);
         const prepared = await this.engine.prepare(wallet, policy, receipt, account.work?.previous ?? null, signal);
         guard();
+        if (this.draining) return;
         const { id, step } = prepared.quote;
         ref(id);
         valid(!this.engine.has(wallet, policy, id));
@@ -418,6 +557,7 @@ private report(wallet: PublicWallet, book: AutoBook): Result {
         let invoked = false;
         const sign = async (request: ChainRequest, abort: AbortSignal) => {
             authorize();
+            if (this.draining) throw new Wait('准备安装更新，暂停新签名。');
             valid(!invoked);
             invoked = true;
             const input: AutoSignRequest = { kind: 'autoSign', policy: structuredClone(policy), request,
@@ -450,30 +590,50 @@ private report(wallet: PublicWallet, book: AutoBook): Result {
     async tick(wallet: PublicWallet): Promise<void> {
         this.expire();
         if (!this.active || this.running) return;
-        const active = [...this.enabled.values()].sort((a, b) => a.next - b.next)[0]!;
-        if (active.next > Date.now()) return;
+        const due = [...this.enabled.values()];
+        const active = this.draining
+            ? due.filter(a => a.awaiting && a.recheck <= Date.now()).sort((a, b) => a.recheck - b.recheck)[0]
+            : due.sort((a, b) => a.next - b.next)[0];
+        if (!active || (!this.draining && active.next > Date.now())) return;
+        if (this.draining) active.recheck = Date.now() + 30000;
         const { policy, controller } = active;
         const { signal } = controller;
         const id = policy.scope.id;
         this.running = true;
         try {
+            if (active.credential && !await this.secrets.available()) {
+                active.next = Date.now() + minute;
+                return;
+            }
+            signal.throwIfAborted();
             const book = await this.store.auto.read(wallet.summary.id, this.secrets);
             const account = book.accounts[id];
             if (!account || account.version !== policy.version || wallet.summary.id !== this.walletId ||
                 !same(account.settings, settingsOf(policy))) throw new JournalError();
             signal.throwIfAborted();
+            if (this.draining && !account.work?.pending) { active.awaiting = false; return; }
             let pause = false;
             let event = 'checked';
             try {
                 await this.process(wallet, active, book, account);
                 account.failures = 0;
-            } catch (error) {
-                if (error instanceof JournalError) throw error;
+            } catch (failure) {
+                if (failure instanceof JournalError) throw failure;
                 signal.throwIfAborted();
+                // A pause can race the earlier ready response. Only a confirmed pause before
+                // signing may wait. Ambiguous proof failures and signed work stay blocked.
+                let paused = false;
+                if (active.credential && failure instanceof SweepDenied && !account.work?.pending) {
+                    try {
+                        paused = await this.sync.automaticStatus(wallet, policy.scope, signal) === 'paused';
+                    } catch { signal.throwIfAborted(); }
+                }
+                const error = paused ? new Wait('后台已暂停，等待恢复后重新核查。') : failure;
                 if (error instanceof UneconomicRefund && account.work?.previous) {
                     finish(account);
                     account.message = '已完成转出，余费不足以经济回收。';
-                } else if (error instanceof Wait || error instanceof DailyLimit) {
+                } else if (error instanceof Wait || error instanceof DailyLimit ||
+                    (active.credential && error instanceof AutomationUnavailable)) {
                     account.message = error.message;
                 } else {
                     account.failures++;
@@ -481,8 +641,8 @@ private report(wallet: PublicWallet, book: AutoBook): Result {
                     const reason = error instanceof InputError ? error.message : '';
                     const fee = /费率过高|超出.*预算|费用超出|手续费上限|网络费率|超出授权上限/.test(reason);
                     const temporary = /暂时|网络连接|频繁|稍后|只读同步|未决交易|等待/.test(reason);
-                    const blocked = error instanceof Pause || error instanceof AutomaticBlocked;
-                    pause = blocked || (!unknown && !fee && !temporary) || account.failures >= 3;
+                    const blocked = error instanceof Pause || error instanceof AutomaticBlocked || error instanceof PairingLost;
+                    pause = blocked || (!unknown && !fee && !temporary) || (account.failures >= 3 && !(active.credential && temporary));
                     account.message = blocked ? error.message : unknown ? '原交易状态待核实，仅允许查链。'
                         : fee ? '费用超限，等待下一轮重新估算。'
                         : temporary ? '平台或节点暂不可用，将退避重查。'
@@ -496,8 +656,9 @@ private report(wallet: PublicWallet, book: AutoBook): Result {
             }
             signal.throwIfAborted();
             await this.store.auto.commit(book, id, event, this.secrets, signal);
+            active.awaiting = !!account.work?.pending;
             if (pause) this.drop(id, account.message);
-            else active.next = Date.now() + Math.min(60, policy.intervalMinutes * 2 ** account.failures) * minute;
+            else active.next = Date.now() + Math.min(60, policy.intervalMinutes * 2 ** Math.min(6, account.failures)) * minute;
         } catch {
             if (!signal.aborted) this.emergency();
         } finally {

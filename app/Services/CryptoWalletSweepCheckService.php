@@ -41,8 +41,9 @@ final readonly class CryptoWalletSweepCheckService
     {
         $binding = $scope['binding'];
         $policy = json_decode($row->quote_snapshot, true)['verification_policy'] ?? null;
-        if (! $scope['can_sweep_check'] || ! CryptoNetworkPolicy::allowsSweep($binding['network'], $binding['asset'], $automatic)
-            || ! CryptoMainnetRollout::allowsBinding($binding, $automatic)
+        $channel = $scope['channel'] ?? false;
+        if (! $scope['can_sweep_check'] || ! CryptoNetworkPolicy::allowsSweep($binding['network'], $binding['asset'], $automatic, $channel)
+            || ! CryptoMainnetRollout::allowsBinding($binding, $automatic, $channel)
             || ! $item['credited'] || $item['review'] || ! $item['evidence']
             || ! in_array($item['status'], ['credited', 'resolved'], true)
             || in_array($row->order_status, Order::NEVER_PAID_STATUSES, true)
@@ -50,7 +51,8 @@ final readonly class CryptoWalletSweepCheckService
             || DB::table('crypto_address_checks')->where('merchant_id', $binding['merchant_id'])->where('order_id', $row->order_id)
                 ->where('kind', 'manual')->whereIn('status', ['pending', 'running'])->exists()
             || ($automatic && ! $this->ordinaryCredit($binding, $row, $item))
-            || ! CryptoNetworkPolicy::exclusiveSource($binding) || $this->reservedDestination($scope, $destinationKey)) {
+            || (! $channel && ! CryptoNetworkPolicy::exclusiveSource($binding))
+            || $this->reservedDestination($scope, $destinationKey)) {
             $this->reject();
         }
 

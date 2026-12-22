@@ -36,6 +36,7 @@ for (const asset of Object.keys(networks) as (keyof typeof networks)[]) {
         const prefix = ['v1', row.version, asset.toLowerCase().replace('-', '_'), scope, build, hash(testnet)].join(':');
         assert.equal(approval(asset, build, scope, testnet), prefix + ':-');
         assert.equal(approval(asset, build, scope, testnet, JSON.stringify(canary)), prefix + ':' + hash(JSON.stringify(canary)));
+        assert.throws(() => approval(asset, build, 'channel.42.' + hash('assigned platform channel'), testnet));
         assert.throws(() => approval(asset, build, scope, testnet, testnet));
         assert.throws(() => approval(asset, build, '18.42.' + hash('another merchant'), testnet, JSON.stringify(canary)));
         for (const patch of [{ testContract: row.testContract || 'other' }, { sweepTx: row.sweepTx }, { chainIdOrGenesis: data.chainIdOrGenesis },

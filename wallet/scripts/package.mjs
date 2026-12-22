@@ -4,7 +4,7 @@ import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, re
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { archiveName, manifest, releaseName, sha256 } from './verify-release.mjs';
-import { releaseChannel, releaseUi } from './release-ci.mjs';
+import { releaseChannel, releaseUi, updateTrust } from './release-ci.mjs';
 import { stageWindows } from './windows-installer.mjs';
 
 const project = resolve(import.meta.dirname, '..');
@@ -67,7 +67,7 @@ function stageApp(tmp, resources) {
     unlinkSync(join(app, 'node_modules/.package-lock.json'));
     const { version, type, main, dependencies } = pkg;
     writeFileSync(join(app, 'package.json'), JSON.stringify({ name: packageName, productName, version, type, main, dependencies,
-        releaseChannel: channel, mainnetEligible: channel === 'main' }));
+        releaseChannel: channel, mainnetEligible: channel === 'main', ...updateTrust(channel) }));
     const packages = Object.entries(lock.packages).filter(([path, item]) => path && !item.dev)
         .map(([path, { version, integrity, license }]) => ({ path, version, integrity, license }));
     writeFileSync(join(app, 'components.json'), JSON.stringify({ electron, zip, checksum, packages }, null, 2));

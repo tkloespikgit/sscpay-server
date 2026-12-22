@@ -46,19 +46,26 @@ class PaymentMethodMerchantAssignmentService
         $owner = $method === null ? User::query()->findOrFail($actor->getKey()) : $method->owner;
         $ownerId = $method === null ? $owner->id : $method->owner_id;
 
-        return Merchant::query()->where('status', true)
-            ->where(function (Builder $query) use ($ownerId, $owner): void {
-                if ($ownerId === null) {
-                    $query->whereNull('owner_id');
-                } else {
-                    $query->where('owner_id', $ownerId)
-                        ->when($owner?->is_super_admin, fn (Builder $direct): Builder => $direct->orWhereNull('owner_id'));
-                }
-            })
+        return self::eligibleMerchants($ownerId, $owner)
             ->when($method !== null, fn (Builder $query): Builder => $query
                 ->withExists(['assignedPaymentMethods as is_assigned' => fn (Builder $assigned): Builder => $assigned
                     ->withoutGlobalScope(MerchantScope::class)->where('payment_methods.id', $method->id)]))
             ->orderBy('name')->orderBy('id')->get();
+    }
+
+    /** @return Builder<Merchant> */
+    public static function eligibleMerchants(?int $ownerId, ?User $owner): Builder
+    {
+        return Merchant::query()->where('merchants.status', true)
+            ->where(function (Builder $query) use ($ownerId, $owner): void {
+                if ($ownerId === null) {
+                    $query->whereNull('merchants.owner_id');
+                } else {
+                    $query->where('merchants.owner_id', $ownerId)
+                        ->when($owner?->id === $ownerId && $owner->is_super_admin,
+                            fn (Builder $direct): Builder => $direct->orWhereNull('merchants.owner_id'));
+                }
+            });
     }
 
     public function setAssignment(?User $actor, PaymentMethod $method, int $merchantId, bool $authorized): void

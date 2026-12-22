@@ -1,5 +1,6 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { request } from 'node:https';
+import type { Scope } from '../contracts.js';
 import type { Environment } from './hd.js';
 import { derivePublicAddress } from './hd.js';
 import { contracts } from './payment-config.js';
@@ -20,7 +21,18 @@ export interface Binding {
     contract_address: string | null;
 }
 
-export interface Item {
+/** Required together only for a platform channel, where the binding spans merchants. */
+export interface Assignment {
+    merchant_id?: string;
+    assignment_id?: string;
+}
+
+export function assignmentOf(item: Assignment): Assignment {
+    const { merchant_id, assignment_id } = item;
+    return merchant_id && assignment_id ? { merchant_id, assignment_id } : {};
+}
+
+export interface Item extends Assignment {
     ref: string;
     request_ref: string;
     version: number;
@@ -58,6 +70,23 @@ export function timestamp(value: unknown): asserts value is string {
         new Date(value).toISOString() === value);
 }
 
+/** A missing or invalid expiry must never promote a timed device to a permanent one. */
+export function scopeExpiry(scope: Scope): number | null {
+    if (scope.timestamp === null) {
+        const b = scope.binding;
+        valid(scope.offline === false && b.environment === 'mainnet' && b.merchant_id === 'channel');
+        assertMainnetOwner(b);
+        return null;
+    }
+    timestamp(scope.timestamp);
+    return Date.parse(scope.timestamp);
+}
+
+export function pairingCurrent(scope: Scope, now = Date.now()): boolean {
+    const expiry = scopeExpiry(scope);
+    return !scope.offline && (expiry === null || expiry > now);
+}
+
 export function trustedOrigin(value: string): string {
     if (typeof value === 'string' && /^https:\/\/[a-z0-9.-]+(?::[0-9]+)?\/?$/.test(value) && value.length <= 255) {
         try {
@@ -68,13 +97,27 @@ export function trustedOrigin(value: string): string {
     throw new InputError('请输入可信的 HTTPS 站点，例如 https://pay.example.com，不要填写路径或参数。');
 }
 
+function id(value: unknown): value is string {
+    return typeof value === 'string' && /^[1-9]\d{0,19}$/.test(value);
+}
+
+export function assertMainnetOwner({ merchant_id, owner }: Pick<Binding, 'merchant_id' | 'owner'>): void {
+    if (merchant_id === 'channel' && typeof owner === 'string' && /^user:[1-9]\d{0,19}$/.test(owner)) return;
+    if (id(merchant_id) && owner === 'merchant:' + merchant_id) return;
+    throw new InputError('平台主网钱包仅允许按支付渠道授权归集。请使用归属人生成的渠道配对码。');
+}
+
 export function verifyBinding(wallet: PublicWallet, data: unknown): Binding {
     fields(data, ['ref', 'version', 'owner', 'merchant_id', 'method_id', 'environment', 'network', 'asset',
         'source_fingerprint', 'path', 'script', 'contract_address']);
     ref(data.ref);
-    const id = (value: unknown) => typeof value === 'string' && /^[1-9]\d{0,19}$/.test(value);
-    valid(data.version === 1 && id(data.method_id) && id(data.merchant_id) && typeof data.owner === 'string' &&
-        (/^user:[1-9]\d{0,19}$/.test(data.owner) || data.owner === 'merchant:' + data.merchant_id));
+    valid(data.version === 1 && id(data.method_id) && typeof data.owner === 'string');
+    if (data.merchant_id === 'channel') {
+        valid(data.environment === 'mainnet');
+        assertMainnetOwner({ merchant_id: data.merchant_id, owner: data.owner });
+    } else {
+        valid(id(data.merchant_id) && (/^user:[1-9]\d{0,19}$/.test(data.owner) || data.owner === 'merchant:' + data.merchant_id));
+    }
     const branch = wallet.branches.find(b => b.fingerprint === data.source_fingerprint);
     valid(branch && wallet.summary.environment === data.environment && branch.network === data.network &&
         branch.asset === data.asset && branch.path === data.path && branch.script === data.script);
@@ -91,7 +134,10 @@ export function verifyBinding(wallet: PublicWallet, data: unknown): Binding {
 }
 
 export function verifyItem(wallet: PublicWallet, binding: Binding, value: unknown): Item {
-    fields(value, ['ref', 'request_ref', 'version', 'index', 'address', 'status', 'credited', 'review', 'evidence']);
+    const channel = binding.merchant_id === 'channel';
+    fields(value, ['ref', 'request_ref', 'version', 'index', 'address', 'status', 'credited', 'review', 'evidence',
+        ...(channel ? ['merchant_id', 'assignment_id'] : [])]);
+    if (channel) valid(id(value.merchant_id) && id(value.assignment_id));
     ref(value.ref);
     ref(value.request_ref);
     valid(typeof value.index === 'number' && Number.isSafeInteger(value.index) && value.index >= 2 &&
@@ -113,6 +159,13 @@ export function verifyItem(wallet: PublicWallet, binding: Binding, value: unknow
     return value as unknown as Item;
 }
 
+export function assertSingleAssignment(items: Item[]): void {
+    const first = items[0];
+    if (!first || items.some(item => item.merchant_id !== first.merchant_id || item.assignment_id !== first.assignment_id)) {
+        throw new InputError('每批归集只能选择同一订单商户、同一次渠道分配的地址。');
+    }
+}
+
 export function hash(value: string): string {
     return createHash('sha256').update(value).digest('hex');
 }
@@ -120,6 +173,17 @@ export function hash(value: string): string {
 export function deviceKey(): string {
     const device = generateKeyPairSync('ed25519');
     return device.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
+}
+
+/** Fingerprint the same raw public key the server receives at pairing. */
+function devicePublicKey(device: ReturnType<typeof createPrivateKey>): Buffer {
+    valid(device.asymmetricKeyType === 'ed25519');
+    return Buffer.from(createPublicKey(device).export({ format: 'jwk' }).x!, 'base64url');
+}
+
+export function deviceFingerprint(key: string): string {
+    const device = createPrivateKey({ key: Buffer.from(key, 'base64'), format: 'der', type: 'pkcs8' });
+    return createHash('sha256').update(devicePublicKey(device)).digest('hex');
 }
 
 export interface SyncRequest {
@@ -178,7 +242,9 @@ export async function signedRequest(
         valid(path === '/wallet/v1/pair');
     } else {
         ref(auth.token);
-        valid(path === '/wallet/v1/bindings' || /^\/wallet\/v1\/addresses\/[a-f0-9]{64}$/.test(path) ||
+        valid(path === '/wallet/v1/bindings' || path === '/wallet/v1/bindings?automatic=1' ||
+            /^\/wallet\/v1\/updates\/(?:darwin-arm64|linux-x64|win32-x64)(?:\/(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}\/archive)?$/.test(path) ||
+            /^\/wallet\/v1\/addresses\/[a-f0-9]{64}$/.test(path) ||
             /^\/wallet\/v1\/sweep-check\/[a-f0-9]{64}\?(?:automatic=1&)?destination_key=[a-f0-9]{64}$/.test(path) ||
             /^\/wallet\/v1\/addresses\?binding=[a-f0-9]{64}&limit=100(?:&cursor=[a-f0-9]{64})?$/.test(path));
     }
@@ -187,7 +253,7 @@ export async function signedRequest(
     const method = 'code' in auth ? 'POST' : 'GET';
     const token = 'token' in auth ? auth.token : '';
     const body = 'code' in auth ? JSON.stringify({
-        code: auth.code, public_key: Buffer.from(createPublicKey(device).export({ format: 'jwk' }).x!, 'base64url').toString('base64'),
+        code: auth.code, public_key: devicePublicKey(device).toString('base64'),
     }) : '';
     const time = String(Math.floor(Date.now() / 1000));
     const nonce = randomBytes(16).toString('hex');

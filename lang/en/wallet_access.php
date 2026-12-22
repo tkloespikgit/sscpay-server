@@ -1,6 +1,8 @@
 <?php
 
 return [
+    'device_name_invalid' => 'Use up to 64 characters without line breaks or control characters for the device name.',
+    'resume_invalid' => 'Cannot resume this device. Refresh and check the pause status and device fingerprint. Revoke access and pair again if the device is invalid or cannot be verified.',
     'invalid' => 'The merchant has no eligible assignment or historical address. Refresh and try again.',
     'origin' => 'Configure APP_URL as the HTTPS origin of the panel and enable Sodium in PHP.',
     'historical' => 'Historical merchant #:id',

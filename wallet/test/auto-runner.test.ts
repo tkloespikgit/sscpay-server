@@ -311,6 +311,7 @@ test('integer fee ratios and per-network limits reject malformed or inflated aut
     const limits: Partial<AutoSettings>[] = [
         { minimum: '0' }, { maxAmount: '0' }, { dailyAmount: '1' }, { maxFunding: '1' },
         { maxDelegate: '1000000' }, { maxRate: 42 }, { intervalMinutes: 0 }, { durationMinutes: 1441 },
+        { durationMinutes: 0 }, { durationMinutes: 'continuous' },
         { confirmations: 0 }, { maxFeeBps: 501 }, { maxCost: '1e2' }, { maxCost: '9007199254740992' },
         { target: f.wallet.feeAddress! }, { nodeUrl: 'http://node.example.test' },
     ];

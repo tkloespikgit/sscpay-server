@@ -1,13 +1,14 @@
 import type { Branch, Environment } from './core/hd.js';
-import type { Binding, Item } from './core/sync-protocol.js';
+import type { Assignment, Binding, Item } from './core/sync-protocol.js';
 import type { BalanceObservation } from './core/balances.js';
 import type { ChainState, Quote } from './core/utxo.js';
 import type { EvmStatus, EvmStep } from './core/evm.js';
 import type { TronBudget, TronStatus, TronStep } from './core/tron.js';
 import type { AutoAction, AutoResult } from './core/auto-types.js';
+import type { MigrationSummary } from './core/migration-records.js';
 import type { MainnetPermissions } from './core/mainnet.js';
 
-export interface TronView extends TronBudget {
+export interface TronView extends TronBudget, Assignment {
     id: string;
     scope: Scope;
     step: TronStep;
@@ -59,7 +60,7 @@ export type TronAction =
     | { kind: 'tronConfirm'; id: string; target: string; password: string; passphrase: string }
     | { kind: 'tronHistory' | 'tronFeeAddress' | 'tronCancel' };
 
-export interface EvmView {
+export interface EvmView extends Assignment {
     id: string;
     scope: Scope;
     created: string;
@@ -101,7 +102,7 @@ export type EvmAction =
     | { kind: 'evmConfirm'; id: string; target: string; password: string; passphrase: string }
     | { kind: 'evmCancel' | 'evmHistory' | 'evmFeeAddress' };
 
-export interface SweepView extends Quote {
+export interface SweepView extends Quote, Assignment {
     id: string;
     scope: Scope;
     target: string;
@@ -136,7 +137,8 @@ export interface Scope {
     origin: string;
     binding: Binding;
     offline: boolean;
-    timestamp: string;
+    /** null is reserved for a paired online mainnet platform channel. */
+    timestamp: string | null;
 }
 
 export interface AddressPage {
@@ -154,6 +156,7 @@ export interface AddressPage {
 
 export type SyncAction =
     | { kind: 'sources' }
+    | { kind: 'deviceFingerprint'; id: string }
     | { kind: 'pairPreview'; origin: string; package: string }
     | { kind: 'manifestPreview'; origin: string }
     | { kind: 'confirmScope'; id: string }
@@ -189,6 +192,19 @@ export interface MainnetStatus {
     rows: { scope: Scope; permissions: MainnetPermissions | null }[];
 }
 
+export interface MigrationInfo extends MigrationSummary {
+    walletId: string;
+    environment: Summary['environment'];
+    createdAt: string;
+    digest: string;
+}
+
+export interface MigrationCredentials {
+    password: string;
+    passphrase: string;
+    migrationPassword: string;
+}
+
 export type Action =
     | AutoAction
     | TronAction
@@ -205,6 +221,9 @@ export type Action =
     | { kind: 'save'; password: string }
     | { kind: 'open'; password: string; passphrase: string }
     | { kind: 'copyBackup' }
+    | ({ kind: 'migrationExport' } & MigrationCredentials)
+    | ({ kind: 'migrationPreview' } & MigrationCredentials)
+    | { kind: 'migrationRestore'; id: string; confirmed: boolean }
     | { kind: 'exportConfig'; testContracts?: TestContracts }
     | { kind: 'address'; branch: number; index: number }
     | { kind: 'lock' };
@@ -212,7 +231,7 @@ export type Action =
 export type Result =
     | AutoResult
     | MainnetStatus
-    | { kind: 'guarded' }
+    | { kind: 'guarded'; unattended?: boolean; recovering?: boolean }
     | { kind: 'tronFeeAddress'; address: string }
     | { kind: 'tronPreview'; plan: TronPreview }
     | { kind: 'tronRecords'; records: TronRecord[]; warning: string }
@@ -222,6 +241,7 @@ export type Result =
     | { kind: 'sweepPreview'; plan: SweepPreview }
     | { kind: 'sweepRecords'; records: SweepRecord[]; warning?: string }
     | { kind: 'sources'; sources: Scope[] }
+    | { kind: 'deviceFingerprint'; fingerprint: string }
     | { kind: 'scopePreview'; scope: Scope; count: number }
     | { kind: 'addresses'; data: AddressPage }
     | { kind: 'draft'; summary: Summary; positions: number[] }
@@ -229,14 +249,28 @@ export type Result =
     | { kind: 'verified' }
     | { kind: 'opened'; summary: Summary }
     | { kind: 'copied' }
+    | { kind: 'migrationSaved'; info: MigrationInfo }
+    | { kind: 'migrationPreview'; id: string; info: MigrationInfo }
+    | { kind: 'migrationRestored'; info: MigrationInfo }
     | { kind: 'exported'; count: number }
     | { kind: 'address'; address: string }
     | { kind: 'locked' }
     | { kind: 'cancelled' }
     | { kind: 'error'; message: string };
 
+export type UpdateCommand = 'check' | 'install' | 'later' | 'cancel' | 'show';
+export interface UpdateStatus {
+    phase: 'disabled' | 'idle' | 'unpaired' | 'checking' | 'current' | 'downloading' | 'ready' | 'later'
+        | 'confirming' | 'waiting' | 'preparing' | 'installing' | 'updated' | 'incomplete' | 'failed';
+    version?: string;
+    percent?: number;
+    reason?: 'check' | 'install' | 'busy' | 'pending' | 'changed';
+}
+
 export interface Desktop {
+    update(command: UpdateCommand): Promise<UpdateStatus>;
+    onUpdate(callback: (status: UpdateStatus) => void): void;
     request(action: Action): Promise<Result>;
     onLock(callback: () => void): void;
-    onGuarded(callback: () => void): void;
+    onGuarded(callback: (unattended?: boolean, recovering?: boolean) => void): void;
 }

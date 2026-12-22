@@ -3,7 +3,7 @@ import type { Scope } from '../contracts.js';
 import type { AutoPolicy, AutoSettings } from './auto-types.js';
 import { nodeReader } from './balances.js';
 import { contracts } from './payment-config.js';
-import { fields, hash, ref, timestamp, trustedOrigin, valid, verifyBinding, type Item } from './sync-protocol.js';
+import { fields, hash, ref, scopeExpiry, trustedOrigin, valid, verifyBinding, type Item } from './sync-protocol.js';
 import { scopeId } from './sync-store.js';
 import { tronAddressBytes } from './tron-codec.js';
 import { scriptFor } from './utxo-sign.js';
@@ -33,10 +33,27 @@ function version(scope: Scope, settings: AutoSettings): string {
     return hash(JSON.stringify(['sscpay-auto-v1', scope.id, settingsOf(settings)]));
 }
 
+// A permanent pairing still requires an explicit choice to run continuously.
+function expiry(scope: Scope, issuedAt: number, duration: AutoSettings['durationMinutes']): number | null {
+    const pairedUntil = scopeExpiry(scope);
+    if (duration === 'continuous' || duration === 'unattended') {
+        if (pairedUntil !== null) throw new InputError('持续运行仅适用于长期配对的主网平台统一钱包。');
+        return null;
+    }
+    range(duration, 5, 1440);
+    const end = issuedAt + duration * 60000;
+    return pairedUntil === null ? end : Math.min(pairedUntil, end);
+}
+
+export function checkPreview(policy: AutoPolicy): void {
+    const age = Date.now() - policy.issuedAt;
+    if (age < 0 || age > 180000) throw new InputError('试运行已失效，请重新核对。');
+}
+
 export function makePolicy(wallet: PublicWallet, scope: Scope, settings: AutoSettings): AutoPolicy {
     fields(settings, [...keys]);
     const issuedAt = Date.now();
-    const expires = Math.min(Date.parse(scope.timestamp), issuedAt + settings.durationMinutes * 60000);
+    const expires = expiry(scope, issuedAt, settings.durationMinutes);
     const policy = { ...settingsOf(settings), walletId: wallet.summary.id, scope, version: version(scope, settings), issuedAt, expires };
     checkPolicy(wallet, policy);
     return structuredClone(policy);
@@ -44,21 +61,40 @@ export function makePolicy(wallet: PublicWallet, scope: Scope, settings: AutoSet
 
 export function checkPolicy(wallet: PublicWallet, policy: AutoPolicy): void {
     fields(policy, [...keys, 'scope', 'walletId', 'version', 'issuedAt', 'expires']);
-    const { scope, issuedAt, expires, target, durationMinutes, nodeUrl } = policy;
+    const { scope, issuedAt, expires, durationMinutes } = policy;
     fields(scope, ['id', 'origin', 'binding', 'offline', 'timestamp']);
     ref(scope.id);
-    timestamp(scope.timestamp);
     const b = verifyBinding(wallet, scope.binding);
     assertScopeAllowed(scope, 'auto');
     if (scope.offline !== false || b.environment !== wallet.summary.environment ||
         wallet.summary.id !== policy.walletId || scopeId(wallet, trustedOrigin(scope.origin), b, false) !== scope.id ||
         policy.version !== version(scope, policy)) throw new InputError('自动归集只允许原钱包在线配对的来源，策略或归属变更须重新授权。');
-    range(durationMinutes, 5, 1440);
+    const now = Date.now();
+    if (!Number.isSafeInteger(issuedAt) || issuedAt < 0 || issuedAt > now ||
+        expires !== expiry(scope, issuedAt, durationMinutes) ||
+        (expires !== null && (!Number.isSafeInteger(expires) || expires <= now))) {
+        throw new InputError('自动授权已到期或设备时间异常。');
+    }
+    verifySettings(wallet, scope, settingsOf(policy), policy.version);
+    if (policy.maxFunding !== '0') assertScopeAllowed(scope, 'fund');
+    if (policy.maxDelegate !== '0') assertScopeAllowed(scope, 'delegate');
+}
+
+// Archived settings must remain verifiable without granting a new session.
+export function verifySettings(wallet: PublicWallet, scope: Scope, settings: AutoSettings, digest: string): void {
+    fields(settings, [...keys]);
+    valid(digest === version(scope, settings));
+    const { binding: b } = scope;
+    const { target, nodeUrl } = settings;
+    const policy = { ...settings, scope };
+    if (settings.durationMinutes === 'continuous' || settings.durationMinutes === 'unattended') {
+        // Restored online records are deliberately expired until the new device pairs.
+        const end = scopeExpiry(scope);
+        valid(!scope.offline && b.environment === 'mainnet' && b.merchant_id === 'channel' && (end === null || end === 0));
+    } else range(settings.durationMinutes, 5, 1440);
     range(policy.intervalMinutes, 1, 60);
     range(policy.confirmations, Math.max(1, mainnetDepth(b.network)), 100000);
     range(policy.maxFeeBps, 1, 500);
-    if (!Number.isSafeInteger(issuedAt) || !Number.isSafeInteger(expires) || issuedAt > Date.now() || expires <= Date.now() ||
-        expires !== Math.min(Date.parse(scope.timestamp), issuedAt + durationMinutes * 60000)) throw new InputError('自动授权已到期或设备时间异常。');
     nodeReader(nodeUrl, new AbortController().signal);
     const token = b.asset === 'USDT';
     const evm = b.network.startsWith('ethereum-');
@@ -80,8 +116,6 @@ export function checkPolicy(wallet: PublicWallet, policy: AutoPolicy): void {
     const cost = positive(policy.maxCost);
     const funding = positive(policy.maxFunding, true);
     const stake = positive(policy.maxDelegate, true);
-    if (funding) assertScopeAllowed(scope, 'fund');
-    if (stake) assertScopeAllowed(scope, 'delegate');
     const price = positive(policy.nativePrice, true);
     range(policy.maxRate, utxo ? 1 : 0, utxo ? 100000 : 0);
     if (positive(policy.minimum) > amount || amount > positive(policy.dailyAmount) || cost > positive(policy.dailyCost) ||
@@ -99,7 +133,7 @@ export function amountOf(item: Item): string {
     return item.evidence.reduce((total, e) => total + positive(e.units), 0n).toString();
 }
 
-export function checkAmount(policy: AutoPolicy, units: string): void {
+export function checkAmount(policy: AutoSettings & { scope: Scope }, units: string): void {
     const amount = positive(units);
     if (amount < BigInt(policy.minimum) || amount > BigInt(policy.maxAmount)) throw new InputError('来款超出自动归集金额范围。');
     const token = policy.scope.binding.asset === 'USDT';

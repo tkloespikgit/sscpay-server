@@ -6,6 +6,7 @@ use App\Filament\Resources\PaymentMethodResource\Pages;
 use App\Filament\Resources\PaymentMethodResource\RelationManagers\PurchaseOrdersRelationManager;
 use App\Filament\Support\GeneratePurchaseOrderAction;
 use App\Filament\Support\WalletAccessAction;
+use App\Filament\Support\WalletCheckoutStatus;
 use App\Jobs\SyncSiteProductsJob;
 use App\Models\Merchant;
 use App\Models\MerchantPaymentSetting;
@@ -15,6 +16,7 @@ use App\Models\PaymentMethodConfigMap;
 use App\Models\Scopes\MerchantScope;
 use App\Models\User;
 use App\Services\CryptoPaymentConfigurationService;
+use App\Services\CryptoWalletAccessService;
 use App\Services\PaymentGateway\Exceptions\PaymentGatewayException;
 use App\Services\PaymentGateway\PaymentGatewayService;
 use App\Services\PaymentMethodMerchantAssignmentService;
@@ -540,7 +542,6 @@ class PaymentMethodResource extends Resource
                 ->searchable();
             $columns[] = TextColumn::make('assigned_merchants_count')
                 ->label(__('admin.payment_method.columns.assigned_merchants_count'))
-                ->counts('assignedMerchants')
                 ->placeholder('—')
                 ->formatStateUsing(fn (?int $state) => $state ? (string) $state : '—')
                 ->toggleable();
@@ -554,10 +555,28 @@ class PaymentMethodResource extends Resource
             ])
             ->modifyQueryUsing(function (Builder $query, Pages\ListPaymentMethods $livewire): Builder {
                 $query->with('owner');
-                $query->addSelect(['wallet_binding_id' => DB::getSchemaBuilder()->hasTable('crypto_wallet_devices')
-                    ? DB::table('crypto_wallet_bindings')->select('id')->whereColumn('payment_method_id', 'payment_methods.id')->limit(1)
-                    : DB::query()->selectRaw('null')]);
+                $hasWallet = DB::getSchemaBuilder()->hasTable('crypto_wallet_devices');
+                foreach (['wallet_binding_id' => 'id', 'wallet_binding_environment' => 'environment'] as $alias => $column) {
+                    $query->addSelect([$alias => $hasWallet
+                        ? DB::table('crypto_wallet_bindings')->select($column)->whereColumn('payment_method_id', 'payment_methods.id')->limit(1)
+                        : DB::query()->selectRaw('null')]);
+                }
                 $actor = auth()->user();
+                if ($actor instanceof User && $actor->isPlatformStaff()) {
+                    $query->withCount('assignedMerchants');
+                    if ($hasWallet) {
+                        $query->addSelect([
+                            'wallet_sweep_paused_at' => DB::table('crypto_wallet_bindings')->select('sweep_paused_at')
+                                ->whereColumn('payment_method_id', 'payment_methods.id')->limit(1),
+                            'wallet_channel_pairing' => CryptoWalletAccessService::activeDevices()
+                                ->whereColumn('payment_method_id', 'payment_methods.id')->whereColumn('actor_id', 'payment_methods.owner_id')
+                                ->whereNull('merchant_id')
+                                ->whereIn('sweep_mode', ['manual', 'automatic'])
+                                ->selectRaw("case when paired_at is null then 'pending' else sweep_mode end")
+                                ->orderByDesc('paired_at')->limit(1),
+                        ]);
+                    }
+                }
 
                 if ($actor instanceof User && $actor->isMerchantManager()) {
                     $query->where(fn (Builder $visible): Builder => $visible
@@ -583,7 +602,8 @@ class PaymentMethodResource extends Resource
                     ->state(fn (PaymentMethod $record): string => $record->isSystemLevel()
                         ? __('admin.payment_method.columns.system_level')
                         : __('admin.payment_method.filters.merchant_owned')),
-                TextColumn::make('method_name')->label(__('admin.payment_method.fields.method_name'))->searchable(),
+                TextColumn::make('method_name')->label(__('admin.payment_method.fields.method_name'))->searchable()
+                    ->description(fn (PaymentMethod $record, Pages\ListPaymentMethods $livewire): ?string => WalletCheckoutStatus::describe($record, $livewire->financialMerchant)),
                 TextColumn::make('display_name')->label(__('admin.payment_method.fields.display_name'))->searchable()
                     ->placeholder('—'),
                 TextColumn::make('method_code')->label(__('admin.payment_method.columns.code'))->searchable()->badge(),
@@ -987,6 +1007,7 @@ class PaymentMethodResource extends Resource
                 // 表字段，不能出现在 INSERT 里，replicate 默认会把它们复制过来，必须显式排除。
                 $copy = $record->replicate([
                     'method_code_uniq', 'assigned_merchants_count', 'site_products_count', 'site_products_exists', 'wallet_binding_id',
+                    'wallet_binding_environment', 'wallet_sweep_paused_at', 'wallet_channel_pairing',
                     'sender_email', 'sender_name', 'mail_driver', 'mail_credentials', 'payment_link_mail_template',
                     'consecutive_failed_times',
                 ]);

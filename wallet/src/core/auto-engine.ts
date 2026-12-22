@@ -8,7 +8,7 @@ import { canRefund, EvmSweeps } from './evm-sweeps.js';
 import { ManualSweeps } from './manual-sweeps.js';
 import { UneconomicRefund } from './sweep-errors.js';
 import { custodian } from './sweep-journal.js';
-import { ref, valid, type Item } from './sync-protocol.js';
+import { assignmentOf, ref, valid, type Item } from './sync-protocol.js';
 import type { SyncStore } from './sync-store.js';
 import type { SecretStorage, WalletSync } from './sync.js';
 import type { TronNode, TronStatus } from './tron.js';
@@ -72,9 +72,9 @@ function family({ scope }: AutoPolicy): keyof Connectors {
 
 function quote(plan: Preview): AutoQuote {
     const { id } = plan;
-    if ('inputs' in plan) return { id, step: plan.scope.binding.asset.toLowerCase(), units: plan.output, cost: plan.fee };
+    if ('inputs' in plan) return { id, ...assignmentOf(plan), step: plan.scope.binding.asset.toLowerCase(), units: plan.output, cost: plan.fee };
     const cost = 'gasLimit' in plan ? String(BigInt(plan.gasLimit) * BigInt(plan.maxFeePerGas)) : plan.cost;
-    return { id, step: plan.step, units: plan.units, cost };
+    return { id, ...assignmentOf(plan), step: plan.step, units: plan.units, cost };
 }
 
 function matchesScope(current: Scope, archived: Scope): boolean {
@@ -219,9 +219,10 @@ export class AutoEngine {
         const { scope } = policy;
         for (const id of this.journal(policy).ids(policy.walletId)) {
             const meta = this.meta(policy, id);
-            if (meta.scope !== scope.id || meta.status.state !== 'confirmed') continue;
+            if (meta.scope !== scope.id || meta.status.state !== 'confirmed' || this.store.importedTransfer(id)) continue;
             const leg = await this.leg(wallet, policy, id, signal);
             if (leg.autoPolicy !== undefined || !leg.transfer || leg.target !== policy.target) continue;
+            if (scope.binding.merchant_id === 'channel' && leg.items.some(item => !this.store.visible(scope, item.ref))) continue;
             const current = this.store.selected(wallet, scope, leg.items.map(item => item.ref));
             if (!current.every((item, index) => item.status === 'credited' && same(item, { ...leg.items[index], version: item.version }))) continue;
             const checked = await leg.refresh();

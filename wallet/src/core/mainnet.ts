@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Scope } from '../contracts.js';
 import { contracts } from './payment-config.js';
-import { ref, timestamp, trustedOrigin, valid } from './sync-protocol.js';
+import { assertMainnetOwner, pairingCurrent, ref, trustedOrigin, valid } from './sync-protocol.js';
 import { InputError } from './wallet.js';
 
 export const tronMainnetGenesis = '00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc';
@@ -45,15 +45,15 @@ export function clearMainnet(id?: string): void {
 }
 
 function current(grant: MainnetGrant): boolean {
-    return Date.parse(grant.scope.timestamp) > Date.now();
+    return pairingCurrent(grant.scope);
 }
 
 export function activateMainnet(scope: Scope, permissions: MainnetPermissions): void {
     const b = scope.binding;
     ref(scope.id);
-    timestamp(scope.timestamp);
     valid(scope.offline === false && trustedOrigin(scope.origin) === scope.origin && b.environment === 'mainnet' &&
-        Date.parse(scope.timestamp) > Date.now());
+        pairingCurrent(scope));
+    assertMainnetOwner(b);
     const token = b.asset === 'USDT';
     const tron = b.network === 'tron-mainnet';
     valid((b.network === 'bitcoin-mainnet' && b.asset === 'BTC') ||

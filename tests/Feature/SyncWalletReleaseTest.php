@@ -129,6 +129,7 @@ class SyncWalletReleaseTest extends TestCase
         $this->assertSame('published', $this->wallet->sync()['status']);
         $this->assertSame($next, $this->wallet->current(true)['version']);
         $this->assertSame('published', $this->wallet->buildStatus($next));
+        $this->assertNull($this->wallet->signedUpdateManifest('linux-x64'));
         $this->assertNull($this->wallet->downloadPath($old, 'linux-x64', 'archive'));
         $this->assertNull($this->wallet->downloadPath('0.9.0', 'linux-x64', 'archive'));
         $this->disk->deleteDirectory('wallet-incoming');

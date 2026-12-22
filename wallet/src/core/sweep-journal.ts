@@ -19,6 +19,25 @@ export function custodian(scope: Scope): string {
     return hash(JSON.stringify([scope.origin, scope.binding.owner]));
 }
 
+export function checkedSweepState(state: ChainState): ChainState {
+    fields(state, state.blockHash === undefined ? ['state'] : ['state','height','blockHash','confirmations']);
+    valid(['confirmed', 'conflict', 'unknown', 'pending'].includes(state.state));
+    if (state.blockHash !== undefined) {
+        ref(state.blockHash);
+        valid(Number.isSafeInteger(state.height) && state.height! > 0 && Number.isSafeInteger(state.confirmations) &&
+            state.confirmations! > 0 && state.state !== 'unknown');
+    }
+    valid(state.state !== 'confirmed' || (state.confirmations ?? 0) >= 3);
+    return state;
+}
+
+export function sweepState(prior: ChainState, next: ChainState): ChainState {
+    const changedBlock = !!prior.blockHash && (prior.blockHash !== next.blockHash || prior.height !== next.height);
+    const conflict = prior.state === 'conflict' || changedBlock ||
+        (prior.state === 'confirmed' && next.state !== 'confirmed');
+    return conflict ? { ...prior, state: 'conflict' } : next;
+}
+
 // Device revocation and cache resets must never cascade to a signed payment or its inputs.
 export class SweepJournal {
     constructor(private readonly db: DatabaseSync) {
@@ -39,6 +58,8 @@ export class SweepJournal {
                 job TEXT NOT NULL REFERENCES sweep_jobs(id), event TEXT NOT NULL,
                 details TEXT NOT NULL, created TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS sweep_event_job ON sweep_events(job);
+            CREATE INDEX IF NOT EXISTS sweep_input_job ON sweep_inputs(job);
         `);
     }
 
@@ -132,15 +153,7 @@ export class SweepJournal {
     read(wallet: string, id: string): StoredJob {
         const row = this.db.prepare('SELECT * FROM sweep_jobs WHERE wallet=? AND id=?').get(wallet, id);
         valid(row && row.sealed instanceof Uint8Array);
-        const state = JSON.parse(String(row.state)) as ChainState;
-        fields(state, state.blockHash === undefined ? ['state'] : ['state','height','blockHash','confirmations']);
-        valid(['confirmed', 'conflict', 'unknown', 'pending'].includes(state.state));
-        if (state.blockHash !== undefined) {
-            ref(state.blockHash);
-            valid(Number.isSafeInteger(state.height) && state.height! > 0 && Number.isSafeInteger(state.confirmations) &&
-                state.confirmations! > 0 && state.state !== 'unknown');
-        }
-        valid(state.state !== 'confirmed' || (state.confirmations ?? 0) >= 3);
+        const state = checkedSweepState(JSON.parse(String(row.state)));
         timestamp(row.updated);
         return { id, state, updated: String(row.updated), sealed: Buffer.from(row.sealed), txid: String(row.txid),
             owner: String(row.owner), scope: String(row.scope), destination: String(row.destination) };
@@ -149,10 +162,7 @@ export class SweepJournal {
     record(wallet: string, id: string, event: 'blocked' | 'broadcast' | 'retry' | 'observed' | 'timeout', next: ChainState): void {
         this.atomic(() => {
             const prior = this.read(wallet, id).state;
-            const changedBlock = !!prior.blockHash && (prior.blockHash !== next.blockHash || prior.height !== next.height);
-            const conflict = prior.state === 'conflict' || changedBlock ||
-                (prior.state === 'confirmed' && next.state !== 'confirmed');
-            const state: ChainState = conflict ? { ...prior, state: 'conflict' } : next;
+            const state = sweepState(prior, next);
             const now = new Date().toISOString();
             this.db.prepare('UPDATE sweep_jobs SET state=?,updated=? WHERE wallet=? AND id=?').run(JSON.stringify(state), now, wallet, id);
             this.event(id, event, next, now);

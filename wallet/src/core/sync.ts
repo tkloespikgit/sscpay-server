@@ -4,8 +4,8 @@ import type { Result, Scope, SyncAction } from '../contracts.js';
 import { observeBalances } from './balances.js';
 import { readLocalFile } from './local-file.js';
 import {
-    deviceKey, fields, fileLimit, hash, httpsTransport, parseJson, ref, signedRequest, timestamp, trustedOrigin,
-    valid, verifyBinding, verifyItem, type Item, type Transport,
+    assertMainnetOwner, assertSingleAssignment, deviceFingerprint, deviceKey, fields, fileLimit, hash, httpsTransport, pairingCurrent, parseJson, ref,
+    signedRequest, timestamp, trustedOrigin, valid, verifyBinding, verifyItem, type Item, type Transport,
 } from './sync-protocol.js';
 import { scopeId, SyncStore } from './sync-store.js';
 import { feeAccounts, InputError, type PublicWallet } from './wallet.js';
@@ -22,11 +22,15 @@ export interface SecretStorage {
     unseal(value: Buffer): Promise<string>;
 }
 
+export class AutomationUnavailable extends InputError {}
+export class PairingLost extends InputError {}
+export class SweepDenied extends InputError {}
+
 interface Device {
     id: string;
     key: string;
     token: string;
-    expires: string;
+    expires: string | null;
 }
 
 interface Pending {
@@ -36,7 +40,7 @@ interface Pending {
 }
 
 const inputKeys: Record<SyncAction['kind'], string[]> = {
-    sources: [], pairPreview: ['origin', 'package'], manifestPreview: ['origin'],
+    sources: [], deviceFingerprint: ['id'], pairPreview: ['origin', 'package'], manifestPreview: ['origin'],
     confirmScope: ['id'], forgetScope: ['id'], syncPage: ['id', 'page', 'refresh'],
     syncItem: ['id', 'page', 'ref'], checkBalances: ['id', 'page', 'nodeUrl', 'genesisHash', 'contractAddress'],
 };
@@ -63,7 +67,7 @@ export class WalletSync {
         private readonly transport: Transport = httpsTransport,
         private readonly observe: typeof observeBalances = observeBalances,
         private readonly automatic = false,
-        private readonly checkSession?: () => void,
+        private readonly checkSession?: (automaticScope?: string) => void,
     ) {}
 
     forAutomation(): WalletSync {
@@ -146,6 +150,7 @@ export class WalletSync {
         const { scope, sealed } = this.store.load(wallet, id);
         const signal = this.controller.signal;
         valid(wallet.summary.environment === 'mainnet' && !scope.offline && sealed);
+        assertMainnetOwner(scope.binding);
         await this.authorize(wallet, scope, sealed, signal, true);
         this.checkSession?.();
         signal.throwIfAborted();
@@ -165,19 +170,31 @@ export class WalletSync {
         fields(data, ['token', 'expires_at', 'binding']);
         valid(isDeepStrictEqual(scope.binding, data.binding));
         ref(data.token);
-        timestamp(data.expires_at);
-        valid(Date.parse(data.expires_at) > Date.now());
+        valid((scope.binding.merchant_id === 'channel') === (data.expires_at === null));
+        if (data.expires_at !== null) timestamp(data.expires_at);
         scope.timestamp = data.expires_at;
+        valid(pairingCurrent(scope));
         const device: Device = { id: scope.id, token: data.token, key, expires: data.expires_at };
         const sealed = await this.secrets.seal(JSON.stringify(device));
         valid(Buffer.isBuffer(sealed) && sealed.length > 0);
         return { sealed, device: identity.device };
     }
 
-    private async authorize(wallet: PublicWallet, scope: Scope, sealed: Buffer, signal: AbortSignal, signing = false) {
+    async automaticStatus(wallet: PublicWallet, scope: Scope, signal: AbortSignal): Promise<'ready' | 'paused' | 'denied'> {
+        const current = this.store.load(wallet, scope.id);
+        valid(this.automatic && current.sealed && isDeepStrictEqual(current.scope, scope) &&
+            scope.timestamp === null && scope.binding.merchant_id === 'channel' && scope.binding.environment === 'mainnet');
+        let status: 'ready' | 'paused' | 'denied' = 'denied';
+        await this.authorize(wallet, scope, current.sealed, signal, true, value => { status = value; });
+        signal.throwIfAborted();
+        return status;
+    }
+
+    private async authorize(wallet: PublicWallet, scope: Scope, sealed: Buffer, signal: AbortSignal, signing = false,
+        status?: (value: 'ready' | 'paused' | 'denied') => void) {
         const deny = (): never => {
             this.store.remove(wallet, scope.id);
-            throw new InputError('授权已失效或范围已变化，已移除本地授权和地址。请重新配对。');
+            throw new PairingLost('授权已失效或范围已变化，已移除本地授权和地址。请重新配对。');
         };
         await this.requireStorage(signal);
         const device: Device = JSON.parse(await this.secrets.unseal(sealed));
@@ -189,28 +206,44 @@ export class WalletSync {
             signal.throwIfAborted();
         }
         ref(device.token);
-        timestamp(device.expires);
         const get = async (path: string): Promise<unknown> => {
-            if (Date.parse(device.expires) <= Date.now()) return deny();
-            const response = await signedRequest(this.transport, signal, scope.origin, device.key, path, { token: device.token });
+            if (!pairingCurrent(scope)) return deny();
+            const transport: Transport = async request => {
+                try { return await this.transport(request); } catch (error) {
+                    signal.throwIfAborted();
+                    if (!this.automatic) throw error;
+                    throw new AutomationUnavailable('网络连接暂不可用，等待恢复后复核。');
+                }
+            };
+            const response = await signedRequest(transport, signal, scope.origin, device.key, path, { token: device.token });
             if ([401, 403, 404].includes(response.status)) return deny();
             if (response.status === 409) return null;
+            if (response.status === 422 && path.startsWith('/wallet/v1/addresses/')) {
+                throw new InputError('地址或商户分配已变化，请重新同步该渠道。');
+            }
             if (response.status === 422 && path.startsWith('/wallet/v1/sweep-check/')) {
-                throw new InputError('平台拒绝归集核查。请检查权限、钱包归属、收款证据、网络和目标地址。');
+                throw new SweepDenied('平台拒绝归集核查。请检查渠道是否暂停、设备权限、钱包归属、收款证据、网络和目标地址。');
+            }
+            if (this.automatic && (response.status === 429 || response.status >= 500)) {
+                throw new AutomationUnavailable('平台暂不可用，等待恢复后复核。');
             }
             if (response.status === 429) throw new InputError('平台请求过于频繁，请稍后再试。');
             if (response.status !== 200) throw new InputError('只读接口暂不可用，已保留上次同步进度。');
             const data = parseJson(response.json);
-            if (path === '/wallet/v1/bindings') {
-                fields(data, ['bindings']);
+            if (path === '/wallet/v1/bindings' || status) {
+                fields(data, status ? ['bindings', 'automatic'] : ['bindings']);
                 if (!isDeepStrictEqual(data.bindings, [scope.binding])) return deny();
+                if (status) {
+                    valid(data.automatic === 'ready' || data.automatic === 'paused' || data.automatic === 'denied');
+                    status(data.automatic);
+                }
             } else {
                 if (!data || typeof data !== 'object' || !('binding' in data) ||
                     !isDeepStrictEqual(data.binding, scope.binding)) return deny();
             }
             return data;
         };
-        valid(await get('/wallet/v1/bindings'));
+        valid(await get(status ? '/wallet/v1/bindings?automatic=1' : '/wallet/v1/bindings'));
         return get;
     }
 
@@ -249,7 +282,7 @@ export class WalletSync {
                 block_hash.startsWith(height.toString(16).padStart(16, '0')));
             proofs.push({ tx_hash: event.tx_hash, position: event.position, height, block_hash });
         }
-        this.checkSession?.();
+        this.checkSession?.(this.automatic ? scope.id : undefined);
         return { minimum: Math.max(minimum, mainnetDepth(network)), contract, genesis, proofs };
     }
 
@@ -291,12 +324,13 @@ export class WalletSync {
                 typeof block_hash === 'string' && /^0x[0-9a-f]{64}$/.test(block_hash));
             proofs.push({ tx_hash: event.tx_hash, position: event.position, height, block_hash });
         }
-        this.checkSession?.();
+        this.checkSession?.(this.automatic ? scope.id : undefined);
         return { minimum: Math.max(minimum, mainnetDepth(network)), contract: scope.binding.contract_address ?? contract, proofs };
     }
 
     async checkSpend(wallet: PublicWallet, scope: Scope, selected: Item[], target: string, signal: AbortSignal): Promise<FundingProof[]> {
         assertScopeAllowed(scope, this.automatic ? 'auto' : 'sweep');
+        assertSingleAssignment(selected);
         const { scope: current, sealed } = this.store.load(wallet, scope.id);
         valid(sealed && !scope.offline && isDeepStrictEqual(current, scope));
         const get = await this.authorize(wallet, scope, sealed, signal, true);
@@ -323,7 +357,7 @@ export class WalletSync {
                     blockHash: proof.block_hash, minimum: Math.max(minimum, mainnetDepth(scope.binding.network)) });
             }
         }
-        this.checkSession?.();
+        this.checkSession?.(this.automatic ? scope.id : undefined);
         return proofs;
     }
 
@@ -358,6 +392,14 @@ export class WalletSync {
         this.pending = undefined;
         try {
             fields(action, ['kind', ...inputKeys[action.kind]]);
+            if (action.kind === 'deviceFingerprint') {
+                const { scope } = this.store.load(wallet, action.id);
+                valid(!scope.offline && scope.binding.environment === 'mainnet');
+                await this.requireStorage(signal);
+                const device = await this.pairingKey(wallet, scope, false);
+                signal.throwIfAborted();
+                return { kind: 'deviceFingerprint', fingerprint: deviceFingerprint(device.key) };
+            }
             if (action.kind === 'syncPage') valid(typeof action.refresh === 'boolean');
             if (action.kind === 'pairPreview' || action.kind === 'manifestPreview') return await this.preview(wallet, action, signal);
             if (action.kind === 'confirmScope') {
@@ -381,6 +423,7 @@ export class WalletSync {
             if (action.kind === 'syncItem') {
                 valid(get);
                 ref(action.ref);
+                if (scope.binding.merchant_id === 'channel') valid(this.store.visible(scope, action.ref));
                 const data = await get('/wallet/v1/addresses/' + action.ref);
                 fields(data, ['binding', 'item']);
                 const item = verifyItem(wallet, scope.binding, data.item);

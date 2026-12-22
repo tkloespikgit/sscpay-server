@@ -17,12 +17,14 @@ use App\Services\Checkout\CheckoutLinkOrderService;
 use App\Services\CryptoAddressDerivationService;
 use App\Services\CryptoCheckoutService;
 use App\Services\CryptoPaymentRequestService;
+use App\Services\CryptoWalletImportService;
 use App\Services\ManualOrderService;
 use App\Support\BitcoinXpubCheckout;
 use App\Support\CryptoNetworkPolicy;
 use App\Support\SignatureCanonicalizer;
 use Database\Factories\CryptoPublicAccountFactory;
 use Database\Seeders\CryptoPaymentTemplatesSeeder;
+use Filament\Auth\MultiFactor\App\AppAuthentication;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -245,6 +247,63 @@ class CryptoOrderCreationTest extends TestCase
         Http::assertNothingSent();
     }
 
+    public function test_managed_wallet_takes_orders_for_two_assigned_merchants_without_deployment_changes(): void
+    {
+        Http::preventStrayRequests();
+        $method = $this->arrangeManagedWallet();
+        $first = $this->merchant;
+        $method->assignedMerchants()->attach($first);
+        $this->sendOrder()->assertOk()->assertJsonPath('data.payment_type', 'crypto');
+
+        $this->createMerchantAndApplication();
+        $this->addToCryptoGroup($method);
+        $designated = ['payment_method_key' => $method->method_code];
+        $this->sendOrder($designated)->assertUnprocessable()->assertJsonPath('error_code', 'PAYMENT_METHOD_NOT_AVAILABLE');
+        $method->assignedMerchants()->attach($this->merchant);
+        $this->sendOrder($designated)->assertOk()->assertJsonPath('data.payment_type', 'crypto');
+
+        $method->assignedMerchants()->detach($this->merchant);
+        $this->sendOrder(['merchant_order_no' => 'revoked'])->assertConflict()->assertJsonPath('error_code', 'NO_AVAILABLE_PAYMENT_METHOD');
+        $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method, $first->id));
+        $first->update(['status' => false]);
+        $this->assertFalse(CryptoNetworkPolicy::allowsCheckout($method, $first->id));
+        $this->assertSame([$first->id, $this->merchant->id], Order::query()->where('payment_method_id', $method->id)
+            ->orderBy('id')->pluck('merchant_id')->all());
+        $this->assertDatabaseCount('crypto_checkouts', 2);
+        Http::assertNothingSent();
+    }
+
+    public function test_managed_wallet_returns_409_when_checkout_controls_or_binding_fail(): void
+    {
+        Http::preventStrayRequests();
+        $method = $this->arrangeManagedWallet();
+        $method->assignedMerchants()->attach($this->merchant);
+        config(['crypto-mainnet.checkout' => ['eth']]);
+        $this->assertTrue(CryptoNetworkPolicy::allowsCheckout($method, $this->merchant->id));
+
+        foreach (['crypto.checkout_enabled' => false, 'crypto.mainnet_checkout_enabled' => false,
+            'crypto.mainnet_checkout.btc' => false, 'crypto.utxo_min_confirmations.bitcoin-mainnet' => '5',
+            'crypto.webhook_base_url' => 'http://hook.example.test'] as $key => $value) {
+            $previous = SystemConfig::get($key);
+            SystemConfig::set($key, $value);
+            $this->sendOrder()->assertConflict()->assertJsonPath('error_code', 'NO_AVAILABLE_PAYMENT_METHOD');
+            SystemConfig::set($key, $previous);
+        }
+        config(['wallet-release.channel' => 'dev']);
+        $this->sendOrder()->assertConflict();
+        config(['wallet-release.channel' => 'main']);
+        $method->update(['is_active' => false]);
+        $this->sendOrder()->assertConflict();
+        $method->update(['is_active' => true]);
+        $this->sendOrder()->assertOk();
+
+        DB::table('crypto_wallet_bindings')->where('payment_method_id', $method->id)
+            ->update(['source_fingerprint' => hash('sha256', 'mismatched source')]);
+        $this->sendOrder(['merchant_order_no' => 'changed-source'])->assertConflict();
+        $this->assertDatabaseCount('orders', 1);
+        Http::assertNothingSent();
+    }
+
     public function test_merchant_wallet_returns_409_for_an_insecure_site_inactive_template_or_conflicting_source(): void
     {
         Http::preventStrayRequests();
@@ -317,6 +376,27 @@ class CryptoOrderCreationTest extends TestCase
         Http::assertNothingSent();
     }
 
+    private function arrangeManagedWallet(): PaymentMethod
+    {
+        $this->prepareCryptoApplication();
+        $this->seed(CryptoPaymentTemplatesSeeder::class);
+        $this->configureBitcoinMainnet();
+        $owner = User::factory()->create(['is_super_admin' => true, 'status' => true, 'merchant_id' => null]);
+        $auth = app(AppAuthentication::class);
+        $owner->saveAppAuthenticationSecret($auth->generateSecret());
+        $imports = app(CryptoWalletImportService::class);
+        $preview = $imports->preview($owner, file_get_contents(base_path('wallet/test/fixtures/mainnet.json')));
+        $result = $imports->import($owner, $preview, [
+            'merchant_id' => 'system', 'prefix' => 'Platform', 'selected' => ['crypto_bitcoin_btc'],
+            'mfa_code' => $auth->getCurrentCode($owner, $owner->getAppAuthenticationSecret()),
+        ]);
+        $method = PaymentMethod::query()->findOrFail($result[0]['payment_method_id']);
+        $method->update(['is_active' => true]);
+        $this->addToCryptoGroup($method);
+
+        return $method;
+    }
+
     private function arrangeBitcoinXpub(): PaymentMethod
     {
         $method = $this->arrangeChannel();
@@ -332,6 +412,13 @@ class CryptoOrderCreationTest extends TestCase
                 'recovery_address_1' => $derivation->deriveAddress('bitcoin-mainnet', $xpub, 1, '1'),
             ]),
         ]);
+        $this->configureBitcoinMainnet();
+
+        return $method;
+    }
+
+    private function configureBitcoinMainnet(): void
+    {
         $this->setCryptoSettings([
             'app.url' => 'https://pay.example.test', 'app.env' => 'production',
             'wallet-release.channel' => 'main', 'services.wallet_build.branch' => 'main',
@@ -342,23 +429,31 @@ class CryptoOrderCreationTest extends TestCase
             'crypto.webhook_base_url' => 'https://hook.example.test', 'crypto.history_max_head_age_seconds' => '3600',
             'crypto.api_key' => 'local-test-only', 'crypto.mainnet_hmac_secret' => 'fake-mainnet-local-testing-only',
         ]);
-
-        return $method;
     }
 
-    private function arrangeChannel(): PaymentMethod
+    private function prepareCryptoApplication(): void
     {
         $this->createMerchantAndApplication();
         $this->setCryptoSettings(['app.url' => 'http://localhost', 'crypto.checkout_enabled' => true, 'crypto.subscriptions_enabled' => true,
             'crypto.history_enabled' => true, 'crypto.verification_enabled' => true, 'crypto.settlement_enabled' => true]);
+    }
+
+    private function arrangeChannel(): PaymentMethod
+    {
+        $this->prepareCryptoApplication();
         $map = PaymentMethodConfigMap::create(['name' => 'Crypto', 'payment_type' => 'crypto', 'fields' => [], 'is_active' => true]);
         $method = PaymentMethod::create(['merchant_id' => $this->merchant->id, 'method_code' => 'eth', 'method_name' => 'ETH',
             'payment_type' => 'crypto', 'is_active' => true, 'config_map_id' => $map->id, 'config' => CryptoConfigurationTest::publicConfig(),
             'fee_percent' => '1', 'fee_fixed' => '0']);
-        $group = PaymentGroup::create(['merchant_id' => $this->merchant->id, 'group_key' => 'crypto', 'group_name' => 'Crypto', 'is_active' => true]);
-        $group->paymentMethods()->attach($method->id, ['priority' => 100]);
+        $this->addToCryptoGroup($method);
 
         return $method;
+    }
+
+    private function addToCryptoGroup(PaymentMethod $method): void
+    {
+        $group = PaymentGroup::create(['merchant_id' => $this->merchant->id, 'group_key' => 'crypto', 'group_name' => 'Crypto', 'is_active' => true]);
+        $group->paymentMethods()->attach($method->id, ['priority' => 100]);
     }
 
     public function test_checkout_link_creates_local_crypto_payment_using_server_side_price(): void

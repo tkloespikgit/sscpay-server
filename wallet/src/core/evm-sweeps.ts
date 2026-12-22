@@ -11,7 +11,7 @@ import type { EvmContext, EvmIntent, EvmNode, EvmSigned, EvmSignRequest, EvmSnap
 import { mainnetDepth } from './mainnet.js';
 import { custodian } from './sweep-journal.js';
 import { AutomaticBlocked, UneconomicRefund } from './sweep-errors.js';
-import { fields, ref, valid, type Item } from './sync-protocol.js';
+import { assignmentOf, fields, ref, scopeExpiry, valid, type Item } from './sync-protocol.js';
 import type { SyncStore } from './sync-store.js';
 import type { SecretStorage, WalletSync } from './sync.js';
 import { feeAccounts, InputError, restoreBackup, type PublicWallet } from './wallet.js';
@@ -35,7 +35,7 @@ function view({ id, intent, created }: Step): EvmView {
     const { scope, step, target, contract, feeAddress, from, nonce, units, gasLimit, maxFeePerGas,
         maxPriorityFeePerGas, maxCost, maxFunding, funded, spent, snapshot, item } = intent;
     const { sourceWei, tokenUnits, feeWei } = snapshot;
-    return structuredClone({ id, scope, created, step, source: item.address, target, contract, feeAddress, from, nonce,
+    return structuredClone({ id, scope, ...assignmentOf(item), created, step, source: item.address, target, contract, feeAddress, from, nonce,
         units, sourceWei, tokenUnits, feeWei, gasLimit, maxFeePerGas, maxPriorityFeePerGas, maxCost, maxFunding, funded, spent });
 }
 
@@ -282,10 +282,9 @@ export class EvmSweeps {
         if (!replay) this.store.evm.check(key, intent, previous);
         const id = randomBytes(32).toString('hex');
         const now = Date.now();
-        const deadline = Date.parse(this.store.load(wallet, intent.scope.id).scope.timestamp);
-        valid(Number.isSafeInteger(deadline));
+        const deadline = scopeExpiry(this.store.load(wallet, intent.scope.id).scope);
         const plan = { id, job: job ?? id, created: new Date(now).toISOString(), intent, previous, replay,
-            expires: Math.min(now + 180000, deadline), nodeUrl: action.nodeUrl };
+            expires: Math.min(now + 180000, deadline ?? now + 180000), nodeUrl: action.nodeUrl };
         if (replay) await this.refresh(wallet, plan, node, signal);
         alive(plan, signal);
         this.plan = plan;

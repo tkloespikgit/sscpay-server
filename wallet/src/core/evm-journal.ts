@@ -18,7 +18,7 @@ function addressKey(address: string): string {
 }
 
 // Status is outside the sealed archive. Never let it replace the authorized payee, scope or transaction fields.
-function checkedStatus(value: EvmStatus): EvmStatus {
+export function checkedStatus(value: EvmStatus): EvmStatus {
     const { state, height, blockHash, fee, confirmations } = value;
     if (height === undefined) {
         fields(value, ['state']);
@@ -32,6 +32,14 @@ function checkedStatus(value: EvmStatus): EvmStatus {
             typeof confirmations === 'number' && Number.isSafeInteger(confirmations) && confirmations > 0);
     }
     return value;
+}
+
+export function evmState(prior: EvmStatus, next: EvmStatus): EvmStatus {
+    const finalized = prior.state === 'confirmed' || prior.state === 'failed';
+    const conflict = prior.state === 'conflict' ||
+        (prior.blockHash && (prior.blockHash !== next.blockHash || prior.height !== next.height)) ||
+        (finalized && (prior.state !== next.state || prior.fee !== next.fee));
+    return conflict ? { ...prior, state: 'conflict' } : next;
 }
 
 // One durable job per receipt address. The owner and nonce locks also apply after unpairing.
@@ -52,6 +60,7 @@ export class EvmJournal {
             CREATE TABLE IF NOT EXISTS evm_events (
                 leg TEXT NOT NULL REFERENCES evm_legs(id), event TEXT NOT NULL, details TEXT NOT NULL, created TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS evm_event_leg ON evm_events(leg);
         `);
     }
 
@@ -71,8 +80,10 @@ export class EvmJournal {
             .get(wallet, scope.id, receipt);
     }
 
-    check(wallet: string, intent: EvmIntent, previous: string | null): void {
-        const { scope, target, item, from, nonce, feeAddress } = intent;
+    // A migrated history may include a late conflict on a previously confirmed sender.
+    // Check custody for every restored job without applying the live nonce gate to historical signatures.
+    checkRoles(wallet: string, intent: EvmIntent) {
+        const { scope, target, item, feeAddress } = intent;
         const owner = custodian(scope);
         const source = addressKey(item.address);
         const payer = addressKey(feeAddress);
@@ -87,6 +98,12 @@ export class EvmJournal {
             throw new InputError('钱包归属或地址用途冲突，请为每个保管方分开使用收款、补费和总钱包地址。');
         }
         valid(new Set([source, payer, destination]).size === 3);
+        return { source, payer, destination, owner };
+    }
+
+    check(wallet: string, intent: EvmIntent, previous: string | null): void {
+        const { scope, item, from, nonce } = intent;
+        const { source, payer, destination } = this.checkRoles(wallet, intent);
         const prior = this.db.prepare(`SELECT j.wallet, j.scope, j.receipt, j.target, j.payer, l.id AS leg, l.status, l.step
             FROM evm_jobs j JOIN evm_legs l ON l.job=j.id WHERE j.source=? ORDER BY l.rowid DESC LIMIT 1`)
             .get(source);
@@ -161,11 +178,7 @@ export class EvmJournal {
         checkedStatus(next);
         this.atomic(() => {
             const prior = this.read(wallet, id).status;
-            const finalized = prior.state === 'confirmed' || prior.state === 'failed';
-            const conflict = prior.state === 'conflict' ||
-                (prior.blockHash && (prior.blockHash !== next.blockHash || prior.height !== next.height)) ||
-                (finalized && (prior.state !== next.state || prior.fee !== next.fee));
-            const status: EvmStatus = conflict ? { ...prior, state: 'conflict' } : next;
+            const status = evmState(prior, next);
             this.db.prepare('UPDATE evm_legs SET status=? WHERE id=?').run(JSON.stringify(status), id);
             this.log(id, event, JSON.stringify(next));
             this.read(wallet, id);

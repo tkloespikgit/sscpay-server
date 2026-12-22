@@ -10,7 +10,7 @@ final class WalletReleaseManifest
 
     public const MAX_MANIFEST = 2048;
 
-    private const BASE_VERSION = '(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}';
+    public const BASE_VERSION = '(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}';
 
     private const DEV_SUFFIX = '-dev\.[0-9a-f]{40}';
 

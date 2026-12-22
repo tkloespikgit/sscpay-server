@@ -6,12 +6,19 @@ import { LocalFileExistsError, LocalFilePublishedError, readLocalFile, writeNewL
 // V1 authenticates the entire header as AAD. The version fixes all KDF and cipher
 // parameters, so an untrusted file cannot raise the cost or request a downgrade.
 // SSCPAYB | version | ciphertext length (u32 BE) | salt | IV | ciphertext | tag
-const prefix = Buffer.from('SSCPAYB\x01', 'ascii');
-const saltOffset = prefix.length + 4;
+// Distinct authenticated file types prevent a migration archive from being
+// mistaken for a wallet backup. Only the migration format allows larger data.
+const formats = {
+    backup: { prefix: Buffer.from('SSCPAYB\x01', 'ascii'), limit: 1024 * 1024 },
+    migration: { prefix: Buffer.from('SSCPAYM\x01', 'ascii'), limit: 64 * 1024 * 1024 },
+} as const;
+type Format = keyof typeof formats;
+const saltOffset = formats.backup.prefix.length + 4;
 const ivOffset = saltOffset + 16;
 const headerSize = ivOffset + 12;
 const tagSize = 16;
-const maxPayloadSize = 1024 * 1024;
+export const migrationPayloadLimit = formats.migration.limit;
+export const migrationFileLimit = headerSize + migrationPayloadLimit + tagSize;
 const costs = { memory: 64 * 1024, passes: 3, parallelism: 4, tagLength: 32 } as const;
 
 export class BackupFileExistsError extends Error {
@@ -57,34 +64,36 @@ async function backupKey(password: string, header: Buffer): Promise<Buffer> {
     }
 }
 
-function checkSize(size: number): void {
-    if (size <= headerSize + tagSize || size > headerSize + maxPayloadSize + tagSize) {
+function checkSize(size: number, format: Format): void {
+    if (size <= headerSize + tagSize || size > headerSize + formats[format].limit + tagSize) {
         throw new Error('备份长度无效。');
     }
 }
 
-function checkEnvelope(data: Buffer): void {
-    checkSize(data.length);
+function checkEnvelope(data: Buffer, format: Format): void {
+    checkSize(data.length, format);
+    const { prefix } = formats[format];
     if (!data.subarray(0, prefix.length).equals(prefix)
         || data.readUInt32BE(prefix.length) !== data.length - headerSize - tagSize) {
         throw new Error('备份格式无效。');
     }
 }
 
-function snapshot(data: Uint8Array): Buffer {
-    checkSize(data.byteLength);
+function snapshot(data: Uint8Array, format: Format): Buffer {
+    checkSize(data.byteLength, format);
     const copy = Buffer.from(data);
-    checkEnvelope(copy);
+    checkEnvelope(copy, format);
     return copy;
 }
 
-export async function encryptBackup(payload: unknown, password: string): Promise<Buffer> {
+async function encrypt(payload: unknown, password: string, format: Format): Promise<Buffer> {
     validatePassword(password);
+    const { prefix, limit } = formats[format];
     let key: Buffer | undefined;
     let plaintext: Buffer | undefined;
     try {
         const json = JSON.stringify(payload);
-        if (!json || Buffer.byteLength(json) > maxPayloadSize || !isDeepStrictEqual(JSON.parse(json), payload)) {
+        if (!json || Buffer.byteLength(json) > limit || !isDeepStrictEqual(JSON.parse(json), payload)) {
             throw new Error('备份内容必须可无损表示为 JSON。');
         }
         plaintext = Buffer.from(json);
@@ -103,12 +112,12 @@ export async function encryptBackup(payload: unknown, password: string): Promise
     }
 }
 
-export async function decryptBackup(data: Uint8Array, password: string): Promise<unknown> {
+async function decrypt(data: Uint8Array, password: string, format: Format): Promise<unknown> {
     let key: Buffer | undefined;
     let plaintext: Buffer | undefined;
     try {
         validatePassword(password);
-        const file = snapshot(data);
+        const file = snapshot(data, format);
         const header = file.subarray(0, headerSize);
         key = await backupKey(password, header);
         const decipher = createDecipheriv('aes-256-gcm', key, header.subarray(ivOffset), { authTagLength: tagSize });
@@ -126,19 +135,35 @@ export async function decryptBackup(data: Uint8Array, password: string): Promise
     }
 }
 
+export function encryptBackup(payload: unknown, password: string): Promise<Buffer> {
+    return encrypt(payload, password, 'backup');
+}
+
+export function decryptBackup(data: Uint8Array, password: string): Promise<unknown> {
+    return decrypt(data, password, 'backup');
+}
+
+export function encryptMigration(payload: unknown, password: string): Promise<Buffer> {
+    return encrypt(payload, password, 'migration');
+}
+
+export function decryptMigration(data: Uint8Array, password: string): Promise<unknown> {
+    return decrypt(data, password, 'migration');
+}
+
 export async function readBackupFile(path: string): Promise<Buffer> {
     try {
-        const data = await readLocalFile(path, headerSize + maxPayloadSize + tagSize);
-        checkEnvelope(data);
+        const data = await readLocalFile(path, headerSize + formats.backup.limit + tagSize);
+        checkEnvelope(data, 'backup');
         return data;
     } catch {
         throw new Error('无法读取备份，请选择完整的本地备份文件。');
     }
 }
 
-export async function writeBackupFile(path: string, data: Uint8Array): Promise<void> {
+export async function writeBackupFile(path: string, data: Uint8Array, active?: () => boolean): Promise<void> {
     try {
-        await writeNewLocalFile(path, snapshot(data));
+        await writeNewLocalFile(path, snapshot(data, 'backup'), active);
     } catch (error) {
         if (error instanceof LocalFilePublishedError) {
             throw new Error('备份已写入，但未完成目录同步或清理，请检查文件。');

@@ -42,8 +42,10 @@ test('create, verify, save, lock and restore in a fresh session with high-index 
     const path = join(dir, 'wallet.backup');
     const files = { ...picker, open: async () => path, save: async () => path };
     const session = new WalletSession(files);
+    assert.ok(session.canPrepareUpdate);
     const draft = await session.request({ kind: 'create', setup });
     assert.ok(draft.kind === 'draft');
+    assert.equal(session.canPrepareUpdate, false);
     assert.equal(draft.summary.branches.length, 5);
     assert.equal(new Set(draft.positions).size, 4);
     assert.ok(!/"(?:phrase|passphrase|seedType|xpub|privateKey)"|test only/.test(JSON.stringify(draft)));
@@ -56,6 +58,7 @@ test('create, verify, save, lock and restore in a fresh session with high-index 
     assert.equal((await session.request({ kind: 'reveal' })).kind, 'error');
     assert.equal((await session.request({ kind: 'save', password: 'short' })).kind, 'error');
     const saved = await session.request({ kind: 'save', password });
+    assert.ok(session.canPrepareUpdate);
     assert.ok(saved.kind === 'opened');
     const file = await readFile(path);
     assert.ok(!file.includes(words.words.join(' ')) && !file.includes(password));

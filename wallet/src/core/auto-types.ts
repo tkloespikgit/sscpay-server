@@ -1,4 +1,5 @@
 import type { Scope } from '../contracts.js';
+import type { Assignment } from './sync-protocol.js';
 import type { SignRequest } from './sign-request.js';
 import type { EvmSignRequest } from './evm.js';
 import type { TronSignRequest } from './tron.js';
@@ -23,7 +24,7 @@ export interface AutoSettings {
     maxRate: number;
     confirmations: number;
     intervalMinutes: number;
-    durationMinutes: number;
+    durationMinutes: number | 'continuous' | 'unattended';
 }
 
 export interface AutoPolicy extends AutoSettings {
@@ -31,7 +32,7 @@ export interface AutoPolicy extends AutoSettings {
     scope: Scope;
     version: string;
     issuedAt: number;
-    expires: number;
+    expires: number | null;
 }
 
 export type ChainRequest = SignRequest | EvmSignRequest | TronSignRequest;
@@ -52,7 +53,7 @@ export interface AutoSignRequest extends AutoGrant {
     request: ChainRequest;
 }
 
-export interface AutoQuote {
+export interface AutoQuote extends Assignment {
     id: string;
     step: string;
     units: string;
@@ -62,7 +63,7 @@ export interface AutoReport {
     scope: Scope;
     settings: AutoSettings | null;
     enabled: boolean;
-    expires: number;
+    expires: number | null;
     next: number;
     checked: number;
     lastConfirmed: number;

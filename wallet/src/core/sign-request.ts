@@ -2,7 +2,7 @@ import { assertScopeAllowed } from './mainnet.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { Scope } from '../contracts.js';
 import { scopeId } from './sync-store.js';
-import { trustedOrigin, valid, verifyBinding, verifyItem, type Item } from './sync-protocol.js';
+import { assertSingleAssignment, trustedOrigin, valid, verifyBinding, verifyItem, type Item } from './sync-protocol.js';
 import { quoteSpend, signSpend } from './utxo-sign.js';
 import type { Quote, Signed, Spend } from './utxo.js';
 import { verifiedBackup, InputError, type PublicWallet } from './wallet.js';
@@ -35,6 +35,7 @@ export function verifyIntent(wallet: PublicWallet, { scope, items, spend }: Inte
     valid(isDeepStrictEqual(wallet.branches.find(b => b.fingerprint === binding.source_fingerprint), spend.branch));
     valid(items.length > 0 && items.length <= 5 && new Set(items.map(item => item.ref)).size === items.length &&
         new Set(items.map(item => item.index)).size === items.length);
+    assertSingleAssignment(items);
     const matches = new Set<string>();
     for (const original of items) {
         const item = verifyItem(wallet, binding, original);

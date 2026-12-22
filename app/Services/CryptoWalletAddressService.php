@@ -21,14 +21,20 @@ final class CryptoWalletAddressService
     {
         $binding = $scope['binding'];
 
-        return DB::table('crypto_addresses as a')
-            ->where('a.merchant_id', $binding['merchant_id'])->where('a.payment_method_id', $binding['method_id'])
+        $addresses = DB::table('crypto_addresses as a')->where('a.payment_method_id', $binding['method_id']);
+        if (isset($scope['assignments'])) {
+            $addresses->whereIntegerInRaw('a.merchant_id', array_keys($scope['assignments']));
+        } else {
+            $addresses->where('a.merchant_id', $binding['merchant_id']);
+        }
+
+        return $addresses
             ->leftJoin('crypto_payment_requests as r', 'r.crypto_address_id', '=', 'a.id')
             ->leftJoin('crypto_address_allocations as x', 'x.id', '=', 'a.crypto_address_allocation_id')
             ->leftJoin('crypto_public_accounts as p', 'p.id', '=', 'x.crypto_public_account_id')
             ->leftJoin('orders as o', 'o.id', '=', 'a.order_id')
             ->select([
-                'a.id', 'a.address', 'a.derivation_index', 'a.network', 'a.source_fingerprint', 'a.order_id', 'a.scan_from_block',
+                'a.id', 'a.merchant_id', 'a.address', 'a.derivation_index', 'a.network', 'a.source_fingerprint', 'a.order_id', 'a.scan_from_block',
                 'r.id as request_id', 'r.status', 'r.credited_at', 'r.review_reason', 'r.quote_snapshot', 'r.decimals',
                 'r.order_id as request_order', 'r.network as request_network', 'r.asset as request_asset',
                 'r.merchant_id as request_merchant', 'r.payment_method_id as request_method',
@@ -111,12 +117,15 @@ final class CryptoWalletAddressService
                     || (! $credited && $evidence !== []);
             }
             $items[$row->id] = [
-                'ref' => $this->reference($binding['ref'], 'address', $row->id),
+                'ref' => $this->reference($binding['ref'], ($scope['channel'] ?? false) ? 'address:'.$scope['assignment_id'] : 'address', $row->id),
                 'request_ref' => $this->reference($binding['ref'], 'request', $row->request_id),
                 'index' => $row->derivation_index, 'address' => $row->address, 'status' => $row->status,
                 'credited' => $credited, 'review' => $review,
                 'evidence' => $credited ? $evidence : [],
             ];
+            if ($scope['channel'] ?? false) {
+                $items[$row->id] += ['merchant_id' => (string) $merchant, 'assignment_id' => (string) $scope['assignment_id']];
+            }
         }
 
         return $items;

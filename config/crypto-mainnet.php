@@ -1,6 +1,7 @@
 <?php
 
-// Only an empty checkout list defers merchant-owned receipts to the site switches.
+// Platform wallets use Admin switches, channel authorization and verified releases.
+// The checkout, sweep, automatic and approval lists only apply to merchant-owned wallets.
 // Preserve invalid entries (including "0") so a typo cannot open all assets.
 $checkout = env('SSCPAY_MAINNET_CHECKOUT', '');
 $assets = static fn (string $name): array => array_values(array_filter(array_map(

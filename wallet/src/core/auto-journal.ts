@@ -97,12 +97,40 @@ export class AutoJournal {
                 id TEXT PRIMARY KEY, wallet TEXT NOT NULL, scope TEXT NOT NULL, revision INTEGER NOT NULL,
                 archived INTEGER NOT NULL DEFAULT 0, UNIQUE(wallet, revision)
             );
+            CREATE TABLE IF NOT EXISTS unattended_grants (
+                scope TEXT PRIMARY KEY REFERENCES scopes(id) ON DELETE CASCADE, sealed BLOB NOT NULL
+            );
+            CREATE TRIGGER IF NOT EXISTS unattended_repair AFTER UPDATE OF sealed ON scopes
+                BEGIN DELETE FROM unattended_grants WHERE scope=OLD.id; END;
         `);
         // Mark the attempt in the same transaction as the chain's durable signed archive.
         for (const table of ['sweep_jobs', 'evm_legs', 'tron_legs']) {
             db.exec(`CREATE TRIGGER IF NOT EXISTS auto_${table}_insert AFTER INSERT ON ${table}
                 BEGIN UPDATE auto_attempts SET archived=1 WHERE id=NEW.id; END`);
         }
+    }
+
+    // Device-local only. No grant is ever part of an AutoBook, exported record or migration.
+    unattended(): string[] {
+        return this.db.prepare('SELECT scope FROM unattended_grants').all().map(row => String(row.scope));
+    }
+
+    credential(scope: string): Buffer {
+        const data = this.db.prepare('SELECT sealed FROM unattended_grants WHERE scope=?').get(scope)?.sealed;
+        if (!(data instanceof Uint8Array) || !data.length || data.length > 131072) throw new JournalError();
+        return Buffer.from(data);
+    }
+
+    forget(scope?: string): void {
+        if (scope === undefined) this.db.exec('DELETE FROM unattended_grants');
+        else this.db.prepare('DELETE FROM unattended_grants WHERE scope=?').run(scope);
+    }
+
+    authorizedAt(wallet: string, scope: string): number {
+        const row = this.db.prepare(`SELECT revision,event FROM auto_events WHERE wallet=? AND scope=?
+            AND event IN ('enabled','paused') ORDER BY revision DESC LIMIT 1`).get(wallet, scope);
+        if (row?.event !== 'enabled') throw new JournalError();
+        return Number(row.revision);
     }
 
     unsigned(wallet: string, scope: string, id: string): boolean {
@@ -148,7 +176,8 @@ export class AutoJournal {
         if ((this.latest(book.wallet)?.revision ?? 0) !== book.revision || book.at > Date.now() + 2000) throw new JournalError();
     }
 
-    async commit(book: AutoBook, id: string, event: string, secrets: SecretStorage, signal: AbortSignal): Promise<void> {
+    async commit(book: AutoBook, id: string, event: string, secrets: SecretStorage, signal: AbortSignal,
+        credential?: Buffer): Promise<void> {
         const { wallet } = book;
         const next = { ...book, revision: book.revision + 1, at: Date.now() };
         const payload = { book: next, digest: hash(JSON.stringify(next)) };
@@ -160,6 +189,11 @@ export class AutoJournal {
             this.db.exec('BEGIN IMMEDIATE');
             try {
                 this.assertCurrent(book);
+                if (event === 'enabled' || event === 'paused') this.forget(id);
+                if (credential) {
+                    valid(event === 'enabled' && book.accounts[id]?.settings.durationMinutes === 'unattended');
+                    this.db.prepare('INSERT INTO unattended_grants(scope,sealed) VALUES(?,?)').run(id, credential);
+                }
                 if (event === 'reserved') {
                     const attempt = book.accounts[id]?.work?.pending;
                     ref(attempt);

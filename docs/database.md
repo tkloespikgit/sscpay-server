@@ -482,7 +482,7 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 
 [来源指纹索引](../database/migrations/2026_12_19_032840_add_source_fingerprint_index_to_crypto_wallet_bindings.php)为非唯一索引 `wallet_binding_fingerprint_index`，供跨保管方冲突检查使用。既有归属联合唯一约束与历史绑定保留。主网导入锁定模板后检查整包各来源，不允许拆分给其他保管方。旧有冲突不自动合并、解绑或改账。主网配对复用钱包、站点及保管方对应的设备公钥，密封凭据仅在桌面 SQLite 的 `mainnet_devices` 中存放，删除单个来源不解除保管方绑定。
 
-[主网开关迁移](../database/migrations/2026_12_19_031705_add_crypto_mainnet_switches_to_system_configs.php)在 `system_configs` 中补两个主网总开关、每项资产分别收款和归集的十个开关，以及全网 `crypto.sweep_paused`。均为 boolean 类型、初始字符串 `false`，升级保留已选值，回退不删除。急停缺失、格式错误也阻断归集。部署名单与验收摘要留在受控环境配置，自动开关、补费与委托权限留在本机。核查和归集不新增账本写入。
+[主网开关迁移](../database/migrations/2026_12_19_031705_add_crypto_mainnet_switches_to_system_configs.php)在 `system_configs` 中补两个主网总开关、每项资产分别收款和归集的十个开关，以及全网 `crypto.sweep_paused`。均为 boolean 类型、初始字符串 `false`，升级保留已选值，回退不删除。急停缺失、格式错误也阻断归集。[平台自动归集迁移](../database/migrations/2026_12_22_120428_add_crypto_mainnet_platform_automatic_to_system_configs.php)补充布尔值 `crypto.mainnet_platform_automatic_enabled`，默认 `false`，回退保留。平台钱包不使用部署名单及验收摘要。商户自有归集仍使用部署核准。自动启动、补费和委托仍须本机确认。核查和归集不新增账本写入。
 
 ### 钱包只读授权与地址版本
 
@@ -490,11 +490,21 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 
 | 表 | 数据及约束 |
 |---|---|
-| `crypto_wallet_devices` | 每次签发一条，关联操作者、绑定、订单商户和支付方式，外键限制物理删除。`binding_hash` 覆盖站点与授权范围。`assignment_id` 保存当时共享渠道的分配记录 ID，不建外键，商户自有渠道或仅凭历史地址授权时为空。重新分配产生新 ID，旧授权无法沿用。 |
-| `crypto_wallet_access_logs` | 记录签发、兑换、读取、导出、撤销与自动失效的操作、操作者、渠道、可选商户及设备 ID、条数和时间。成功的签名请求将设备 ID 和随机值合成唯一的 `nonce_hash` 防重放。后台操作可为空。审计不保存配对码、令牌原文、动态验证码、设备私钥或请求正文。 |
+| `crypto_wallet_devices` | 每次签发一条，关联操作者、绑定、支付方式和可选订单商户，外键限制物理删除。`binding_hash` 覆盖站点与授权范围。`assignment_id` 保存当时共享渠道的分配记录 ID，不建外键，商户自有渠道或仅凭历史地址授权时为空。重新分配产生新 ID，旧单商户授权无法沿用。平台主网渠道配对将 `merchant_id` 和 `assignment_id` 同时留空，签发、兑换和每次请求均检查渠道归属。 |
+| `crypto_wallet_access_logs` | 记录签发、兑换、读取、导出、撤销与自动失效的操作、操作者、渠道、可选商户及设备 ID、条数和时间。成功的签名请求将设备 ID 和随机值合成唯一的 `nonce_hash` 防重放。后台操作可为空。`update-check` 和 `update-archive` 记录通过设备验证的更新请求，条数为 0。事务提交后才读取发布文件，记录不能证明下载或安装成功。审计不保存配对码、令牌原文、动态验证码、设备私钥或请求正文。 |
 | `crypto_wallet_changes` | 按绑定、订单商户和地址追加版本，`id` 用作条目版本。仅当新内容的 SHA-256 摘要与上一版不同时写入。`payload` 保存地址与付款请求引用、派生索引、地址、状态、入账和审核标记，以及已入账的链上交易证据。证据金额使用最小单位整数字符串。地址外键指向 `crypto_addresses`，不修改分配索引或账本。 |
 
-[签发](../app/Services/CryptoWalletAccessService.php)使同一账号、渠道、商户的旧待用码失效，新码有效 5 分钟。[兑换](../app/Services/CryptoWalletDeviceService.php)在锁内清空 `code_hash`、写入设备公钥和 `token_hash`，将 `expires_at` 设为兑换后 30 天，并撤销同账号、同商户、同绑定的其他设备。两个凭证摘要列均可空且各自唯一。撤销时清空两个摘要并写入 `revoked_at`。判断有效性还须检查到期时间和当前授权范围。
+[签发](../app/Services/CryptoWalletAccessService.php)使同一账号、渠道、商户的旧待用码失效，新码有效 5 分钟。[兑换](../app/Services/CryptoWalletDeviceService.php)在锁内清空 `code_hash`、写入设备公钥和 `token_hash`，撤销同账号、同商户、同绑定的其他设备。单商户和测试网设备的 `expires_at` 设为兑换后 30 天。两个凭证摘要列均可空且各自唯一。撤销时清空两个摘要并写入 `revoked_at`。判断有效性还须检查到期时间和当前授权范围。
+
+[平台主网渠道迁移](../database/migrations/2026_12_22_113958_enable_channel_pairing_for_crypto_wallet_devices.php)保留设备外键，增加 `crypto_wallet_bindings.sweep_paused_at`。暂停写入暂停时间，作废待用归集码，保留有效设备。原归属人验证动态码和原设备后清除暂停时间并记 `resume-channel`。撤销清除设备的令牌和待用码。单商户对账设备独立。已有渠道设备、暂停状态或渠道版本时迁移拒绝回滚，避免删除审计历史或使旧配置重新生效。
+
+[永久配对迁移](../database/migrations/2026_12_22_122254_allow_non_expiring_channel_devices_on_crypto_wallet_devices_table.php)允许 `crypto_wallet_devices.expires_at` 为空，增加选填的单行 `device_name`（最多 64 字符，仅供识别）。仅已兑换的在线平台主网归集设备使用空到期时间。配对码仍限 5 分钟，迁移撤销已有临时渠道授权和待用码。存在永久设备记录或设备名称时拒绝回滚。桌面侧用 `scope.timestamp = null` 表示永久配对，迁移恢复的未配对状态仍为 Unix 纪元起点。仅显式选择 `durationMinutes = "continuous"` 且满足永久配对条件时，运行中的本机策略才允许 `expires = null`。停签和退出会清除会话权限。
+
+[归集模式迁移](../database/migrations/2026_12_22_120413_add_sweep_mode_to_crypto_wallet_devices_table.php)增加可空 `crypto_wallet_devices.sweep_mode`，渠道只接受 `manual` 或 `automatic`。其余配对为空。迁移撤销无明确模式的渠道授权，已有模式记录时拒绝回滚。渠道 `binding_hash` 是使用应用密钥生成的 HMAC，覆盖授权模式、绑定、期限及待用码或已兑换设备凭证。更换设备在签发时撤销该绑定全部有效授权和待用码，含单商户只读设备，写入 `replace-device` 审计。降级时立即撤销原自动授权。
+
+[离线迁移](../wallet/src/core/migration-records.ts)在桌面 SQLite 增加 `wallet_imports(wallet, owner)` 与 `imported_transfers(id, wallet)`。前者保存钱包和原保管方摘要，后者标记不可用于新机试转的旧签名。导入不合并已有记录，先验证钱包和历史，用新机安全存储重新封装，再在一个写事务内重建来源、地址、签名记录、占用、策略、预算及审计。在线来源无令牌、游标清空、到期时间为 Unix 纪元起点，重新配对并同步后才能使用。设备私钥及授权令牌不导入。平台数据库不保存迁移包。
+
+[渠道版本](../app/Services/CryptoWalletChannelService.php)仍保存实际 `merchant_id`，`crypto_wallet_changes.channel_assignment_id` 保存当时的分配 ID，不对可删除的分配行建外键。普通单商户版本此列为空。渠道地址引用绑定分配 ID，重新分配后产生新引用和版本，付款请求引用保持稳定。渠道列表的访问日志商户为空，核查成功按实际商户记录。名单或分配 ID 变化后旧游标返回 409，钱包自动重建快照。取消分配的地址不再返回，单项核查拒绝旧引用。
 
 [同步](../app/Services/CryptoWalletSyncService.php)在绑定行锁内按商户刷新地址版本。每轮起始时确定本轮最大版本，续页按该上限取每个地址的最新版本。游标使用 `APP_KEY` 认证并绑定设备和授权引用，记录已返回位置及本轮上限。后续轮次能发现旧地址的新到账或确认变化。单项复核只刷新已有引用对应的地址。分页依赖历史版本，不能只保留每个地址的最后一条记录。
 
@@ -535,13 +545,16 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 | `tron_legs` | 首笔 ID 等于任务 ID，后继唯一引用前一笔，交易 ID 唯一。保存发送方摘要、操作、失效毫秒时间、状态和系统密钥库加密档案。已签未知先占用，过期也保留记录。交易本金、委托额度和实际费用为 sun 整数字符串，代币数量按六位最小单位。 |
 | `tron_events` | 追加签名、发送前拦截、发送、重播、超时和查链记录。回执保存高度、区块哈希、确认数、实际费用、能量和带宽。状态包括 `unknown`、`pending`、`confirmed`、`failed`、`expired` 和 `conflict`。失败计实际费用，过期不计补款，冲突不能自动清除。 |
 
-第七阶段新增以下[本机 SQLite 记录](../wallet/src/core/auto-journal.ts)。平台没有新增表。授权开关、备份密码、附加口令、分支签名材料及解封密钥均不落表。平台沿用设备审计，用 `auto-sweep-check` 和 `auto-sweep-denied` 区分自动核查。
+0.9.6 在[钱包本机 SQLite](../wallet/src/core/sync-store.ts)幂等创建 `update_handoff`。唯一一行 `id=1` 的 `expected` 仅保存待核对的目标版本，启动时取出并删除，用于报告升级结果。该行不能触发安装、恢复用户同意或开启归集。更新程序以 `scopes` 中仍有效的在线配对访问原站，安装前检查全部 `sweep_jobs`、`evm_legs` 和 `tron_legs` 的未决记录。私有缓存 `updates-v1/` 只存归档及临时文件。原交易、占用、额度、系统密钥库与授权按原规则保留。平台无新增表或迁移。见[钱包内置更新](../doc/deployment.md#钱包内置更新)。
+
+第七阶段新增以下[本机 SQLite 记录](../wallet/src/core/auto-journal.ts)，0.9.5 另为无人值守增加本地授权表。平台没有新增表。限时与持续运行的签名授权只留在内存。所有模式均不保存备份密码、附加口令或明文签名密钥。平台沿用设备审计，用 `auto-sweep-check` 和 `auto-sweep-denied` 区分逐笔自动核查。设备状态查询另记 `auto-status-ready`、`auto-status-paused` 或 `auto-status-denied`。
 
 | 本机表 | 约束及金额口径 |
 | --- | --- |
 | `auto_books` | 每个钱包一份系统安全存储加密的当前快照。按原在线范围 ID 保存策略、版本、在途引用、已补款标记、上次检查与确认时间、每日预占和最近 200 条脱敏异常。来款与费用分币种按最小单位整数字符串保存，UTC 日期切换只影响额度，不删除在途交易 |
 | `auto_events` | 钱包和递增版本联合主键，保存范围摘要、事件、时间和密文摘要。写入前验证最近版本，和快照在同一即时事务提交。运行中拒绝回退与并发覆盖。完整系统快照同步回退不在本机可检测范围内 |
 | `auto_attempts` | 以预览 ID 为主键，绑定钱包、范围与预占版本。三类链上归档表的插入触发器在同一事务内标记已有签名。未落签名时可重核该步，曾有签名而原件丢失时停签。已签交易的加密原件内另有策略版本，手动记录无此字段 |
+| `unattended_grants` | 仅供无人值守模式。主键 `scope` 同时引用 `scopes.id`，`sealed` 保存[系统安全存储封存的授权](../wallet/src/core/unattended.ts)。校验原配对、设备、钱包、授权版本及完整策略。删除来源、替换配对或主动停签会移除对应授权。该表不进入迁移包。仅删除授权不重置在途记录或预算 |
 
 自动任务以单一收款地址推进，预占原始来款、最高费用和最高补款。一个任务在同一 UTC 日只预占一次，跨日继续签名时在新一天重新校验额度。各步骤以回执记录实际支出，补款和委托本金不计网络费。重新授权不为原范围重置日限额。
 

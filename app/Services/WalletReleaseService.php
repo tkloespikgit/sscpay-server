@@ -475,6 +475,33 @@ class WalletReleaseService
         }
     }
 
+    /** @return array{manifest:string,signature:string}|null */
+    public function signedUpdateManifest(string $platform): ?array
+    {
+        if (self::activeChannel() !== 'main') {
+            return null;
+        }
+        $release = $this->current();
+        $entry = $release['platforms'][$platform] ?? null;
+        if ($entry === null) {
+            return null;
+        }
+
+        try {
+            $path = $this->root().'/'.$release['version'].'/'.$entry['file'];
+            $json = File::get($path.'.json');
+            $signature = File::get($path.'.sig');
+            // Verify the exact bytes returned to the client, including whitespace and final LF.
+            if (Manifest::verify($release['version'], $platform, $json, $signature, config('wallet-release.public_key')) !== $entry) {
+                return null;
+            }
+
+            return ['manifest' => base64_encode($json), 'signature' => base64_encode($signature)];
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
     public function downloadPath(string $version, string $platform, string $part): ?string
     {
         $suffix = ['archive' => '', 'manifest' => '.json', 'signature' => '.sig'][$part] ?? null;

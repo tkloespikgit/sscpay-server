@@ -6,7 +6,7 @@ import type { Result, Scope, SweepAction, SweepPreview, SweepRecord, SweepView }
 import type { AutomaticRun } from './auto-engine.js';
 import { checkIntent, verifyIntent, type Intent, type SignRequest } from './sign-request.js';
 import { custodian } from './sweep-journal.js';
-import { fields, hash, ref, valid, type Item } from './sync-protocol.js';
+import { assertSingleAssignment, assignmentOf, fields, hash, ref, valid, type Item } from './sync-protocol.js';
 import type { SecretStorage, WalletSync } from './sync.js';
 import type { SyncStore } from './sync-store.js';
 import { EsploraNode } from './utxo-node.js';
@@ -41,7 +41,7 @@ function view(plan: Plan | Archived): SweepView {
     const { total, output, fee, vsize } = 'signed' in plan ? plan.signed : plan.quote;
     const { target, rate, maxRate, maxFee } = spend;
     const inputs = spend.inputs.map(({ txid, vout, units, address, index }) => ({ txid, vout, units, address, index }));
-    return structuredClone({ id, scope, created, total, output, fee, vsize, target, rate, maxRate, maxFee, inputs });
+    return structuredClone({ id, scope, ...assignmentOf(plan.items[0]!), created, total, output, fee, vsize, target, rate, maxRate, maxFee, inputs });
 }
 
 function preview(plan: Plan): SweepPreview {
@@ -49,6 +49,7 @@ function preview(plan: Plan): SweepPreview {
 }
 
 function eligible(items: Item[]): void {
+    assertSingleAssignment(items);
     const count = items.reduce((sum, item) => sum + item.evidence.length, 0);
     if (count > 20 || items.some(i => !i.credited || i.review || !i.evidence.length || !['credited', 'resolved'].includes(i.status))) {
         throw new InputError('请选择已入账且无需复核的收款，每批最多 20 个输入。');

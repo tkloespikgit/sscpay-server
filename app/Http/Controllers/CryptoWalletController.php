@@ -3,14 +3,15 @@
 namespace App\Http\Controllers;
 
 use App\Services\CryptoWalletDeviceService;
-use Illuminate\Http\JsonResponse;
+use App\Services\WalletReleaseService;
 use Illuminate\Http\Request;
 use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 
 final class CryptoWalletController extends Controller
 {
-    public function __invoke(Request $request, CryptoWalletDeviceService $devices): JsonResponse
+    public function __invoke(Request $request, CryptoWalletDeviceService $devices, WalletReleaseService $releases): Response
     {
         try {
             $operation = substr($request->route()->getName(), strlen('wallet.'));
@@ -33,7 +34,13 @@ final class CryptoWalletController extends Controller
                 abort_unless($request->getRealMethod() === 'GET' && $body === '', 400);
                 abort_unless(preg_match('/^Bearer ([a-f0-9]{64})$/D', (string) $request->header('Authorization'), $match), 401);
                 $token = $match[1];
-                if ($operation === 'addresses') {
+                if ($operation === 'update-check' || $operation === 'update-archive') {
+                    $path = '/wallet/v1/updates/'.$request->route('platform');
+                    if ($operation === 'update-archive') {
+                        $path .= '/'.$request->route('version').'/archive';
+                    }
+                    abort_unless($uri === $path && ! $request->hasHeader('Range'), 400);
+                } elseif ($operation === 'addresses') {
                     $query = $request->query->all();
                     abort_unless(! array_diff(array_keys($query), ['binding', 'limit', 'cursor'])
                         && is_string($query['binding'] ?? null) && preg_match('/^[0-9a-f]{64}$/D', $query['binding'])
@@ -52,7 +59,9 @@ final class CryptoWalletController extends Controller
                         && $uri === '/wallet/v1/sweep-check/'.$request->route('ref').$prefix.$destination, 400);
                     $params = ['ref' => $request->route('ref'), 'destination_key' => $destination, 'automatic' => $automatic];
                 } else {
-                    abort_unless($uri === '/wallet/v1/bindings', 400);
+                    $automatic = $uri === '/wallet/v1/bindings?automatic=1';
+                    abort_unless($operation === 'bindings' && ($automatic || $uri === '/wallet/v1/bindings'), 400);
+                    $params = ['automatic' => $automatic];
                 }
             }
             $result = $devices->respond($operation, [
@@ -60,6 +69,26 @@ final class CryptoWalletController extends Controller
                 'time' => (string) $request->header('X-Wallet-Time'), 'nonce' => (string) $request->header('X-Wallet-Nonce'),
                 'signature' => (string) $request->header('X-Wallet-Signature'), 'body' => $body, 'token' => $token, 'key' => $key,
             ], $params);
+
+            if ($operation === 'update-check') {
+                $manifest = $releases->signedUpdateManifest($request->route('platform'));
+                $headers = ['Cache-Control' => 'private, no-store'];
+
+                return $manifest === null
+                    ? response()->noContent(204, $headers)
+                    : response()->json($manifest, 200, $headers, JSON_UNESCAPED_SLASHES);
+            }
+            if ($operation === 'update-archive') {
+                abort_unless(WalletReleaseService::activeChannel() === 'main', 404);
+                $path = $releases->downloadPath($request->route('version'), $request->route('platform'), 'archive');
+                abort_if($path === null, 404);
+
+                return response()->download($path, basename($path), [
+                    'Content-Type' => 'application/octet-stream',
+                    'Cache-Control' => 'private, no-store, no-transform',
+                    'X-Content-Type-Options' => 'nosniff',
+                ])->setPrivate();
+            }
 
             return response()->json($result, 200, ['Cache-Control' => 'private, no-store'], JSON_UNESCAPED_SLASHES);
         } catch (ValidationException|HttpExceptionInterface $exception) {

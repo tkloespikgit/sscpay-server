@@ -9,7 +9,11 @@ use Illuminate\Validation\ValidationException;
 
 final readonly class CryptoWalletSyncService
 {
-    public function __construct(private CryptoWalletAddressService $addresses, private CryptoWalletSweepCheckService $sweeps) {}
+    public function __construct(
+        private CryptoWalletAddressService $addresses,
+        private CryptoWalletSweepCheckService $sweeps,
+        private CryptoWalletChannelService $channels,
+    ) {}
 
     /**
      * All projections run under the original wallet binding lock. No hooks on order creation or settlement.
@@ -34,6 +38,11 @@ final readonly class CryptoWalletSyncService
     public function page(array $scope, int $deviceId, ?string $cursor, int $limit): array
     {
         $context = $scope['binding']['ref'].':'.$deviceId;
+        if (isset($scope['assignments'])) {
+            // Invalidate both deltas and unfinished pages on membership changes.
+            // A 409 makes the wallet discard the cursor and fetch a fresh snapshot.
+            $context .= ':'.hash('sha256', json_encode($scope['assignments'], JSON_THROW_ON_ERROR));
+        }
         $after = $end = 0;
         if ($cursor !== null) {
             abort_unless(preg_match('/^[0-9a-f]{64}$/D', $cursor), 409);
@@ -73,7 +82,7 @@ final readonly class CryptoWalletSyncService
         $this->appendChanges($scope, $items);
         $version = $this->changes($scope)->where('address_id', $addressId)->max('id');
 
-        return ['binding' => $scope['binding'], 'item' => ['version' => $version] + $item] + $proofs;
+        return ['item' => ['version' => $version] + $item] + $proofs;
     }
 
     /** @return array<string,mixed> */
@@ -92,8 +101,14 @@ final readonly class CryptoWalletSyncService
     /** @param array<string,mixed> $scope */
     private function changes(array $scope): Builder
     {
-        return DB::table('crypto_wallet_changes')->where('binding_id', $scope['id'])
-            ->where('merchant_id', $scope['binding']['merchant_id']);
+        $query = DB::table('crypto_wallet_changes')->where('binding_id', $scope['id']);
+        if (isset($scope['assignments'])) {
+            return $query->whereIntegerInRaw('channel_assignment_id', array_values($scope['assignments']))
+                ->whereIntegerInRaw('merchant_id', array_keys($scope['assignments']));
+        }
+
+        return $query->where('merchant_id', $scope['binding']['merchant_id'])
+            ->where('channel_assignment_id', ($scope['channel'] ?? false) ? $scope['assignment_id'] : null);
     }
 
     /** @param array<string,mixed> $scope */
@@ -113,7 +128,14 @@ final readonly class CryptoWalletSyncService
     private function refresh(array $scope): int
     {
         $this->addresses->addresses($scope)->chunkById(200, function (Collection $rows) use ($scope): void {
-            $this->appendChanges($scope, $this->addresses->items($scope, $rows));
+            if (isset($scope['assignments'])) {
+                foreach ($rows->groupBy('merchant_id') as $merchantId => $group) {
+                    $merchant = $this->channels->projection($scope, $merchantId, $scope['assignments'][$merchantId]);
+                    $this->appendChanges($merchant, $this->addresses->items($merchant, $group));
+                }
+            } else {
+                $this->appendChanges($scope, $this->addresses->items($scope, $rows));
+            }
         }, 'a.id', 'id');
 
         return (int) $this->changes($scope)->max('id');
@@ -135,6 +157,7 @@ final readonly class CryptoWalletSyncService
             if ($digest !== $existing->get($id)) {
                 $insert[] = [
                     'binding_id' => $scope['id'], 'merchant_id' => $scope['binding']['merchant_id'],
+                    'channel_assignment_id' => ($scope['channel'] ?? false) ? $scope['assignment_id'] : null,
                     'address_id' => $id, 'address_ref' => $item['ref'], 'digest' => $digest,
                     'payload' => $payload, 'created_at' => now(),
                 ];

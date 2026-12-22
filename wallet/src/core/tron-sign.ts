@@ -6,7 +6,7 @@ import { HDKey } from '@scure/bip32';
 import { bip32Path } from '@scure/btc-signer';
 import { mnemonicToSeedSync } from '@scure/bip39';
 import { feePath, normalizeMnemonic } from './hd.js';
-import { fields, ref, timestamp, trustedOrigin, verifyBinding, verifyItem } from './sync-protocol.js';
+import { fields, pairingCurrent, ref, scopeExpiry, trustedOrigin, verifyBinding, verifyItem } from './sync-protocol.js';
 import { scopeId } from './sync-store.js';
 import { tronAddressBytes, tronRawData, tronWire } from './tron-codec.js';
 import { assertTronAuthority, assertTronPolicy } from './tron-policy.js';
@@ -59,7 +59,7 @@ function transaction(intent: TronIntent): Uint8Array {
     const { scope, contract, tx, snapshot } = intent;
     fields(scope, ['id', 'origin', 'binding', 'offline', 'timestamp']);
     ref(scope.id);
-    timestamp(scope.timestamp);
+    scopeExpiry(scope);
     trustedOrigin(scope.origin);
     check(tx.contract === contract);
     fields(snapshot, ['block', 'source', 'payer', 'tokenUnits', 'energyRequired', 'energyPrice', 'bandwidthPrice',
@@ -121,7 +121,7 @@ function checkExpiry(request: TronSignRequest): void {
     const { expires, intent: { tx, scope } } = request;
     check(Number.isSafeInteger(expires) && expires <= now + 180000 && now < expires &&
         tx.timestamp <= now && now < tx.timestamp + 120000 && now < tx.expiration &&
-        now < Date.parse(scope.timestamp), 'TRON 操作或配对授权已过期，请重新核对。');
+        pairingCurrent(scope, now), 'TRON 操作或配对授权已过期，请重新核对。');
 }
 
 export function signTronWithKey(request: TronSignRequest, key: HDKey, automatic = true): TronSigned {

@@ -1,4 +1,4 @@
-/** This utility accepts one payment or a time-limited grant. Never return errors or plaintext key material over IPC. */
+/** This utility accepts one payment or a policy-bound grant. Never return errors or plaintext key material over IPC. */
 process.parentPort.once('message', async ({ data: envelope }) => {
     try {
         const { request: data, grant } = envelope;

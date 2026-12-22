@@ -5,7 +5,7 @@ import { computeAddress, getAddress, hexlify, Interface, keccak256, SigningKey, 
 import { assertEvmAllowed, evmChainId } from './evm-network.js';
 import type { EvmIntent, EvmSigned, EvmSignRequest } from './evm.js';
 import { feePath, normalizeMnemonic, type Environment } from './hd.js';
-import { fields, ref, timestamp, trustedOrigin, verifyBinding, verifyItem } from './sync-protocol.js';
+import { fields, pairingCurrent, ref, scopeExpiry, trustedOrigin, verifyBinding, verifyItem } from './sync-protocol.js';
 import { scopeId } from './sync-store.js';
 import { checkPassphrase, feeAccounts, InputError, verifiedBackup, type PublicWallet } from './wallet.js';
 
@@ -157,7 +157,7 @@ function checkWallet(wallet: PublicWallet, intent: EvmIntent): void {
     guarded(() => {
         const { scope, item } = intent;
         const binding = verifyBinding(wallet, scope.binding);
-        timestamp(scope.timestamp);
+        scopeExpiry(scope);
         check(feeAccounts(wallet).feeAddress === intent.feeAddress &&
             scope.id === scopeId(wallet, trustedOrigin(scope.origin), binding, false));
         verifyItem(wallet, binding, item);
@@ -214,7 +214,7 @@ export async function signEvm(request: EvmSignRequest): Promise<EvmSigned> {
         const { intent } = request;
         checkEvmIntent(wallet, intent);
         return guarded(() => {
-            check(request.expires > Date.now() && Date.parse(intent.scope.timestamp) > Date.now());
+            check(request.expires > Date.now() && pairingCurrent(intent.scope));
             const path = intent.step === 'fund' ? feePath(wallet.summary.environment, 'ETH')
                 : intent.scope.binding.path + '/' + intent.item.index;
             const signed = withKey(wallet.payload.phrase, request.passphrase, path, key => signEvmWithKey(intent, key, false));

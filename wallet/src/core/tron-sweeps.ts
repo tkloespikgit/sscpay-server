@@ -5,7 +5,7 @@ import type { AutomaticRun } from './auto-engine.js';
 import { assertScopeAllowed, mainnetDepth } from './mainnet.js';
 import { AutomaticBlocked } from './sweep-errors.js';
 import { custodian } from './sweep-journal.js';
-import { fields, ref, valid } from './sync-protocol.js';
+import { assignmentOf, fields, ref, scopeExpiry, valid } from './sync-protocol.js';
 import type { SyncStore } from './sync-store.js';
 import type { SecretStorage, WalletSync } from './sync.js';
 import { tronAddressBytes } from './tron-codec.js';
@@ -29,7 +29,7 @@ function view({ id, intent }: Pick<Plan, 'id' | 'intent'>): TronView {
         maxCost, maxFunding, maxDelegate } = intent;
     const { step, from, to, units, feeLimit, timestamp, expiration } = tx;
     const { source, payer, energyPrice, bandwidthPrice, energyRequired, tokenUnits } = snapshot;
-    return structuredClone({ id, scope, step, target, feeAddress, contract, source: item.address, from, to, units,
+    return structuredClone({ id, scope, ...assignmentOf(item), step, target, feeAddress, contract, source: item.address, from, to, units,
         sourceSun: source.sun, payerSun: payer.sun, tokenUnits, energy: source.energy, bandwidth: source.bandwidth,
         freeBandwidth: source.freeBandwidth, energyRequired, energyBudget, energyPrice, bandwidthPrice,
         bandwidthRequired: intent.bandwidth, feeLimit, cost, spent, funded, delegated, timestamp, expiration,
@@ -288,7 +288,7 @@ export class TronSweeps {
         }
         assertTronAuthority(intent, Boolean(this.automatic));
         const expires = Math.min(Date.now() + 120000, intent.tx.expiration - 5000,
-            Date.parse(this.store.load(wallet, intent.scope.id).scope.timestamp));
+            scopeExpiry(this.store.load(wallet, intent.scope.id).scope) ?? intent.tx.expiration);
         valid(Number.isSafeInteger(expires));
         const plan = { id, job, parent, intent, nodeUrl: action.nodeUrl, replay, replaces, expires };
         if (replay) await this.refresh(wallet, plan, node, signal);

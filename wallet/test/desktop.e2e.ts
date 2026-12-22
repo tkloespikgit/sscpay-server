@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -156,6 +156,104 @@ test('Electron: create, confirm, encrypt, inspect branches, lock and recover by 
     assert.equal(await page.locator('#id').count(), 0);
 });
 
+test('Electron update panel shows progress, supports deferral and cancellation, and never auto-installs', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'sscpay-update-ui-'));
+    let app: ElectronApplication | undefined;
+    t.after(async () => {
+        try { await app?.close(); }
+        finally { await rm(dir, { recursive: true, force: true }); }
+    });
+    const application = app = await _electron.launch({
+        executablePath: createRequire(import.meta.url)('electron') as string, args: [resolve('.'), '--user-data-dir=' + dir],
+    });
+    const page = await application.firstWindow();
+    page.setDefaultTimeout(5000);
+    await page.locator('#open').waitFor();
+    assert.equal(await page.locator('#checkUpdate').isVisible(), false);
+    await application.evaluate(({ ipcMain, BrowserWindow }) => {
+        const contents = BrowserWindow.getAllWindows()[0]!.webContents;
+        const version = '1.2.3';
+        ipcMain.removeHandler('wallet:update');
+        ipcMain.handle('wallet:update', (_, action) => {
+            if (action === 'check') return { phase: 'downloading', percent: 45, version };
+            if (action === 'later') return { phase: 'later', version };
+            if (action === 'install') return { phase: 'waiting', version };
+            if (action === 'show' || action === 'cancel') return { phase: 'ready', version };
+            throw new Error('unexpected command');
+        });
+        contents.send('wallet:update-status', { phase: 'idle' });
+    });
+    await page.getByRole('button', { name: '检查更新' }).click();
+    await page.getByText(/正在下载 v1.2.3 · 45%/).waitFor();
+    assert.equal(await page.locator('#installUpdate').isVisible(), false);
+    await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.webContents
+        .send('wallet:update-status', { phase: 'ready', version: '1.2.3' }));
+    await page.getByRole('button', { name: '稍后提醒' }).click();
+    await page.getByRole('button', { name: '查看更新 v1.2.3' }).click();
+    await page.getByRole('button', { name: '立即安装' }).click();
+    await page.getByText('等待在途交易核清').waitFor();
+    await page.getByRole('button', { name: '取消更新' }).click();
+    await page.getByText('新版 v1.2.3 已通过验签').waitFor();
+    assert.ok(await page.evaluate(() => document.body.scrollWidth <= window.innerWidth));
+});
+
+test('offline migration between separate Electron profiles requires review and produces a locked, unchanged backup', { timeout: 90000 }, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'sscpay-move-'));
+    let app: ElectronApplication | undefined;
+    t.after(async () => {
+        try { await app?.close(); }
+        finally { await rm(dir, { recursive: true, force: true }); }
+    });
+    const original = join(dir, 'old.backup');
+    const migration = join(dir, 'wallet.sscmove');
+    const copy = join(dir, 'restored.backup');
+    const draft = newDraft({ environment: 'testnet', name: 'Move me', passphrase: '' });
+    const password = 'offline test backup';
+    const transfer = 'offline test export';
+    const backup = await encryptBackup(draft.payload, password);
+    await writeBackupFile(original, backup);
+    for (const exporting of [true, false]) {
+        app = await _electron.launch({
+            executablePath: createRequire(import.meta.url)('electron') as string,
+            args: [resolve('.'), '--user-data-dir=' + join(dir, exporting ? 'old' : 'new')],
+            timeout: 20000,
+        });
+        await app.evaluate(({ dialog }, files) => {
+            dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [files.open] });
+            dialog.showSaveDialog = async () => ({ canceled: false, filePath: files.save });
+            dialog.showMessageBox = async () => ({ response: 1, checkboxChecked: false });
+        }, { open: exporting ? original : migration, save: exporting ? migration : copy });
+        const page = await app.firstWindow();
+        page.setDefaultTimeout(12000);
+        await page.bringToFront();
+        if (exporting) {
+            await page.locator('#open').click();
+            await page.locator('#password').fill(password);
+            await page.locator('#submit').click();
+            await page.locator('#moveOut').click();
+            await page.locator('#moveAgain').fill(transfer);
+        } else await page.locator('#moveIn').click();
+        await page.locator('#backupPassword').fill(password);
+        await page.locator('#movePassword').fill(transfer);
+        await page.locator('#submit').click();
+        assert.ok((await page.locator('#moveIdentity').innerText()).includes(draft.summary.id));
+        assert.match(await page.locator('#moveIdentity code').innerText(), /^[a-f0-9]{64}$/);
+        if (exporting) {
+            assert.match(await page.locator('#moveTitle').innerText(), /已锁定/);
+        } else {
+            await page.locator('#moveFinish').click();
+            await assert.rejects(readFile(copy));
+            await page.locator('#confirmed').check();
+            await page.locator('#moveFinish').click();
+            await page.getByText('已恢复钱包和记录').waitFor();
+            assert.deepEqual(await readFile(copy), backup);
+        }
+        assert.equal(await page.evaluate(async () => (await window.wallet.request({ kind: 'sources' })).kind), 'error');
+        await app.close();
+        app = undefined;
+    }
+});
+
 test('a separate desktop profile opens a Node-created encrypted wallet only with its BIP39 passphrase', async t => {
     const dir = await mkdtemp(join(tmpdir(), 'sscpay-restore-'));
     let app: ElectronApplication | undefined;
@@ -301,6 +399,8 @@ test('Electron UI with stubbed IPC: only eligible online testnet receipts reach 
     // Keep the renderer and preload real. This process has no access to a signing request or node via IPC.
     await application.evaluate(({ ipcMain }, { testnet, mainnet, nodeUrl, view, record }) => {
         let wallet = testnet;
+        const channel = { ...mainnet.data.scope, id: '5'.repeat(64), timestamp: null,
+            binding: { ...mainnet.data.scope.binding, merchant_id: 'channel', ref: '6'.repeat(64) } };
         let confirmations = 0;
         ipcMain.removeHandler('wallet:request');
         ipcMain.handle('wallet:request', (_event, action: Action): Result => {
@@ -310,6 +410,13 @@ test('Electron UI with stubbed IPC: only eligible online testnet receipts reach 
                     wallet = mainnet;
                     return { kind: 'locked' };
                 case 'sources': return { kind: 'sources', sources: wallet.sources };
+                case 'pairPreview':
+                    if (wallet !== mainnet || action.origin !== channel.origin) break;
+                    return { kind: 'scopePreview', scope: channel, count: 0 };
+                case 'confirmScope':
+                    if (wallet !== mainnet || action.id !== channel.id) break;
+                    wallet.sources = [channel];
+                    return { kind: 'sources', sources: wallet.sources };
                 case 'sweepHistory':
                 case 'checkSweep': return { kind: 'sweepRecords', records: [{ ...record, scope: mainnet.data.scope,
                     state: action.kind === 'sweepHistory' ? 'unknown' : 'confirmed' }] };
@@ -318,6 +425,11 @@ test('Electron UI with stubbed IPC: only eligible online testnet receipts reach 
                 case 'syncPage': {
                     const scope = wallet.sources.find(s => s.id === action.id);
                     if (!scope || scope.offline === action.refresh) break;
+                    if (scope.id === channel.id) {
+                        const rows = wallet.data.rows.map((row, i) => ({ ...row, item: { ...row.item,
+                            merchant_id: String(i + 7), assignment_id: String(i + 51) } }));
+                        return { kind: 'addresses', data: { ...wallet.data, rows, scope } };
+                    }
                     return { kind: 'addresses', data: { ...wallet.data, scope } };
                 }
                 case 'planSweep':
@@ -409,6 +521,159 @@ test('Electron UI with stubbed IPC: only eligible online testnet receipts reach 
     await page.getByText('继续同步', { exact: true }).click();
     await readOnly();
     assert.match(await page.locator('#scopeInfo').innerText(), /bitcoin-mainnet/);
+    assert.match(await page.locator('#scopeInfo').innerText(), /仅供核对/);
+    await click('back');
+    await fill('origin', mainnet.data.scope.origin);
+    await fill('pairData', 'test-channel-pairing');
+    await click('pair');
+    const details = await page.locator('#scopeInfo').innerText();
+    assert.match(details, /渠道管理员 #42.*支付渠道 #12.*当前和今后新增的所有已分配商户/);
+    assert.match(details, /设备配对永久有效，新配对将替换原归集设备/);
+    assert.match(details, /归集须另行在本机确认/);
+    await page.getByRole('button', { name: '已核对，配对整个渠道' }).click();
+    await page.getByText(/设备配对 · 永久有效/).waitFor();
+    await page.getByText('继续同步', { exact: true }).click();
+    await readOnly();
+    const channelRows = await page.locator('#records').innerText();
+    assert.match(channelRows, /订单商户 #7 · 分配 #51/);
+    assert.match(channelRows, /订单商户 #8 · 分配 #52/);
+});
+
+async function platformAutoSetup(t: TestContext, mode: 'continuous' | 'unattended') {
+    const dir = await mkdtemp(join(tmpdir(), 'sscpay-' + mode + '-'));
+    let app: ElectronApplication | undefined;
+    t.after(async () => {
+        try { await app?.close(); }
+        finally { await rm(dir, { recursive: true, force: true }); }
+    });
+    app = await _electron.launch({
+        executablePath: createRequire(import.meta.url)('electron') as string,
+        args: [resolve('.'), '--user-data-dir=' + join(dir, 'profile')],
+        timeout: 20000,
+    });
+    const { summary, data: { scope } } = sweepFixture('mainnet');
+    scope.binding.merchant_id = 'channel';
+    scope.timestamp = null;
+    const target = newDraft({ environment: 'mainnet', name: '总钱包', passphrase: '' }).branches[0]!.addresses[0]!;
+    // Simulate the platform and signer. No login item or persistent grant is created on the test host.
+    await app.evaluate(({ ipcMain }, { summary, scope, target, mode }) => {
+        const row: AutoReport = { scope, settings: null, enabled: false, expires: 0, next: 0, checked: 0, lastConfirmed: 0,
+            pending: 0, pendingUnits: '0', oldest: 0, funded: 0, failures: 0, message: '', usedAmount: '0', usedCost: '0', usedFunding: '0' };
+        const status = (): Result => ({ kind: 'autoStatus', rows: [row], warnings: [] });
+        ipcMain.removeHandler('wallet:request');
+        ipcMain.handle('wallet:request', (_event, action: Action): Result => {
+            switch (action.kind) {
+                case 'open': return { kind: 'opened', summary };
+                case 'mainnetStatus':
+                    return { kind: 'mainnetStatus', available: true, fees: [], rows: [{ scope,
+                        permissions: { auto: true, delegate: false, fund: false } }] };
+                case 'autoStatus': return status();
+                case 'autoTrial':
+                    if (action.id !== scope.id || action.settings.durationMinutes !== mode || action.settings.target !== target) break;
+                    row.settings = action.settings;
+                    return { kind: 'autoTrial', trial: { id: 'trial', verified: true, count: 0, units: '0', message: '',
+                        feeAddress: null, example: null, policy: { ...action.settings, scope, walletId: summary.id,
+                            version: 'a'.repeat(64), issuedAt: Date.now(), expires: null } } };
+                case 'autoEnable':
+                    if (action.id !== 'trial' || action.target !== target || !action.password) break;
+                    row.enabled = true;
+                    row.expires = null;
+                    return status();
+                case 'autoStop':
+                    row.enabled = false;
+                    row.expires = 0;
+                    return status();
+                case 'lock':
+                    row.enabled = false;
+                    return { kind: 'locked' };
+            }
+            return { kind: 'error', message: '检查自动运行模式' };
+        });
+    }, { summary, scope, target, mode });
+    const page = await app.firstWindow();
+    page.setDefaultTimeout(10000);
+    await page.bringToFront();
+    const click = (id: string) => page.locator('#' + id).click();
+    const fill = (id: string, text: string) => page.locator('#' + id).fill(text);
+    await click('open');
+    await fill('password', 'local-test-password');
+    await click('submit');
+    await click('mainnetSettings');
+    await page.getByText(/设备配对 · 永久有效/).waitFor();
+    await click('back');
+    await click('autoCenter');
+    await page.getByRole('switch').click();
+    for (const [name, value] of Object.entries({ target, nodeUrl: 'https://node.example.test', minimum: '0.001',
+        maxAmount: '0.02', dailyAmount: '0.05', maxCost: '400', dailyCost: '2000', maxRate: '8' })) {
+        await fill(name, value);
+    }
+    return { app, page, click, fill, target, summary };
+}
+
+test('Electron UI: permanent pairing and an explicit continuous run have separate controls', async t => {
+    const { page, click, fill, target } = await platformAutoSetup(t, 'continuous');
+    const option = page.getByRole('radio', { name: '持续运行' });
+    assert.equal(await option.isChecked(), false);
+    assert.equal(await page.locator('#durationMinutes').inputValue(), '60');
+    await option.check();
+    assert.equal(await page.locator('#durationMinutes').isDisabled(), true);
+    await page.getByRole('radio', { name: '限时运行' }).check();
+    assert.equal(await page.locator('#durationMinutes').isEnabled(), true);
+    await option.check();
+    await click('trial');
+    await page.getByText(/持续运行 · 不设到期时间/).waitFor();
+    await click('back');
+    assert.equal(await option.isChecked(), true);
+    await click('trial');
+    await fill('target', target);
+    await fill('backupKey', 'local-test-password');
+    await click('enableAuto');
+    await page.getByText(/持续运行中/).waitFor();
+    assert.doesNotMatch(await page.locator('#autoRows').innerText(), /1970|Invalid Date|null/);
+    await click('stopAll');
+    await page.getByText('自动归集已关闭', { exact: true }).waitFor();
+});
+
+test('Electron UI: unattended mode requires explicit consent and can be stopped from the protected login screen', async t => {
+    const { app, page, click, fill, target, summary } = await platformAutoSetup(t, 'unattended');
+    const option = page.getByRole('radio', { name: '无人值守' });
+    assert.equal(await option.isChecked(), false);
+    await option.check();
+    assert.equal(await page.locator('#durationMinutes').isVisible(), false);
+    assert.match(await page.locator('#modeHint').innerText(), /专用电脑.*锁屏.*登录.*无需再输入钱包密码/);
+    await click('trial');
+    await page.getByText(/无人值守 · 后台常驻/).waitFor();
+    await click('back');
+    assert.equal(await option.isChecked(), true);
+    await click('trial');
+    assert.match(await page.locator('#storageRisk').innerText(), /系统密钥库.*资金损失/);
+    await fill('target', target);
+    await fill('backupKey', 'local-test-password');
+    await click('enableAuto');
+    const consent = page.locator('#allowRecovery');
+    assert.equal(await consent.evaluate(el => el.matches(':invalid')), true);
+    await consent.check();
+    await click('enableAuto');
+    await page.getByText(/无人值守已开启 · 登录后自动恢复/).waitFor();
+    assert.doesNotMatch(await page.locator('#autoRows').innerText(), /持续运行中|1970|Invalid Date|null/);
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.webContents.send('wallet:guarded', true));
+    await page.getByRole('button', { name: '停止全部归集并清除自动恢复授权' }).waitFor();
+    assert.match(await page.locator('#mainnetState').innerText(), /主网 · 自动归集已授权/);
+    assert.equal(await page.locator('input').count(), 0);
+    const protectedText = await page.locator('body').innerText();
+    assert.ok(!protectedText.includes(target) && !protectedText.includes(summary.id));
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.webContents.send('wallet:locked'));
+    await page.locator('#open').waitFor();
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.webContents.send('wallet:guarded', false, true));
+    await page.getByRole('heading', { name: '等待恢复无人值守归集' }).waitFor();
+    const waiting = await page.locator('body').innerText();
+    assert.match(waiting, /原用户登录.*系统密钥库/);
+    assert.doesNotMatch(waiting, /主网只读|测试网|已授权|已开启|运行中/);
+    assert.equal(await page.locator('input').count(), 0);
+    await page.getByRole('button', { name: '停止全部归集并清除自动恢复授权' }).waitFor();
+    await click('stopAndLock');
+    await page.getByText(/已停止自动归集并清除本机自动恢复授权/).waitFor();
+    await page.locator('#open').waitFor();
 });
 
 function sepoliaFixture() {
@@ -892,6 +1157,8 @@ test('Electron UI: automatic sweep switches require trial, explicit local consen
     for (let i = 0; i < 5; i++) {
         await switches.nth(i).press('Space');
         await page.locator('#trial').waitFor();
+        assert.equal(await page.locator('#continuous').isVisible(), false);
+        assert.equal(await page.locator('#unattended').isVisible(), false);
         assert.match(await page.locator('#scopeInfo').innerText(), new RegExp('订单商户 #' + (i + 7)));
         assert.equal(await page.locator('input[type=password]').count(), 0);
         await fill('target', targets[i]!);

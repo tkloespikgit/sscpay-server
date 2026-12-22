@@ -2,20 +2,28 @@ import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import type { AddressPage, Scope } from '../contracts.js';
 import type { BalanceObservation } from './balances.js';
-import { fields, hash, ref, timestamp, trustedOrigin, valid, verifyBinding, verifyItem, type Binding, type Item } from './sync-protocol.js';
+import { fields, hash, pairingCurrent, ref, scopeExpiry, timestamp, trustedOrigin, valid, verifyBinding, verifyItem, type Binding, type Item } from './sync-protocol.js';
 import { InputError, type PublicWallet } from './wallet.js';
-import { custodian, SweepJournal } from './sweep-journal.js';
+import { checkedSweepState, custodian, SweepJournal } from './sweep-journal.js';
 import { clearMainnet } from './mainnet.js';
-import { EvmJournal } from './evm-journal.js';
-import { TronJournal } from './tron-journal.js';
+import { checkedStatus, EvmJournal } from './evm-journal.js';
+import { checked as checkedTron, TronJournal } from './tron-journal.js';
 import { AutoJournal } from './auto-journal.js';
+import { assertDestination, exportRecords, importRecords, inspectRecords, type MigrationSummary } from './migration-records.js';
+import type { SecretStorage } from './sync.js';
 
 export function scopeId(wallet: PublicWallet, origin: string, b: Binding, offline: boolean): string {
-    return hash(JSON.stringify([wallet.summary.id, origin, offline, b.environment, b.owner, b.merchant_id, b.method_id,
+    return scopeDigest(wallet.summary.id, origin, b, offline);
+}
+
+function scopeDigest(wallet: string, origin: string, b: Binding, offline: boolean): string {
+    valid(!offline || b.merchant_id !== 'channel');
+    return hash(JSON.stringify([wallet, origin, offline, b.environment, b.owner, b.merchant_id, b.method_id,
         b.ref, b.version, b.network, b.asset, b.source_fingerprint, b.path, b.script, b.contract_address]));
 }
 
 function checkScope(wallet: PublicWallet, scope: Scope): void {
+    scopeExpiry(scope);
     valid(scope.id === scopeId(wallet, scope.origin, scope.binding, scope.offline));
 }
 
@@ -35,8 +43,17 @@ export class SyncStore {
         this.db.exec(`
             PRAGMA foreign_keys = ON;
             PRAGMA secure_delete = ON;
+            CREATE TABLE IF NOT EXISTS update_handoff (
+                id INTEGER PRIMARY KEY CHECK(id=1), expected TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS mainnet_devices (
                 wallet TEXT PRIMARY KEY, owner TEXT NOT NULL, sealed BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS wallet_imports (
+                wallet TEXT PRIMARY KEY, owner TEXT
+            );
+            CREATE TABLE IF NOT EXISTS imported_transfers (
+                id TEXT PRIMARY KEY, wallet TEXT NOT NULL REFERENCES wallet_imports(wallet)
             );
             CREATE TABLE IF NOT EXISTS scopes (
                 id TEXT PRIMARY KEY, wallet TEXT NOT NULL, scope TEXT NOT NULL, sealed BLOB,
@@ -66,6 +83,76 @@ export class SyncStore {
 
     close(): void { this.db.close(); }
 
+    // A non-authoritative receipt for reporting the result after restart. Never an install request.
+    markUpdate(version: string): void {
+        this.db.prepare('INSERT OR REPLACE INTO update_handoff(id,expected) VALUES(1,?)').run(version);
+    }
+
+    takeUpdate(): string | undefined {
+        const row = this.db.prepare('DELETE FROM update_handoff WHERE id=1 RETURNING expected').get();
+        return row ? String(row.expected) : undefined;
+    }
+
+    // Bind the site to the ID inside the sealed device record before sending any signed read.
+    // Offline manifests and imported history contain no live credential.
+    async *updateDevices(secrets: SecretStorage, signal: AbortSignal) {
+        const rows = this.db.prepare('SELECT id,wallet,scope,sealed FROM scopes WHERE sealed IS NOT NULL ORDER BY rowid DESC').all();
+        if (!rows.length) return;
+        valid(await secrets.available());
+        for (const row of rows) {
+            signal.throwIfAborted();
+            const scope: Scope = JSON.parse(String(row.scope));
+            if (!pairingCurrent(scope)) continue;
+            const origin = trustedOrigin(scope.origin);
+            valid(origin === scope.origin && scope.id === row.id && row.sealed instanceof Uint8Array &&
+                scopeDigest(String(row.wallet), origin, scope.binding, false) === row.id);
+            const device = JSON.parse(await secrets.unseal(Buffer.from(row.sealed)));
+            signal.throwIfAborted();
+            fields(device, ['id', 'key', 'token', 'expires']);
+            ref(device.token);
+            valid(device.id === scope.id && device.expires === scope.timestamp && typeof device.key === 'string');
+            yield { origin, key: device.key, token: device.token };
+        }
+    }
+
+    // Check all signed transactions on this installation, including manual work and forgotten sources.
+    waitingForSettlement(): boolean {
+        for (const row of this.db.prepare('SELECT state FROM sweep_jobs').iterate()) {
+            if (checkedSweepState(JSON.parse(String(row.state))).state !== 'confirmed') return true;
+        }
+        for (const row of this.db.prepare('SELECT status FROM evm_legs').iterate()) {
+            if (!['confirmed', 'failed'].includes(checkedStatus(JSON.parse(String(row.status))).state)) return true;
+        }
+        for (const row of this.db.prepare('SELECT status FROM tron_legs').iterate()) {
+            if (!['confirmed', 'failed', 'expired'].includes(checkedTron(JSON.parse(String(row.status))).state)) return true;
+        }
+        return false;
+    }
+
+    exportMigration(wallet: PublicWallet, secrets: SecretStorage): Promise<unknown> {
+        return exportRecords(this.db, this, wallet, secrets);
+    }
+
+    inspectMigration(wallet: PublicWallet, raw: unknown): MigrationSummary {
+        return inspectRecords(wallet, raw);
+    }
+
+    assertMigrationDestination(wallet: PublicWallet): void {
+        assertDestination(this.db, wallet);
+    }
+
+    importMigration(wallet: PublicWallet, raw: unknown, secrets: SecretStorage, active: () => boolean = () => true): Promise<void> {
+        return importRecords(this.db, this, wallet, raw, secrets, active);
+    }
+
+    importedTransfer(id: string): boolean {
+        return !!this.db.prepare('SELECT 1 FROM imported_transfers WHERE id=?').get(id);
+    }
+
+    visible(scope: Scope, reference: string): boolean {
+        return !!this.db.prepare('SELECT 1 FROM addresses WHERE scope=? AND ref=? AND seen=1').get(scope.id, reference);
+    }
+
     selected(wallet: PublicWallet, scope: Scope, refs: string[]): Item[] {
         const { scope: current, sealed, cursor, more } = this.load(wallet, scope.id);
         valid(sealed && !scope.offline && isDeepStrictEqual(scope, current));
@@ -82,6 +169,15 @@ export class SyncStore {
         return !!this.db.prepare("SELECT 1 FROM addresses WHERE json_extract(item,'$.address')=? LIMIT 1").get(target);
     }
 
+    // A reassignment changes the receipt reference, never the signed source address.
+    private reservedSource(scope: Scope): (item: Item) => boolean {
+        const { network, merchant_id } = scope.binding;
+        const evm = network.startsWith('ethereum-');
+        if (merchant_id !== 'channel' || (!evm && !network.startsWith('tron-'))) return () => false;
+        const find = this.db.prepare(evm ? 'SELECT 1 FROM evm_jobs WHERE source=?' : 'SELECT 1 FROM tron_jobs WHERE source=?');
+        return item => !!find.get(hash(evm ? item.address.toLowerCase() : item.address));
+    }
+
     *automaticReceipts(wallet: PublicWallet, scope: Scope): Generator<Item> {
         this.selected(wallet, scope, []);
         // An exception anywhere in this source blocks even the first candidate, including on a signed receipt.
@@ -92,6 +188,7 @@ export class SyncStore {
         // Exclude durable reservations before HD derivation. Every remaining candidate is still rederived.
         const { network } = scope.binding;
         const accountTable = network.startsWith('ethereum-') ? 'evm_jobs' : network.startsWith('tron-') ? 'tron_jobs' : null;
+        const reservedSource = this.reservedSource(scope);
         // Keep the receipt's short evidence list outside the input lookup, never scan the chain per address.
         const reserved = accountTable
             ? `SELECT 1 FROM ${accountTable} j WHERE j.wallet=? AND j.scope=a.scope AND j.receipt=a.ref`
@@ -106,6 +203,7 @@ export class SyncStore {
         for (const row of rows) {
             const item = this.item(wallet, scope, row);
             valid(!item.review && item.credited);
+            if (reservedSource(item)) continue;
             if (item.status === 'credited' && item.evidence.length) yield item;
         }
     }
@@ -123,7 +221,7 @@ export class SyncStore {
 
     private decode(wallet: PublicWallet, row: Record<string, unknown>): Scope {
         const data: Scope = JSON.parse(String(row.scope));
-        timestamp(data.timestamp);
+        scopeExpiry(data);
         const binding = verifyBinding(wallet, data.binding);
         const id = scopeId(wallet, trustedOrigin(data.origin), binding, data.offline);
         valid(id === row.id && id === data.id && typeof data.offline === 'boolean');
@@ -140,6 +238,9 @@ export class SyncStore {
         const row = this.db.prepare('SELECT * FROM scopes WHERE wallet=? AND id=?').get(wallet.summary.id, id);
         valid(row);
         const scope = this.decode(wallet, row);
+        if (!scope.offline && row.sealed === null && scope.timestamp === new Date(0).toISOString()) {
+            throw new InputError('此来源从迁移备份恢复，请先在原站点重新授权并配对新设备。');
+        }
         valid(scope.offline ? row.sealed === null : row.sealed instanceof Uint8Array);
         const cursor = typeof row.cursor === 'string' && /^[a-f0-9]{64}$/.test(row.cursor) ? row.cursor : null;
         return { scope, sealed: row.sealed ? Buffer.from(row.sealed as Uint8Array) : null, cursor, more: row.more !== 0 };
@@ -156,7 +257,9 @@ export class SyncStore {
         valid(!scope.offline && wallet.summary.environment === 'mainnet' && scope.binding.environment === 'mainnet');
         const row = this.db.prepare('SELECT owner,sealed FROM mainnet_devices WHERE wallet=?').get(wallet.summary.id);
         const owner = custodian(scope);
-        if ((row && row.owner !== owner) || this.sources(wallet).some(source => !source.offline && custodian(source) !== owner)) {
+        const pin = this.db.prepare('SELECT owner FROM wallet_imports WHERE wallet=?').get(wallet.summary.id)?.owner;
+        if ((row && row.owner !== owner) || (pin && pin !== owner) ||
+            this.sources(wallet).some(source => !source.offline && custodian(source) !== owner)) {
             throw new InputError('主网钱包已绑定其他站点或保管方。每个保管方必须使用独立钱包和助记词。');
         }
         if (!row) return null;
@@ -176,7 +279,10 @@ export class SyncStore {
                     .run(wallet.summary.id, custodian(scope), device);
             }
             const old = this.db.prepare('SELECT scope FROM scopes WHERE id=?').get(scope.id);
-            if (old && scope.offline) valid(Date.parse(JSON.parse(String(old.scope)).timestamp) <= Date.parse(scope.timestamp));
+            if (old && scope.offline) {
+                timestamp(scope.timestamp);
+                valid(Date.parse(JSON.parse(String(old.scope)).timestamp) <= Date.parse(scope.timestamp));
+            }
             this.db.prepare(`INSERT INTO scopes(id,wallet,scope,sealed) VALUES (?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,sealed=excluded.sealed,cursor=NULL,more=0`)
                 .run(scope.id, wallet.summary.id, JSON.stringify(scope), sealed);
@@ -188,6 +294,8 @@ export class SyncStore {
     private apply(id: string, items: Item[], reset: boolean): void {
         if (reset) this.db.prepare('UPDATE addresses SET seen=0 WHERE scope=?').run(id);
         const prior = this.db.prepare('SELECT item FROM addresses WHERE scope=? AND ref=?');
+        const previousAssignment = this.db.prepare('SELECT item FROM addresses WHERE scope=? AND idx=? AND seen=0');
+        const reassign = this.db.prepare('UPDATE addresses SET ref=? WHERE scope=? AND ref=? AND seen=0');
         const seen = this.db.prepare('UPDATE addresses SET seen=1 WHERE scope=? AND ref=?');
         const save = this.db.prepare(`INSERT INTO addresses(scope,ref,idx,item,priority) VALUES (?,?,?,?,?)
             ON CONFLICT(scope,ref) DO UPDATE SET item=excluded.item,seen=1,
@@ -196,10 +304,15 @@ export class SyncStore {
         for (const item of items) {
             valid(!refs.has(item.ref));
             refs.add(item.ref);
-            const row = prior.get(id, item.ref);
+            const row = prior.get(id, item.ref) ?? (item.assignment_id ? previousAssignment.get(id, item.index) : undefined);
             const old: Item | undefined = row ? JSON.parse(String(row.item)) : undefined;
             if (old) {
-                valid(old.request_ref === item.request_ref && old.index === item.index && old.address === item.address);
+                valid(old.request_ref === item.request_ref && old.index === item.index && old.address === item.address &&
+                    old.merchant_id === item.merchant_id);
+                if (old.ref !== item.ref) {
+                    valid(old.assignment_id && item.assignment_id && old.assignment_id !== item.assignment_id && item.version > old.version);
+                    valid(reassign.run(item.ref, id, old.ref).changes === 1);
+                } else valid(old.assignment_id === item.assignment_id);
                 // A single-address refresh can be newer than a page frozen at the previous cutoff.
                 if (item.version < old.version) {
                     seen.run(id, item.ref);
@@ -251,6 +364,7 @@ export class SyncStore {
             subtotal += BigInt(balance.units);
             fresh++;
         }
+        const reservedSource = this.reservedSource(scope);
         const rows = this.db.prepare(`SELECT * FROM addresses WHERE scope=? AND seen=1 ORDER BY idx LIMIT ? OFFSET ?`)
             .all(scope.id, pageSize, page * pageSize).map(row => {
                 const item = this.item(wallet, scope, row);
@@ -260,7 +374,7 @@ export class SyncStore {
                 const reserved = network.startsWith('ethereum-') ? this.evm.occupied(wallet.summary.id, scope, item.ref)
                     : network.startsWith('tron-') ? this.tron.occupied(wallet.summary.id, scope, item.ref)
                     : this.journal.hasSignedInput(wallet.summary.id, scope, item);
-                return { item, balance, stale: Boolean(row.stale) || age < 0 || age > freshFor, reserved };
+                return { item, balance, stale: Boolean(row.stale) || age < 0 || age > freshFor, reserved: reserved || reservedSource(item) };
             });
         return { scope, page, next: !!more?.more, total: Number(totals.total), checked: Number(totals.checked), fresh, subtotal: subtotal.toString(),
             oldest: totals.oldest as string | null, rows };

@@ -5,13 +5,13 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { HDNodeWallet } from 'ethers';
 import { encryptBackup, writeBackupFile } from '../src/core/backup.js';
-import { feePath } from '../src/core/hd.js';
+import { derivePublicAddress, feePath } from '../src/core/hd.js';
 import { activateMainnet, assertNetworkAllowed, assertScopeAllowed, clearMainnet, mainnetGrant } from '../src/core/mainnet.js';
 import { contracts, createPaymentConfig } from '../src/core/payment-config.js';
 import { WalletSession, type FilePicker } from '../src/core/session.js';
 import { WalletSync, type SecretStorage } from '../src/core/sync.js';
-import { hash, type Binding, type Transport } from '../src/core/sync-protocol.js';
-import { SyncStore } from '../src/core/sync-store.js';
+import { hash, verifyBinding, verifyItem, type Binding, type Item, type Transport } from '../src/core/sync-protocol.js';
+import { scopeId, SyncStore } from '../src/core/sync-store.js';
 import { tronAddressBytes } from '../src/core/tron-codec.js';
 import { feeAccounts, newDraft, restoreBackup } from '../src/core/wallet.js';
 
@@ -42,14 +42,15 @@ test('fee leaves are disjoint, recoverable and absent from the read-only package
     assert.ok(Object.isFrozen(contracts('mainnet')));
 });
 
-function binding(i: number, merchant = '7', owner = 'user:31'): Binding {
+function binding(i: number, merchant = 'channel', owner = 'user:31'): Binding {
     const { asset, network, fingerprint, path, script } = wallet.branches[i]!;
     return { ref: hash([merchant, owner, i].join('/')), version: 1, owner, merchant_id: merchant, method_id: String(i + 1),
         environment: 'mainnet', network, asset, source_fingerprint: fingerprint, path, script,
         contract_address: asset === 'USDT' ? contracts('mainnet')[i === 4 ? 'tron' : 'ethereum'] : null };
 }
 
-function paired(t: TestContext) {
+function paired(t: TestContext, read?: Transport,
+    expiry = (scope: Binding): string | null => scope.merchant_id === 'channel' ? null : '2099-01-01T00:00:00.000Z') {
     const store = new SyncStore(':memory:');
     t.after(() => { store.close(); clearMainnet(); });
     const keys = new Set<string>();
@@ -66,8 +67,9 @@ function paired(t: TestContext) {
             keys.add(JSON.parse(request.body).public_key);
             const token = hash(current.ref);
             bindings.set('Bearer ' + token, current);
-            return { status: 200, json: JSON.stringify({ binding: current, token, expires_at: '2099-01-01T00:00:00.000Z' }) };
+            return { status: 200, json: JSON.stringify({ binding: current, token, expires_at: expiry(current) }) };
         }
+        if (read && request.path !== '/wallet/v1/bindings') return read(request);
         assert.equal(request.path, '/wallet/v1/bindings');
         return { status: 200, json: JSON.stringify({ bindings: [bindings.get(request.headers.Authorization!)] }) };
     };
@@ -84,6 +86,98 @@ function paired(t: TestContext) {
     return { store, sync, pair, keys };
 }
 
+test('only a mainnet platform channel can pair permanently, without carrying a signing session across lock', async t => {
+    const { pair, sync, store } = paired(t);
+    const channel = await pair(binding(0));
+    assert.equal(channel.timestamp, null);
+    activateMainnet(channel, { ...options, auto: true });
+    const future = Date.now() + 365 * 86400000;
+    t.mock.method(Date, 'now', () => future);
+    assertScopeAllowed(channel, 'auto');
+    clearMainnet();
+    sync.lock();
+    assert.throws(() => assertScopeAllowed(channel));
+    assert.deepEqual(await sync.approvalScope(wallet, channel.id), channel);
+    assert.deepEqual(store.sources(wallet), [channel]);
+    const merchant = binding(0, '7', 'merchant:7');
+    const invalid = paired(t, undefined, () => null);
+    await assert.rejects(invalid.pair(merchant));
+    await assert.rejects(invalid.pair(binding(0, '7')));
+    assert.deepEqual(invalid.store.sources(wallet), []);
+    const timed = paired(t, undefined, () => '2099-01-01T00:00:00.000Z');
+    await assert.rejects(timed.pair(binding(0)));
+    assert.equal((await timed.pair(merchant)).timestamp, '2099-01-01T00:00:00.000Z');
+    assert.throws(() => activateMainnet({ ...channel, binding: merchant }, options));
+    assert.throws(() => activateMainnet({ ...channel, offline: true }, options));
+});
+
+function channelItem(index: number): Item {
+    return {
+        ref: hash('address:' + index), request_ref: hash('request:' + index), version: 1, index,
+        address: derivePublicAddress(wallet.branches[0]!, index), merchant_id: String(index), assignment_id: String(100 + index),
+        status: 'credited', credited: true, review: false, evidence: [{ tx_hash: hash('credit:' + index), position: 'vout:0', units: '50000' }],
+    };
+}
+
+test('only online administrator mainnet channels carry merchant and assignment identifiers', async t => {
+    const channel = binding(0);
+    assert.throws(() => verifyBinding(wallet, { ...channel, owner: 'merchant:7' }));
+    assert.throws(() => scopeId(wallet, origin, channel, true));
+    const testnet = newDraft({ ...setup, environment: 'testnet' }, recovery);
+    const branch = testnet.branches[0]!;
+    assert.throws(() => verifyBinding(testnet, { ...channel, network: branch.network, environment: 'testnet',
+        script: branch.script, source_fingerprint: branch.fingerprint, path: branch.path }));
+    const item = channelItem(2);
+    const { merchant_id, assignment_id, ...base } = item;
+    for (const invalid of [base, { ...base, merchant_id }, { ...base, assignment_id }, { ...item, merchant_id: 1 },
+        { ...item, assignment_id: '0' }, { ...item, merchant_id: '02' }, { ...item, assignment_id: '1.1' }]) {
+        assert.throws(() => verifyItem(wallet, channel, invalid));
+    }
+    assert.throws(() => verifyItem(wallet, binding(0, '7', 'merchant:7'), item));
+    const { pair, sync } = paired(t);
+    const legacy = await pair(binding(0, '7'));
+    await assert.rejects(sync.approvalScope(wallet, legacy.id), /按支付渠道/);
+});
+
+test('a changed channel roster replaces active receipts while retaining the grant and excluding detached references', async t => {
+    const channel = binding(0);
+    const first = channelItem(2);
+    const second = channelItem(3);
+    const pending = channelItem(4);
+    const renewed = { ...first, version: 2, ref: hash('new assignment'), assignment_id: '111' };
+    const pages = [[first], [second], [second, renewed]];
+    let resets = 0;
+    const { pair, sync, store } = paired(t, async request => {
+        if (request.path.includes('&cursor=')) {
+            resets++;
+            return { status: 409, json: '' };
+        }
+        return { status: 200, json: JSON.stringify({ binding: channel, items: pages.shift(), cursor: hash(String(resets)),
+            snapshot: true, has_more: false }) };
+    });
+    const scope = await pair(channel);
+    activateMainnet(scope, { ...options, auto: true });
+    const refresh = () => sync.forAutomation().execute(wallet, { kind: 'syncPage', id: scope.id, refresh: true, page: 0 });
+    const candidates = () => [...store.automaticReceipts(wallet, scope)];
+    await refresh();
+    assert.deepEqual(candidates(), [first]);
+    await refresh();
+    assert.deepEqual(candidates(), [second]);
+    assert.throws(() => store.selected(wallet, scope, [first.ref]));
+    await assert.rejects(sync.execute(wallet, { kind: 'syncItem', id: scope.id, ref: first.ref, page: 0 }));
+    const page = { reset: true, cursor: hash('other'), more: false };
+    for (const altered of [{ merchant_id: '8' }, { assignment_id: first.assignment_id! }, { request_ref: pending.request_ref },
+        { version: 1 }, { ref: first.ref }]) {
+        assert.throws(() => store.commit(scope.id, [pending, { ...renewed, ...altered }], page));
+        assert.deepEqual(candidates(), [second]);
+    }
+    await refresh();
+    assert.equal(resets, 2);
+    assert.deepEqual(candidates(), [renewed, second]);
+    assert.throws(() => store.selected(wallet, scope, [first.ref]));
+    assertScopeAllowed(scope, 'auto');
+});
+
 test('one device key per mainnet custodian across scopes, independent permissions and durable pin after removal', async t => {
     const { pair, keys, store } = paired(t);
     const first = await pair(binding(3));
@@ -91,6 +185,8 @@ test('one device key per mainnet custodian across scopes, independent permission
     const tron = await pair(binding(4));
     assert.equal(keys.size, 1);
     assert.throws(() => assertScopeAllowed(first));
+    assert.throws(() => activateMainnet(sibling, options), /平台主网钱包/);
+    assert.throws(() => activateMainnet({ ...first, binding: binding(3, 'channel', 'merchant:7') }, options));
     assert.throws(() => assertNetworkAllowed(first.binding.network));
     activateMainnet(first, { ...options, fund: true });
     assertScopeAllowed(first, 'fund');

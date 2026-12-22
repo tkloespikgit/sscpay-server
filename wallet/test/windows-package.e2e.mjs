@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { archiveName, manifest, releaseName, sha256 } from '../scripts/verify-release.mjs';
-import { releaseUi } from '../scripts/release-ci.mjs';
+import { releaseUi, updateTrust } from '../scripts/release-ci.mjs';
 
 const { version, productName, devDependencies } = JSON.parse(readFileSync('package.json'));
 const stable = process.env.WALLET_RELEASE_TEST === '1';
@@ -52,6 +52,9 @@ test('NSIS contains the correct Windows x64 wallet, hardened runtime and indepen
     assert.equal(pkg.productName, product);
     assert.equal(pkg.releaseChannel, channel);
     assert.equal(pkg.mainnetEligible, channel === 'main');
+    const pins = updateTrust(channel);
+    assert.equal(pkg.updatePublicKey, pins.updatePublicKey);
+    assert.equal(pkg.windowsCertSha256, pins.windowsCertSha256);
     assert.equal(pkg.version, version);
     const components = JSON.parse(readFileSync(join(app, 'components.json')));
     assert.equal(components.zip, 'electron-v' + devDependencies.electron + '-win32-x64.zip');

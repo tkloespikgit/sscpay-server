@@ -72,7 +72,7 @@ return [
                 'Select your platform' => 'The example shows Apple Silicon on macOS 13+. Windows and Linux each have their own x64 package.',
                 'Get the manifest and signature' => 'Keep all three files from the same row together. Verify with a trusted key and expected version using the guide before installing.',
             ],
-            'tip' => 'The version and hashes shown are examples. Stop if verification fails or your system blocks installation.',
+            'tip' => 'The version and hashes shown are examples. First verify and manually install an official release (0.9.6 or later). Paired wallets check at startup, after online pairing and every six hours. You can also select 检查更新 at the bottom of the wallet. An offline list alone cannot enable updates. After download and verification, choose 稍后提醒 to defer or 立即安装 to install. Confirm in the system dialog. The wallet waits for pending transfers to clear before restarting. Stop if verification fails or your system blocks installation.',
         ],
         'home' => [
             'title' => 'Open SSCPay Wallet',
@@ -159,19 +159,19 @@ return [
             'title' => 'Find device pairing',
             'instructions' => [
                 'Find the channel' => 'Match the asset and network in Payment methods. The screenshot shows TRC20. Scroll right for row actions.',
-                'Open 只读钱包' => 'Open the read-only wallet menu for the channel you manage.',
-                'Choose 配对只读设备' => 'Pair online to sync receipts. Exporting an address list is for offline reconciliation only.',
+                'Open Manage wallet' => 'Check that you own the channel. The image shows a testnet example.',
+                'Choose a scope' => 'For mainnet system methods, choose Authorize channel sweeps. To change computers, stop signing, check pending transactions and save an encrypted migration backup. Then choose Replace device for each channel. Pairing for one merchant on mainnet system methods is read-only. Testnet and merchant-owned methods still pair per merchant.',
             ],
             'tip' => 'Using a payment channel does not grant wallet access. Check custody and pairing permissions if the menu is missing.',
         ],
         'web-pair' => [
             'title' => 'Generate a pairing code',
             'instructions' => [
-                'Confirm the order merchant' => 'Pair a system channel separately for every assigned merchant. Merchant-owned channels stay within the merchant.',
+                'Confirm the scope' => 'Mainnet system channel authorization covers current and future assignments. Enter an optional device name to help identify it later. Manual sweeps are the default. Allow automatic sweeps separately and confirm the treasury and limits locally. Confirming replacement invalidates all old devices and unused codes for that channel immediately. For a single merchant, check the order merchant.',
                 'Verify your identity' => 'Enter your own authenticator code. Never share it.',
                 'Copy the full pairing code' => 'Click 生成一次性配对码. Copy the complete value and switch to the wallet within five minutes.',
             ],
-            'tip' => 'Pairing again for the same user, channel and merchant revokes the previous device. Clear your clipboard afterwards.',
+            'tip' => 'Mainnet system sweep devices have no fixed expiry. Single-merchant devices expire after 30 days. A new pairing for the same scope revokes the previous device. Clear your clipboard afterwards.',
         ],
         'pair' => [
             'title' => 'Pair in the desktop wallet',
@@ -399,10 +399,10 @@ return [
             'title' => 'Choose a source for automation',
             'instructions' => [
                 'Check status' => 'Click 自动归集 in the wallet overview. Automation starts off and only the custodian can enable it.',
-                'Check the scope' => 'Authorize each source separately. For a shared channel, test manual transfers separately for each merchant.',
+                'Check the scope' => 'Check the site, custodian, channel and network. Mainnet system channels need one trial per channel. Future assignments share the treasury and daily budget. Other sources still require a trial per merchant.',
                 'Click the off switch' => 'Open the policy for this source. It starts only after a dry run and local approval.',
             ],
-            'tip' => 'First confirm a manual transfer of a standard credited payment for the same source, merchant and treasury. Funding alone does not count.',
+            'tip' => 'First confirm a manual transfer of a standard credited payment for the same scope and treasury. Funding alone does not count.',
         ],
         'policy' => [
             'title' => 'Configure a dry run',
@@ -410,20 +410,20 @@ return [
                 'Check the destination' => 'Use the manually verified treasury and a trusted node.',
                 'Set transfer limits' => 'Enter the minimum and per-transfer and daily caps.',
                 'Cap costs' => 'Enter fees and funding in TRX and the USDT value per TRX for the fee ratio. Set a delegation cap for existing stake or use zero to disable it.',
-                'Set timing' => 'Review confirmations, check interval and grant duration.',
+                'Set timing and mode' => 'Review confirmations, interval and run mode. Timed access is the default. Only permanently paired mainnet system channels offer continuous (持续运行) or unattended (无人值守) operation.',
                 'Click 仅试运行' => 'Check candidates and estimated costs. A dry run does not sign, broadcast or reserve funds.',
             ],
             'tip' => 'Figures are examples only. Daily limits use UTC.',
         ],
         'trial' => [
-            'title' => 'Approve a timed session',
+            'title' => 'Confirm auto-sweep on this device',
             'instructions' => [
                 'Check the unique destination' => 'Verify treasury, site, merchant, node and limits. Edit the policy if anything is wrong.',
-                'Review the dry run' => 'Check expiry, candidate count, amount and possible first top-up.',
+                'Review the dry run' => 'Check the run duration, candidate count, amount and possible first top-up.',
                 'Re-enter the destination' => 'Enter the full address, backup password and any passphrase on the desktop before the preview expires.',
-                'Enable on this device' => 'Click 开启自动归集 and review the system prompt. Authorized actions can then run without per-transfer prompts.',
+                'Enable on this device' => 'Click 开启自动归集. For unattended mode, consent to operation while locked and automatic recovery without a wallet password, then click 授权并开启无人值守归集. Review the system prompt. Authorized actions can then run without per-transfer prompts.',
             ],
-            'tip' => 'The app can run minimized. Locking, sleep, exit or expiry stops signing.',
+            'tip' => 'Timed and continuous tasks stop on screen lock or restart. Use unattended mode only on a dedicated computer. It stores an encrypted signing grant for this source, keeps working while the screen is locked and rechecks access after wake or the original user signs in. No wallet password is needed to resume. Stopping the task or locking the wallet cancels automatic recovery.',
         ],
         'stop' => [
             'title' => 'Monitor or stop signing',
@@ -431,9 +431,9 @@ return [
                 'Review activity' => 'Inspect the destination, pending amount, usage and alerts. Check unclear results on chain.',
                 'Stop one source' => 'Switch off the source, or choose 关闭此网络 to stop all sources on that network.',
                 'Turn everything off' => 'Before changing devices, pairing or taking over manually, stop automation and reconcile pending transactions.',
-                'Lock in an emergency' => 'Click 停止自动归集并锁定 at the top right. Revoke the device in the panel’s read-only wallet menu.',
+                'Lock in an emergency' => 'Click 停止自动归集并锁定 at the top right. In Manage wallet, pause mainnet system channel sweeps or revoke access.',
             ],
-            'tip' => 'Broadcast transactions cannot be recalled. Check the original hash before retrying. Restarting requires fresh approval.',
+            'tip' => 'Pausing keeps the paired device and cancels unused sweep codes. Only the owner can resume with an authenticator code. Verify the fingerprint and pending transfers first. Stop the task locally to prevent it from sending funds after you resume. Revoking requires new pairing. Broadcast transactions cannot be recalled. Check the original hash.',
         ],
         'utxo-policy' => [
             'title' => 'Automatic BTC and LTC limits',

@@ -85,6 +85,28 @@ class CryptoRuntimeSettingsTest extends TestCase
         $this->assertSame('false', $pause->refresh()->config_value);
     }
 
+    public function test_platform_automation_needs_explicit_verified_admin_consent_and_can_be_disabled_immediately(): void
+    {
+        $admin = User::factory()->create(['is_super_admin' => true, 'status' => true]);
+        $this->actingAs($admin);
+        Filament::setCurrentPanel('admin');
+        $auth = app(AppAuthentication::class);
+        $admin->saveAppAuthenticationSecret($auth->generateSecret());
+        $record = SystemConfig::where('config_key', 'crypto.mainnet_platform_automatic_enabled')->sole();
+        $page = Livewire::test(EditSystemConfig::class, ['record' => $record->id]);
+        $page->fillForm(['value_boolean' => true])->call('save')->assertHasFormErrors(['mfa_code']);
+        $this->assertSame('false', $record->refresh()->config_value);
+        $page->fillForm(['mfa_code' => $auth->getCurrentCode($admin, $admin->getAppAuthenticationSecret())])
+            ->call('save')->assertHasNoFormErrors()->assertSet('data.mfa_code', null);
+        $this->assertSame('true', $record->refresh()->config_value);
+        $this->assertSame('false', SystemConfig::get('crypto.mainnet_sweep_enabled'));
+
+        Livewire::test(ListSystemConfigs::class)->callAction(TestAction::make('edit')->table($record), [
+            'value_boolean' => false,
+        ])->assertHasNoActionErrors();
+        $this->assertSame('false', $record->refresh()->config_value);
+    }
+
     #[DataProvider('unauthorizedActors')]
     public function test_only_an_active_platform_super_admin_can_manage_the_switches(bool $enabled, bool $super, bool $merchant): void
     {
@@ -129,6 +151,7 @@ class CryptoRuntimeSettingsTest extends TestCase
         return [
             'checkout master' => ['mainnet_checkout_enabled'],
             'sweep master' => ['mainnet_sweep_enabled'],
+            'platform automation' => ['mainnet_platform_automatic_enabled'],
             'asset checkout' => ['mainnet_checkout.eth'],
             'asset sweep' => ['mainnet_sweep.usdt_erc20'],
         ];

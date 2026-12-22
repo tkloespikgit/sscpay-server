@@ -3,7 +3,7 @@ import { isDeepStrictEqual as same } from 'node:util';
 import { HDKey } from '@scure/bip32';
 import { mnemonicToSeedSync } from '@scure/bip39';
 import { bip32Path } from '@scure/btc-signer';
-import { amountOf, checkAmount, checkPolicy } from './auto-policy.js';
+import { amountOf, checkAmount, checkPolicy, checkPreview } from './auto-policy.js';
 import type { AutoGrant, AutoGrantRequest, AutoPolicy, AutoSignRequest, ChainRequest, ChainSigned } from './auto-types.js';
 import { checkEvmIntent, signEvmWithKey } from './evm-sign.js';
 import { checkIntent } from './sign-request.js';
@@ -17,7 +17,7 @@ const nonceSize = 12;
 const tagSize = 16;
 const keySize = 32;
 
-// A new, memory-only wrapping key is required for each approved policy. No signing secret is serialized to JSON.
+// Every policy has a fresh wrapping key. Only explicitly unattended grants can be sealed for the next login.
 function associatedData(policy: AutoPolicy): Buffer {
     return Buffer.from(JSON.stringify(['sscpay-auto-grant-v1', policy]));
 }
@@ -66,6 +66,7 @@ export async function autoGrant(request: AutoGrantRequest): Promise<AutoGrant> {
         valid(request.kind === 'autoGrant' && key instanceof Uint8Array && key.length === keySize && key.some(Boolean));
         const restored = await verifiedBackup(backup, password, passphrase);
         const branch = validate(restored, policy);
+        checkPreview(policy);
         const { summary } = restored;
         const fees = feeAccounts(restored);
         const wallet: PublicWallet = { summary, branches: [branch],
@@ -81,6 +82,7 @@ export async function autoGrant(request: AutoGrantRequest): Promise<AutoGrant> {
         if (payer) parts.push(cipher.update(payer));
         parts.push(cipher.update(JSON.stringify(wallet), 'utf8'), cipher.final());
         validate(wallet, policy);
+        checkPreview(policy);
         return { sealed: Buffer.concat([nonce, cipher.getAuthTag(), ...parts]) };
     } catch {
         throw new InputError('无法建立本次自动归集授权。请检查钱包、密码、配对范围及策略。');

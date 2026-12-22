@@ -3,12 +3,15 @@
 namespace App\Support;
 
 use App\Models\PaymentMethod;
+use App\Services\CryptoWalletAccessService;
 use App\Services\WalletReleaseService;
 use Illuminate\Support\Facades\DB;
 
-/** Deployment-owned pins attest to reviewed evidence. The payment database cannot create these approvals. */
+/** Platform channels use owner authorization. Deployment evidence applies only to merchant-owned wallets. */
 final class CryptoMainnetRollout
 {
+    private const PLATFORM_RELEASE_MINIMUM = '0.9.5';
+
     public static function origin(): ?string
     {
         $url = rtrim((string) config('app.url'), '/');
@@ -29,15 +32,43 @@ final class CryptoMainnetRollout
             $merchant, $method, $owner, $version, $fingerprint, $slug], JSON_THROW_ON_ERROR));
     }
 
+    public static function platformReleaseReady(bool $verifyArchives = false): bool
+    {
+        if (WalletReleaseService::activeChannel() !== 'main' || self::origin() === null) {
+            return false;
+        }
+        $release = app(WalletReleaseService::class)->current($verifyArchives);
+
+        return $release !== null && WalletReleaseManifest::validVersion($release['version'])
+            && version_compare($release['version'], self::PLATFORM_RELEASE_MINIMUM, '>=')
+            && ! array_diff_key(WalletReleaseManifest::PLATFORMS, $release['platforms']);
+    }
+
     /** @param array<string,mixed> $binding */
-    public static function allowsBinding(array $binding, bool $automatic): bool
+    public static function allowsBinding(array $binding, bool $automatic, bool $channelAuthorized = false): bool
     {
         if ($binding['environment'] !== 'mainnet') {
-            return ! str_ends_with($binding['network'], '-mainnet');
+            return ! $channelAuthorized && ! str_ends_with($binding['network'], '-mainnet');
+        }
+        // Even a channel device must prove a real order merchant. Merchant-level readers cannot promote themselves.
+        $merchant = (int) $binding['merchant_id'];
+        if ($merchant < 1 || (string) $merchant !== (string) $binding['merchant_id'] || ($channelAuthorized
+            ? ! preg_match('/^user:[1-9][0-9]{0,17}$/D', $binding['owner'])
+            : $binding['owner'] !== 'merchant:'.$merchant)) {
+            return false;
         }
         $slug = CryptoNetworkPolicy::MAINNET_ASSETS[$binding['network'].':'.$binding['asset']] ?? null;
+        if ($channelAuthorized) {
+            if ($slug === null || ! self::platformReleaseReady()) {
+                return false;
+            }
+            $channel = self::platformBinding((int) $binding['method_id'], $slug, $merchant, true);
 
-        return $slug !== null && self::approved($slug, self::scope((int) $binding['merchant_id'], (int) $binding['method_id'],
+            return $channel && $channel->ownership_scope === $binding['owner']
+                && $channel->binding_version === $binding['version'] && $channel->source_fingerprint === $binding['source_fingerprint'];
+        }
+
+        return $slug !== null && self::approved($slug, self::scope($merchant, (int) $binding['method_id'],
             $binding['owner'], $binding['version'], $binding['source_fingerprint'], $slug), $automatic);
     }
 
@@ -72,14 +103,42 @@ final class CryptoMainnetRollout
     {
         $channel = CryptoNetworkPolicy::currentMethods($merchant, [$method])->get($method);
 
-        return $channel ? self::channelScope($merchant, $channel, $slug, $checkout) : null;
+        if (! $channel || $channel->isSystemLevel()) {
+            return null;
+        }
+        $binding = self::matchingBinding($channel, $slug, $checkout);
+
+        return $binding ? self::scope($merchant, $channel->id, $binding->ownership_scope, $binding->binding_version,
+            $binding->source_fingerprint, $slug) : null;
     }
 
-    private static function channelScope(int $merchant, PaymentMethod $channel, string $slug, bool $checkout): ?string
+    /** Read-only channel diagnostics can run before the first merchant is assigned. */
+    public static function platformChannelReady(int $methodId, string $slug, ?int $merchantId = null, bool $sweep = true): bool
+    {
+        return self::platformBinding($methodId, $slug, $merchantId, $sweep) !== null;
+    }
+
+    private static function platformBinding(int $methodId, string $slug, ?int $merchantId, bool $sweep): ?object
+    {
+        $channel = $merchantId === null
+            ? PaymentMethod::query()->whereNull('merchant_id')->where('payment_type', 'crypto')
+                ->with(['owner:id,merchant_id,status,is_super_admin', 'configMap:id,payment_type,payment_config_tag,is_active'])->find($methodId)
+            : CryptoNetworkPolicy::currentMethods($merchantId, [$methodId])->get($methodId);
+        if (! $channel?->isSystemLevel() || ! $channel->owner?->status || ! $channel->owner->isPlatformStaff()
+            || ($sweep && ! app(CryptoWalletAccessService::class)->canAuthorizeChannel($channel->owner, $channel))) {
+            return null;
+        }
+        $binding = self::matchingBinding($channel, $slug, true);
+
+        return $sweep && $binding?->sweep_paused_at !== null ? null : $binding;
+    }
+
+    private static function matchingBinding(PaymentMethod $channel, string $slug, bool $checkout): ?object
     {
         $binding = DB::table('crypto_wallet_bindings')->where('payment_method_id', $channel->id)
             ->where('environment', 'mainnet')->where('binding_version', 1)->first();
         if (! self::origin() || ! $binding || ! CryptoNetworkPolicy::matchesBinding($channel, $binding)
+            || ($channel->isSystemLevel() && $channel->configMap?->payment_config_tag !== $binding->template_tag)
             || ($checkout && (! $channel->is_active || ! $channel->configMap?->is_active || $channel->configMap->payment_type !== 'crypto'))) {
             return null;
         }
@@ -91,13 +150,12 @@ final class CryptoMainnetRollout
             return null;
         }
 
-        return self::scope($merchant, $channel->id, $binding->ownership_scope, $binding->binding_version, $binding->source_fingerprint, $slug);
+        return $binding;
     }
 
-    public static function hasApproval(string $slug, bool $automatic, bool $checkout, bool $requireShared = false): bool
+    public static function hasApproval(string $slug, bool $automatic, bool $checkout): bool
     {
         $ready = false;
-        $sharedReady = false;
         foreach (config('crypto-mainnet.approvals', []) as $pin) {
             $parts = explode(':', $pin);
             if (($parts[2] ?? null) !== $slug) {
@@ -108,15 +166,14 @@ final class CryptoMainnetRollout
                 return false;
             }
             [$merchant, $method] = explode('.', $scope);
-            $channel = CryptoNetworkPolicy::currentMethods((int) $merchant, [(int) $method])->get((int) $method);
-            if (! $channel || self::channelScope((int) $merchant, $channel, $slug, $checkout) !== $scope) {
+            $current = self::currentScope((int) $merchant, (int) $method, $slug, $checkout);
+            if ($current !== $scope) {
                 return false;
             }
-            $sharedReady = $sharedReady || $channel->isSystemLevel();
             $ready = $ready || ! $automatic || $parts[6] !== '-';
         }
 
-        return $ready && (! $requireShared || $sharedReady);
+        return $ready;
     }
 
     public static function approved(string $slug, string $scope, bool $automatic): bool
@@ -133,7 +190,8 @@ final class CryptoMainnetRollout
             $parts = explode(':', $pin);
             if (count($parts) !== 7 || $parts[0] !== 'v1' || ! WalletReleaseManifest::validVersion($parts[1])
                 || ! in_array($parts[2], CryptoNetworkPolicy::MAINNET_ASSETS, true)
-                || ! preg_match('/^[1-9][0-9]{0,17}\.[1-9][0-9]{0,17}\.[0-9a-f]{64}$/D', $parts[3]) || ! self::digest($parts[4]) || ! self::digest($parts[5])
+                || ! preg_match('/^[1-9][0-9]{0,17}\.[1-9][0-9]{0,17}\.[0-9a-f]{64}$/D', $parts[3])
+                || ! self::digest($parts[4]) || ! self::digest($parts[5])
                 || ($parts[6] !== '-' && (! self::digest($parts[6]) || $parts[5] === $parts[6]))) {
                 return false;
             }

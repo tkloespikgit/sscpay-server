@@ -16,6 +16,8 @@
 /node_modules
 sscpay-payment-config*.json
 sscpay-wallet-addresses*.json
+*.sscmove
+*.sscmove.*
 /public/build
 /public/hot
 /public/storage

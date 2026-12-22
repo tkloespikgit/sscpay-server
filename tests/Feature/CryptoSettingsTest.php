@@ -7,6 +7,7 @@ use App\Filament\Resources\SystemConfigResource\Pages\ListSystemConfigs;
 use App\Filament\Support\SystemConfigForm;
 use App\Models\SystemConfig;
 use App\Models\User;
+use App\Support\CryptoRuntimeSettings;
 use App\Support\CryptoSettings;
 use Database\Seeders\CryptoSettingsSeeder;
 use Filament\Actions\Testing\TestAction;
@@ -35,7 +36,8 @@ class CryptoSettingsTest extends TestCase
         $this->assertSame('300', SystemConfig::get('crypto.history_scan_interval_seconds'));
         $this->assertSame('3', SystemConfig::get('crypto.subscription_reopen_max_renewals'));
         $this->assertSame('{}', SystemConfig::get(CryptoSettings::SUBSCRIPTION_OVERRIDES));
-        $this->assertSame(49, SystemConfig::query()->where('config_key', 'like', 'crypto.%')->count());
+        $this->assertSame('false', SystemConfig::get('crypto.mainnet_platform_automatic_enabled'));
+        $this->assertSame(7 + count(CryptoRuntimeSettings::definitions()), SystemConfig::query()->where('config_key', 'like', 'crypto.%')->count());
         $this->assertNull(SystemConfig::query()->where('config_key', 'crypto.subscription_ttl_seconds')->sole()->group);
     }
 

@@ -70,6 +70,25 @@ class CryptoRuntimeSettingsMigrationTest extends TestCase
         $this->assertTrue(CryptoRuntimeSettings::get('checkout_enabled'));
     }
 
+    public function test_platform_automation_defaults_off_after_upgrade_and_preserves_an_explicit_choice_on_redeployment(): void
+    {
+        $migration = require database_path('migrations/2026_12_22_120428_add_crypto_mainnet_platform_automatic_to_system_configs.php');
+        $name = 'mainnet_platform_automatic_enabled';
+        $key = 'crypto.'.$name;
+        SystemConfig::where('config_key', $key)->delete();
+        Cache::put('system_config:'.$key, 'true');
+        SystemConfig::set('crypto.mainnet_sweep_enabled', true);
+        config(['crypto-mainnet.automatic' => ['btc']]);
+        $migration->up();
+        $this->assertFalse(CryptoRuntimeSettings::get($name));
+
+        SystemConfig::set($key, true);
+        $migration->up();
+        $migration->down();
+        $this->assertTrue(CryptoRuntimeSettings::get($name));
+        $this->assertDatabaseCount('crypto_wallet_devices', 0);
+    }
+
     public function test_upgrade_imports_cached_legacy_config_encrypts_keys_and_preserves_false_and_snapshots(): void
     {
         $this->removeRuntimeSettings();

@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { buildVersion, isUpgrade, prepareManifests, releaseChannel, releaseUi, sealRelease } from '../scripts/release-ci.mjs';
+import { buildVersion, isUpgrade, prepareManifests, releaseChannel, releaseUi, sealRelease, updateTrust } from '../scripts/release-ci.mjs';
 import { archiveName, releaseName } from '../scripts/verify-release.mjs';
 
 test('only increasing stable versions are eligible, with an explicit read-only mainnet label', () => {
@@ -24,6 +24,17 @@ test('only increasing stable versions are eligible, with an explicit read-only m
         assert.doesNotMatch(stable, /验收候选版/);
         if (path.endsWith('.html')) assert.match(stable, /v0\.10\.0/);
         assert.match(releaseUi(path, source, '0.10.0', false), /验收候选版/);
+    }
+});
+
+test('only main embeds canonical update verification pins from the build, never from the update host', () => {
+    const key = generateKeyPairSync('ed25519').publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64');
+    const pins = { WALLET_RELEASE_PUBLIC_KEY: key, WALLET_WINDOWS_CERT_SHA256: 'AB'.repeat(32) };
+    assert.deepEqual(updateTrust('main', pins), { updatePublicKey: key, windowsCertSha256: 'ab'.repeat(32) });
+    for (const channel of ['dev', 'candidate']) assert.deepEqual(updateTrust(channel, pins), {});
+    for (const invalid of [{}, { ...pins, WALLET_WINDOWS_CERT_SHA256: 'invalid' },
+        { ...pins, WALLET_RELEASE_PUBLIC_KEY: Buffer.alloc(32).toString('base64') }]) {
+        assert.throws(() => updateTrust('main', invalid));
     }
 });
 

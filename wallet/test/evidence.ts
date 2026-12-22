@@ -85,7 +85,7 @@ export function review(asset: Asset, expectedDigest: string, text: string, mainn
     return row;
 }
 
-// This creates a deployment pin only. It never writes config, contacts the server or enables funds movement.
+// Only merchant-owned wallets use deployment pins. It never writes config, contacts the server or enables funds movement.
 export function approval(asset: Asset, archive: string, scope: string, testnet: string, canary?: string): string {
     valid(/^[1-9][0-9]{0,17}\.[1-9][0-9]{0,17}\.[0-9a-f]{64}$/.test(scope));
     const scopeDigest = scope.split('.')[2];

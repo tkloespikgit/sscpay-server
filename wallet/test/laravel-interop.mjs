@@ -1,11 +1,15 @@
 // Run by CryptoWalletSyncTest. No socket, physical keychain or user wallet is involved.
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { entropyToMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { WalletSync } from '../dist/src/core/sync.js';
 import { activateMainnet, clearMainnet } from '../dist/src/core/mainnet.js';
 import { SyncStore } from '../dist/src/core/sync-store.js';
+import { UpdateDownload } from '../dist/src/core/update-download.js';
 import { signedRequest, hash } from '../dist/src/core/sync-protocol.js';
 import { newDraft } from '../dist/src/core/wallet.js';
 
@@ -32,11 +36,35 @@ async function transport({ method, origin, path, headers, body }) {
     return response;
 }
 
-const sync = new WalletSync(store, {
+const secrets = {
     async available() { return true; },
     async seal(value) { return Buffer.from(String(vault.push(value) - 1)); },
     async unseal(pointer) { return vault[Number(pointer.toString())]; },
-}, async () => undefined, transport);
+};
+const sync = new WalletSync(store, secrets, async () => undefined, transport);
+
+// PHP provides the public pin separately at startup, as a real build would. Both
+// signed requests use the paired device and cross the same Laravel middleware.
+async function verifyUpdate(publicKey) {
+    const directory = await mkdtemp(join(tmpdir(), 'sscpay-interop-'));
+    try {
+        const signal = new AbortController().signal;
+        const { value: device } = await store.updateDevices(secrets, signal).next();
+        const feed = new UpdateDownload({ directory, platform: 'linux-x64', version: '1.0.1', publicKey },
+            transport, async request => {
+                const reply = await transport(request);
+                return {
+                    statusCode: reply.status, headers: reply.headers, complete: true, destroy() {},
+                    async *[Symbol.asyncIterator]() { yield Buffer.from(reply.bytes, 'base64'); },
+                };
+            });
+        const release = await feed.check(device, signal);
+        assert.equal(release.version, '1.0.2');
+        await feed.verify(await feed.download(device, release, signal), signal);
+    } finally {
+        await rm(directory, { recursive: true, force: true });
+    }
+}
 
 // The public BIP39 test vector used to generate both fixtures.
 const setup = { name: 'Laravel test', environment: process.argv[2] ?? 'testnet', passphrase: 'TREZOR' };
@@ -50,6 +78,7 @@ async function pair(payload, expectedOwner, expectedIndex) {
     await sync.execute(wallet, { kind: 'confirmScope', id });
     const { scope, sealed } = store.load(wallet, id);
     assert.deepEqual(scope.binding, binding);
+    assert.equal(scope.timestamp === null, binding.merchant_id === 'channel');
     assert.equal(binding.owner, expectedOwner);
     if (binding.environment === 'mainnet') activateMainnet(scope, { auto: true, fund: true, delegate: true });
     const page = await sync.execute(wallet, { kind: 'syncPage', id, refresh: true, page: 0 });
@@ -62,18 +91,18 @@ async function pair(payload, expectedOwner, expectedIndex) {
     const { key, token } = JSON.parse(vault[Number(sealed.toString())]);
     const direct = path => signedRequest(transport, new AbortController().signal, origin, key, path, { token });
     const target = treasury.branches.find(b => b.network === binding.network && b.asset === binding.asset).addresses[0];
-    async function check(automatic) {
+    async function check(automatic, receipt = item) {
         const client = automatic ? sync.forAutomation() : sync;
         const signal = new AbortController().signal;
         if (binding.network.startsWith('tron-')) {
-            return client.checkTron(wallet, scope, item, target, signal);
+            return client.checkTron(wallet, scope, receipt, target, signal);
         }
         if (binding.network.startsWith('ethereum-')) {
-            return client.checkEvm(wallet, scope, item, target, signal);
+            return client.checkEvm(wallet, scope, receipt, target, signal);
         }
-        return client.checkSpend(wallet, scope, [item], target, signal);
+        return client.checkSpend(wallet, scope, [receipt], target, signal);
     }
-    return { id, item, check, direct };
+    return { id, item, check, direct, scope };
 }
 
 async function verifyActive(source) {
@@ -125,15 +154,56 @@ async function verifySharedChannel(primary, sibling, owner) {
     assert.ok(store.sources(wallet).every(s => s.id !== sibling.id));
 }
 
+async function verifyMainnetChannel(primary) {
+    const { id, item, scope } = primary;
+    assert.equal(scope.binding.merchant_id, 'channel');
+    const automatic = () => sync.forAutomation().automaticStatus(wallet, scope, new AbortController().signal);
+    assert.equal(await automatic(), 'ready');
+    const refresh = async () => {
+        const page = await sync.forAutomation().execute(wallet, { kind: 'syncPage', id, refresh: true, page: 0 });
+        assert.deepEqual(page.data.scope, scope);
+        return page.data.rows.map(row => row.item);
+    };
+    await exchange({ op: 'pauseChannel' });
+    assert.equal(await automatic(), 'paused');
+    await expectDenied(primary, true, 422);
+    assert.deepEqual(await refresh(), [item]);
+    await exchange({ op: 'resumeChannel' });
+    assert.equal(await automatic(), 'ready');
+    await verifyActive(primary);
+    await exchange({ op: 'attach' });
+    const pair = await refresh();
+    assert.equal(pair.length, 2);
+    assert.deepEqual(pair[0], item);
+    const second = pair[1];
+    assert.equal(second.index, 3);
+    assert.notEqual(second.merchant_id, item.merchant_id);
+    assert.notEqual(second.assignment_id, item.assignment_id);
+    const sibling = { check: automatic => primary.check(automatic, second) };
+    await verifyActive(sibling);
+    await exchange({ op: 'detach' });
+    await expectDenied(primary, true, 422);
+    assert.deepEqual(await refresh(), [second]);
+    assert.deepEqual([...store.automaticReceipts(wallet, scope)], [second]);
+    await sibling.check(true);
+    await exchange({ op: 'revoke' });
+    await expectDenied(sibling, true, 401);
+    assert.equal(store.sources(wallet).length, 0);
+}
+
 try {
     const start = await exchange({ op: 'issue' });
     const primary = await pair(start.primary, start.owner, 2);
+    if (setup.environment === 'testnet') await verifyUpdate(process.argv[3]);
     await verifyActive(primary);
-    if (start.sibling) {
+    if (start.channel) {
+        await verifyMainnetChannel(primary);
+    } else if (start.sibling) {
         await verifySharedChannel(primary, await pair(start.sibling, start.owner, 3), start.owner);
     } else {
         await verifyMerchant(primary);
     }
+    assert.equal((await primary.direct('/wallet/v1/updates/linux-x64')).status, 401);
     process.stdout.write(JSON.stringify({ op: 'finished', total }) + '\n');
 } catch {
     // Never print the request, credentials, response or an assertion's raw input.

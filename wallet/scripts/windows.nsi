@@ -64,6 +64,16 @@ Section "Uninstall"
     ; Generated allowlist only. Never recursively delete user files or userData.
     !include "remove.nsh"
     Delete "$SMPROGRAMS\${NAME}.lnk"
+    !ifndef DEV
+        SetRegView 64
+        ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${NAME}"
+        ${If} $0 == '"$INSTDIR\SSCPay Wallet.exe"'
+        ${OrIf} $0 == "$INSTDIR\SSCPay Wallet.exe"
+            DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${NAME}"
+        ${EndIf}
+        ClearErrors
+        SetRegView 32
+    !endif
     DeleteRegKey HKCU "${KEY}"
     Delete "$INSTDIR\Uninstall.exe"
     RMDir "$INSTDIR"

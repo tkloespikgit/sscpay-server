@@ -8,7 +8,17 @@
 
 **主网边界（当前工作区）**　五资产共用 [CryptoNetworkPolicy](../app/Support/CryptoNetworkPolicy.php)，覆盖新单候选、组合拆分、指定渠道、锁定后的财务快照、初始收银台、新地址和新报价。先按 `forMerchant` 保留自有与共享渠道，再核对网络、原保管方、钱包绑定和历史公钥冲突。关闭新收款不撤销历史核验和入账。测试网新单仅允许 local、testing、staging。以下第 1～8 阶段记录保留历史范围。
 
-商户自有钱包默认仅收款。新旧渠道均按订单商户、渠道归属和原绑定判断，平台代导入不改变保管方。满足[主网收款条件](../doc/deployment.md#商户自有钱包仅收款)后无需安装包或验收报告。系统级钱包收款及全部主网归集仍须核对[部署核准范围](../app/Support/CryptoMainnetRollout.php)。详见 [D-120](decisions.md#d-120-商户自有钱包收款与归集分开验收)。
+商户自有钱包默认仅收款。新旧渠道均按订单商户、渠道归属和原绑定判断，平台代导入不改变保管方。满足[主网收款条件](../doc/deployment.md#商户自有钱包仅收款)后无需安装包或验收报告。部署名单非空时仍限制可收资产。详见 [D-120](decisions.md#d-120-商户自有钱包收款与归集分开验收)。
+
+**平台钱包（2026-12-22，工作区未提交）**　所有已绑定的系统级 SSCPay Wallet 主网渠道统一按[后台分配收款](../doc/deployment.md#平台钱包后台分配收款)。仅收款无需部署名单、逐商户验收或钱包安装包。原有分配在部署后直接生效，上线前须核对已启用渠道的商户名单。平台人员可按商户查看[收款与归集状态](../app/Filament/Support/WalletCheckoutStatus.php)。[预检](../app/Console/Commands/WalletPreflight.php)分开检查收款与归集，平台归集核对正式发行和后台开关，商户自有归集仍核对[部署核准范围](../app/Support/CryptoMainnetRollout.php)。见 [D-121](decisions.md#d-121-平台钱包按后台分配收款)。
+
+**平台主网归集与换机**　[授权服务](../app/Services/CryptoWalletAccessService.php)核对支付方式原归属人、导入绑定、权限和动态码。归属人确认覆盖当前及未来分配，可额外允许自动归集。超级管理员能停签或撤销他人授权，不能代为开启。[设备服务](../app/Services/CryptoWalletDeviceService.php)逐次验证授权模式和设备凭证。[渠道同步](../app/Services/CryptoWalletChannelService.php)只纳入当前有效分配，名单变化后重取快照。单项核查锁定原分配，再按订单商户核对入账凭证。渠道共享试转、目标和自动额度。BTC 和 LTC 不混合不同商户的输入。见 [D-123](decisions.md#d-123-平台归集后台授权与钱包换机)。
+
+平台主网归集设备一次配对永久有效。[设备服务](../app/Services/CryptoWalletDeviceService.php)只允许已兑换的渠道授权没有到期时间。紧急暂停保留配对并阻止归集核查，原归属人验证动态码后恢复同一设备。撤销和换机会立即使旧设备失效。详见 [D-124](decisions.md#d-124-平台归集设备永久配对和本机持续运行)。
+
+桌面正式版自 0.9.5 起支持无人值守。当前版本的[自动策略](../wallet/src/core/auto-policy.ts)默认限时，只有已永久配对的平台主网渠道可另选持续运行或无人值守。限时与持续运行的授权均在锁屏、休眠、退出时清除。无人值守须在签名专机上明确同意，由[本机密钥库](../wallet/src/core/unattended.ts)封存指定收款分支和必要手续费账户的受限授权。系统锁屏时保留无人值守任务，原用户再次登录或设备唤醒后由[调度器](../wallet/src/core/auto-runner.ts)复核，手动钱包保持锁定。主动停签和锁定钱包会清除相应恢复授权。见 [D-125](decisions.md#d-125-平台钱包无人值守自动归集)。
+
+换机由归属人按支付方式作废全部有效设备并重新配对。[离线迁移](../wallet/src/core/migration.ts)只传递原加密备份和[经核对的本机记录](../wallet/src/core/migration-records.ts)，新机重新封存记录，保留在途交易和预算。旧签名不能充当本机试转。设备密钥、令牌、无人值守授权和会话权限不迁移，后台不能设置总钱包。
 
 未绑定钱包的 [BTC 主网手填 xpub 渠道](../app/Support/BitcoinXpubCheckout.php)可按站点、订单商户和原支付方式[单独授权收款](../doc/deployment.md#3213-手填-btc-xpub-仅收款)。预检核对两个恢复地址，订单继续使用原有地址分配、报价和核验链路。此授权不依赖桌面安装包，不创建钱包绑定，也不授予归集权限。已有钱包绑定的渠道不能使用手填授权。
 
@@ -47,8 +57,9 @@
 
 - [钱包构建与签名](../.github/workflows/wallet-release.yml)分为受保护的 `dev` 和 `main` 渠道。开发版绑定 `wallet/` 目录树，仅支持测试网。正式版按数字版本递增。两个渠道独立签名、存放和验签，下载入口显示各自的构建状态。详见 [D-117](decisions.md#d-117-钱包分渠道构建与部署补建)。
 - [站点部署](../deploy.sh)恢复访问后执行 [wallet:sync](../app/Console/Commands/SyncWalletRelease.php)，[调度器](../routes/console.php)每十分钟检查迟到的版本。服务器直接[拉取 GitHub Actions 签名制品](../app/Services/WalletArtifactDownload.php)，在本机私有目录[解包](../app/Services/WalletArtifactPublisher.php)并验签。发布成功或当前版复核通过后，按渠道保留最近 4 套完整版本。正式版按数字版本号排序，开发版按最近启用顺序保留。详见 [D-119](decisions.md#d-119-钱包从-github-直接发布到本机)。缺少构建时可选[按提交申请补建](../app/Services/WalletBuildRequest.php)，后台请求只读本地状态。配置及验收见[部署手册](../doc/deployment.md#3211-钱包自动发布)。
-- [发布服务](../app/Services/WalletReleaseService.php)以本渠道的 Ed25519 公钥验证清单，Windows x64、macOS Apple Silicon、Linux x64 三份安装包的版本和摘要均通过才切换私有下载目录。[下载入口](../app/Http/Controllers/WalletDownloadController.php)受面板登录及支付方式管理权限保护，仅提供当前版。Windows 使用[自有证书](../wallet/scripts/sign-windows.mjs)并固定证书 SHA-256，macOS 使用 [Ad Hoc 签名](../wallet/scripts/sign-mac.sh)并解包启动验证。见 [D-111](decisions.md#d-111-钱包随部署自动发布)、[D-112](decisions.md#d-112-windows-钱包签名与三平台发布)、[D-113](decisions.md#d-113-windows-自有签名与后台直发) 和 [D-114](decisions.md#d-114-macos-自有签名与三平台直发)。
-- [打包](../wallet/scripts/package.mjs)和[客户端验签](../wallet/scripts/verify-release.mjs)在支付服务器之外运行。[Linux 用户服务](../wallet/scripts/sscpay-wallet.service)运行同一个 Electron 桌面程序，依赖[本地活跃图形会话](../wallet/src/linux-session.ts)和系统密钥库。桌面主进程始终单实例，启动后须人工授权。
+- [发布服务](../app/Services/WalletReleaseService.php)以本渠道的 Ed25519 公钥验证清单，Windows x64、macOS Apple Silicon、Linux x64 三份安装包的版本和摘要均通过才切换私有下载目录。[面板下载入口](../app/Http/Controllers/WalletDownloadController.php)受面板登录及支付方式管理权限保护，仅提供当前版。Windows 使用[自有证书](../wallet/scripts/sign-windows.mjs)并固定证书 SHA-256，macOS 使用 [Ad Hoc 签名](../wallet/scripts/sign-mac.sh)并解包启动验证。见 [D-111](decisions.md#d-111-钱包随部署自动发布)、[D-112](decisions.md#d-112-windows-钱包签名与三平台发布)、[D-113](decisions.md#d-113-windows-自有签名与后台直发) 和 [D-114](decisions.md#d-114-macos-自有签名与三平台直发)。
+- 自 0.9.6 起，正式桌面版可用[设备签名接口](../routes/wallet.php)向配对站点检查更新并下载当前 `main` 正式包。[设备服务](../app/Services/CryptoWalletDeviceService.php)在事务内验证权限、记录随机值和审计，[控制器](../app/Http/Controllers/CryptoWalletController.php)在事务外读取私有文件。不经过商户 API。[桌面主进程](../wallet/src/main.ts)负责[下载与验签](../wallet/src/core/update-download.ts)，[更新流程](../wallet/src/core/updates.ts)等待用户确认和本机在途交易核清后才[安装并重启](../wallet/src/update-installer.ts)。原授权按既有规则复核。见 [D-126](decisions.md#d-126-正式版钱包内置更新) 和[交付检查](../doc/deployment.md#钱包内置更新)。
+- [打包](../wallet/scripts/package.mjs)和[客户端验签](../wallet/scripts/verify-release.mjs)在支付服务器之外运行。[Linux 用户服务](../wallet/scripts/sscpay-wallet.service)运行同一个 Electron 桌面程序，依赖[本地活跃图形会话](../wallet/src/linux-session.ts)和系统密钥库。桌面主进程始终单实例，只有本机预先授权的[无人值守任务](../doc/deployment.md#无人值守自动归集)允许在用户登录后自动恢复。
 - [本地记录](database.md#钱包手动归集记录)先按钱包、来源和输入或地址排除已归集项，逐一重算其余候选。独立的[容量回归](../wallet/test/capacity.acceptance.ts)、[进程中断演练](../wallet/test/crash-recovery.test.ts)和[证据核对](../wallet/test/evidence.ts)不进入分发包。见[安装与故障回退](../doc/deployment.md#3210-钱包候选包与回退)。
 
 已入账订单新增交易通知时，按 [D-105](decisions.md#d-105-已入账订单收到新交易通知时独立核验) 区分尚未落块的新交易与原收款证据丢失。未查明的收件会阻止取款，确认无匹配收入的补费不改变原始收入或人工核准快照。
@@ -110,8 +121,9 @@ flowchart TD
 
 **钱包只读访问与归集前核查**
 
-- 后台[只读钱包操作](../app/Filament/Support/WalletAccessAction.php)通过[授权服务](../app/Services/CryptoWalletAccessService.php)校验动态验证码、角色权限和原绑定。商户渠道限本商户账号，系统渠道限原归属管理员，每次配对或导出只选一个订单商户。超级管理员可紧急撤销其他渠道授权，这项能力不授予读取权限。授权和回收步骤见[部署说明](../doc/deployment.md#325-钱包只读同步与离线清单)。
+- 后台[钱包管理](../app/Filament/Support/WalletAccessAction.php)通过[授权服务](../app/Services/CryptoWalletAccessService.php)校验动态验证码、角色权限和原绑定。商户渠道限本商户账号，系统渠道限原归属管理员。单商户对账或导出每次只选一个订单商户，平台主网归集单独按渠道授权。超级管理员可紧急暂停或撤销其他渠道的归集授权，这项能力不授予读取权限。授权和回收步骤见[部署说明](../doc/deployment.md#325-钱包只读同步与离线清单)。
 - [独立路由](../routes/wallet.php)挂在 `/wallet/v1`，使用 `api` 中间件组及[专用限流](../app/Providers/AppServiceProvider.php)。[控制器](../app/Http/Controllers/CryptoWalletController.php)约束 HTTPS、请求方法、原始 URI 和正文格式。[设备服务](../app/Services/CryptoWalletDeviceService.php)验证 Ed25519 签名、时间和随机值。配对码一次兑换，后续读取同时验证令牌和签名。每次都在事务中重新检查账号、商户、渠道归属、分配记录和来源快照。设备不使用商户 API 密钥或后台登录会话。
+- `GET /wallet/v1/bindings?automatic=1` 只核查无人值守任务的设备与渠道状态。原样签名的查询才会在绑定之外返回 `automatic`。永久配对、归属人明确同意自动归集、设备独占、站点发行与相关开关都有效才返回 `ready`。暂停和站点暂不可用返回 `paused`，不具备无人值守权限返回 `denied`，失效凭证或无权读取时继续返回 401 或 403。普通绑定查询格式不变。即使状态正常，签名和广播前仍需逐笔核验。
 - [地址服务](../app/Services/CryptoWalletAddressService.php)核对原订单、地址分配、公钥来源与报价快照，汇总付款状态、审核标记和已入账交易证据。来源无法核实时整次读取失败。[同步服务](../app/Services/CryptoWalletSyncService.php)按请求刷新[地址版本](database.md#钱包只读授权与地址版本)，支持快照、增量分页、单地址复核及离线导出。同步只读本地收款数据，写入设备、访问审计和版本记录，不触发链上补查、下单或入账。
 - `GET /wallet/v1/sweep-check/{ref}` 在设备配对权限之外按网络核查[单独的权限](../app/Support/Permissions.php)。BTC 和 LTC 使用 `crypto_wallet.sweep_check`，Sepolia 使用 `crypto_wallet.evm_sweep_check`，Shasta 使用 `crypto_wallet.tron_sweep_check`。[核查服务](../app/Services/CryptoWalletSweepCheckService.php)检查原订单与渠道、入账证据、人工补查状态和冻结网络策略，拒绝被其他保管方或无绑定旧渠道复用的分支，以及命中已知订单地址、预留地址或本分支核对地址的目标。跨商户检查只判断有无冲突，不返回其他商户资料。成功返回当前绑定、地址证据、最低确认数和逐笔来款的区块位置。Sepolia 另返回当前登记的代币合约，ETH 未登记时为空。Shasta 返回已登记测试合约和创世块哈希，检查日志在交易内的位置。平台不保管签名密钥、不下发目标、不广播交易。归集不记商户取款、不改订单净入账或结算余额。
 
@@ -390,7 +402,9 @@ API 创建、查询及上传物流统一保留兼容 `status`（待结算映射�
 
 ## 6. 按任务定位
 
-钱包接入回归覆盖[配置包校验](../tests/Feature/CryptoWalletPackageTest.php)、[导入和原绑定保护](../tests/Feature/Filament/CryptoWalletImportTest.php)、[权限与设备撤销](../tests/Feature/Filament/CryptoWalletAccessActionTest.php)、[多商户隔离、设备签名与归集核查](../tests/Feature/CryptoWalletSyncTest.php)。桌面归集见[归属与重启恢复](../wallet/test/manual-sweeps.test.ts)、[交易签名](../wallet/test/utxo-sign.test.ts)、[模拟节点](../wallet/test/utxo-node.test.ts)和[独立签名进程](../wallet/test/sweep.e2e.ts)。
+钱包接入回归覆盖[配置包校验](../tests/Feature/CryptoWalletPackageTest.php)、[导入和原绑定保护](../tests/Feature/Filament/CryptoWalletImportTest.php)、[权限与设备撤销](../tests/Feature/Filament/CryptoWalletAccessActionTest.php)、[平台渠道分配与下单](../tests/Feature/CryptoOrderCreationTest.php)、[收款与归集预检](../tests/Feature/WalletPreflightTest.php)、[多商户隔离、设备签名与归集核查](../tests/Feature/CryptoWalletSyncTest.php)。桌面归集见[归属与重启恢复](../wallet/test/manual-sweeps.test.ts)、[交易签名](../wallet/test/utxo-sign.test.ts)、[模拟节点](../wallet/test/utxo-node.test.ts)和[独立签名进程](../wallet/test/sweep.e2e.ts)。
+
+内置更新回归见[正式版与开发版隔离](../tests/Feature/SyncWalletReleaseTest.php)、[设备鉴权与下载](../tests/Feature/CryptoWalletSyncTest.php)、[客户端验签](../wallet/test/update-download.test.ts)、[确认与等待](../wallet/test/updates.test.ts)和[安装交接](../wallet/test/update-installer.test.ts)。
 
 物流异常统一在 `LogisticsTrackingSyncService` 判定：`Exception` / `DeliveryFailure` / `Expired` 立即标异常；未签收超时与轨迹无更新分别读取系统配置 `logistics_tracking.no_delivery_days` / `logistics_tracking.stale_days`（默认 15 / 5 天，按连续 24 小时计算）。无事件时从发货时间计算轨迹陈旧；当前 `Delivered` 清除异常。保存时锁定当前商户的运单，避免重复回调重复提醒，并拒绝换号后的旧查询结果。换号清空旧 Provider 轨迹、签收、查询及异常字段，同号编辑保留。
 

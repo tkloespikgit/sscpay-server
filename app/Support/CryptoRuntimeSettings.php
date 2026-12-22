@@ -15,7 +15,7 @@ final class CryptoRuntimeSettings
         $settings = [];
         foreach ([
             'checkout_enabled', 'subscriptions_enabled', 'verification_enabled', 'history_enabled', 'settlement_enabled',
-            'mainnet_checkout_enabled', 'mainnet_sweep_enabled', 'sweep_paused',
+            'mainnet_checkout_enabled', 'mainnet_sweep_enabled', 'mainnet_platform_automatic_enabled', 'sweep_paused',
         ] as $name) {
             $settings[$name] = ['type' => 'boolean', 'default' => 'false'];
         }
@@ -69,7 +69,8 @@ final class CryptoRuntimeSettings
 
         return $enabled && $record?->config_value !== 'true'
             && (str_starts_with($record?->config_key ?? '', 'crypto.mainnet_checkout')
-                || str_starts_with($record?->config_key ?? '', 'crypto.mainnet_sweep'));
+                || str_starts_with($record?->config_key ?? '', 'crypto.mainnet_sweep')
+                || $record?->config_key === 'crypto.mainnet_platform_automatic_enabled');
     }
 
     public static function get(string $name, mixed $default = null): mixed

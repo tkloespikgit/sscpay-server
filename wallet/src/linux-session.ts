@@ -12,10 +12,11 @@ function readSession(): string {
 
 export class LinuxSession {
     private id: string | undefined;
+    private seat: string | undefined;
 
     constructor(private readonly uid: number, private readonly read = readSession) {}
 
-    active(): boolean {
+    active(allowLocked = false): boolean {
         try {
             const properties = new Map<string, string>();
             for (const line of this.read().trim().split('\n')) {
@@ -24,11 +25,14 @@ export class LinuxSession {
                 properties.set(pair[1]!, pair[2]!);
             }
             const id = properties.get('Id');
+            const locked = properties.get('LockedHint');
+            const seat = properties.get('Seat');
             if (!id || (this.id && this.id !== id) || !this.uid || properties.get('User') !== String(this.uid) ||
                 properties.get('Class') !== 'user' || !['x11', 'wayland'].includes(properties.get('Type') ?? '') ||
-                !properties.get('Seat') || properties.get('Remote') !== 'no' || properties.get('Active') !== 'yes' ||
-                properties.get('State') !== 'active' || properties.get('LockedHint') !== 'no') return false;
+                !seat || (this.seat && this.seat !== seat) || properties.get('Remote') !== 'no' || properties.get('Active') !== 'yes' ||
+                properties.get('State') !== 'active' || (locked !== 'no' && !(allowLocked && locked === 'yes'))) return false;
             this.id = id;
+            this.seat = seat;
             return true;
         } catch {
             return false;

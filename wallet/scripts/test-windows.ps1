@@ -204,6 +204,12 @@ try {
 }
 Invoke-WalletProcess $installer $InstallerSha256 @('/S')
 Assert-WalletPayload $directory $uninstaller
+if (!$dev) {
+    # Run the packaged helper against the signed installer, then cancel before any file replacement.
+    node (Join-Path $wallet 'test\windows-update.e2e.mjs') $directory $installer $InstallerSha256 $CertificateSha256
+    if ($LASTEXITCODE -ne 0) { throw 'Windows in-app update preflight failed.' }
+    Assert-WalletPayload $directory $uninstaller
+}
 $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
 if ($link.TargetPath -ne $exe -or $link.Arguments) { throw 'Unexpected Start menu shortcut.' }
 
