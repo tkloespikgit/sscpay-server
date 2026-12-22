@@ -20,7 +20,7 @@ use ZipArchive;
 
 class PluginDistributionTest extends TestCase
 {
-    private const WORDPRESS_VERSION = '1.3.0';
+    private const WORDPRESS_VERSION = '1.3.1';
 
     private string $buildPath;
 

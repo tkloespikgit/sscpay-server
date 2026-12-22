@@ -107,11 +107,11 @@ class WordPressV2ContractTest extends TestCase
         return $gateway;
     }
 
-    /** @return array{array, TestResponse} */
+    /** @return array{array, TestResponse, array} */
     private function processStorefrontPayment(object $gateway, string $customerIp = '198.51.100.42'): array
     {
         $previousTransport = $GLOBALS['wordpress_http'] ?? null;
-        $GLOBALS['wordpress_http'] = function (string $url, array $args) use ($customerIp, &$response): array {
+        $GLOBALS['wordpress_http'] = function (string $url, array $args) use ($customerIp, &$response, &$body): array {
             $body = json_decode($args['body'], true);
             $this->assertSame($customerIp, $body['customer_ip']);
             $container = Container::getInstance();
@@ -130,7 +130,7 @@ class WordPressV2ContractTest extends TestCase
         try {
             $result = $this->pluginCall(fn () => $gateway->process_payment(42));
 
-            return [$result, $response];
+            return [$result, $response, $body];
         } finally {
             $_SERVER = $server;
             if ($previousTransport === null) {
@@ -164,6 +164,24 @@ class WordPressV2ContractTest extends TestCase
         $this->assertSame($customerIp, wc_get_order($order->wp_order_id)->get_customer_ip_address());
     }
 
+    #[DataProvider('channels')]
+    public function test_checkout_omits_a_blank_postcode_and_starts_payment(string $channel): void
+    {
+        $gateway = $this->setupStorefront($channel);
+        $this->fakeCombinedGateway();
+        $storeOrder = wc_get_order(42);
+        $storeOrder->postcode = '';
+        $storeOrder->save();
+
+        [$result, $response, $body] = $this->processStorefrontPayment($gateway);
+
+        $this->assertArrayNotHasKey('zip', $body['shipping_address']);
+        $response->assertOk();
+        $this->assertSame('success', $result['result']);
+        $this->assertNull(Order::sole()->shipping_zip);
+        Http::assertSent(fn (Request $request): bool => $request['shipping_address']['zip'] === null);
+    }
+
     public static function storefrontAddresses(): array
     {
         $cases = [];
@@ -184,7 +202,7 @@ class WordPressV2ContractTest extends TestCase
         $storeOrder = wc_get_order(42);
         $storeOrder->country = $country;
         $storeOrder->state = 'ZZ';
-        $storeOrder->postcode = '';
+        $storeOrder->postcode = '0';
         $storeOrder->save();
 
         [$result, $response] = $this->processStorefrontPayment($gateway);

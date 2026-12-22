@@ -74,8 +74,11 @@ final class Payload {
             'city' => self::text($order[$prefix . 'city'] ?? '', 100),
             'state' => self::text($state, 100),
             'country' => $country,
-            'zip' => self::text($order[$prefix . 'postcode'] ?? '', 20),
         ];
+        $postcode = self::text($order[$prefix . 'postcode'] ?? '', 20);
+        if ($postcode !== '') {
+            $address['zip'] = $postcode;
+        }
         if ($address['line1'] === '' || $address['city'] === '' || !preg_match('/^[A-Z]{2}$/D', $address['country'])
             || empty($order['firstname']) || empty($order['lastname']) || !filter_var($order['email'] ?? '', FILTER_VALIDATE_EMAIL)) {
             throw new RuntimeException('A customer name, email and complete shipping or billing address are required.');

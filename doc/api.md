@@ -221,8 +221,8 @@ POST {BASE_URL}/api/order/create
 | `shipping_address.city` | string ≤100 | ✅ | 城市                                                                                         |
 | `shipping_address.state` | string ≤100 | 美加必填 | 美国州或地区、加拿大省或地区使用两位代码，其他国家保持原规则                                                                                        |
 | `shipping_address.country` | string(2) | ✅ | ISO 3166-1 alpha-2（如 `DE`、`US`）                                                            |
-| `shipping_address.zip` | string ≤20 | 美加必填其一 | 邮编，保留前导零，详见下方规则 |
-| `shipping_address.postal_code` | string ≤20 | 同上 | 邮编别名，`zip` 未传、为 null 或空字符串时使用                                                                    |
+| `shipping_address.zip` | string ≤20 | 否 | 邮编，保留前导零。美加地址仅在提供邮编时校验格式 |
+| `shipping_address.postal_code` | string ≤20 | 否 | 邮编别名，`zip` 未传、为 `null` 或空字符串时使用 |
 | `items` | array ≥1 | ✅ | 商品明细                                                                                       |
 | `items[].product_sku` | string ≤64 | 否 | 商户侧商品编号                                                                                    |
 | `items[].product_id` | string ≤64 | ✅ | 商户侧商品唯一标识,wordpress 传入 商品 的product_id                                                      |
@@ -240,16 +240,18 @@ POST {BASE_URL}/api/order/create
 
 ### 美加收货地址校验
 
-按实际发送的 JSON 签名，地址只能放在请求体的 `shipping_address` 中。优先传 `zip`，也可只传 `postal_code`。两者均有值时采用 `zip`。国家、州省代码和加拿大邮编接受小写，保存为大写。其他国家仍可不填邮编和省州。
+美国和加拿大的收货地址必须提供两位州省或地区代码，**邮编选填**。`zip` 和 `postal_code` 都可省略、传 `null` 或空字符串。两者均有值时采用 `zip`。仅在邮编非空时按下表校验格式。其他国家仍可不填邮编和省州。
 
-| 国家 | 省州 | 邮编 |
+地址只能放在请求体的 `shipping_address` 中，请按实际发送的 JSON 签名。国家、州省代码和加拿大邮编接受小写，保存为大写。
+
+| 国家 | 州省或地区（必填） | 邮编（选填） |
 |---|---|---|
 | 美国 `US` | 两位州或地区代码，例如 `AK` | 五位字符串 `99504` 或 [ZIP+4](https://faq.usps.com/s/article/ZIP-Code-The-Basics) `99504-0932`，连写 `995040932` 也会保留后四位并补连字符 |
 | 加拿大 `CA` | 两位省或地区代码，例如 `ON` | 六个字母和数字交替，中间的空格可省略，`k1a0b1` 保存为 `K1A 0B1` |
 
 平台分别校验[省州代码](https://developer.paypal.com/reference/state-codes)和邮编格式，不检查两者是否匹配。例如 `state` 为 `IL`，`postal_code` 为 `99504-0932` 时，地址校验通过。系统保留提交的州代码和完整邮编。
 
-首次建单时，字段缺失或格式有误会返回 HTTP 422。不会创建订单、调用支付渠道或改变渠道失败计数。按 `errors` 的字段名定位错误，文案随语言变化。修正后可用同一商户订单号、新时间戳和新 nonce 重新签名提交。例如 `postal_code` 为 `99504-093` 时，扩展码少一位，接口会返回以下响应。
+首次建单时，州省代码缺失、无效或所填邮编格式有误会返回 HTTP 422。不会创建订单、调用支付渠道或改变渠道失败计数。按 `errors` 的字段名定位错误，文案随语言变化。修正后可用同一商户订单号、新时间戳和新 nonce 重新签名提交。例如 `postal_code` 为 `99504-093` 时，扩展码少一位，接口会返回以下响应。
 
 ```json
 {

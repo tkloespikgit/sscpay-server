@@ -364,14 +364,17 @@ class SSCPay_Creditcard_Order_Helper {
 		$city    = $use_shipping ? $order->get_shipping_city() : $order->get_billing_city();
 		$state   = $use_shipping ? $order->get_shipping_state() : $order->get_billing_state();
 		$country = $use_shipping ? $order->get_shipping_country() : $order->get_billing_country();
-		$zip     = $use_shipping ? $order->get_shipping_postcode() : $order->get_billing_postcode();
+		$zip     = self::truncate( $use_shipping ? $order->get_shipping_postcode() : $order->get_billing_postcode(), 20 );
 
 		$address = array(
 			'line1'   => self::truncate( $line1, 255 ),
 			'city'    => self::truncate( $city, 100 ),
 			'country' => strtoupper( self::truncate( $country, 2 ) ),
-			'zip'     => self::truncate( $zip, 20 ),
 		);
+
+		if ( '' !== $zip ) {
+			$address['zip'] = $zip;
+		}
 
 		if ( '' !== trim( (string) $line2 ) ) {
 			$address['line2'] = self::truncate( $line2, 255 );

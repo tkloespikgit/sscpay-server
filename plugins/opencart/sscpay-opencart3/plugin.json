@@ -1,14 +1,14 @@
 {
     "slug": "sscpay-opencart3",
     "name": "SSCPay for OpenCart 3.x — PayPal & Credit Card",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "platform": "opencart",
     "api_version": "2.0",
-    "protocol_hash": "a29952a945bc371a0ffe072f945583e9d0587c7dab0fc22cfe61780baa983c5a",
+    "protocol_hash": "48f2c4ba8cbb998238a48f4ad4f225abf42a1ec3f7755c7a10477d6a25f9ba67",
     "requires": "3.0.x",
     "requires_php": "7.4",
     "tested": "",
     "archive_name": "sscpay-opencart3.ocmod.zip",
     "description": "OpenCart 3.x PayPal 与信用卡支付，支持 API v2、组合付款与物流同步。",
-    "changelog": "美加地址优先提交州省代码，沿用 zip 字段并保留 ZIP+4。PayPal 和信用卡结账时会提示修正无效的州省或邮编，支持原订单重试，兼容原有签名与 V1 / V2 通知。"
+    "changelog": "PayPal 和信用卡建单时省略空邮编。新版 API 仅在提供美加邮编时校验格式，州省代码仍必填。旧版服务端要求邮编时仍显示纠错提示，兼容原有签名与 V1 / V2 通知。"
 }

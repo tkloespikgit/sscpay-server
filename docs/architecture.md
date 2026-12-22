@@ -257,7 +257,7 @@ API 文档页覆盖创建订单、查询订单、上传物流、商户网站物�
 
 主要入口：[OrderCreationService.php](../app/Services/OrderCreationService.php)。
 
-[商户建单请求](../app/Http/Requests/Api/CreateOrderRequest.php)验签后从 JSON 读取收货地址。[ShippingAddress](../app/Support/ShippingAddress.php) 分别校验美加邮编格式和省州代码，不要求两者匹配。收款链接和手工下单也复用这套规则。地址不合法时，API 在选渠道和落库前返回字段级 422。服务层在创建新单、用组合父单快照生成子单及补建支付链接前检查实际使用的地址。拒绝时不调用网关，不累计渠道失败次数。见 [D-116](decisions.md#d-116-美加收货地址在建单前校验)。
+[商户建单请求](../app/Http/Requests/Api/CreateOrderRequest.php)验签后从 JSON 读取收货地址。美加地址的两位州省或地区代码必填，商户 API 的邮编选填。[ShippingAddress](../app/Support/ShippingAddress.php) 分别检查州省代码和非空邮编格式，不要求两者匹配。收款链接和手工下单保留原有必填规则。地址不合法时，API 在选渠道和落库前返回字段级 422。服务层按订单来源复核地址，组合子单继承父单来源及快照，补建付款链接使用原单来源及地址。拒绝时不调用网关，不累计渠道失败次数。见 [D-116](decisions.md#d-116-美加收货地址在建单前校验) 和 [D-127](decisions.md#d-127-商户-api-邮编选填)。
 
 商城 API 的可选 `customer_ip` 只从签名 JSON 读取，作为独立订单快照保存；组合付款父单与子单共享首单地址。法币有值才透传到收款站的 `/pay`，后台详情按原商户权限且仅有值时显示，不进查询响应、通知或公开收银台。详情见 [D-72](decisions.md#d-72-商城结账客户-ip-透传)。
 

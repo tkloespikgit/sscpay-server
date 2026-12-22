@@ -1,15 +1,15 @@
 {
     "slug": "sscpay-payment-creditcard",
     "name": "SSCPay Payment — Credit Card",
-    "version": "1.3.0",
+    "version": "1.3.1",
     "platform": "wordpress",
     "api_version": "2.0",
-    "protocol_hash": "a29952a945bc371a0ffe072f945583e9d0587c7dab0fc22cfe61780baa983c5a",
+    "protocol_hash": "48f2c4ba8cbb998238a48f4ad4f225abf42a1ec3f7755c7a10477d6a25f9ba67",
     "requires": "6.0",
     "requires_php": "7.4",
     "tested": "",
     "wc_requires": "8.0",
     "description": "WooCommerce 信用卡支付插件，支持普通订单与组合付款。",
-    "changelog": "美加地址校验失败时，结账页提示顾客核对州省代码或邮编。尚未建单时可修正后重试，旧单地址异常时提示联系商店。沿用 zip 字段，支持 ZIP+4 和加拿大邮编，兼容 V1 / V2。",
+    "changelog": "适配商户 API 的邮编选填规则。空邮编省略 zip，填写后仍校验美加邮编格式。美加州省代码仍必填，兼容 V1 / V2 及原有地址纠错提示。",
     "imported_commit": "fed84f30ef50ce9fd2dd7d31ce0bf8089775d08b"
 }

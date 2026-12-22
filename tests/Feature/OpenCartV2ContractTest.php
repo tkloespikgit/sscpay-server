@@ -37,12 +37,16 @@ class OpenCartV2ContractTest extends TestCase
             '3 credit card CA billing' => [3, 'creditcard', 'payment_', 'CA', 'ON', 'K1A 0B1'],
             '4 PayPal accepts a BC code with an Ontario postal code' => [4, 'paypal', 'shipping_', 'CA', 'BC', 'K1A 0B1'],
             '4 credit card US billing' => [4, 'creditcard', 'payment_', 'US', 'AK', '99504-0932'],
+            '3 PayPal CA shipping without postcode' => [3, 'paypal', 'shipping_', 'CA', 'ON', null],
+            '3 credit card US billing without postcode' => [3, 'creditcard', 'payment_', 'US', 'AK', null],
+            '4 PayPal US shipping without postcode' => [4, 'paypal', 'shipping_', 'US', 'IL', null],
+            '4 credit card CA billing without postcode' => [4, 'creditcard', 'payment_', 'CA', 'BC', null],
         ];
     }
 
     #[DataProvider('addresses')]
     public function test_address_422_leaves_checkout_editable_and_accepts_the_correction_on_the_same_reference(
-        int $major, string $channel, string $prefix, string $country, string $state, string $postcode,
+        int $major, string $channel, string $prefix, string $country, string $state, ?string $postcode,
     ): void {
         $this->setupCombinedPayments();
         URL::forceScheme('https');
@@ -59,9 +63,10 @@ class OpenCartV2ContractTest extends TestCase
         $model->order[$prefix.'iso_code_2'] = $country;
         $model->order[$prefix.'zone'] = ['AK' => 'Alaska', 'IL' => 'Illinois', 'ON' => 'Ontario', 'BC' => 'British Columbia'][$state];
         $model->order[$prefix.'zone_code'] = 'XX';
-        $model->order[$prefix.'postcode'] = '';
+        $model->order[$prefix.'postcode'] = '0';
         $repository = new OpenCartRepository;
-        $gateway = new Gateway($registry, $major, $channel, $repository, function (string $url, array $headers, string $json) use (&$response): array {
+        $gateway = new Gateway($registry, $major, $channel, $repository, function (string $url, array $headers, string $json) use (&$response, &$address): array {
+            $address = json_decode($json, true)['shipping_address'];
             $response = $this->forwardToApi($url, $headers, $json);
 
             return ['status' => $response->getStatusCode(), 'body' => $response->getContent()];
@@ -73,7 +78,8 @@ class OpenCartV2ContractTest extends TestCase
         $this->assertContains('HTTP/1.1 422', $registry->get('response')->headers);
         $message = json_decode($registry->get('response')->output, true)['error'];
         $this->assertStringContainsString($country === 'US' ? 'Select a valid US state or territory.' : 'Select a valid Canadian province or territory.', $message);
-        $this->assertStringContainsString($postcode, $message);
+        $this->assertSame('0', $address['zip']);
+        $this->assertStringContainsString($country === 'US' ? '99504-0932' : 'K1A 0B1', $message);
         $this->assertSame([], $model->histories);
         $this->assertDatabaseCount('orders', 0);
         $this->assertDatabaseCount('combined_orders', 0);
@@ -82,10 +88,11 @@ class OpenCartV2ContractTest extends TestCase
         $reference = $repository->find(0, 42)['merchant_order_no'];
 
         $model->order[$prefix.'zone_code'] = $state;
-        $model->order[$prefix.'postcode'] = $postcode;
+        $model->order[$prefix.'postcode'] = $postcode ?? '';
         $gateway->confirm();
 
         $response->assertOk();
+        $this->assertSame($postcode !== null, array_key_exists('zip', $address));
         $order = Order::sole();
         $this->assertSame($reference, $order->merchant_order_no);
         $this->assertSame($state, $order->shipping_state);

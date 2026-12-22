@@ -310,7 +310,7 @@ class OrderCreationService
             return $existing;
         }
 
-        $data = array_replace($data, ShippingAddress::validatedOrderFields($data, saved: $parent !== null));
+        $data = array_replace($data, ShippingAddress::validatedOrderFields($data, $source, saved: $parent !== null));
 
         // 2. 金额公式铁律
         if (! Order::isAmountValid($data['subtotal'], $data['shipping_fee'], $data['discount'], $data['tax'],
@@ -630,7 +630,11 @@ class OrderCreationService
         $originalReference = $order->gatewayOrderReference();
 
         // 旧单和付款站可能都已保存原地址。同号重试不会采用这次请求里的新地址。
-        ShippingAddress::validatedOrderFields($order->only(['shipping_country', 'shipping_state', 'shipping_zip']), saved: true);
+        ShippingAddress::validatedOrderFields(
+            $order->only(['shipping_country', 'shipping_state', 'shipping_zip']),
+            $order->source,
+            saved: true,
+        );
 
         if (filled($order->designated_payment_method_key)) {
             $method = $this->resolveDesignatedPaymentMethod(

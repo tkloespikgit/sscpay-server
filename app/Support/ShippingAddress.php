@@ -37,7 +37,7 @@ final class ShippingAddress
             } elseif ($country === 'CA' && preg_match('/^[A-Z][0-9][A-Z][0-9][A-Z][0-9]$/D', $zip)) {
                 $zip = substr($zip, 0, 3).' '.substr($zip, 3);
             }
-            $address['zip'] = $zip;
+            $address['zip'] = $zip === '' ? null : $zip;
         }
 
         return $address;
@@ -47,7 +47,7 @@ final class ShippingAddress
      * @param  array<string, mixed>  $address
      * @return array<string, string>
      */
-    public static function errors(array $address, ?string $locale = null): array
+    public static function errors(array $address, ?string $locale = null, bool $requirePostalCode = true): array
     {
         $field = self::postalField($address);
         $address = self::normalize($address);
@@ -61,6 +61,10 @@ final class ShippingAddress
         $errors = [];
         if (! is_string($state) || ! isset(CheckoutAddress::stateRules()[$country][$state])) {
             $errors['state'] = __("shipping_address.{$country}.state", [], $locale);
+        }
+
+        if (! $requirePostalCode && $zip === null) {
+            return $errors;
         }
 
         $pattern = $country === 'US'
@@ -79,7 +83,7 @@ final class ShippingAddress
      * @param  array<string, mixed>  $data
      * @return array{shipping_country: string, shipping_state: ?string, shipping_zip: ?string}
      */
-    public static function validatedOrderFields(array $data, bool $saved): array
+    public static function validatedOrderFields(array $data, string $source, bool $saved): array
     {
         $address = [
             'country' => $data['shipping_country'],
@@ -87,7 +91,7 @@ final class ShippingAddress
             'zip' => $data['shipping_zip'] ?? null,
         ];
 
-        $errors = self::errors($address);
+        $errors = self::errors($address, requirePostalCode: $source !== 'api');
         if ($errors !== []) {
             $messages = $saved ? ['shipping_address' => __('shipping_address.saved')] : [];
             foreach ($errors as $field => $message) {
