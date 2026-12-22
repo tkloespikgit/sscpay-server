@@ -31,11 +31,11 @@ final class ShippingAddress
             $address['state'] = strtoupper(trim($address['state']));
         }
         if (is_string($zip)) {
-            $zip = strtoupper(trim($zip));
+            $zip = trim($zip);
             if ($country === 'US' && preg_match('/^[0-9]{9}$/D', $zip)) {
                 $zip = substr($zip, 0, 5).'-'.substr($zip, 5);
-            } elseif ($country === 'CA' && preg_match('/^[A-Z][0-9][A-Z][0-9][A-Z][0-9]$/D', $zip)) {
-                $zip = substr($zip, 0, 3).' '.substr($zip, 3);
+            } elseif ($country === 'CA' && preg_match('/^([A-Z][0-9][A-Z]) ?([0-9][A-Z][0-9])$/iD', $zip, $parts)) {
+                $zip = strtoupper($parts[1].' '.$parts[2]);
             }
             $address['zip'] = $zip === '' ? null : $zip;
         }
@@ -47,7 +47,7 @@ final class ShippingAddress
      * @param  array<string, mixed>  $address
      * @return array<string, string>
      */
-    public static function errors(array $address, ?string $locale = null, bool $requirePostalCode = true): array
+    public static function errors(array $address, ?string $locale = null, bool $validatePostalCode = true): array
     {
         $field = self::postalField($address);
         $address = self::normalize($address);
@@ -63,7 +63,7 @@ final class ShippingAddress
             $errors['state'] = __("shipping_address.{$country}.state", [], $locale);
         }
 
-        if (! $requirePostalCode && $zip === null) {
+        if (! $validatePostalCode) {
             return $errors;
         }
 
@@ -91,7 +91,7 @@ final class ShippingAddress
             'zip' => $data['shipping_zip'] ?? null,
         ];
 
-        $errors = self::errors($address, requirePostalCode: $source !== 'api');
+        $errors = self::errors($address, validatePostalCode: $source !== 'api');
         if ($errors !== []) {
             $messages = $saved ? ['shipping_address' => __('shipping_address.saved')] : [];
             foreach ($errors as $field => $message) {

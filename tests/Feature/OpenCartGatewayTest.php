@@ -226,7 +226,7 @@ class OpenCartGatewayTest extends TestCase
             ],
             'postal alias' => [
                 ['shipping_address.postal_code' => ['<script>secret</script>'], 'customer.phone' => ['private phone number']],
-                '请填写有效的美国邮编，例如 99504、99504-0932 或 995040932。',
+                '请核对美国邮编后重试。',
             ],
             'original order' => [
                 ['shipping_address' => ['original order'], 'shipping_address.state' => ['invalid state']],

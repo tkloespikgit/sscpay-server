@@ -33,8 +33,8 @@ final class Text {
             'error_saved_address' => $zh ? '原订单的收货地址有误，重试无法修改。请联系商店客服。' : 'The original shipping address is invalid. Retrying cannot change it. Please contact the store.',
             'error_state_US' => $zh ? '请选择有效的美国州或地区。' : 'Select a valid US state or territory.',
             'error_state_CA' => $zh ? '请选择有效的加拿大省或地区。' : 'Select a valid Canadian province or territory.',
-            'error_postcode_US' => $zh ? '请填写有效的美国邮编，例如 99504、99504-0932 或 995040932。' : 'Enter a valid US ZIP code, such as 99504, 99504-0932 or 995040932.',
-            'error_postcode_CA' => $zh ? '请填写有效的加拿大邮编，例如 K1A 0B1 或 K1A0B1。' : 'Enter a valid Canadian postal code, such as K1A 0B1 or K1A0B1.',
+            'error_postcode_US' => $zh ? '请核对美国邮编后重试。' : 'Check the US ZIP code and try again.',
+            'error_postcode_CA' => $zh ? '请核对加拿大邮编后重试。' : 'Check the Canadian postal code and try again.',
             'error_admin' => $zh ? '操作未完成。请检查权限、HTTPS 地址、凭证、支付组、状态映射及订单或物流字段后重试。' : 'Operation failed. Check permissions, HTTPS URLs, credentials, payment group, status mappings, and order or shipment fields.',
         ];
         $fields = [

@@ -112,7 +112,7 @@ class CreateOrderRequest extends FormRequest
                     return;
                 }
 
-                foreach (ShippingAddress::errors($address, requirePostalCode: false) as $field => $message) {
+                foreach (ShippingAddress::errors($address, validatePostalCode: false) as $field => $message) {
                     $key = 'shipping_address.'.$field;
                     $validator->errors()->forget($key);
                     $validator->errors()->add($key, $message);

@@ -123,7 +123,7 @@ php artisan db:seed --class=PaymentFailureSettingsSeeder --force --no-interactio
 | `checkout_customer_ip` | nullable VARCHAR(45)；保存已签名的商城结账 IPv4 / IPv6 快照。组合父单保存在 `order_snapshot`、子单继承。历史 `customer_ip` 仍记录入口请求地址、维持原广告转化用法，不用于补录或显示商城客户 IP |
 | `accept_language` | 浏览器语言偏好列表，nullable VARCHAR(255)；统一建单入口最多保留 255 字符，避免请求头导致建单失败 |
 | `shipping_state`、`shipping_city` | 美加新单保存两位大写州省或地区代码。收款链接按 PayPal `admin_area_1` / `admin_area_2` 语义保存省州代码或名称、城镇名称。详见[收款链接地址规则](../doc/checkout-link.md#地址字段与-paypal-rest) |
-| `shipping_zip` | 商户 API 优先取非空 `zip`，缺省时取 `postal_code`。两者均为空时，普通单及组合父单快照保存 `null`。美加邮编有值时保存规范化字符串，保留前导零、美国 ZIP+4 后四位和加拿大邮编中间的空格。不回填旧地址。详见[地址校验](../doc/api.md#美加收货地址校验) |
+| `shipping_zip` | 商户 API 优先取非空 `zip`，缺省时取 `postal_code`。两者均为空时，普通单及组合父单快照保存 `null`。接受最长 20 个字符的字符串，保留前导零。美国连写 9 位数字补连字符，加拿大常规邮编转大写并补空格，其他写法保留原有大小写。不回填旧地址。详见[地址校验](../doc/api.md#美加收货地址校验) |
 | `pay_url`、`wp_order_id`、`transaction_id` | 远端收银台链接、WordPress 订单 ID、网关交易号。缺少 `pay_url` 的本地单可能需要补建远端。加密单的 `pay_url` 为本站 `/payment/{token}` |
 | `payment_link_token`、`send_mail`、`payment_link_sent_at` | 订单级付款链接与邮件意图/发送时间，不等同于 `checkout_links.slug` |
 | `normal_status` | 正常履约阶段快照。链上异常款首次人工确认时，支付起算商户写入 `pending_settlement`，发货起算商户按物流事实进入 `paid` 或 `shipped`。币账实收和净额由独立账本记录。法币订单继续按结算和物流推导，旧单保留人工完成记录 |

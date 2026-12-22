@@ -13,6 +13,7 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Concerns\CreatesCombinedPayments;
 use Tests\TestCase;
 
@@ -32,6 +33,12 @@ class OrderShippingAddressTest extends TestCase
             'CA null zip' => [['country' => 'ca', 'state' => 'on', 'zip' => null], 'ON', null],
             'US empty zip' => [['country' => 'US', 'state' => 'MA', 'zip' => ''], 'MA', null],
             'CA blank alias' => [['country' => 'CA', 'state' => 'BC', 'postal_code' => '   '], 'BC', null],
+            'US arbitrary text' => [['country' => 'US', 'state' => 'AK', 'zip' => 'abC-123'], 'AK', 'abC-123'],
+            'US partial extension' => [['country' => 'US', 'state' => 'AK', 'postal_code' => '99504-093'], 'AK', '99504-093'],
+            'nonempty zip takes precedence' => [['country' => 'US', 'state' => 'AK', 'zip' => '0', 'postal_code' => '99504'], 'AK', '0'],
+            'CA blank zip uses nonstandard alias' => [['country' => 'CA', 'state' => 'ON', 'zip' => '', 'postal_code' => 'k1a'], 'ON', 'k1a'],
+            'CA formerly excluded letter' => [['country' => 'CA', 'state' => 'ON', 'zip' => 'K1D 0B1'], 'ON', 'K1D 0B1'],
+            'CA numeric string' => [['country' => 'CA', 'state' => 'ON', 'postal_code' => '12345'], 'ON', '12345'],
             'US leading zero' => [['country' => 'US', 'state' => 'MA', 'zip' => '02108'], 'MA', '02108'],
             'signed ZIP+4 alias' => [['country' => 'us', 'state' => 'ak', 'postal_code' => '99504-0932'], 'AK', '99504-0932'],
             'US ZIP+4 is independent of the state' => [['country' => 'US', 'state' => 'IL', 'postal_code' => '99504-0932'], 'IL', '99504-0932'],
@@ -64,24 +71,19 @@ class OrderShippingAddressTest extends TestCase
             && $request['shipping_address'] === $request['billing_address']);
     }
 
-    public static function invalidAddresses(): array
+    public static function invalidStates(): array
     {
         return [
-            'US missing both' => [['country' => 'US'], ['state' => 'state']],
-            'CA missing both' => [['country' => 'ca', 'state' => null, 'postal_code' => ''], ['state' => 'state']],
-            'nonempty zip takes precedence' => [['country' => 'US', 'state' => 'AK', 'zip' => '0', 'postal_code' => '99504'], ['zip' => 'zip']],
-            'blank zip with invalid alias' => [['country' => 'CA', 'state' => 'ON', 'zip' => '', 'postal_code' => 'K1A'], ['postal_code' => 'zip']],
-            'US invalid state' => [['country' => 'US', 'state' => 'ZZ', 'zip' => '99504'], ['state' => 'state']],
-            'Canadian invalid province' => [['country' => 'CA', 'state' => 'CA', 'zip' => 'K1A 0B1'], ['state' => 'state']],
-            'partial extension' => [['country' => 'US', 'state' => 'AK', 'postal_code' => '99504-093'], ['postal_code' => 'zip']],
-            'wrong type' => [['country' => 'US', 'state' => ['AK'], 'zip' => 99504], ['state' => 'state', 'zip' => 'zip']],
-            'Canadian excluded letter' => [['country' => 'CA', 'state' => 'ON', 'zip' => 'K1D 0B1'], ['zip' => 'zip']],
-            'Canadian invalid pattern' => [['country' => 'CA', 'state' => 'ON', 'postal_code' => '12345'], ['postal_code' => 'zip']],
+            'US missing both' => [['country' => 'US']],
+            'CA missing both' => [['country' => 'ca', 'state' => null, 'postal_code' => '']],
+            'US invalid state' => [['country' => 'US', 'state' => 'ZZ', 'zip' => '123']],
+            'Canadian invalid province' => [['country' => 'CA', 'state' => 'CA', 'zip' => 'K1A 0B1']],
+            'wrong type' => [['country' => 'US', 'state' => ['AK']]],
         ];
     }
 
-    #[DataProvider('invalidAddresses')]
-    public function test_invalid_address_returns_422_before_routing_or_creating_any_order(array $fields, array $expectedErrors): void
+    #[DataProvider('invalidStates')]
+    public function test_invalid_state_returns_422_before_routing_or_creating_any_order(array $fields): void
     {
         $this->app->setLocale('zh_CN');
         $this->setupCombinedPayments();
@@ -94,11 +96,10 @@ class OrderShippingAddressTest extends TestCase
             'shipping_address' => self::ADDRESS + $fields,
         ]);
 
-        $errors = [];
-        foreach ($expectedErrors as $field => $reason) {
-            $errors['shipping_address.'.$field] = [__('shipping_address.'.strtoupper($fields['country']).'.'.$reason)];
-        }
-        $response->assertUnprocessable()->assertExactJson(['code' => 422, 'msg' => reset($errors)[0], 'errors' => $errors]);
+        $message = __('shipping_address.'.strtoupper($fields['country']).'.state');
+        $response->assertUnprocessable()->assertExactJson([
+            'code' => 422, 'msg' => $message, 'errors' => ['shipping_address.state' => [$message]],
+        ]);
         $this->assertDatabaseCount('orders', 0);
         $this->assertDatabaseCount('order_items', 0);
         $this->assertDatabaseCount('combined_orders', 0);
@@ -108,35 +109,41 @@ class OrderShippingAddressTest extends TestCase
         Http::assertNothingSent();
     }
 
-    public function test_a_combined_order_can_be_corrected_after_422_without_reserving_the_merchant_number(): void
+    #[TestWith(['zip', 99504])]
+    #[TestWith(['postal_code', ['99504']])]
+    #[TestWith(['zip', '123456789012345678901'])]
+    #[TestWith(['postal_code', '123456789012345678901'])]
+    public function test_a_non_string_or_overlong_postal_code_returns_422_and_can_be_corrected(string $field, mixed $value): void
     {
         $this->setupCombinedPayments();
         $this->combinedMethod();
         $address = self::ADDRESS + ['country' => 'US', 'state' => 'IL'];
 
-        $this->createCombined(['shipping_address' => $address + ['zip' => '99504-093']])
-            ->assertUnprocessable()->assertJsonValidationErrors('shipping_address.zip');
+        $this->createCombined(['shipping_address' => $address + [$field => $value]])
+            ->assertUnprocessable()->assertJsonValidationErrors('shipping_address.'.$field);
         $this->assertDatabaseCount('combined_orders', 0);
-        $this->createCombined(['shipping_address' => $address + ['postal_code' => '99504-0932']])->assertOk();
+        $this->createCombined(['shipping_address' => $address + [$field => '12345678901234567890']])->assertOk();
 
-        $this->assertSame('99504-0932', CombinedOrder::sole()->order_snapshot['shipping_zip']);
+        $this->assertSame('12345678901234567890', CombinedOrder::sole()->order_snapshot['shipping_zip']);
         Http::assertNothingSent();
     }
 
-    public function test_combined_api_payment_can_create_a_child_without_a_postal_code(): void
+    #[TestWith([null])]
+    #[TestWith(['v6b-1'])]
+    public function test_combined_api_payment_passes_the_saved_postal_code_to_the_child(?string $zip): void
     {
         $this->setupCombinedPayments();
         $this->combinedMethod();
         $this->fakeCombinedGateway();
-        $this->createCombined(['shipping_address' => self::ADDRESS + ['country' => 'CA', 'state' => 'ON']])->assertOk();
+        $this->createCombined(['shipping_address' => self::ADDRESS + ['country' => 'CA', 'state' => 'ON', 'zip' => $zip]])->assertOk();
         $parent = CombinedOrder::sole();
         $quote = $this->postJson($parent->pay_url.'/quote')->assertOk()->json('data.quote');
 
         $this->postJson($parent->pay_url.'/pay', ['quote_id' => $quote['id']])->assertOk();
 
-        $this->assertNull($parent->order_snapshot['shipping_zip']);
-        $this->assertNull(Order::sole()->shipping_zip);
-        Http::assertSent(fn (Request $request): bool => $request['shipping_address']['zip'] === null);
+        $this->assertSame($zip, $parent->order_snapshot['shipping_zip']);
+        $this->assertSame($zip, Order::sole()->shipping_zip);
+        Http::assertSent(fn (Request $request): bool => $request['shipping_address']['zip'] === $zip);
     }
 
     public function test_422_prevents_an_unsigned_query_string_from_supplying_the_address(): void
@@ -160,13 +167,13 @@ class OrderShippingAddressTest extends TestCase
         $method->forceFill(['consecutive_failed_times' => 2])->save();
         $this->createCombined()->assertOk();
         $parent = CombinedOrder::sole();
-        $parent->update(['order_snapshot' => array_replace($parent->order_snapshot, ['shipping_zip' => '0210'])]);
+        $parent->update(['order_snapshot' => array_replace($parent->order_snapshot, ['shipping_state' => 'ZZ'])]);
         $quote = $this->postJson($parent->pay_url.'/quote')->assertOk()->json('data.quote');
 
         $this->postJson($parent->pay_url.'/pay', ['quote_id' => $quote['id']])
             ->assertUnprocessable()
             ->assertJsonPath('msg', __('shipping_address.saved', [], 'en'))
-            ->assertJsonValidationErrors(['shipping_address', 'shipping_address.zip']);
+            ->assertJsonValidationErrors(['shipping_address', 'shipping_address.state']);
 
         $this->assertDatabaseCount('orders', 0);
         $this->assertNull($parent->refresh()->current_order_id);
@@ -192,41 +199,44 @@ class OrderShippingAddressTest extends TestCase
         Http::assertNothingSent();
     }
 
-    public function test_retry_keeps_the_original_api_address_without_a_postal_code(): void
+    #[TestWith([null])]
+    #[TestWith(['9950'])]
+    public function test_retry_keeps_the_original_api_postal_code(?string $zip): void
     {
         $this->setupCombinedPayments();
         $method = $this->combinedMethod();
         $this->fakeCombinedGateway();
         $order = $this->makeOrder('LEGACY', 'COMBINE-001', [
             'payment_group_id' => $this->group->id, 'payment_method_id' => $method->id, 'payment_method' => $method->method_code,
-            'shipping_state' => 'AK', 'shipping_zip' => null,
+            'shipping_state' => 'AK', 'shipping_zip' => $zip,
         ]);
 
         $this->createCombined(self::SINGLE)->assertOk();
 
         $this->assertTrue($order->is(Order::sole()));
-        $this->assertNull($order->refresh()->shipping_zip);
+        $this->assertSame($zip, $order->refresh()->shipping_zip);
         Http::assertSent(fn (Request $request): bool => $request['shipping_address']['state'] === 'AK'
-            && $request['shipping_address']['zip'] === null);
+            && $request['shipping_address']['zip'] === $zip);
     }
 
-    public function test_422_stops_a_retry_with_an_invalid_saved_zip_without_changing_the_original_order(): void
+    public function test_422_stops_a_retry_with_an_invalid_saved_state_without_changing_the_original_order(): void
     {
         $this->setupCombinedPayments();
         $method = $this->combinedMethod();
         $method->forceFill(['consecutive_failed_times' => 2])->save();
         $order = $this->makeOrder('LEGACY', 'COMBINE-001', [
             'payment_group_id' => $this->group->id, 'payment_method_id' => $method->id, 'payment_method' => $method->method_code,
-            'shipping_state' => 'AK', 'shipping_zip' => '9950',
+            'shipping_state' => 'ZZ', 'shipping_zip' => '9950',
         ]);
 
         $this->createCombined(self::SINGLE + ['shipping_address' => self::ADDRESS + [
             'country' => 'US', 'state' => 'AK', 'zip' => '99504',
         ]])->assertUnprocessable()->assertJsonPath('msg', __('shipping_address.saved'))
-            ->assertJsonValidationErrors(['shipping_address', 'shipping_address.zip']);
+            ->assertJsonValidationErrors(['shipping_address', 'shipping_address.state']);
 
         $this->assertDatabaseCount('orders', 1);
-        $this->assertSame('9950', $order->refresh()->shipping_zip);
+        $this->assertSame('ZZ', $order->refresh()->shipping_state);
+        $this->assertSame('9950', $order->shipping_zip);
         $this->assertSame(2, $method->refresh()->consecutive_failed_times);
         Http::assertNothingSent();
     }

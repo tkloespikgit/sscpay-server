@@ -193,7 +193,7 @@ class WordPressPaymentProtocolTest extends TestCase
         try {
             $this->assertSame(['result' => 'failure'], $gateway->process_payment(42));
             $this->assertSame([
-                'Select a valid US state or territory code, such as IL or AK. Enter a valid US ZIP code, such as 99504, 99504-0932 or 995040932.',
+                'Select a valid US state or territory code, such as IL or AK. Check the postal code in your shipping address and try again.',
             ], $GLOBALS['wordpress_notices']['error']);
         } finally {
             unset($GLOBALS['wordpress_locale']);
@@ -214,7 +214,7 @@ class WordPressPaymentProtocolTest extends TestCase
         ];
 
         $this->assertSame(['result' => 'failure'], $gateway->process_payment(42));
-        $this->assertStringContainsString('请联系商店客服', $GLOBALS['wordpress_notices']['error'][0]);
+        $this->assertStringContainsString('请联系商店客服核对原订单的收货地址', $GLOBALS['wordpress_notices']['error'][0]);
         $this->assertStringContainsString('重试无法更新原订单地址', $GLOBALS['wordpress_notices']['error'][0]);
         $this->assertSame('WC42', wc_get_order(42)->get_meta('_sscpay_merchant_order_no'));
     }

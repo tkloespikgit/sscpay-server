@@ -186,32 +186,34 @@ class WordPressV2ContractTest extends TestCase
     {
         $cases = [];
         foreach (self::channels() as $label => [$channel]) {
-            $cases[$label.' US'] = [$channel, 'US', 'IL', '99504-0932', '美国州代码', '美国邮编'];
-            $cases[$label.' Canada'] = [$channel, 'CA', 'BC', 'K1A 0B1', '加拿大省或地区代码', '加拿大邮编'];
+            $cases[$label.' US'] = [$channel, 'US', 'IL', '99504-0932', '美国州代码'];
+            $cases[$label.' US nonstandard ZIP'] = [$channel, 'US', 'IL', '0', '美国州代码'];
+            $cases[$label.' Canada'] = [$channel, 'CA', 'BC', 'K1A 0B1', '加拿大省或地区代码'];
+            $cases[$label.' Canada nonstandard postcode'] = [$channel, 'CA', 'BC', 'local-123', '加拿大省或地区代码'];
         }
 
         return $cases;
     }
 
     #[DataProvider('storefrontAddresses')]
-    public function test_checkout_shows_address_errors_for_422_and_reuses_the_merchant_number_after_correction(
-        string $channel, string $country, string $state, string $postcode, string $stateLabel, string $zipLabel,
+    public function test_checkout_reports_only_the_invalid_state_for_422_and_preserves_the_postcode_on_retry(
+        string $channel, string $country, string $state, string $postcode, string $stateLabel,
     ): void {
         $gateway = $this->setupStorefront($channel);
         $this->fakeCombinedGateway();
         $storeOrder = wc_get_order(42);
         $storeOrder->country = $country;
         $storeOrder->state = 'ZZ';
-        $storeOrder->postcode = '0';
+        $storeOrder->postcode = $postcode;
         $storeOrder->save();
 
         [$result, $response] = $this->processStorefrontPayment($gateway);
 
-        $response->assertUnprocessable()->assertJsonValidationErrors(['shipping_address.state', 'shipping_address.zip']);
+        $response->assertUnprocessable()->assertOnlyJsonValidationErrors(['shipping_address.state']);
         $this->assertSame(['result' => 'failure'], $result);
         $notice = $GLOBALS['wordpress_notices']['error'][0];
         $this->assertStringContainsString($stateLabel, $notice);
-        $this->assertStringContainsString($zipLabel, $notice);
+        $this->assertStringNotContainsString('邮编', $notice);
         $this->assertStringNotContainsString('匹配', $notice);
         $this->assertStringNotContainsString('shipping_address', $notice);
         $this->assertDatabaseCount('orders', 0);
@@ -222,12 +224,13 @@ class WordPressV2ContractTest extends TestCase
         $this->assertNotEmpty($number);
         $this->assertSame('', $storeOrder->get_meta('_sscpay_payment_url'));
         $storeOrder->state = $state;
-        $storeOrder->postcode = $postcode;
         $storeOrder->save();
-        [$result, $response] = $this->processStorefrontPayment($gateway);
+        [$result, $response, $body] = $this->processStorefrontPayment($gateway);
 
         $response->assertOk()->assertJsonPath('data.merchant_order_no', $number);
         $this->assertSame('success', $result['result']);
+        $this->assertSame($postcode, $body['shipping_address']['zip']);
+        $this->assertSame($postcode, Order::sole()->shipping_zip);
         Http::assertSent(fn (Request $request): bool => $request['shipping_address']['state'] === $state
             && $request['shipping_address']['zip'] === $postcode);
     }

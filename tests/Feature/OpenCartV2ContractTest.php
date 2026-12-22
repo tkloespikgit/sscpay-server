@@ -37,6 +37,10 @@ class OpenCartV2ContractTest extends TestCase
             '3 credit card CA billing' => [3, 'creditcard', 'payment_', 'CA', 'ON', 'K1A 0B1'],
             '4 PayPal accepts a BC code with an Ontario postal code' => [4, 'paypal', 'shipping_', 'CA', 'BC', 'K1A 0B1'],
             '4 credit card US billing' => [4, 'creditcard', 'payment_', 'US', 'AK', '99504-0932'],
+            '3 PayPal US short ZIP' => [3, 'paypal', 'shipping_', 'US', 'IL', '0'],
+            '3 credit card CA numeric postcode' => [3, 'creditcard', 'payment_', 'CA', 'ON', '01234'],
+            '4 PayPal CA hyphenated postcode' => [4, 'paypal', 'shipping_', 'CA', 'BC', 'k1A-0b1'],
+            '4 credit card US nonstandard ZIP' => [4, 'creditcard', 'payment_', 'US', 'AK', '99504-93'],
             '3 PayPal CA shipping without postcode' => [3, 'paypal', 'shipping_', 'CA', 'ON', null],
             '3 credit card US billing without postcode' => [3, 'creditcard', 'payment_', 'US', 'AK', null],
             '4 PayPal US shipping without postcode' => [4, 'paypal', 'shipping_', 'US', 'IL', null],
@@ -45,7 +49,7 @@ class OpenCartV2ContractTest extends TestCase
     }
 
     #[DataProvider('addresses')]
-    public function test_address_422_leaves_checkout_editable_and_accepts_the_correction_on_the_same_reference(
+    public function test_state_422_leaves_checkout_editable_and_accepts_the_same_postcode_after_correction(
         int $major, string $channel, string $prefix, string $country, string $state, ?string $postcode,
     ): void {
         $this->setupCombinedPayments();
@@ -63,7 +67,7 @@ class OpenCartV2ContractTest extends TestCase
         $model->order[$prefix.'iso_code_2'] = $country;
         $model->order[$prefix.'zone'] = ['AK' => 'Alaska', 'IL' => 'Illinois', 'ON' => 'Ontario', 'BC' => 'British Columbia'][$state];
         $model->order[$prefix.'zone_code'] = 'XX';
-        $model->order[$prefix.'postcode'] = '0';
+        $model->order[$prefix.'postcode'] = $postcode ?? '';
         $repository = new OpenCartRepository;
         $gateway = new Gateway($registry, $major, $channel, $repository, function (string $url, array $headers, string $json) use (&$response, &$address): array {
             $address = json_decode($json, true)['shipping_address'];
@@ -74,12 +78,11 @@ class OpenCartV2ContractTest extends TestCase
 
         $gateway->index();
 
-        $response->assertUnprocessable()->assertJsonValidationErrors(['shipping_address.zip', 'shipping_address.state']);
+        $response->assertUnprocessable()->assertJsonValidationErrors('shipping_address.state')
+            ->assertJsonMissingValidationErrors('shipping_address.zip');
         $this->assertContains('HTTP/1.1 422', $registry->get('response')->headers);
         $message = json_decode($registry->get('response')->output, true)['error'];
-        $this->assertStringContainsString($country === 'US' ? 'Select a valid US state or territory.' : 'Select a valid Canadian province or territory.', $message);
-        $this->assertSame('0', $address['zip']);
-        $this->assertStringContainsString($country === 'US' ? '99504-0932' : 'K1A 0B1', $message);
+        $this->assertSame($country === 'US' ? 'Select a valid US state or territory.' : 'Select a valid Canadian province or territory.', $message);
         $this->assertSame([], $model->histories);
         $this->assertDatabaseCount('orders', 0);
         $this->assertDatabaseCount('combined_orders', 0);
@@ -88,7 +91,6 @@ class OpenCartV2ContractTest extends TestCase
         $reference = $repository->find(0, 42)['merchant_order_no'];
 
         $model->order[$prefix.'zone_code'] = $state;
-        $model->order[$prefix.'postcode'] = $postcode ?? '';
         $gateway->confirm();
 
         $response->assertOk();
