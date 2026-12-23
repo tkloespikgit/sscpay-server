@@ -2,7 +2,7 @@ import { getAddress, toQuantity, Transaction } from 'ethers';
 import { nodeReader } from './balances.js';
 import { assertEvmAllowed, ethereumChainId, evmChainId, sepoliaChainId } from './evm-network.js';
 import { verifyEvm } from './evm-sign.js';
-import type { EvmContext, EvmIntent, EvmNode, EvmSigned, EvmSnapshot, EvmStatus } from './evm.js';
+import { maxFundingGas, nativeGas, type EvmContext, type EvmIntent, type EvmNode, type EvmSigned, type EvmSnapshot, type EvmStatus } from './evm.js';
 import type { LocalObservation, LocalPayment } from './local-scan.js';
 import { contracts } from './payment-config.js';
 import { previousReceipts, type LocalBoundary } from './previous-sweep.js';
@@ -16,6 +16,7 @@ type Heads = { chainId: bigint; latest: Block; finalized: Block };
 type Tag = 'pending' | { blockHash: string; requireCanonical: true };
 
 const transferTopic = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+const systemAddress = '0xfffffffffffffffffffffffffffffffffffffffe';
 const maxGas = 200_000n;
 
 class Conflict extends InputError {}
@@ -409,7 +410,8 @@ async function snapshot(rpc: Rpc, tip: Heads, context: EvmContext, sum: bigint, 
             contractCode = state.code;
         }
     }
-    let gasLimit = 21_000;
+    let gasLimit = nativeGas;
+    let fundingGasLimit: number | undefined;
     if (token) gasLimit = await tokenGas(rpc, context, sum, origin.wei, cap, priority, latest, locked);
     const budget = BigInt(gasLimit) * cap;
     if (!token || budget > origin.wei) {
@@ -426,14 +428,23 @@ async function snapshot(rpc: Rpc, tip: Heads, context: EvmContext, sum: bigint, 
                 const observed = await account(rpc, feeAddress, tag);
                 check(observed.wei === fee.wei && observed.nonce === fee.nonce, '手续费账户有未最终确认的交易。');
             }
-            check(fee.wei >= amount + 21_000n * cap, '手续费账户余额不足。');
+            check(fee.wei >= amount + BigInt(nativeGas) * cap, '手续费账户余额不足。');
         }
         const tx = { from: token ? feeAddress : source, to, value: toQuantity(amount), data: '0x',
             maxFeePerGas: toQuantity(cap), maxPriorityFeePerGas: toQuantity(priority) };
-        check(quantity(await rpc('eth_estimateGas', [tx, latest])) === 21_000n, 'ETH 转账估费异常。');
+        const estimate = quantity(await rpc('eth_estimateGas', [tx, latest]));
+        const approvedFundingGas = locked ? locked.fundingGasLimit ?? nativeGas : maxFundingGas;
+        const allowedGas = token ? approvedFundingGas : nativeGas;
+        check(estimate >= BigInt(nativeGas) && estimate <= BigInt(allowedGas), 'ETH 转账估费超出允许范围，请重新核对。');
+        if (token) {
+            const fundingGas = locked ? allowedGas : Number(estimate);
+            check(fee.wei >= amount + BigInt(fundingGas) * cap, '手续费账户余额不足。');
+            if (fundingGas > nativeGas) fundingGasLimit = fundingGas;
+        }
     }
     return { sourceWei: String(origin.wei), sourceNonce: origin.nonce, feeWei: String(fee.wei), feeNonce: fee.nonce,
-        tokenUnits: String(expected), gasLimit, maxFeePerGas: String(cap), maxPriorityFeePerGas: String(priority) };
+        tokenUnits: String(expected), gasLimit, maxFeePerGas: String(cap), maxPriorityFeePerGas: String(priority),
+        ...(fundingGasLimit === undefined ? {} : { fundingGasLimit }) };
 }
 
 function decode(signed: EvmSigned) {
@@ -443,7 +454,7 @@ function decode(signed: EvmSigned) {
         tx.serialized === signed.raw && tx.accessList.length === 0 && tx.to && tx.to !== tx.from &&
         BigInt(tx.to) > 0xffffn && tx.maxPriorityFeePerGas > 0n && tx.maxFeePerGas <= 500_000_000_000n &&
         tx.maxPriorityFeePerGas <= tx.maxFeePerGas);
-    check(tx.data === '0x' ? tx.value > 0n && tx.gasLimit === 21_000n :
+    check(tx.data === '0x' ? tx.value > 0n && tx.gasLimit >= BigInt(nativeGas) && tx.gasLimit <= BigInt(maxFundingGas) :
         tx.value === 0n && tx.gasLimit >= 21_000n && tx.gasLimit <= maxGas &&
         /^0xa9059cbb0{24}[\da-f]{104}$/.test(tx.data) && BigInt('0x' + tx.data.slice(-64)) > 0n);
     return tx;
@@ -470,7 +481,7 @@ function matchChainTransaction(tx: Decoded, observed: Json): void {
         scalar(observed.r) === BigInt(tx.signature.r) && scalar(observed.s) === BigInt(tx.signature.s));
 }
 
-async function reconcile(rpc: Rpc, tip: Heads, tx: Decoded, intent: EvmIntent): Promise<EvmStatus> {
+async function reconcile(rpc: Rpc, tip: Heads, tx: Decoded, intent: EvmIntent, reconcileNativeLog: boolean): Promise<EvmStatus> {
     const [found, result] = await Promise.all([rpc('eth_getTransactionByHash', [tx.hash]), rpc('eth_getTransactionReceipt', [tx.hash])]);
     if (found === null && result === null) {
         for (const tag of [pin(tip.latest), 'pending']) {
@@ -500,8 +511,15 @@ async function reconcile(rpc: Rpc, tip: Heads, tx: Decoded, intent: EvmIntent): 
         if (logs.length !== 1 || !log || log.from !== tx.from || log.to !== intent.target || log.units !== BigInt(intent.units)) {
             return { state: 'conflict', ...summary };
         }
-    } else matches(!receipt.logs.length);
+    } else if (receipt.logs.length) {
+        matches(receipt.status === '0x1' && tx.data === '0x' && receipt.logs.length === 1);
+        const [log] = transfers(receipt, systemAddress);
+        matches(log && log.from === tx.from && log.to === tx.to && log.units === tx.value);
+    }
     if (height > tip.finalized.height || confirmations < intent.minimum) return { state: 'pending', ...summary };
+    if (reconcileNativeLog && intent.step === 'eth' && receipt.status === '0x1' && receipt.logs.length) {
+        return { state: 'confirmed', ...summary, reconciledNativeLog: true };
+    }
     return { state: receipt.status === '0x1' ? 'confirmed' : 'failed', ...summary };
 }
 
@@ -555,7 +573,7 @@ export class EthereumNode implements EvmNode {
             const { raw, txid } = signed;
             const tx = decode({ raw, txid });
             const approved = intent && structuredClone(intent);
-            if (tx.chainId === ethereumChainId) check(approved && beforeSend);
+            if (tx.chainId === ethereumChainId || (tx.data === '0x' && tx.gasLimit > BigInt(nativeGas))) check(approved && beforeSend);
             if (approved) {
                 assertEvmAllowed(approved.scope, approved.step);
                 verifyEvm(approved, { raw, txid });
@@ -578,7 +596,7 @@ export class EthereumNode implements EvmNode {
         }
     }
 
-    async status(intent: EvmIntent, signed: EvmSigned): Promise<EvmStatus> {
+    async status(intent: EvmIntent, signed: EvmSigned, reconcileNativeLog = false): Promise<EvmStatus> {
         try {
             const { chainId } = validate(intent);
             const tx = decode(signed);
@@ -588,7 +606,7 @@ export class EthereumNode implements EvmNode {
             const tip = await heads(rpc, chainId);
             let state: EvmStatus;
             try {
-                state = await reconcile(rpc, tip, tx, intent);
+                state = await reconcile(rpc, tip, tx, intent, reconcileNativeLog);
             } catch (error) {
                 if (!(error instanceof Conflict)) throw error;
                 state = { state: 'conflict' };

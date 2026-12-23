@@ -7,7 +7,7 @@ import type { EvmArchive } from './evm-journal.js';
 import { assertEvmAllowed } from './evm-network.js';
 import { EthereumNode } from './evm-node.js';
 import { checkEvmIntent, verifyEvm, verifyEvmArchive } from './evm-sign.js';
-import type { EvmContext, EvmIntent, EvmNode, EvmSigned, EvmSignRequest, EvmSnapshot, EvmStatus } from './evm.js';
+import { nativeGas, type EvmContext, type EvmIntent, type EvmNode, type EvmSigned, type EvmSignRequest, type EvmSnapshot, type EvmStatus } from './evm.js';
 import { mainnetDepth } from './mainnet.js';
 import { AutomaticBlocked, UneconomicRefund } from './sweep-errors.js';
 import { assignmentOf, fields, ref, scopeExpiry, sweepEligible, valid, type Item } from './sync-protocol.js';
@@ -95,7 +95,7 @@ function planIntent(context: EvmContext, snapshot: EvmSnapshot, maxCost: string,
     const deposits = context.item.evidence.reduce((sum, e) => sum + BigInt(e.units), 0n);
     const units = funding ? String(cost - amount) : step === 'token' ? snapshot.tokenUnits : String((eth ? deposits : amount) - cost);
     if (funding && BigInt(units) > BigInt(maxFunding)) throw new InputError('补费缺口超过授权额度，请核对单次补费上限。');
-    return { ...context, step, snapshot, gasLimit: funding ? 21000 : snapshot.gasLimit, maxFeePerGas, maxPriorityFeePerGas,
+    return { ...context, step, snapshot, gasLimit: funding ? snapshot.fundingGasLimit ?? nativeGas : snapshot.gasLimit, maxFeePerGas, maxPriorityFeePerGas,
         from: funding ? context.feeAddress : context.item.address, nonce: funding ? snapshot.feeNonce : snapshot.sourceNonce,
         units, maxCost, maxFunding, funded, spent: String(spent) };
 }
@@ -146,9 +146,11 @@ export class EvmSweeps {
         return { kind: 'evmRecords', records, warning };
     }
 
-    private async current(wallet: PublicWallet, id: string, node: EvmNode, signal: AbortSignal): Promise<Verified> {
+    private async current(wallet: PublicWallet, id: string, node: EvmNode, signal: AbortSignal, recheckConflict = false): Promise<Verified> {
         const entry = await this.load(wallet, id);
-        const status = await node.status(entry.intent, entry.signed);
+        const reconcileNativeLog = recheckConflict && entry.intent.step === 'eth' &&
+            entry.status.state === 'conflict' && entry.status.blockHash === undefined;
+        const status = await node.status(entry.intent, entry.signed, reconcileNativeLog);
         signal.throwIfAborted();
         entry.status = this.store.evm.record(wallet.summary.id, id, 'observed', status);
         return entry;
@@ -232,6 +234,7 @@ export class EvmSweeps {
         if (!originMatches(fresh, intent)) throw new InputError('来款区块、确认要求或合约已经变化，请复核。');
         const old = intent.snapshot;
         const changedFunding = intent.step === 'fund' && (old.feeNonce !== snapshot.feeNonce || old.feeWei !== snapshot.feeWei ||
+            (snapshot.fundingGasLimit ?? nativeGas) > (old.fundingGasLimit ?? nativeGas) ||
             BigInt(snapshot.gasLimit) * BigInt(snapshot.maxFeePerGas) - BigInt(snapshot.sourceWei) !== BigInt(intent.units));
         if (old.sourceWei !== snapshot.sourceWei || old.sourceNonce !== snapshot.sourceNonce || old.tokenUnits !== snapshot.tokenUnits ||
             snapshot.gasLimit > old.gasLimit || old.maxFeePerGas !== snapshot.maxFeePerGas ||
@@ -269,7 +272,7 @@ export class EvmSweeps {
             job = old.job;
             const ids = this.store.evm.ids(key, job);
             if (action.kind === 'evmCheck') {
-                await this.current(wallet, old.id, node, signal);
+                await this.current(wallet, old.id, node, signal, !this.automatic);
                 return this.history(wallet, signal);
             }
             valid(ids[0] === old.id);

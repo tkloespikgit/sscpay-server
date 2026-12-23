@@ -109,7 +109,12 @@ async function fixture(t: TestContext, token = true, mainnet = false) {
             sent.push(signed);
             if (state.timeout) throw new Error('lost response');
         },
-        async status(_, signed) { return receipts.get(signed.txid) ?? { state: 'unknown' }; },
+        async status(_intent, signed, reconcileNativeLog) {
+            const status = receipts.get(signed.txid) ?? { state: 'unknown' };
+            if (!status.reconciledNativeLog || reconcileNativeLog) return status;
+            const { reconciledNativeLog: _, ...observation } = status;
+            return observation;
+        },
     };
     const create = () => new EvmSweeps(store, secrets, new WalletSync(store, secrets, async () => undefined, transport),
         async () => state.approve, async request => {
@@ -302,6 +307,39 @@ test('funding is capped and a smaller gap, revoked permission or changed proof s
     await assert.rejects(f.sign(await f.plan()), /区块/);
     assert.equal(f.occupied(), false);
     assert.equal(f.sent.length, 0);
+});
+
+test('new-address funding signs the estimated gas within the original funding and total fee budgets', async t => {
+    const f = await fixture(t);
+    f.rpc.fundingGasLimit = 207391;
+    await assert.rejects(f.plan({ ...f.action, maxCost: '2000000000000000' }), /预算/);
+    await assert.rejects(f.plan({ ...f.action, maxFunding: '899999999999999' }), /上限/);
+    const plan = await f.plan();
+    assert.equal(plan.gasLimit, 207391);
+    assert.equal(plan.units, '900000000000000');
+    f.rpc.fundingGasLimit++;
+    await assert.rejects(f.sign(plan), /变化/);
+    assert.equal(f.sent.length, 0);
+    await f.sign(await f.plan());
+    assert.equal(Transaction.from(f.sent[0]!.raw).gasLimit, 207392n);
+});
+
+test('manual Sepolia recheck can confirm a stored native log conflict without signing again', async t => {
+    const f = await fixture(t, false);
+    const plan = await f.plan();
+    await f.sign(plan);
+    const { txid } = f.sent[0]!;
+    f.receipts.set(txid, { state: 'conflict' });
+    assert.equal((await f.check(plan.id)).state, 'conflict');
+    f.restart();
+    f.receipts.set(txid, receipt('42000000000000'));
+    assert.equal((await f.check(plan.id)).state, 'conflict');
+    f.receipts.set(txid, { ...receipt('42000000000000'), reconciledNativeLog: true });
+    assert.equal((await f.check(plan.id)).state, 'confirmed');
+    f.restart();
+    assert.equal((await f.check(plan.id)).state, 'confirmed');
+    assert.equal(f.sent.length, 1);
+    assert.equal(f.state.signed, 1);
 });
 
 test('a reverted token transfer is charged actual Gas, never reported as success or retried', async t => {

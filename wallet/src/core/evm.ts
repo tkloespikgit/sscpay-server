@@ -3,6 +3,8 @@ import type { LocalBoundary } from './previous-sweep.js';
 import type { Item } from './sync-protocol.js';
 
 export type EvmStep = 'eth' | 'fund' | 'token' | 'refund';
+export const nativeGas = 21_000;
+export const maxFundingGas = 500_000;
 
 export interface EvmProof {
     tx_hash: string;
@@ -30,6 +32,7 @@ export interface EvmSnapshot {
     feeWei: string;
     feeNonce: number;
     gasLimit: number;
+    fundingGasLimit?: number;
     maxFeePerGas: string;
     maxPriorityFeePerGas: string;
 }
@@ -69,10 +72,11 @@ export interface EvmStatus {
     height?: number;
     blockHash?: string;
     confirmations?: number;
+    reconciledNativeLog?: true;
 }
 
 export interface EvmNode {
     inspect(context: EvmContext, locked?: EvmSnapshot): Promise<EvmSnapshot>;
     broadcast(signed: EvmSigned, expires: number, beforeSend?: () => Promise<void>, intent?: EvmIntent): Promise<void>;
-    status(intent: EvmIntent, signed: EvmSigned): Promise<EvmStatus>;
+    status(intent: EvmIntent, signed: EvmSigned, reconcileNativeLog?: boolean): Promise<EvmStatus>;
 }

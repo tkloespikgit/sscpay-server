@@ -3,7 +3,7 @@ import { mnemonicToSeedSync } from '@scure/bip39';
 import { bip32Path } from '@scure/btc-signer';
 import { computeAddress, getAddress, hexlify, Interface, keccak256, SigningKey, Transaction } from 'ethers';
 import { assertEvmAllowed, evmChainId } from './evm-network.js';
-import type { EvmIntent, EvmSigned, EvmSignRequest } from './evm.js';
+import { maxFundingGas, nativeGas, type EvmIntent, type EvmSigned, type EvmSignRequest } from './evm.js';
 import { feePath, normalizeMnemonic, type Environment } from './hd.js';
 import { previousReceipts } from './previous-sweep.js';
 import { fields, pairingCurrent, ref, scopeExpiry, scopeOrigin, sweepEligible, verifyBinding, verifyItem } from './sync-protocol.js';
@@ -11,7 +11,6 @@ import { scopeId } from './sync-store.js';
 import { checkPassphrase, feeAccounts, InputError, verifiedBackup, type PublicWallet } from './wallet.js';
 
 const token = new Interface(['function transfer(address recipient, uint256 amount)']);
-const nativeGas = 21000;
 
 function check(value: unknown, message = '归集范围、收款证据或交易参数与授权不符。'): asserts value {
     if (!value) throw new InputError(message);
@@ -109,7 +108,9 @@ function transaction(intent: EvmIntent): Transaction {
     check(new Set(parties).size === parties.length);
     const approved = approvedUnits(intent);
     if (intent.previousSweep) previousReceipts(intent.previousSweep, step === 'eth' ? 'eth' : 'erc20', intent.proofs);
-    fields(snapshot, ['sourceWei', 'tokenUnits', 'sourceNonce', 'feeWei', 'feeNonce', 'gasLimit', 'maxFeePerGas', 'maxPriorityFeePerGas']);
+    const fundingGas = snapshot.fundingGasLimit ?? nativeGas;
+    fields(snapshot, ['sourceWei', 'tokenUnits', 'sourceNonce', 'feeWei', 'feeNonce', 'gasLimit', 'maxFeePerGas', 'maxPriorityFeePerGas',
+        ...(snapshot.fundingGasLimit === undefined ? [] : ['fundingGasLimit'])]);
     const source = amount(snapshot.sourceWei);
     const tokens = amount(snapshot.tokenUnits);
     const reserve = amount(snapshot.feeWei);
@@ -122,7 +123,9 @@ function transaction(intent: EvmIntent): Transaction {
         intent.maxFeePerGas === snapshot.maxFeePerGas && intent.maxPriorityFeePerGas === snapshot.maxPriorityFeePerGas);
     check(Number.isSafeInteger(snapshot.gasLimit) && (step === 'token' || step === 'fund'
         ? snapshot.gasLimit > nativeGas && snapshot.gasLimit <= 200000 : snapshot.gasLimit === nativeGas));
-    check(gasLimit === (step === 'fund' ? nativeGas : snapshot.gasLimit));
+    check(snapshot.fundingGasLimit === undefined ||
+        (step === 'fund' && Number.isSafeInteger(fundingGas) && fundingGas > nativeGas && fundingGas <= maxFundingGas));
+    check(gasLimit === (step === 'fund' ? fundingGas : snapshot.gasLimit));
     const fee = maxFeePerGas * BigInt(gasLimit);
     const nextFee = step === 'fund' ? BigInt(snapshot.gasLimit) * maxFeePerGas : 0n;
     const maxCost = amount(intent.maxCost);

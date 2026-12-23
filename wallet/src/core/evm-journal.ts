@@ -24,7 +24,9 @@ export function checkedStatus(value: EvmStatus): EvmStatus {
         fields(value, ['state']);
         valid(state === 'unknown' || state === 'pending' || state === 'conflict');
     } else {
-        fields(value, ['state', 'height', 'blockHash', 'fee', 'confirmations']);
+        fields(value, ['state', 'height', 'blockHash', 'fee', 'confirmations',
+            ...(value.reconciledNativeLog === undefined ? [] : ['reconciledNativeLog'])]);
+        valid(value.reconciledNativeLog === undefined || (value.reconciledNativeLog === true && state === 'confirmed'));
         valid(['pending', 'confirmed', 'failed', 'conflict'].includes(state) &&
             Number.isSafeInteger(height) && height > 0 &&
             typeof blockHash === 'string' && /^0x[0-9a-f]{64}$/.test(blockHash) && !/^0x0+$/.test(blockHash) &&
@@ -35,6 +37,8 @@ export function checkedStatus(value: EvmStatus): EvmStatus {
 }
 
 export function evmState(prior: EvmStatus, next: EvmStatus): EvmStatus {
+    // Keep conflicts with recorded block evidence closed even after a later successful observation.
+    if (prior.state === 'conflict' && prior.blockHash === undefined && next.state === 'confirmed' && next.reconciledNativeLog === true) return next;
     const finalized = prior.state === 'confirmed' || prior.state === 'failed';
     const conflict = prior.state === 'conflict' ||
         (prior.blockHash && (prior.blockHash !== next.blockHash || prior.height !== next.height)) ||

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { Interface, Transaction, Wallet, id, toBeHex, toQuantity, zeroPadValue } from 'ethers';
 import type { EvmContext, EvmIntent, EvmStep } from '../src/core/evm.js';
+import { evmState } from '../src/core/evm-journal.js';
 import { EthereumNode } from '../src/core/evm-node.js';
 import { activateMainnet, clearMainnet } from '../src/core/mainnet.js';
 import { contracts } from '../src/core/payment-config.js';
@@ -239,6 +240,26 @@ test('an already funded token transfer simulates with its locked gas limit and r
     await assert.rejects(node.inspect(context, locked), /超出/);
 });
 
+test('Sepolia uses the estimate for funding a new address and rechecks the approved gas', async t => {
+    const { node, context, mock, reply } = fixture(t, 'USDT');
+    let fundingGas = 207391;
+    mock.respond = call => call.method === 'eth_estimateGas' && obj(call.params[0]).data === '0x'
+        ? toQuantity(fundingGas) : reply(call);
+    const snapshot = await node.inspect(context);
+    assert.equal(snapshot.gasLimit, 60002);
+    assert.equal(snapshot.fundingGasLimit, fundingGas);
+    assert.deepEqual(await node.inspect(context, snapshot), snapshot);
+    fundingGas++;
+    await assert.rejects(node.inspect(context, snapshot), /估费超出/);
+    fundingGas = 500001;
+    await assert.rejects(node.inspect(context), /估费超出/);
+    fundingGas = 207391;
+    mock.respond = call => call.method === 'eth_getBalance' && call.params[0] === payer.address
+        ? toQuantity(20_000_000n) : call.method === 'eth_estimateGas' && obj(call.params[0]).data === '0x'
+            ? toQuantity(fundingGas) : reply(call);
+    await assert.rejects(node.inspect(context), /手续费账户余额不足/);
+});
+
 test('Sepolia rejects other networks, offline sources, internal ETH, reused destinations and unbound tokens before RPC', async t => {
     const { node, context, calls, controller } = fixture(t);
     for (const change of [
@@ -417,6 +438,29 @@ test('a reverted token transfer records the actual fee, and false successes are 
         state.receipt = { ...mined, logs };
         assert.equal((await status()).state, 'conflict');
     }
+});
+
+test('Sepolia accepts the exact EIP-7708 system log and requires finality to resolve a native conflict', async t => {
+    const { node, intent, signed, state, observed, mined, posted } = await signedFixture(t, 'eth');
+    state.spent = observed;
+    const log = { ...event(18, signed.txid, intent.from, intent.target, '0xfffffffffffffffffffffffffffffffffffffffe'),
+        data: word(BigInt(intent.units)) };
+    state.receipt = { ...mined, logs: [log] };
+    state.confirmed = 17;
+    assert.equal((await node.status(intent, signed, true)).state, 'pending');
+    state.confirmed = 18;
+    assert.equal((await node.status(intent, signed)).state, 'confirmed');
+    const recovered = await node.status(intent, signed, true);
+    assert.equal(recovered.reconciledNativeLog, true);
+    const priorBlockConflict = { ...recovered, state: 'conflict' as const, blockHash: hashes(17) };
+    delete priorBlockConflict.reconciledNativeLog;
+    assert.deepEqual(evmState(priorBlockConflict, recovered), priorBlockConflict);
+    for (const logs of [[{ ...log, address: contract }], [{ ...log, data: word(1n) }], [log, log],
+        [{ ...log, removed: true }], [{ ...log, transactionHash: incomingId }]]) {
+        state.receipt = { ...mined, logs };
+        assert.deepEqual(await node.status(intent, signed, true), { state: 'conflict' });
+    }
+    assert.deepEqual(posted(), []);
 });
 
 test('Sepolia detects a changed signature, intent, gas charge or canonical block without resubmission', async t => {
