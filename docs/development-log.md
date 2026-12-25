@@ -2,6 +2,12 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策，本文不反推未核实的历史。
 
+## 2026-12-25 后台钱包图文教程同步 1.1.2（工作区未提交）
+
+- 管理后台和商户后台的[钱包图文教程](../app/Filament/Resources/PaymentMethodResource/Pages/WalletTutorial.php)共 6 章、61 个步骤，配有 [73 张演示截图](../public/images/wallet-tutorial)。[教程页面](../resources/views/filament/resources/payment-method-resource/pages/wallet-tutorial.blade.php)按币种切换设置截图和手动归集流程。移除旧版自动归集章节，保留 Sepolia 代付后的委托撤销说明。
+- 同步[下载与归集指南](../resources/views/filament/resources/payment-method-resource/wallet-guide.blade.php)、[中文](../lang/zh_CN/wallet_tutorial.php)和[英文](../lang/en/wallet_tutorial.php)步骤、[手续费示例](assets/sscpay-wallet-tutorial.png)及[本地手册](../doc/blockchain-local-sweep-guide.md)。分开说明独立扫描、导入公开收款配置、设备配对与本机主网授权。未修改钱包程序、后台权限或交易流程。
+- 在隔离的 SQLite 内存库运行 WalletReleaseDownloadTest 和 CryptoWalletAccessActionTest，55 项测试、2,025 个断言通过。前端构建、Pint 和差异检查通过。用本地渲染的教程验证五币种切换、快捷跳转、放大、中英文窄屏布局和 61 个步骤的标注。截图使用演示数据，未运行真实收款、配对或链上转账，未部署。
+
 ## 2026-12-25 桌面钱包 1.1.2 为 BTC 和 LTC 接入 Tatum（工作区未提交，未发布）
 
 - 五个币种都可在[币种页](../wallet/src/renderer.ts)选择 Tatum。BTC 和 LTC 保留公共节点与自定义 Esplora 节点。客户按钱包和网络填写 API Key，沿用本机加密存储，无需迁移。部分 RPC 网关允许匿名查询，[保存前](../wallet/src/core/probe-connection.ts)增加 V4 区块哈希接口鉴权，两次创世块核对均通过后才替换原设置。见 [D-143](decisions.md#d-143-btc-和-ltc-支持-tatum-节点)。

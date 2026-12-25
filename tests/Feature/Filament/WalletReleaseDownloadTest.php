@@ -84,6 +84,13 @@ class WalletReleaseDownloadTest extends TestCase
             $cssHeight = (int) $xpath->evaluate('string(.//img/@height)', $screen);
             $this->assertSame($width * $cssHeight, $height * $cssWidth, $key);
             $this->assertSame(asset($path), $xpath->evaluate('string(.//img/@src)', $screen));
+            if (in_array($key, ['asset', 'connections', 'target'], true)) {
+                foreach (['btc', 'ltc', 'eth', 'erc20'] as $asset) {
+                    $variant = public_path("images/wallet-tutorial/{$key}-{$asset}.png");
+                    $this->assertFileExists($variant);
+                    $this->assertSame([$width, $height], array_slice(getimagesize($variant), 0, 2), $variant);
+                }
+            }
             $this->assertSame($steps[$key]['title'], $xpath->evaluate('string(.//img/@alt)', $screen));
             $instructions = $steps[$key]['instructions'];
             $this->assertCount(count($instructions), $xpath->query('.//*[@data-pin]', $screen), $key);
@@ -91,28 +98,31 @@ class WalletReleaseDownloadTest extends TestCase
         }
     }
 
-    public function test_asset_walkthroughs_share_setup_and_include_only_the_relevant_sweeps_and_fee_policies(): void
+    public function test_asset_walkthroughs_share_setup_and_show_only_applicable_manual_sweep_steps(): void
     {
         $this->signInForWalletGuide('merchant', 'zh_CN');
 
         $tutorial = Livewire::test(WalletTutorial::class)->assertOk();
         $paths = $tutorial->viewData('paths');
 
-        $this->assertSame(['trx', 'trx-query', 'trx-status', 'trx-stake', 'manual', 'top-up', 'history', 'transfer', 'trx-recover', 'trx-reclaim'], $paths['trc20']['manual']);
-        $this->assertSame(['erc20-fee', 'erc20-setup', 'erc20-sponsor', 'erc20-revoke', 'erc20-cleared', 'erc20-legacy', 'erc20-fund', 'erc20-history', 'erc20-transfer', 'erc20-recover', 'erc20-refund'], $paths['erc20']['manual']);
-        $this->assertSame(['eth-setup', 'eth-preview'], $paths['eth']['manual']);
-        $this->assertSame('connections', $paths['btc']['setup'][array_key_last($paths['btc']['setup'])]);
-        $this->assertSame(['local-scan', 'local-results'], $paths['btc']['local']);
-        $this->assertContains('main-access', $paths['trc20']['pairing']);
+        $this->assertSame(['source', 'main-access', 'trx', 'trx-query', 'trx-status', 'trx-stake', 'manual', 'top-up', 'history', 'transfer', 'trx-recover', 'trx-reclaim'], $paths['trc20']['manual']);
+        $this->assertSame(['source', 'main-access', 'erc20-fee', 'erc20-setup', 'erc20-sponsor', 'erc20-revoke', 'erc20-cleared', 'erc20-legacy', 'erc20-fund', 'erc20-history', 'erc20-transfer', 'erc20-recover', 'erc20-refund'], $paths['erc20']['manual']);
+        $this->assertSame(['source', 'main-access', 'eth-setup', 'eth-preview'], $paths['eth']['manual']);
+        $this->assertSame(['overview', 'asset', 'connections', 'target'], array_slice($paths['btc']['setup'], -4));
+        $this->assertSame(['local-scan', 'local-results', 'detail'], $paths['btc']['local']);
+        $this->assertSame(['report', 'security', 'locked'], $paths['btc']['safety']);
+        $this->assertSame(['menu', 'web-pair', 'agent-pair', 'settings', 'pair', 'pair-review', 'sync', 'device', 'paid', 'check'], $paths['btc']['pairing']);
         $visited = [];
-        foreach (['trc20' => 'policy', 'erc20' => 'erc20-policy', 'eth' => 'eth-policy', 'btc' => 'utxo-policy', 'ltc' => 'utxo-policy'] as $asset => $policy) {
-            $path = $paths[$asset];
-            foreach (['setup', 'local', 'import', 'pairing'] as $chapter) {
+        foreach ($paths as $asset => $path) {
+            $this->assertSame(['setup', 'local', 'import', 'pairing', 'manual', 'safety'], array_keys($path));
+            $this->assertSame(array_keys(__('wallet_tutorial.chapters')), array_keys($path));
+            foreach (['setup', 'local', 'import', 'pairing', 'safety'] as $chapter) {
                 $this->assertSame($paths['trc20'][$chapter], $path[$chapter]);
             }
-            $this->assertSame(['auto', $policy, $asset === 'erc20' ? 'erc20-trial' : 'trial',
-                'merchant-settings', 'merchant-review', 'merchant-enabled', $asset === 'erc20' ? 'erc20-stop' : 'stop'], $path['auto']);
             $steps = array_merge(...array_values($path));
+            foreach (array_keys(__('wallet_tutorial.routes')) as $target) {
+                $this->assertContains($target, $steps, $asset);
+            }
             foreach ($tutorial->viewData('shortcuts') as $source => $target) {
                 if (in_array($source, $steps, true)) {
                     $this->assertContains($target, $steps);
@@ -123,7 +133,7 @@ class WalletReleaseDownloadTest extends TestCase
             $visited = array_merge($visited, $steps);
         }
         foreach (['btc', 'ltc'] as $asset) {
-            $this->assertSame(['utxo-select', 'utxo-setup', $asset.'-preview', 'utxo-history'], $paths[$asset]['manual']);
+            $this->assertSame(['source', 'main-access', 'utxo-select', 'utxo-setup', $asset.'-preview', 'utxo-history'], $paths[$asset]['manual']);
         }
         $this->assertEqualsCanonicalizing(array_keys($tutorial->viewData('screens')), array_unique($visited));
     }

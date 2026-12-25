@@ -69,9 +69,10 @@ class CryptoWalletAccessActionTest extends TestCase
             ->mountAction('walletSweepGuide')->assertActionMounted('walletSweepGuide');
         (new TestView($page->instance()->getMountedAction()->getModalContent()))
             ->assertSee($super)->assertSee($status)->assertSee($stop)->assertSee('verify:release')
-            ->assertSee(__('wallet_access_ui.guide.steps.device.body'))->assertSee(__('wallet_access_ui.guide.steps.auto.body'))
+            ->assertSee(__('wallet_access_ui.guide.steps.device.body'))->assertSee(__('wallet_access_ui.guide.steps.nodes.body'))
+            ->assertSee(__('wallet_access_ui.guide.steps.report.body'))
             ->assertSee('BTC Testnet3')->assertSee('LTC')->assertSee('Sepolia')->assertSee('USDT-ERC20')
-            ->assertSee('USDT-TRC20')->assertSee('Shasta')->assertSee('sscpay-wallet-networks.png')
+            ->assertSee('USDT-TRC20')->assertSee('Shasta')->assertSee('wallet-tutorial/overview.png')
             ->assertDontSee('wallet_access_ui.guide.');
 
         $this->actingAs($manager);

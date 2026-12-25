@@ -13,6 +13,7 @@
             get pages() { return Object.values(this.chapters).flat() },
             get page() { return this.pages.indexOf(this.screen) },
             get next() { return this.pages[(this.page + 1) % this.pages.length] },
+            get sweep() { return this.chapters.manual.find(key => key !== 'source' && key !== 'main-access') },
             fullSize: false,
             restore() {
                 const [first, step] = location.hash.slice(1).split('/')
@@ -26,14 +27,12 @@
                 this.go(step)
             },
             choose(asset) {
-                const previous = this.chapters
                 this.asset = asset
                 let step = this.screen
-                if (previous.auto.includes(step)) {
-                    step = this.chapters.auto[previous.auto.indexOf(step)]
-                } else if (previous.manual.includes(step)) {
-                    const sameFlow = previous.manual[0] === this.chapters.manual[0]
-                    step = this.chapters.manual[sameFlow ? previous.manual.indexOf(step) : 0]
+                if (!this.pages.includes(step)) {
+                    const preview = asset + '-preview'
+                    step = ['btc-preview', 'ltc-preview'].includes(step) && ['btc', 'ltc'].includes(asset)
+                        ? preview : this.sweep
                 }
                 this.go(step, false)
             },
@@ -66,7 +65,7 @@
         </div>
 
         <nav class="wt-routes" aria-label="{{ __('wallet_tutorial.quick') }}">
-            @foreach (['trc20' => 'trx-status', 'erc20' => 'erc20-revoke'] as $asset => $target)
+            @foreach (['trc20' => 'trx', 'erc20' => 'erc20-revoke'] as $asset => $target)
                 <button type="button" x-on:click="jumpTo('{{ $asset }}', '{{ $target }}')"
                     x-bind:aria-current="screen === '{{ $target }}' ? 'step' : null">
                     {{ __('wallet_tutorial.quick_'.$asset) }}
@@ -169,29 +168,33 @@
 
             @foreach ($screens as $key => [$surface, $width, $height, $rects])
                 @php($step = __('wallet_tutorial.steps.'.$key))
+                @php($assetImage = in_array($key, ['asset', 'connections', 'target'], true))
                 <article class="wt-step" x-show="screen === '{{ $key }}'" @if (! $loop->first) x-cloak @endif
                     aria-labelledby="wt-{{ $key }}" data-screen="{{ $key }}">
                     <div class="wt-visual">
                         <div class="wt-label">
-                            @if (str_starts_with($key, 'merchant-'))
-                                <strong>{{ __('wallet_tutorial.main_btc') }}</strong>
-                            @elseif (in_array($key, ['menu', 'web-pair', 'agent-pair', 'device', 'list', 'main-access'], true))
+                            @if (in_array($key, ['menu', 'web-pair', 'agent-pair', 'settings', 'pair', 'pair-review', 'sync', 'device', 'list', 'main-access'], true))
                                 <strong>{{ __('wallet_tutorial.main') }}</strong>
-                            @else
+                            @elseif ($assetImage || in_array($key, $sweepSteps, true))
                                 <strong x-text="labels[asset]"></strong>
                             @endif
                             <x-filament::icon :icon="$surface === 'desktop' ? 'heroicon-o-computer-desktop' : 'heroicon-o-globe-alt'" />
                             {{ __('wallet_tutorial.'.$surface) }} · {{ __('wallet_tutorial.sample') }}
                             @if (str_starts_with($key, 'utxo-'))
                                 · {{ __('wallet_tutorial.btc_sample') }}
-                            @elseif (in_array($key, ['overview', 'local-scan', 'local-results', 'confirm', 'enable-on', 'paid', 'check', 'auto', 'trial', 'stop'], true))
-                                · {{ __('wallet_tutorial.shared') }}
+                            @elseif (in_array($key, ['local-scan', 'local-results'], true))
+                                · {{ __('wallet_tutorial.btc_scan') }}
+                            @elseif (in_array($key, ['detail', 'verify', 'check'], true))
+                                · {{ __('wallet_tutorial.trc_sample') }}
                             @endif
                         </div>
                         <button type="button" class="wt-enlarge" x-on:click="enlarge($el.querySelector('.wt-shot'))"
                             aria-haspopup="dialog" aria-label="{{ __('wallet_tutorial.zoom').' · '.$step['title'] }}">
                             <span class="wt-shot" dir="ltr" style="--ratio: {{ $width / $height }}">
                                 <img src="{{ asset('images/wallet-tutorial/'.$key.'.png') }}"
+                                    @if ($assetImage)
+                                        x-bind:src="@js(asset('images/wallet-tutorial/'.$key)) + (asset === 'trc20' ? '' : '-' + asset) + '.png'"
+                                    @endif
                                     alt="{{ $step['title'] }}" width="{{ $width }}" height="{{ $height }}"
                                     loading="{{ $loop->first ? 'eager' : 'lazy' }}">
                                 @foreach ($rects as $rect)
@@ -229,8 +232,20 @@
                                 @endforeach
                             </details>
                         @endif
-                        @if (in_array($key, ['local-results', 'check'], true))
+                        @if ($key === 'menu')
+                            @foreach (['settings' => 'test_pair', 'agent-pair' => 'agent_pair'] as $target => $label)
+                                <button type="button" class="wt-skip" x-on:click="go('{{ $target }}')">
+                                    {{ __('wallet_tutorial.'.$label) }}
+                                    <x-filament::icon icon="heroicon-m-arrow-right" />
+                                </button>
+                            @endforeach
+                        @elseif (in_array($key, ['local-results', 'detail', 'check'], true))
                             <button type="button" class="wt-skip" x-on:click="go(chapters.manual[0])">
+                                {{ __('wallet_tutorial.jump') }}
+                                <x-filament::icon icon="heroicon-m-arrow-right" />
+                            </button>
+                        @elseif ($key === 'source')
+                            <button type="button" class="wt-skip" x-on:click="go(sweep)">
                                 {{ __('wallet_tutorial.test_sweep') }}
                                 <x-filament::icon icon="heroicon-m-arrow-right" />
                             </button>
@@ -242,7 +257,7 @@
                             </button>
                         @endif
                         <button type="button" class="wt-continue" x-on:click="go(next)">
-                            @if (in_array($key, ['stop', 'erc20-stop'], true))
+                            @if ($key === 'locked')
                                 {{ __('wallet_tutorial.reset') }}
                             @else
                                 {{ __('wallet_tutorial.next') }} · <span x-text="titles[next]"></span>

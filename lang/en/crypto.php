@@ -320,7 +320,7 @@ return [
     'methods' => [
         'fiat' => 'Fiat',
         'crypto' => 'Crypto',
-        'help' => 'Pairing shows authorization only. Enable unattended sweeps in the wallet and keep the device online.',
+        'help' => 'Pairing shows device authorization only. Sync receiving addresses in the desktop wallet, verify the deposits and start a manual sweep.',
         'asset' => 'Asset / Network',
         'owner' => 'Wallet owner',
         'merchant' => 'Merchant wallet',

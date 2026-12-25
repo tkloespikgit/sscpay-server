@@ -17,6 +17,9 @@
         @else
             <p class="font-semibold">{{ __('wallet_access_ui.guide.release.version', ['version' => $release['version']]) }}</p>
             <p>{{ __('wallet_access_ui.guide.release.verify') }}</p>
+            @unless ($dev)
+                <p>{{ __('wallet_access_ui.guide.release.update') }}</p>
+            @endunless
             @foreach (['win32-x64' => 'Windows x64', 'darwin-arm64' => 'macOS (Apple Silicon)', 'linux-x64' => 'Linux x64'] as $platform => $label)
                 <div style="margin-top:1rem">
                     @if (isset($release['platforms'][$platform]))
@@ -68,6 +71,7 @@ $cert = (Get-AuthenticodeSignature -LiteralPath $file).SignerCertificate
         @endif
     </x-filament::section>
 
+    <p>{{ __('wallet_access_ui.guide.walkthrough') }}</p>
     <ol role="list" style="display:grid; gap:1rem">
         @foreach (__('wallet_access_ui.guide.steps') as $key => $step)
             <li>
@@ -75,18 +79,18 @@ $cert = (Get-AuthenticodeSignature -LiteralPath $file).SignerCertificate
                 <p>{{ $dev && $key === 'verify' ? __('wallet_access_ui.guide.release.dev_verify') : $step['body'] }}</p>
                 @if ($key === 'verify')
                     <code dir="ltr">npm run verify:release -- &lt;archive&gt; &lt;trusted-ed25519-public.pem&gt; &lt;expected-version&gt;</code>
+                @elseif ($key === 'nodes')
+                    <figure style="margin-top:.75rem">
+                        <img
+                            src="{{ asset('images/wallet-tutorial/overview.png') }}"
+                            alt="{{ __('wallet_access_ui.guide.screenshot_alt') }}"
+                            style="display:block; width:100%; height:auto"
+                            loading="lazy"
+                        >
+                        <figcaption class="text-xs" style="margin-top:.5rem">{{ __('wallet_access_ui.guide.screenshot') }}</figcaption>
+                    </figure>
                 @endif
             </li>
         @endforeach
     </ol>
-
-    <figure>
-        <img
-            src="{{ asset('images/sscpay-wallet-networks.png') }}"
-            alt="{{ __('wallet_access_ui.guide.screenshot') }}"
-            style="display:block; width:100%; height:auto"
-            loading="lazy"
-        >
-        <figcaption>{{ __('wallet_access_ui.guide.screenshot') }}</figcaption>
-    </figure>
 </div>

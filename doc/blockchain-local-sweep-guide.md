@@ -4,7 +4,7 @@
 
 **1.1.1 暂停自动归集。** 本版逐笔手动确认，旧版的限时、持续和无人值守任务均不会恢复。已签名或已广播的交易仍须逐笔查链。Sepolia 专户代付后的委托撤销继续独立运行。
 
-**主网交易默认关闭。** 测试版、验收包只用测试币和独立的测试助记词。本文按尚未发布的 1.1.2 工作区版本编写，部分截图沿用上一版示意，功能以实际发布包为准。后台也可打开「支付方式 → 钱包图文教程」，查看[分步操作](../app/Filament/Resources/PaymentMethodResource/Pages/WalletTutorial.php)和[手续费说明](../docs/assets/sscpay-wallet-tutorial.png)。
+**主网交易默认关闭。** 测试版、验收包只用测试币和独立的测试助记词。本文按 1.1.2 界面编写，下载版本以后台实际发布为准。后台「支付方式 → 钱包图文教程」提供[分步操作](../app/Filament/Resources/PaymentMethodResource/Pages/WalletTutorial.php)和[手续费对照](../docs/assets/sscpay-wallet-tutorial.png)。选中币种后，币种页、节点和归集地址的截图随之切换。
 
 已装好钱包可直接查看[钱包设置](#钱包设置)、[锁定与退出](#锁定与退出)、[网络设置](#网络设置)、[扫描或配对](#独立运行和可选配对)、[总览与归集报告](#总览与归集报告)、[手动试转](#手动试转一笔)、[代币专户](#代币手续费与资源专户)、[旧版自动归集说明](#日常自动归集)或[常见问题](#常见问题)。
 
@@ -74,7 +74,7 @@
 2. 选择「公共节点」，确认服务商后点「使用公共节点」。扫描、查余额、手动归集和查记录时会自动带入。ETH 和 USDT-ERC20 共用一项，其余网络各自保存。
 3. 点「测试连接」核对网络。测试不发送收款地址。查询余额或交易时，服务商可看到相关地址和交易信息。如果服务忙，请稍后重试，或选「自定义节点」，输入可信的 HTTPS 网址后点「保存自定义节点」。
 
-![网络设置示例](../public/images/wallet-tutorial/connections.png)
+![BTC 测试网选择 Tatum 节点](../public/images/wallet-tutorial/connections-btc.png)
 
 | 币种 | 测试包 | 主网包 | 公共服务商 |
 |---|---|---|---|
@@ -166,7 +166,7 @@ BTC、LTC 手动可在同一来源、商户和分配范围内合并最多 5 个�
 
 ### USDT-TRC20 如何准备和收回资源
 
-[旧版专户示意](../public/images/wallet-tutorial/trx-status.png) · [质押管理](../public/images/wallet-tutorial/trx-stake.png) · [手动试转](../public/images/wallet-tutorial/manual.png) · [旧版自动归集设置](../public/images/wallet-tutorial/policy.png)
+[手续费账户](../public/images/wallet-tutorial/trx-query.png) · [资源明细](../public/images/wallet-tutorial/trx-status.png) · [质押管理](../public/images/wallet-tutorial/trx-stake.png) · [手动试转](../public/images/wallet-tutorial/manual.png) · [归集报告](../public/images/wallet-tutorial/report.png)
 
 1. 选择「USDT-TRC20 → 手续费账户 → 质押与资源管理」，选来源。已选用节点时自动查询。需要刷新时，展开「核对来源与查询专户」，点「查询专户余额」。核对专户地址和网络，向**专户**转入对应网络的 TRX，留出可用余额支付网络费用。
 2. 看「专户可用余额」和「预计还能归集」。TRX 余额够，仍可能缺可委托的能量或带宽。展开「质押管理与资源明细」，按缺口选择「质押」和资源，填整数 TRX 数量与费用上限，点「核对专户操作」，复核并签名。等链上固化后重新查询。
