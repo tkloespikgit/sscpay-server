@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\CombinedOrder;
 use App\Models\Order;
+use App\Models\Scopes\MerchantScope;
 use Illuminate\Contracts\View\View;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -16,11 +17,11 @@ class PaymentPageController extends Controller
 {
     public function show(Request $request, string $token, CryptoPaymentPageController $crypto): View|RedirectResponse|Response
     {
-        if (Order::query()->withoutGlobalScopes()->where('payment_link_token', $token)->where('payment_type', 'crypto')->exists()) {
+        if (Order::query()->withoutGlobalScope(MerchantScope::class)->where('payment_link_token', $token)->where('payment_type', 'crypto')->exists()) {
             return $crypto->show($request, $token);
         }
         $order = Order::query()
-            ->withoutGlobalScopes()
+            ->withoutGlobalScope(MerchantScope::class)
             ->validPaymentLink()
             ->where('payment_type', 'fiat')
             ->where('payment_link_token', $token)
@@ -50,7 +51,7 @@ class PaymentPageController extends Controller
     public function confirm(Request $request, string $token): RedirectResponse
     {
         $order = Order::query()
-            ->withoutGlobalScopes()
+            ->withoutGlobalScope(MerchantScope::class)
             ->validPaymentLink()
             ->where('payment_type', 'fiat')
             ->where('payment_link_token', $token)

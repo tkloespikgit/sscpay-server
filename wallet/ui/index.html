@@ -5,12 +5,21 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>SSCPay Wallet</title>
   <link rel="stylesheet" href="/styles.css">
+  <script src="/qr.js" defer></script>
   <script src="/renderer.js" type="module"></script>
 </head>
 <body>
   <header>
-    <div class="brand"><img src="/logo.png" width="40" height="40" alt="">SSCPay <span>Wallet</span></div>
-    <div class="tools"><button id="networks" type="button" hidden>网络与验收状态</button><span class="offline"><i></i><span id="mainnetState">主网只读</span></span><button id="lock" type="button" hidden>锁定钱包</button></div>
+    <div class="brand">
+      <img src="/logo.png" width="40" height="40" alt="">
+      <div id="identity"></div>
+    </div>
+    <div class="tools">
+      <button id="networks" type="button" hidden>支持的币种</button>
+      <span class="offline"><i></i><span id="mainnetState">主网只读</span></span>
+      <div id="commands"></div>
+      <button id="lock" type="button" hidden>退出并清除</button>
+    </div>
   </header>
   <main id="view"></main>
   <div class="feedback" role="alert" id="notice" hidden></div>
@@ -26,6 +35,6 @@
       <button type="button" id="cancelUpdate" hidden>取消更新</button>
     </div>
   </aside>
-  <footer><span>SSCPay Wallet　·　v0.11.0</span><button id="checkUpdate" type="button" hidden>检查更新</button><span>验收候选版　·　主网交易默认关闭</span></footer>
+  <footer><span>SSCPay Wallet　·　v1.1.2</span><button id="checkUpdate" type="button" hidden>检查更新</button><span>验收候选版　·　主网交易默认关闭</span></footer>
 </body>
 </html>

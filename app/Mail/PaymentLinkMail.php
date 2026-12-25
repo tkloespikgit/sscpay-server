@@ -2,8 +2,9 @@
 
 namespace App\Mail;
 
+use App\Models\CombinedOrder;
 use App\Models\Order;
-use App\Models\SystemConfig;
+use App\Support\PaymentLinkExpiry;
 use Illuminate\Bus\Queueable;
 use Illuminate\Mail\Mailable;
 use Illuminate\Mail\Mailables\Address;
@@ -31,6 +32,7 @@ class PaymentLinkMail extends Mailable
     public function __construct(
         public readonly Order $order,
         public readonly array $sender,
+        private readonly ?CombinedOrder $parent = null,
     ) {}
 
     public function envelope(): Envelope
@@ -78,15 +80,17 @@ class PaymentLinkMail extends Mailable
             );
         }
 
+        $expiresAt = $this->parent !== null
+            ? $this->parent->expires_at
+            : PaymentLinkExpiry::expiresAt($this->order->created_at);
+
         return new Content(
             markdown: 'emails.payment-link',
             with: [
                 'order' => $this->order,
                 'customerName' => $customerName,
                 'paymentUrl' => $paymentUrl,
-                'expireDate' => $this->order->created_at
-                    ->addDays((int) SystemConfig::get('payment_link.expire_days', 7))
-                    ->toDateString(),
+                'expireDate' => $expiresAt?->toDateString(),
             ],
         );
     }

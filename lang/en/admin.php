@@ -1649,6 +1649,9 @@ return [
         'max_failed_times' => [
             'helper' => 'Enter an integer of at least 1 (default: 5). Payment methods without an override dynamically inherit this value. Channels are automatically disabled when consecutive order creation failures reach the limit.',
         ],
+        'payment_link_expiry' => [
+            'helper' => 'Enter a whole number of days from order creation. Set this to 0 so payment links never expire. This does not change when crypto quotes expire.',
+        ],
         'logistics_anomaly' => [
             'stale_days_helper' => 'Enter an integer from 1 to 3650 days (default: 5). Flag a shipment when its latest tracking event has not changed for this period; use the shipment time when there are no tracking events.',
             'no_delivery_days_helper' => 'Enter an integer from 1 to 3650 days (default: 15). Flag a shipment still undelivered after this period. Each day is 24 hours; the next check uses the saved threshold.',

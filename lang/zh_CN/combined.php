@@ -35,6 +35,7 @@ return [
     'admin' => [
         'partially_paid_badge' => ':count 笔部分已付的组合订单',
         'title' => '组合订单', 'paid_usd' => '累计实付（USD）', 'expires_at' => '付款截止时间',
+        'never_expires' => '永不过期',
         'order_no' => '组合订单号',
         'child_order_no' => '子订单号',
         'installment' => '笔次',

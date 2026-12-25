@@ -23,12 +23,12 @@ use App\Models\Order;
 use App\Models\OrderItem;
 use App\Models\PaymentGroup;
 use App\Models\PaymentMethod;
-use App\Models\SystemConfig;
 use App\Services\PaymentGateway\Exceptions\PaymentGatewayException;
 use App\Services\PaymentGateway\PaymentGatewayService;
 use App\Support\CryptoCheckoutGuard;
 use App\Support\CryptoNetworkPolicy;
 use App\Support\OrderTelegramSummary;
+use App\Support\PaymentLinkExpiry;
 use App\Support\ShippingAddress;
 use Brick\Math\BigDecimal;
 use Illuminate\Database\Eloquent\Builder;
@@ -227,7 +227,7 @@ class OrderCreationService
             'notify_url' => $data['notify_url'] ?? null, 'return_url' => $data['return_url'] ?? null,
             'cancel_url' => $data['cancel_url'] ?? null,
             'send_mail' => in_array($data['send_mail'] ?? null, ['Y', true], true),
-            'expires_at' => now()->addDays((int) SystemConfig::get('payment_link.expire_days', 7)),
+            'expires_at' => PaymentLinkExpiry::expiresAt(now()),
         ]);
 
         return DB::transaction(function () use ($parent, $merchant): CombinedOrder {

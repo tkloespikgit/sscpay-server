@@ -5,9 +5,10 @@ import { entropyToMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { Address, OutScript, RawTx, TEST_NETWORK, Transaction } from '@scure/btc-signer';
 import { deriveBranches, derivePublicAddress } from '../src/core/hd.js';
+import { networkPreset } from '../src/core/network-presets.js';
 import type { Item } from '../src/core/sync-protocol.js';
 import { EsploraNode } from '../src/core/utxo-node.js';
-import { signSpend } from '../src/core/utxo-sign.js';
+import { quoteSpend, signSpend } from '../src/core/utxo-sign.js';
 import type { Spend } from '../src/core/utxo.js';
 
 const phrase = entropyToMnemonic(new Uint8Array(32), wordlist);
@@ -41,7 +42,7 @@ function proof(txid: string, height: number) {
     };
 }
 
-function fixture(t: TestContext, asset: 'BTC' | 'LTC') {
+function fixture(t: TestContext, asset: 'BTC' | 'LTC', base = url) {
     const branch = testWallet.find(b => b.asset === asset)!;
     const target = destinations.find(b => b.asset === asset)!.addresses[0]!;
     const addresses = [2, 3].map(i => derivePublicAddress(branch, i));
@@ -106,8 +107,8 @@ function fixture(t: TestContext, asset: 'BTC' | 'LTC') {
         assert.equal(options.redirect, 'error');
         assert.equal(options.credentials, 'omit');
         assert.ok(options.signal);
-        assert.ok(endpoint.startsWith(url + '/'));
-        const path = endpoint.slice(url.length);
+        assert.ok(endpoint.startsWith(base + '/'));
+        const path = endpoint.slice(base.length);
         calls.push(path);
         if (options.method === 'POST') {
             assert.equal(path, '/tx');
@@ -120,9 +121,28 @@ function fixture(t: TestContext, asset: 'BTC' | 'LTC') {
         if (typeof value === 'function') return new Response(value());
         return typeof value === 'string' ? new Response(value) : Response.json(value);
     });
-    const adapter = new EsploraNode(url, branch.network, controller.signal);
+    const adapter = new EsploraNode(base, branch.network, controller.signal);
     return { adapter, items, inputs, spend, signed, routes, outspends, markSpent, calls, posts, controller, txid, finalTx, outputStatus };
 }
+
+test('Litecoin Space uses its local recommended fee, keeps spend limits and never falls back on errors', async t => {
+    const endpoint = networkPreset('litecoin-testnet')!.url;
+    const { items, routes, calls, posts, spend, controller } = fixture(t, 'LTC', endpoint);
+    const node = new EsploraNode(endpoint + '/', spend.branch.network, controller.signal);
+    const path = '/v1/fees/recommended';
+    routes[path] = { halfHourFee: 2.00001, fastestFee: 6, hourFee: 1 };
+    const { rate } = await node.inspect(items);
+    assert.equal(rate, 3);
+    assert.throws(() => quoteSpend({ ...spend, rate, maxRate: 2 }), /费率/);
+    assert.throws(() => quoteSpend({ ...spend, rate, maxFee: '1' }), /矿工费/);
+    for (const invalid of [null, { fastestFee: 2 }, { halfHourFee: 0 }, { halfHourFee: -2 }, { halfHourFee: '2' },
+        { halfHourFee: 1000000 }, new Response('Service Unavailable', { status: 503 })]) {
+        routes[path] = invalid;
+        await assert.rejects(node.inspect(items), /Litecoin Space/);
+    }
+    assert.ok(!calls.includes('/fee-estimates'));
+    assert.equal(posts.length, 0);
+});
 
 for (const asset of ['BTC', 'LTC'] as const) {
     test(asset + ' verifies two outputs, broadcasts the exact signed bytes once and reconciles both inputs at depth three', async t => {

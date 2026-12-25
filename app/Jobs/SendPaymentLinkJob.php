@@ -63,7 +63,7 @@ class SendPaymentLinkJob implements ShouldQueue
             return;
         }
 
-        $this->sendWithSender($order, $sender);
+        $this->sendWithSender($order, $sender, $record instanceof CombinedOrder ? $record : null);
 
         $record->forceFill([
             'payment_link_sent_at' => now(),
@@ -87,7 +87,7 @@ class SendPaymentLinkJob implements ShouldQueue
      *
      * @param  array{sender_email: string, sender_name: ?string, mail_driver: string, mail_credentials: array<string, mixed>}  $sender
      */
-    private function sendWithSender(Order $order, array $sender): void
+    private function sendWithSender(Order $order, array $sender, ?CombinedOrder $parent): void
     {
         $driver = $sender['mail_driver'];
         $configKey = "mail.mailers.{$driver}";
@@ -98,7 +98,7 @@ class SendPaymentLinkJob implements ShouldQueue
             config([$configKey => array_merge($original, $overrides)]);
             Mail::purge($driver);
 
-            Mail::mailer($driver)->to($order->customer_email)->send(new PaymentLinkMail($order, $sender));
+            Mail::mailer($driver)->to($order->customer_email)->send(new PaymentLinkMail($order, $sender, $parent));
         } finally {
             config([$configKey => $original]);
             Mail::purge($driver);

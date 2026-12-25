@@ -7,7 +7,7 @@ import { encryptBackup } from '../src/core/backup.js';
 import { derivePublicAddress } from '../src/core/hd.js';
 import type { Binding } from '../src/core/sync-protocol.js';
 import { scopeId } from '../src/core/sync-store.js';
-import { tronSize } from '../src/core/tron-codec.js';
+import { tronAddressBytes, tronSize } from '../src/core/tron-codec.js';
 import { buildTronIntent } from '../src/core/tron-policy.js';
 import { checkTronIntent, signTron, verifyTron } from '../src/core/tron-sign.js';
 import { shastaGenesis, type TronIntent, type TronSignRequest, type TronStep } from '../src/core/tron.js';
@@ -36,9 +36,10 @@ function plan(step: TronStep, owner = 'user:42'): TronIntent {
         { tx_hash, position: 'log:2', units: '9007199254740992' },
         { tx_hash, position: 'log:9', units: '1' },
     ];
-    const cleanup = step === 'refund' || step === 'reclaim';
+    const cleanup = step === 'refund' || step === 'reclaim' || step === 'reclaimBandwidth';
     const refund = step === 'refund';
-    const active = step !== 'activate';
+    const active = step !== 'activate' && step !== 'create';
+    const net = step === 'delegateBandwidth' || step === 'reclaimBandwidth';
     const delegated = step === 'reclaim' ? '1800000000' : '0';
     const initialSun = step === 'token' ? '7200000' : '0';
     return buildTronIntent({
@@ -50,16 +51,20 @@ function plan(step: TronStep, owner = 'user:42'): TronIntent {
         minimum: 20, target, genesis: shastaGenesis, feeAddress, contract, transferred: cleanup, cleanup,
     }, {
         block: { height: 0x1234567, hash: '0000000001234567fedcba9876543210' + '0'.repeat(32), timestamp: timestamp - 54000 },
-        source: { active, sun: refund ? '2200000' : initialSun, bandwidth: 0, freeBandwidth: active ? 600 : 0, energy: 0 },
+        source: { active, sun: refund ? '2200000' : initialSun, bandwidth: 0, freeBandwidth: active && !net ? 600 : 0, energy: 0 },
         payer: { active: true, sun: '100000000', bandwidth: 0, freeBandwidth: 600, energy: 100000 },
         tokenUnits: cleanup ? '0' : '9007199254740993', energyRequired: 60000, energyPrice: 100, bandwidthPrice: 1000,
         activationFee: 1000000, activationBandwidthFee: 100000, activationBandwidthRate: 1, maxFeeLimit: '15000000000',
         delegatableSun: step === 'delegate' ? '2000000000' : '0', delegatedSun: delegated,
         totalEnergyLimit: '80000000000', totalEnergyWeight: '2000000000',
-    }, { maxCost: '80000000', maxFunding: '50000000', maxDelegate: '2000000000' }, {
+        ...(net ? { totalNetLimit: '10000000000', totalNetWeight: '10000000',
+            delegatableBandwidthSun: '1000000', delegatedBandwidthSun: cleanup ? '1000000' : '0' } : {}),
+    }, { maxCost: '80000000', maxFunding: '50000000', maxDelegate: '2000000000',
+        ...(step === 'create' ? { allowCreate: true } : {}), ...(net ? { maxBandwidth: '1000000' } : {}) }, {
         spent: refund ? '5000000' : '0', funded: refund ? '7200000' : '0', delegated, didFund: refund,
         didDelegate: step === 'reclaim', didActivate: false, didReclaim: false, didRefund: false, initialSun,
         tokenFee: refund ? '5000000' : '0',
+        ...(step === 'reclaimBandwidth' ? { didDelegateBandwidth: true, delegatedBandwidth: '1000000' } : {}),
     }, timestamp);
 }
 
@@ -84,7 +89,7 @@ const vectors = {
         'edb026bfc37c84fc2720cd587e536fad76b518badc358fc344ddf804e63645f5'],
 } as const;
 
-for (const step of Object.keys(vectors) as TronStep[]) {
+for (const step of Object.keys(vectors) as (keyof typeof vectors)[]) {
     test('Shasta ' + step + ' matches the TronWeb transaction ID and full signed bytes', async t => {
         t.mock.timers.enable({ apis: ['Date'], now: timestamp });
         const intent = plan(step);
@@ -101,6 +106,30 @@ for (const step of Object.keys(vectors) as TronStep[]) {
         assert.equal(intent.bandwidth, result.raw.length / 2 + 64);
         t.mock.timers.tick(3600001);
         verifyTron(intent, result);
+    });
+}
+
+for (const step of ['create', 'delegateBandwidth', 'reclaimBandwidth'] as const) {
+    test('TRON ' + step + ' omits zero-valued protobuf enums and binds the fee account and recipient', async t => {
+        t.mock.timers.enable({ apis: ['Date'], now: timestamp });
+        const intent = plan(step);
+        assert.equal(intent.tx.step, step);
+        const signed = await signTron(request(intent));
+        const hex = (value: string) => Buffer.from(tronAddressBytes(value)).toString('hex');
+        const owner = '0a15' + hex(feeAddress);
+        const source = hex(intent.item.address);
+        const create = step === 'create';
+        const type = create ? '' : step === 'delegateBandwidth' ? '0839' : '083a';
+        const name = create ? 'AccountCreateContract' : step === 'delegateBandwidth' ? 'DelegateResourceContract' : 'UnDelegateResourceContract';
+        const payload = owner + (create ? '1215' : '18c0843d2215') + source;
+        const field = (value: string) => (value.length / 2).toString(16) + value;
+        const url = Buffer.from('type.googleapis.com/protocol.' + name).toString('hex');
+        const parameter = '0a' + field(url) + '12' + field(payload);
+        assert.ok(signed.rawData.includes('5a' + field(type + '12' + field(parameter))));
+        assert.equal(intent.tx.units, create ? '0' : '1000000');
+        verifyTron(intent, signed);
+        intent.tx.step = create ? 'activate' : 'delegate';
+        assert.throws(() => verifyTron(intent, signed));
     });
 }
 

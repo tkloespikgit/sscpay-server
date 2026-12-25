@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { manifest, platforms, releaseName, versionNumber } from './verify-release.mjs';
@@ -23,22 +23,48 @@ export function updateTrust(channel, env = process.env) {
     return { updatePublicKey, windowsCertSha256: certificate.toLowerCase() };
 }
 
-// Stamp the disposable staging tree only. The development UI always identifies itself as a candidate.
-export function releaseUi(path, text, version, stable, channel = 'main') {
-    versionNumber(version);
-    if (!['main', 'dev'].includes(channel)) throw Error('无效发布渠道');
-    if (path === 'ui/index.html') {
-        if (!/v\d+\.\d+\.\d+<\/span>/.test(text)) throw Error('找不到钱包版本标识');
-        text = text.replace(/v\d+\.\d+\.\d+<\/span>/, 'v' + version + '</span>');
-        if (stable && channel === 'dev') {
-            if (!text.includes('<html lang="zh-CN">') || !text.includes('<title>SSCPay Wallet</title>')) throw Error('缺少测试版标识');
-            text = text.replace('<html lang="zh-CN">', '<html lang="zh-CN" data-channel="dev">')
-                .replace('<title>SSCPay Wallet</title>', '<title>SSCPay Wallet Dev</title>');
+export const releaseUiFiles = ['ui/index.html', 'dist/src/renderer.js', 'dist/src/core/network-presets.js'];
+
+function releasePresets(text, main) {
+    const source = text.match(/^const catalog = (\{[\s\S]*?^\});$/m);
+    if (!source) throw Error('找不到钱包网络预设');
+    const catalog = JSON.parse(source[1]);
+    if (catalog.omitted.length) throw Error('网络预设已按渠道生成');
+    for (const [network, { url, tatumUrl }] of Object.entries(catalog.nodes)) {
+        if (!/-(mainnet|testnet|sepolia|shasta)$/.test(network) ||
+            (tatumUrl !== undefined && tatumUrl !== 'https://' + network + '.gateway.tatum.io') ||
+            new URL(url).href.replace(/\/+$/, '') !== url) throw Error('钱包网络预设无效');
+        if (network.endsWith('-mainnet') !== main) {
+            catalog.omitted.push(createHash('sha256').update(url).digest('hex'));
+            if (tatumUrl) catalog.omitted.push(createHash('sha256').update(tatumUrl).digest('hex'));
+            delete catalog.nodes[network];
         }
     }
+    if (!catalog.omitted.length || !Object.keys(catalog.nodes).length) throw Error('缺少钱包网络预设');
+    return text.replace(source[0], () => 'const catalog = ' + JSON.stringify(catalog) + ';');
+}
+
+// Stamp only the disposable staging tree. Unpackaged source can exercise both environments.
+export function releaseUi(path, text, version, stable, channel = 'main') {
+    versionNumber(version);
+    if (!['main', 'dev'].includes(channel) && (stable || channel !== 'candidate')) throw Error('无效发布渠道');
+    const main = stable && channel === 'main';
+    if (path === 'dist/src/core/network-presets.js') return releasePresets(text, main);
+    const label = main ? '正式发布版 · 主网默认只读' : (stable ? '测试发布版' : '验收候选版') + ' · 仅限测试网';
+    if (path === 'ui/index.html') {
+        if (!/v\d+\.\d+\.\d+<\/span>/.test(text)) throw Error('找不到钱包版本标识');
+        const footer = '验收候选版　·　主网交易默认关闭';
+        if (!text.includes('<html lang="zh-CN">') || !text.includes('<title>SSCPay Wallet</title>') ||
+            !text.includes(footer) || !text.includes('id="mainnetState">主网只读')) throw Error('找不到钱包发布标识');
+        text = text.replace(/v\d+\.\d+\.\d+<\/span>/, 'v' + version + '</span>')
+            .replace('<html lang="zh-CN">', '<html lang="zh-CN" data-channel="' + (main ? 'main' : 'dev') + '">')
+            .replace(footer, label);
+        if (!main) text = text.replace('id="mainnetState">主网只读', 'id="mainnetState">仅限测试网');
+        if (stable && !main) text = text.replace('<title>SSCPay Wallet</title>', '<title>SSCPay Wallet Dev</title>');
+        return text;
+    }
     if (!text.includes('验收候选版')) throw Error('找不到钱包发布标识');
-    if (!stable) return text;
-    return text.replaceAll('验收候选版', channel === 'dev' ? '测试发布版 · 禁止主网转出' : '正式发布版 · 主网默认只读');
+    return text.replaceAll('验收候选版', label);
 }
 
 export function isUpgrade(version, previous) {

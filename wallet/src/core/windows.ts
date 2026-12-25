@@ -16,18 +16,19 @@ export function windowsFilePath(path: string): boolean {
         !/^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³]) *(?:\.|$)/i.test(part));
 }
 
-export function windowsProfilePath(home: string, local: string | undefined, dev = false): string {
+export function windowsProfilePath(home: string, local: string | undefined, channel: boolean | 'candidate' = false): string {
     if (!local || !windowsFilePath(home) || !windowsFilePath(local) ||
         win32.relative(win32.join(home, 'AppData', 'Local'), local) !== '') {
         throw new Error('本机用户数据目录不可用。');
     }
-    return win32.join(local, dev ? 'SSCPay Wallet Dev' : 'SSCPay Wallet', 'User Data');
+    const name = channel === 'candidate' ? 'SSCPay Wallet Candidate' : channel ? 'SSCPay Wallet Dev' : 'SSCPay Wallet';
+    return win32.join(local, name, 'User Data');
 }
 
 // Use the Windows user's local profile ACLs. Never put the transaction journal
 // in roaming AppData, under the installation directory or behind a junction.
-export function createWindowsProfile(home: string, local: string | undefined, dev = false): string {
-    const profile = windowsProfilePath(home, local, dev);
+export function createWindowsProfile(home: string, local: string | undefined, channel: boolean | 'candidate' = false): string {
+    const profile = windowsProfilePath(home, local, channel);
     let dir = win32.parse(profile).root;
     for (const part of profile.slice(dir.length).split('\\')) {
         dir = win32.join(dir, part);

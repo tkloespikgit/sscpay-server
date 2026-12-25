@@ -7,13 +7,16 @@ import { test } from 'node:test';
 import { Address, OutScript, RawTx, TEST_NETWORK, Transaction } from '@scure/btc-signer';
 import { _electron, type ElectronApplication } from 'playwright-core';
 import { encryptBackup } from '../src/core/backup.js';
+import { revokeGas, type RevokeGrantRequest, type RevokePlan, type RevokeSignRequest } from '../src/core/evm-revoke.js';
+import { verifyRevokeBatch } from '../src/core/evm-revoke-sign.js';
 import { verifyEvm } from '../src/core/evm-sign.js';
 import type { EvmIntent, EvmSigned, EvmSignRequest } from '../src/core/evm.js';
 import type { SignRequest } from '../src/core/sign-request.js';
 import type { Binding, Item } from '../src/core/sync-protocol.js';
 import { scopeId } from '../src/core/sync-store.js';
 import { buildTronIntent } from '../src/core/tron-policy.js';
-import { verifyTron } from '../src/core/tron-sign.js';
+import { verifyTron, verifyTronWire } from '../src/core/tron-sign.js';
+import type { StakeSignRequest } from '../src/core/tron-stake.js';
 import { shastaGenesis, type TronSigned, type TronSignRequest } from '../src/core/tron.js';
 import { quoteSpend, verifySigned } from '../src/core/utxo-sign.js';
 import type { Signed } from '../src/core/utxo.js';
@@ -54,27 +57,57 @@ async function fixture(asset: 'BTC' | 'LTC'): Promise<SignRequest> {
 }
 
 type Reply<T> = { failed: true } | { signed: T };
+type RevokeProbe = Omit<RevokeGrantRequest, 'key'> & { plan: RevokePlan };
 
 function isolatedSign(app: ElectronApplication, request: SignRequest): Promise<Reply<Signed>>;
-function isolatedSign(app: ElectronApplication, request: EvmSignRequest): Promise<Reply<EvmSigned>>;
-function isolatedSign(app: ElectronApplication, request: TronSignRequest): Promise<Reply<TronSigned>>;
-async function isolatedSign(app: ElectronApplication, request: SignRequest | EvmSignRequest | TronSignRequest) {
-    return app.evaluate(({ utilityProcess }, { path, payload }) => new Promise<Reply<Signed | EvmSigned | TronSigned>>((resolve, reject) => {
-        const child = utilityProcess.fork(path, [], { stdio: 'ignore', env: {}, execArgv: [] });
-        const timeout = setTimeout(() => { child.kill(); reject(new Error('Signer timed out')); }, 30000);
-        child.once('message', reply => {
-            clearTimeout(timeout);
-            resolve(reply);
-            child.kill();
+function isolatedSign(app: ElectronApplication, request: EvmSignRequest | RevokeProbe): Promise<Reply<EvmSigned>>;
+function isolatedSign(app: ElectronApplication, request: TronSignRequest | StakeSignRequest): Promise<Reply<TronSigned>>;
+async function isolatedSign(app: ElectronApplication, request: SignRequest | EvmSignRequest | TronSignRequest | StakeSignRequest | RevokeProbe) {
+    return app.evaluate(async ({ utilityProcess }, { path, payload }) => {
+        const run = <T>(request: unknown) => new Promise<Reply<T>>((resolve, reject) => {
+            const child = utilityProcess.fork(path, [], { stdio: 'ignore', env: {}, execArgv: [] });
+            const timeout = setTimeout(() => { child.kill(); reject(new Error('Signer timed out')); }, 30000);
+            child.once('message', reply => {
+                clearTimeout(timeout);
+                resolve(reply);
+                child.kill();
+            });
+            child.once('error', () => { clearTimeout(timeout); reject(new Error('Signer failed')); });
+            child.once('exit', () => { clearTimeout(timeout); reject(new Error('Signer exited without a reply')); });
+            child.once('spawn', () => child.postMessage({ request, grant: null }));
         });
-        child.once('error', () => { clearTimeout(timeout); reject(new Error('Signer failed')); });
-        child.once('exit', () => { clearTimeout(timeout); reject(new Error('Signer exited without a reply')); });
-        child.once('spawn', () => {
-            const backup = Uint8Array.from(payload.backup);
-            child.postMessage({ request: { ...payload, backup }, grant: null });
+        const backup = Uint8Array.from(payload.backup);
+        payload.backup.fill(0);
+        try {
+            if (!('kind' in payload) || payload.kind !== 'revokeGrant') {
+                return await run<Signed | EvmSigned | TronSigned>({ ...payload, backup });
+            }
+            // Keep the temporary key and sealed grant inside Electron, including on failure.
+            const { plan, ...grant } = payload;
+            const key = globalThis.crypto.getRandomValues(new Uint8Array(32));
+            let sealed: Uint8Array | undefined;
+            try {
+                const opened = await run<{ sealed: Uint8Array }>({ ...grant, backup, key } satisfies RevokeGrantRequest);
+                if (!('signed' in opened) || Object.keys(opened).join() !== 'signed' ||
+                    Object.keys(opened.signed).join() !== 'sealed' || !(opened.signed.sealed instanceof Uint8Array)) {
+                    throw new Error('Unexpected revocation grant response');
+                }
+                sealed = opened.signed.sealed;
+                const signing: RevokeSignRequest = { kind: 'revokeSign', walletId: grant.walletId,
+                    scope: grant.scope, key, sealed, plan, expires: Date.now() + 120000 };
+                const rejected = await run<EvmSigned>({ ...signing, plan: { ...plan, gasLimit: plan.gasLimit + 1 } });
+                if (!('failed' in rejected) || rejected.failed !== true || Object.keys(rejected).join() !== 'failed') {
+                    throw new Error('Changed revocation budget was not rejected safely');
+                }
+                return await run<EvmSigned>(signing);
+            } finally {
+                sealed?.fill(0);
+                key.fill(0);
+            }
+        } finally {
             backup.fill(0);
-        });
-    }), { path: resolve('dist/src/sign-process.cjs'), payload: { ...request, backup: Array.from(request.backup) } });
+        }
+    }, { path: resolve('dist/src/sign-process.cjs'), payload: { ...request, backup: Array.from(request.backup) } });
 }
 
 async function launch(t: import('node:test').TestContext): Promise<ElectronApplication> {
@@ -118,7 +151,7 @@ test('Electron utility signs testnet BTC and LTC in isolation and rejects a wron
     }
 });
 
-test('Electron utility only funds the bound Sepolia token address and never returns recovery material', { timeout: 60000 }, async t => {
+test('Electron utility signs both Sepolia fee paths for the bound token address without returning recovery material', { timeout: 60000 }, async t => {
     const application = await launch(t);
     const setup = { name: 'Token test', environment: 'testnet', passphrase: 'test' } as const;
     const wallet = newDraft(setup);
@@ -155,7 +188,56 @@ test('Electron utility only funds the bound Sepolia token address and never retu
         assert.ok('signed' in reply);
         assert.deepEqual(Object.keys(reply.signed).sort(), ['raw', 'txid']);
         verifyEvm(intent, reply.signed);
+        const sponsored: EvmIntent = { ...intent, step: 'token', units: intent.snapshot.tokenUnits, maxFunding: '0',
+            maxCost: '452000000000000', gasLimit: 180000, snapshot: { ...intent.snapshot, gasLimit: 180000 },
+            sponsor: { delegate: '0x' + '12'.repeat(20), deadline: Math.floor(Date.now() / 1000) + 900 } };
+        const paid = await isolatedSign(application, { ...request, intent: sponsored });
+        assert.deepEqual(Object.keys(paid), ['signed']);
+        assert.ok('signed' in paid);
+        assert.deepEqual(Object.keys(paid.signed).sort(), ['raw', 'revokeSignature', 'txid']);
+        const { revokeSignature: signature, ...signed } = paid.signed;
+        assert.ok(signature && signed.raw.startsWith('0x04'));
+        verifyEvm(sponsored, signed);
+        const plan: RevokePlan = { items: [{ id: 'e'.repeat(64), intent: sponsored, signed, signature }],
+            nonce: sponsored.nonce + 1, gasLimit: revokeGas(1), maxFeePerGas, maxPriorityFeePerGas };
+        const revoked = await isolatedSign(application, { kind: 'revokeGrant', walletId: wallet.summary.id,
+            scope: sponsored.scope, plan, password, passphrase: setup.passphrase, backup });
+        assert.deepEqual(Object.keys(revoked), ['signed']);
+        assert.ok('signed' in revoked);
+        assert.deepEqual(Object.keys(revoked.signed).sort(), ['raw', 'txid']);
+        verifyRevokeBatch({ plan, signed: revoked.signed });
         intent.item.address = intent.target;
+        assert.deepEqual(await isolatedSign(application, { ...request, intent: sponsored }), { failed: true });
+        assert.deepEqual(await isolatedSign(application, request), { failed: true });
+    } finally {
+        backup.fill(0);
+    }
+});
+
+test('Electron utility signs Stake 2.0 only for the original TRX resource account', { timeout: 60000 }, async t => {
+    const application = await launch(t);
+    const { fixture } = await import('./auto-grant-fixture.js');
+    const { grant, shasta } = fixture(4);
+    const { backup, password, passphrase } = grant;
+    const { scope, feeAddress, snapshot, item } = shasta().intent;
+    const timestamp = Date.now();
+    const request: StakeSignRequest = {
+        kind: 'tronStakeSign', backup, password, passphrase, expires: timestamp + 120000,
+        intent: { scope, feeAddress, step: 'stake', resource: 'energy', units: '1000000', maxCost: '1000000',
+            timestamp, expiration: timestamp + 180000, snapshot: {
+                ...snapshot.payer, block: snapshot.block, price: snapshot.bandwidthPrice, delayDays: 14, unfreezing: 0,
+                energyStaked: '0', bandwidthStaked: '0', energyAvailable: '0', bandwidthAvailable: '0',
+                withdrawing: '0', withdrawable: '0',
+            } },
+    };
+    try {
+        const reply = await isolatedSign(application, request);
+        assert.deepEqual(Object.keys(reply), ['signed']);
+        assert.ok('signed' in reply);
+        const raw = Buffer.from(reply.signed.rawData, 'hex');
+        assert.ok(raw.includes('type.googleapis.com/protocol.FreezeBalanceV2Contract'));
+        verifyTronWire(raw, feeAddress, reply.signed);
+        request.intent.feeAddress = item.address;
         assert.deepEqual(await isolatedSign(application, request), { failed: true });
     } finally {
         backup.fill(0);

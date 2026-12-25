@@ -3,10 +3,10 @@ import { isDeepStrictEqual as same } from 'node:util';
 import type { Scope } from '../contracts.js';
 import type { AutoBook } from './auto-journal.js';
 import { verifySettings } from './auto-policy.js';
-import type { EvmStatus } from './evm.js';
-import { checkedStatus, evmState, type EvmArchive } from './evm-journal.js';
+import { sponsorLifetime, type EvmStatus } from './evm.js';
+import { checkedStatus, evmLegStep, evmState, type EvmArchive } from './evm-journal.js';
 import { verifyEvmArchive } from './evm-sign.js';
-import { canRefund } from './evm-sweeps.js';
+import { canRefund, checkFundingLink } from './evm-sweeps.js';
 import type { LocalReceipt } from './local-scan.js';
 import type { LocalBoundary } from './previous-sweep.js';
 import { clearMainnet, mainnetDepth } from './mainnet.js';
@@ -79,6 +79,7 @@ interface Transfer {
     step: string;
     target: string;
     policy: string | undefined;
+    sponsorDelegate: string | undefined;
 }
 
 function integer(n: number): boolean {
@@ -128,7 +129,8 @@ function verifyBook(wallet: PublicWallet, data: Records, scopes: Map<string, Sco
         ref(id);
         const scope = scopes.get(id);
         valid(scope && !scope.offline);
-        fields(account, ['version','settings','usage','work','checked','lastConfirmed','count','units','failures','message']);
+        fields(account, ['version','settings','usage','work','checked','lastConfirmed','count','units','failures','message',
+            ...(account.waiting === undefined ? [] : ['waiting'])]);
         verifySettings(wallet, scope, account.settings, account.version);
         const { usage, work } = account;
         fields(usage, ['day','amount','cost','funding']);
@@ -136,19 +138,25 @@ function verifyBook(wallet: PublicWallet, data: Records, scopes: Map<string, Sco
             typeof account.message === 'string' && account.message.length <= 2048 &&
             typeof usage.day === 'string' && /^\d{4}-\d\d-\d\d$/.test(usage.day) &&
             [account.units, usage.amount, usage.cost, usage.funding].every(units));
-        if (work === null) continue;
-        fields(work, ['ref','units','opened','pendingSince','pending','previous','funded','charged','spent','step']);
-        ref(work.ref);
-        valid(units(work.units) && units(work.spent) && integer(work.opened) && integer(work.pendingSince) &&
-            typeof work.funded === 'boolean' && typeof work.charged === 'string' && /^\d{4}-\d\d-\d\d$/.test(work.charged) &&
-            ['btc','ltc','eth','activate','delegate','fund','token','reclaim','refund'].includes(work.step));
-        for (const key of [work.pending, work.previous]) {
-            if (key === null) continue;
-            valid(attemptsById.get(key) === id);
-            const leg = transfers.get(key);
-            if (key === work.pending && !leg) continue; // Crash after reserving the budget but before signing.
-            valid(leg && leg.policy === account.version && leg.receipt === work.ref &&
-                leg.target === account.settings.target && (key !== work.pending || leg.step === work.step));
+        valid((work === null || !!work) && (account.waiting === undefined || Array.isArray(account.waiting)));
+        const seen = new Set<string>();
+        for (const task of [...(account.waiting ?? []), ...(work ? [work] : [])]) {
+            fields(task, ['ref','units','opened','pendingSince','pending','previous','funded','charged','spent','step']);
+            ref(task.ref);
+            valid(!seen.has(task.ref) && (task === work || (task.pending === null && task.previous !== null)));
+            seen.add(task.ref);
+            valid(units(task.units) && units(task.spent) && integer(task.opened) && integer(task.pendingSince) &&
+                typeof task.funded === 'boolean' && typeof task.charged === 'string' && /^\d{4}-\d\d-\d\d$/.test(task.charged) &&
+                ['btc','ltc','eth','activate','create','delegate','delegateBandwidth','fund','token','reclaim','reclaimBandwidth','refund'].includes(task.step));
+            for (const key of [task.pending, task.previous]) {
+                if (key === null) continue;
+                valid(attemptsById.get(key) === id);
+                const leg = transfers.get(key);
+                if (key === task.pending && !leg) continue; // Crash after reserving the budget but before signing.
+                valid(leg && leg.policy === account.version && leg.receipt === task.ref &&
+                    leg.target === account.settings.target && leg.sponsorDelegate === account.settings.sponsorDelegate &&
+                    (key !== task.pending || leg.step === task.step));
+            }
         }
     }
 }
@@ -273,20 +281,21 @@ function validateRecords(wallet: PublicWallet, raw: unknown) {
             merchantId: b.merchant_id, owner: b.owner, origin: scope.origin, target: destination, automatic });
     }
     function transfer(scope: Scope, id: string, destination: string, job: string, receipt: string, pending: boolean,
-        step: string, policy: string | undefined, parent?: string | null): void {
+        step: string, policy: string | undefined, parent?: string | null, sponsorDelegate?: string): void {
         remember(scope);
         valid(!scope.offline && !transfers.has(id));
         ref(job);
         const previous = latest.get(job);
-        if (id === job) valid(!previous && (parent === undefined || parent === null) && step !== 'refund' && step !== 'reclaim');
+        if (id === job) valid(!previous && (parent === undefined || parent === null) && !['refund','reclaim','reclaimBandwidth'].includes(step));
         else {
             const prior = previous && transfers.get(previous);
-            valid(prior && prior.scope === scope.id && prior.receipt === receipt && prior.target === destination);
+            valid(prior && !prior.sponsorDelegate && !sponsorDelegate &&
+                prior.scope === scope.id && prior.receipt === receipt && prior.target === destination);
             if (parent !== undefined) valid(previous === parent);
             else valid((prior.step === 'fund' && step === 'token') || (prior.step === 'token' && step === 'refund'));
         }
         latest.set(job, id);
-        transfers.set(id, { scope: scope.id, receipt, job, step, target: destination, policy });
+        transfers.set(id, { scope: scope.id, receipt, job, step, target: destination, policy, sponsorDelegate });
         if (pending) activeJobs.add(job);
         else activeJobs.delete(job);
         target(scope, destination, false);
@@ -339,15 +348,31 @@ function validateRecords(wallet: PublicWallet, raw: unknown) {
         transfer(a.scope, a.id, a.spend.target, a.id, a.items[0]!.ref, leg.status.state !== 'confirmed',
             a.scope.binding.asset.toLowerCase(), a.autoPolicy);
     }
+    const funding = new Map<string, { archive: EvmArchive; status: EvmStatus; confirmedAt: number }>();
     for (const leg of data.evm) {
         const confirmed = validateLeg(leg, ['id','job','created','intent','signed'], checkedStatus, evmState);
         const a = leg.archive;
         timestamp(a.created);
         verifyEvmArchive(wallet, a.intent, a.signed);
+        if (a.intent.sponsor) {
+            const ttl = a.intent.sponsor.deadline - Math.floor(Date.parse(a.created) / 1000);
+            valid(a.job === a.id && ttl > 0 && ttl <= sponsorLifetime);
+        }
+        const topUp = evmLegStep(a.intent) === 'topup';
+        const prior = funding.get(a.job);
+        if (topUp || (prior && a.intent.step === 'token' && prior.archive.intent.allowTopUp)) {
+            valid(prior);
+            checkFundingLink(prior.archive, prior.status, a, prior.confirmedAt);
+        }
+        if (a.intent.step === 'fund' && confirmed) {
+            const first = leg.events.find(event => event.event === 'observed' && event.details.state === 'confirmed');
+            valid(first);
+            funding.set(a.job, { archive: a, status: confirmed, confirmedAt: Date.parse(first.created) });
+        }
         round(leg, confirmed);
         transfer(a.intent.scope, a.id, a.intent.target, a.job, a.intent.item.ref,
             leg.status.state !== 'confirmed' || a.intent.step === 'fund' || canRefund({ ...a, status: leg.status }),
-            a.intent.step, a.autoPolicy);
+            a.intent.step, a.autoPolicy, topUp ? prior!.archive.id : undefined, a.intent.sponsor?.delegate);
     }
     for (const leg of data.tron) {
         const confirmed = validateLeg(leg, ['id','job','parent','intent','signed'], checked, tronState);
@@ -355,6 +380,8 @@ function validateRecords(wallet: PublicWallet, raw: unknown) {
         fields(a.intent, ['scope','item','proofs','minimum','genesis','target','feeAddress','contract','transferred','cleanup',
             'maxCost','maxFunding','maxDelegate','spent','funded','delegated','didFund','didDelegate','didActivate','didReclaim',
             'didRefund','initialSun','tokenFee','snapshot','tx','energyBudget','bandwidth','cost',
+            ...['maxBandwidth','allowCreate','waitForResources','delegatedBandwidth','didDelegateBandwidth','didReclaimBandwidth']
+                .filter(key => Object.hasOwn(a.intent, key)),
             ...(a.intent.previousSweep ? ['previousSweep'] : [])]);
         checkTronRecord(wallet, a.intent);
         verifyTron(a.intent, a.signed);
@@ -371,6 +398,7 @@ function validateRecords(wallet: PublicWallet, raw: unknown) {
         target(scopes.get(id)!, account.settings.target, true);
         const work = account.work;
         if (work) activeJobs.add(transfers.get(work.pending ?? '')?.job ?? transfers.get(work.previous ?? '')?.job ?? id);
+        for (const task of account.waiting ?? []) activeJobs.add(transfers.get(task.previous!)!.job);
     }
     const pairedMethods = [...new Set([...scopes.values()]
         .filter(s => !s.offline && s.origin !== 'local' && s.binding.environment === 'mainnet' && s.timestamp === null)
@@ -416,6 +444,7 @@ export async function exportRecords(db: DatabaseSync, store: SyncStore, wallet: 
     db.exec('BEGIN');
     try {
         store.auto.assertCurrent(book);
+        store.evm.revocations.ensureSettled(id);
         const sources = store.sources(wallet).reverse().map(scope => ({
             scope, rows: db.prepare('SELECT ref,idx,item,seen FROM addresses WHERE scope=? ORDER BY rowid').all(scope.id)
                 .map(row => {
@@ -442,8 +471,11 @@ export async function exportRecords(db: DatabaseSync, store: SyncStore, wallet: 
                 return { archive, status: row.state, events };
             }),
             evm: store.evm.ids(id).reverse().map(key => {
-                const archive = retrieve<EvmArchive>(key, store.evm.read(id, key).sealed);
-                return { archive, status: store.evm.verify(id, archive), events: eventsFor(db, 'evm', key) };
+                const original = retrieve<EvmArchive>(key, store.evm.read(id, key).sealed);
+                const status = store.evm.verify(id, original);
+                // The completed revocation and its RPC credentials stay on the original computer.
+                const { cleanup, ...archive } = original;
+                return { archive, status, events: eventsFor(db, 'evm', key) };
             }),
             tron: store.tron.ids(id).reverse().map(key => {
                 const archive = retrieve<TronArchive>(key, store.tron.read(id, key).sealed);
@@ -465,7 +497,7 @@ export async function exportRecords(db: DatabaseSync, store: SyncStore, wallet: 
 }
 
 export function assertDestination(db: DatabaseSync, wallet: PublicWallet): void {
-    for (const table of ['wallet_imports','mainnet_devices','scopes','sweep_jobs','evm_jobs','tron_jobs',
+    for (const table of ['wallet_imports','mainnet_devices','scopes','sweep_jobs','evm_jobs','evm_revoke_batches','tron_jobs','tron_stakes',
         'auto_books','auto_events','auto_attempts']) {
         if (db.prepare(`SELECT 1 FROM ${table} WHERE wallet=? LIMIT 1`).get(wallet.summary.id)) {
             throw new InputError('当前电脑已有此钱包的记录，不能覆盖。请在未配置该钱包的新设备恢复。');
@@ -537,14 +569,14 @@ export async function importRecords(db: DatabaseSync, store: SyncStore, wallet: 
         }
         for (const leg of data.evm) {
             const { id: key, job, intent, signed } = leg.archive;
-            const { scope, item, step, from, nonce } = intent;
+            const { scope, item, from, nonce } = intent;
             if (job === key) {
                 const { owner, source, destination, payer } = store.evm.checkRoles(id, intent);
                 db.prepare('INSERT INTO evm_jobs(id,wallet,owner,scope,receipt,source,target,payer,deposits) VALUES(?,?,?,?,?,?,?,?,?)')
                     .run(job, id, owner, scope.id, item.ref, source, destination, payer, deposits(intent));
             }
             db.prepare('INSERT INTO evm_legs(id,job,step,sender,nonce,txid,sealed,status) VALUES(?,?,?,?,?,?,?,?)')
-                .run(key, job, step, hash(from.toLowerCase()), nonce, signed.txid, archives.get(key)!, JSON.stringify(leg.status));
+                .run(key, job, evmLegStep(intent), hash(from.toLowerCase()), nonce, signed.txid, archives.get(key)!, JSON.stringify(leg.status));
             audit('evm', leg);
         }
         for (const leg of data.tron) {

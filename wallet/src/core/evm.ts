@@ -5,6 +5,14 @@ import type { Item } from './sync-protocol.js';
 export type EvmStep = 'eth' | 'fund' | 'token' | 'refund';
 export const nativeGas = 21_000;
 export const maxFundingGas = 500_000;
+export const maxTokenGas = 200_000;
+export const sponsorOverhead = 100_000;
+export const sponsorLifetime = 15 * 60;
+
+export function tokenGasAllowed(gas: number, sponsored: boolean): boolean {
+    const overhead = sponsored ? sponsorOverhead : 0;
+    return Number.isSafeInteger(gas) && gas > nativeGas + overhead && gas <= maxTokenGas + overhead;
+}
 
 export interface EvmProof {
     tx_hash: string;
@@ -14,6 +22,7 @@ export interface EvmProof {
 }
 
 export interface EvmContext {
+    sponsor?: { delegate: string; deadline: number };
     previousSweep?: LocalBoundary;
     scope: Scope;
     item: Item;
@@ -38,6 +47,7 @@ export interface EvmSnapshot {
 }
 
 export interface EvmIntent extends EvmContext {
+    allowTopUp?: boolean;
     step: EvmStep;
     snapshot: EvmSnapshot;
     gasLimit: number;
@@ -52,6 +62,17 @@ export interface EvmIntent extends EvmContext {
     spent: string;
 }
 
+/** Limits reconstructed from the last confirmed funding leg, never from the renderer. */
+export interface EvmFundingBudget {
+    sourceWei: bigint;
+    sourceNonce: number;
+    maxFeePerGas: bigint;
+    maxPriorityFeePerGas: bigint;
+    remainingCost: bigint;
+    remainingFunding: bigint;
+    allowTopUp: boolean;
+}
+
 export interface EvmSignRequest {
     kind: 'evm';
     intent: EvmIntent;
@@ -62,6 +83,8 @@ export interface EvmSignRequest {
 }
 
 export interface EvmSigned {
+    /** Returned only by the isolated signer. Split from the wire transaction before archival. */
+    revokeSignature?: string;
     txid: string;
     raw: string;
 }
@@ -76,7 +99,7 @@ export interface EvmStatus {
 }
 
 export interface EvmNode {
-    inspect(context: EvmContext, locked?: EvmSnapshot): Promise<EvmSnapshot>;
+    inspect(context: EvmContext, locked?: EvmSnapshot, funded?: EvmFundingBudget): Promise<EvmSnapshot>;
     broadcast(signed: EvmSigned, expires: number, beforeSend?: () => Promise<void>, intent?: EvmIntent): Promise<void>;
     status(intent: EvmIntent, signed: EvmSigned, reconcileNativeLog?: boolean): Promise<EvmStatus>;
 }

@@ -9,6 +9,7 @@ import { buildVersion, isUpgrade, prepareManifests, releaseSource, releaseUi, se
 import { bundle } from '../scripts/local-release.mjs';
 import { signWindows } from '../scripts/sign-windows.mjs';
 import { archiveName, releaseName } from '../scripts/verify-release.mjs';
+import { networkPreset } from '../dist/src/core/network-presets.js';
 
 test('only increasing stable versions are eligible, with an explicit read-only mainnet label', () => {
     assert.equal(isUpgrade('0.8.0', null), false);
@@ -70,7 +71,7 @@ const uploadBundle = String.raw`
 
 test('dev builds have a distinct label and source identity', () => {
     const testUi = releaseUi('ui/index.html', readFileSync('ui/index.html', 'utf8'), '0.9.1', true, 'dev');
-    assert.match(testUi, /测试发布版 · 禁止主网转出/);
+    assert.match(testUi, /测试发布版 · 仅限测试网/);
     assert.match(testUi, /data-channel="dev"/);
     assert.doesNotMatch(testUi, /正式发布版/);
     for (const tree of ['', '0'.repeat(40), 'a'.repeat(39), '../../data']) {
@@ -78,6 +79,43 @@ test('dev builds have a distinct label and source identity', () => {
     }
     assert.throws(() => buildVersion('0.9.65536', 'main'));
     assert.notEqual(buildVersion('0.9.1', 'dev', 'a'.repeat(40)), buildVersion('0.9.1', 'dev', 'b'.repeat(40)));
+});
+
+for (const channel of ['candidate', 'dev', 'main']) test(channel + ' packages contain only the selected network presets and labels', async () => {
+    const stamp = path => releaseUi(path, readFileSync(path, 'utf8'), '1.0.0', channel !== 'candidate', channel);
+    const main = channel === 'main';
+    const html = stamp('ui/index.html');
+    assert.doesNotMatch(readFileSync('ui/index.html', 'utf8'), /data-channel=/);
+    assert.match(html, main ? /data-channel="main"/ : /data-channel="dev"/);
+    assert.doesNotMatch(html, main ? /测试网|测试发布版|验收候选版/ : /主网|正式发布版/);
+    assert.match(html, /id="networks"[^>]*>支持的币种</);
+    const label = { main: '正式发布版 · 主网默认只读', dev: '测试发布版 · 仅限测试网', candidate: '验收候选版 · 仅限测试网' }[channel];
+    assert.ok(html.includes(label));
+    assert.ok(stamp('dist/src/renderer.js').includes(label));
+
+    const path = 'dist/src/core/network-presets.js';
+    const source = stamp(path);
+    const stage = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+    const chosen = main ? 'ethereum-mainnet' : 'ethereum-sepolia';
+    for (const network of ['bitcoin-mainnet', 'litecoin-mainnet', 'ethereum-mainnet', 'tron-mainnet',
+        'bitcoin-testnet', 'litecoin-testnet', 'ethereum-sepolia', 'tron-shasta']) {
+        const original = networkPreset(network);
+        const allowed = main === network.endsWith('-mainnet');
+        assert.deepEqual(stage.networkPreset(network), allowed ? original : undefined);
+        assert.equal(source.includes(original.url), allowed, network);
+        const tatumUrl = 'https://' + network + '.gateway.tatum.io';
+        assert.equal(original.tatumUrl, tatumUrl);
+        assert.equal(source.includes(tatumUrl), allowed, network);
+        assert.equal(await stage.isOtherPreset(chosen, tatumUrl), network !== chosen, network);
+        assert.equal(await stage.isOtherPreset(network, tatumUrl + '/'), !allowed, network);
+        assert.equal(source.includes(network), allowed, network);
+        const { hostname, pathname } = new URL(original.url);
+        const equivalent = 'https://' + hostname.toUpperCase() + ':443' + pathname + '/';
+        assert.equal(await stage.isOtherPreset(chosen, equivalent), network !== chosen, network);
+    }
+    assert.doesNotMatch(source, /bitcoin-testnet4\.gateway\.tatum\.io/);
+    assert.equal(await stage.isOtherPreset(chosen, 'https://custom.example.test/node'), false);
+    assert.throws(() => releaseUi(path, source, '1.0.0', true, 'main'), /网络预设/);
 });
 
 test('only a clean, committed wallet on its matching branch can be released', t => {

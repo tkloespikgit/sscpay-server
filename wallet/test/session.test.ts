@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WalletSession, type FilePicker } from '../src/core/session.js';
+import { allowsSigningRequest, automaticCollectionEnabled } from '../src/core/collection-mode.js';
 import { newDraft, restoreBackup } from '../src/core/wallet.js';
 import { decryptBackup, encryptBackup } from '../src/core/backup.js';
 import type { Setup } from '../src/contracts.js';
@@ -14,27 +15,41 @@ const password = 'example test password';
 const phrase = 'abandon '.repeat(23) + 'art';
 const picker: FilePicker = { open: async () => undefined, save: async () => undefined, saveConfig: async () => undefined };
 
-test('dev sessions reject mainnet creation, recovery and backup access before exposing any addresses', async t => {
-    const dir = await mkdtemp(join(tmpdir(), 'sscpay-dev-session-'));
-    t.after(() => rm(dir, { recursive: true, force: true }));
-    const path = join(dir, 'wallet.backup');
-    const files = { ...picker, open: async () => path, save: async () => path };
-    const mainnet = { ...setup, environment: 'mainnet' } as const;
-    const recover = { kind: 'recover', setup: mainnet, phrase, expectedId: '' } as const;
-    const source = new WalletSession(files);
-    assert.equal((await source.request(recover)).kind, 'draft');
-    assert.equal((await source.request({ kind: 'save', password })).kind, 'opened');
-    source.lock();
-
-    const dev = new WalletSession({ ...files, testnetOnly: true });
-    for (const action of [{ kind: 'create', setup: mainnet }, recover,
-        { kind: 'open', password, passphrase: mainnet.passphrase }] as const) {
-        const result = await dev.request(action);
-        assert.ok(result.kind === 'error' && result.message.includes('仅支持测试网络'));
-        assert.equal(dev.unlocked, false);
+test('the desktop signing boundary blocks collection policies and preserves manual and revoke requests', () => {
+    assert.equal(automaticCollectionEnabled, false);
+    for (const kind of ['autoGrant', 'autoSign']) assert.equal(allowsSigningRequest({ kind }), false);
+    assert.equal(allowsSigningRequest({ kind: 'evm', policy: {} }), false);
+    for (const kind of [undefined, 'evm', 'tron', 'tronStakeSign', 'revokeGrant', 'revokeSign']) {
+        assert.ok(allowsSigningRequest({ kind }));
     }
-    assert.equal((await dev.request({ ...recover, setup })).kind, 'draft');
 });
+
+for (const [allowed, blocked, restriction, message] of [
+    ['testnet', 'mainnet', { testnetOnly: true }, '仅支持测试网络'],
+    ['mainnet', 'testnet', { mainnetOnly: true }, '仅支持正式网络'],
+] as const) {
+    test(allowed + ' builds reject ' + blocked + ' creation, word recovery and backups before exposing addresses', async t => {
+        const dir = await mkdtemp(join(tmpdir(), 'sscpay-session-'));
+        t.after(() => rm(dir, { recursive: true, force: true }));
+        const path = join(dir, 'wallet.backup');
+        const files = { ...picker, open: async () => path, save: async () => path };
+        const other = { ...setup, environment: blocked };
+        const recover = { kind: 'recover', setup: other, phrase, expectedId: '' } as const;
+        const source = new WalletSession(files);
+        assert.equal((await source.request(recover)).kind, 'draft');
+        assert.equal((await source.request({ kind: 'save', password })).kind, 'opened');
+        source.lock();
+
+        const session = new WalletSession({ ...files, ...restriction });
+        for (const action of [{ kind: 'create', setup: other }, recover,
+            { kind: 'open', password, passphrase: other.passphrase }] as const) {
+            const result = await session.request(action);
+            assert.ok(result.kind === 'error' && result.message.includes(message));
+            assert.equal(session.unlocked, false);
+        }
+        assert.equal((await session.request({ ...recover, setup: { ...setup, environment: allowed } })).kind, 'draft');
+    });
+}
 
 test('create, verify, save, lock and restore in a fresh session with high-index checks', async t => {
     const dir = await mkdtemp(join(tmpdir(), 'sscpay-session-'));
@@ -119,4 +134,54 @@ test('cancelled file selection, locked dialog and invalid commands never restore
     await session.request({ kind: 'reveal' });
     for (let i = 0; i < 5; i++) await session.request({ kind: 'verify', answers: [] });
     assert.equal((await session.request({ kind: 'reveal' })).kind, 'error');
+});
+
+test('interface lock keeps only the current encrypted backup and accepts its password without a file or passphrase', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'sscpay-view-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const session = new WalletSession({ ...picker, save: async () => join(dir, 'wallet.backup') });
+    await session.request({ kind: 'recover', setup, phrase, expectedId: '' });
+    const saved = await session.request({ kind: 'save', password });
+    assert.equal(saved.kind, 'opened');
+    const address = { kind: 'address', branch: 0, index: 2 } as const;
+    const expected = await session.request(address);
+    const lock = await session.request({ kind: 'lockView' });
+    assert.ok(lock.kind === 'guarded' && !lock.running && !lock.needsBackup);
+    assert.equal(session.canPrepareUpdate, false);
+    for (const action of [address, { kind: 'copyBackup' }, { kind: 'walletProfile' }, { kind: 'mainnetStatus' },
+        { kind: 'dashboard', fingerprint: '', refresh: true }, { kind: 'open', password, passphrase: setup.passphrase }] as const) {
+        assert.equal((await session.request(action)).kind, 'guarded');
+    }
+    assert.equal((await session.request({ kind: 'unlockView', password: password + '!' })).kind, 'error');
+    assert.ok(session.viewLocked);
+    assert.deepEqual(await session.request({ kind: 'unlockView', password }), saved);
+    assert.deepEqual(await session.request(address), expected);
+
+    assert.ok(session.hide());
+    const pending = session.request({ kind: 'unlockView', password });
+    assert.equal((await session.request({ kind: 'unlockView', password })).kind, 'error');
+    session.lock();
+    assert.equal((await pending).kind, 'cancelled');
+    assert.equal((await session.request({ kind: 'unlockView', password })).kind, 'error');
+    assert.equal((await session.request(address)).kind, 'error');
+});
+
+test('password throttling survives a repeated view lock and a system lock ends the session', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const dir = await mkdtemp(join(tmpdir(), 'sscpay-view-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const session = new WalletSession({ ...picker, save: async () => join(dir, 'wallet.backup') });
+    await session.request({ kind: 'recover', setup, phrase, expectedId: '' });
+    const saved = await session.request({ kind: 'save', password });
+    assert.ok(session.hide());
+    for (let i = 0; i < 5; i++) assert.equal((await session.request({ kind: 'unlockView', password: '' })).kind, 'error');
+    assert.ok(session.hide());
+    const blocked = await session.request({ kind: 'unlockView', password });
+    assert.ok(blocked.kind === 'error' && blocked.message.includes('30 秒'));
+    now += 30_000;
+    assert.deepEqual(await session.request({ kind: 'unlockView', password }), saved);
+    assert.ok(session.hide());
+    assert.equal(session.screenLock(), false);
+    assert.equal((await session.request({ kind: 'unlockView', password })).kind, 'error');
 });

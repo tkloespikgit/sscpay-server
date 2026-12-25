@@ -30,7 +30,7 @@ final class CryptoCheckoutGuard
     public static function available(Order $order, bool $allowVerifying = false): bool
     {
         return self::operational() && self::canCreditOrder($order) && ($allowVerifying || $order->status === 'pending')
-            && $order->created_at->gt(now()->subDays((int) SystemConfig::get('payment_link.expire_days', 7)))
+            && ! $order->trashed() && $order->isWithinPaymentLinkLifetime()
             && (bool) $order->merchant?->status && (bool) $order->application?->status
             && PaymentMethod::query()->forMerchant($order->merchant_id)->whereKey($order->payment_method_id)
                 ->where('payment_type', 'crypto')->where('is_active', true)

@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Scope } from '../contracts.js';
 import type { EvmIntent, EvmStatus } from './evm.js';
+import { RevokeJournal } from './evm-revoke-journal.js';
 import { accountHistory, accountTables, assertJournalOwner, custodian, deposits, freshDeposits, type ReceiptHistory } from './sweep-journal.js';
 import { fields, hash, ref, valid } from './sync-protocol.js';
 import { InputError } from './wallet.js';
@@ -11,14 +12,20 @@ export interface EvmArchive {
     created: string;
     intent: EvmIntent;
     signed: { raw: string; txid: string };
+    cleanup?: { nodeUrl: string; signature: string };
 }
 
 function addressKey(address: string): string {
     return hash(address.toLowerCase());
 }
 
+// Both payments use the same signed fund operation. Give each one a unique slot in the existing journal.
+export function evmLegStep(intent: EvmIntent): EvmIntent['step'] | 'topup' {
+    return intent.step === 'fund' && intent.funded !== '0' ? 'topup' : intent.step;
+}
+
 // Status is outside the sealed archive. Never let it replace the authorized payee, scope or transaction fields.
-export function checkedStatus(value: EvmStatus): EvmStatus {
+export function checkedStatus(value: EvmStatus, feeLimit = 100000000000000000n): EvmStatus {
     const { state, height, blockHash, fee, confirmations } = value;
     if (height === undefined) {
         fields(value, ['state']);
@@ -30,7 +37,7 @@ export function checkedStatus(value: EvmStatus): EvmStatus {
         valid(['pending', 'confirmed', 'failed', 'conflict'].includes(state) &&
             Number.isSafeInteger(height) && height > 0 &&
             typeof blockHash === 'string' && /^0x[0-9a-f]{64}$/.test(blockHash) && !/^0x0+$/.test(blockHash) &&
-            typeof fee === 'string' && /^[1-9]\d{0,17}$/.test(fee) && BigInt(fee) <= 100000000000000000n &&
+            typeof fee === 'string' && /^[1-9]\d{0,17}$/.test(fee) && BigInt(fee) <= feeLimit &&
             typeof confirmations === 'number' && Number.isSafeInteger(confirmations) && confirmations > 0);
     }
     return value;
@@ -48,6 +55,8 @@ export function evmState(prior: EvmStatus, next: EvmStatus): EvmStatus {
 
 // Each new deposit set starts its own job. Owner and nonce locks survive unpairing.
 export class EvmJournal {
+    readonly revocations: RevokeJournal;
+
     constructor(private readonly db: DatabaseSync) {
         accountTables(db, 'evm');
         db.exec(`
@@ -61,6 +70,7 @@ export class EvmJournal {
             );
             CREATE INDEX IF NOT EXISTS evm_event_leg ON evm_events(leg);
         `);
+        this.revocations = new RevokeJournal(db);
     }
 
     private atomic(fn: () => void): void {
@@ -75,12 +85,22 @@ export class EvmJournal {
     }
 
     history(wallet: string, scope: Scope, address: string): ReceiptHistory {
-        return accountHistory(this.db, 'evm', wallet, scope, addressKey(address), checkedStatus);
+        const source = addressKey(address);
+        const result = accountHistory(this.db, 'evm', wallet, scope, source, checkedStatus);
+        result.busy ||= this.revocations.occupied(source);
+        return result;
     }
 
     occupied(wallet: string, scope: Scope, receipt: string): boolean {
         return !!this.db.prepare('SELECT 1 FROM evm_jobs WHERE wallet=? AND scope=? AND receipt=?')
             .get(wallet, scope.id, receipt);
+    }
+
+    firstConfirmation(id: string): number {
+        const row = this.db.prepare(`SELECT created FROM evm_events WHERE leg=? AND event='observed'
+            AND json_extract(details,'$.state')='confirmed' ORDER BY rowid LIMIT 1`).get(id);
+        valid(row && typeof row.created === 'string' && Number.isFinite(Date.parse(row.created)));
+        return Date.parse(row.created);
     }
 
     // A migrated history may include a late conflict on a previously confirmed sender.
@@ -111,6 +131,9 @@ export class EvmJournal {
         const prior = this.db.prepare(`SELECT j.wallet, j.scope, j.receipt, j.target, j.payer, j.deposits, l.id AS leg, l.status, l.step
             FROM evm_jobs j LEFT JOIN evm_legs l ON l.job=j.id WHERE j.source=? ORDER BY j.rowid DESC,l.rowid DESC LIMIT 1`)
             .get(source);
+        const step = evmLegStep(intent);
+        if (previous) valid(!this.revocations.occupied(source));
+        if (!previous) valid(step !== 'topup');
         if (!previous && !prior) valid(!intent.previousSweep);
         if (!previous && prior && !freshDeposits(this.history(wallet, scope, item.address), intent)) {
             throw new InputError('该收款地址已有归集记录，请先核对原交易。');
@@ -120,16 +143,11 @@ export class EvmJournal {
                 (prior.deposits === null || prior.deposits === deposits(intent)) &&
                 prior.target === destination && prior.payer === payer && prior.leg === previous &&
                 checkedStatus(JSON.parse(String(prior.status))).state === 'confirmed' &&
-                ((prior.step === 'fund' && intent.step === 'token') || (prior.step === 'token' && intent.step === 'refund')));
+                ((prior.step === 'fund' && step === 'topup' && intent.allowTopUp === true) ||
+                    ((prior.step === 'fund' || prior.step === 'topup') && step === 'token') ||
+                    (prior.step === 'token' && step === 'refund')));
         }
-        // A missing status or a bare "confirmed" string must never unlock the shared fee sender.
-        const legs = this.db.prepare('SELECT nonce,status FROM evm_legs WHERE sender=? ORDER BY nonce DESC').iterate(addressKey(from));
-        for (const leg of legs) {
-            const { state } = checkedStatus(JSON.parse(String(leg.status)));
-            if (Number(leg.nonce) >= nonce || (state !== 'confirmed' && state !== 'failed')) {
-                throw new InputError('该发送地址已有占用的 nonce 或未决交易，请先查链。');
-            }
-        }
+        this.revocations.checkNonce(addressKey(from), nonce);
     }
 
     save(wallet: string, archive: EvmArchive, sealed: Buffer, previous: string | null, expires: number): void {
@@ -147,7 +165,8 @@ export class EvmJournal {
             }
             const initial = JSON.stringify({ state: 'unknown' });
             this.db.prepare('INSERT INTO evm_legs(id,job,step,sender,nonce,txid,sealed,status) VALUES(?,?,?,?,?,?,?,?)')
-                .run(id, job, step, addressKey(from), nonce, signed.txid, sealed, initial);
+                .run(id, job, evmLegStep(intent), addressKey(from), nonce, signed.txid, sealed, initial);
+            this.revocations.enqueue(archive);
             this.log(id, 'signed', initial);
             this.db.prepare('UPDATE addresses SET stale=1 WHERE scope=? AND ref=?').run(scope.id, item.ref);
         });
@@ -172,9 +191,10 @@ export class EvmJournal {
         const { row, status } = this.read(wallet, archive.id);
         const { intent: i } = archive;
         valid((row.deposits === null || row.deposits === deposits(i)) &&
-            row.job === archive.job && row.step === i.step && row.txid === archive.signed.txid && row.nonce === i.nonce &&
+            row.job === archive.job && row.step === evmLegStep(i) && row.txid === archive.signed.txid && row.nonce === i.nonce &&
             row.sender === addressKey(i.from) && row.source === addressKey(i.item.address) && row.target === addressKey(i.target)
             && row.payer === addressKey(i.feeAddress) && row.owner === custodian(i.scope) && row.scope === i.scope.id && row.receipt === i.item.ref);
+        this.revocations.verify(archive);
         return status;
     }
 
@@ -189,6 +209,7 @@ export class EvmJournal {
             const prior = this.read(wallet, id).status;
             const status = evmState(prior, next);
             this.db.prepare('UPDATE evm_legs SET status=? WHERE id=?').run(JSON.stringify(status), id);
+            this.revocations.observe(id, status);
             this.log(id, event, JSON.stringify(next));
             this.read(wallet, id);
         });

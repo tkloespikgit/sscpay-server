@@ -6,12 +6,15 @@ const desktop: Desktop = {
     onUpdate: callback => {
         ipcRenderer.on('wallet:update-status', (_event, status) => callback(status));
     },
-    request: action => ipcRenderer.invoke('wallet:request', action),
+    request: action => action?.kind === 'protectSensitive' || action?.kind === 'finishSensitive'
+        ? ipcRenderer.invoke('wallet:display', action.kind)
+        : ipcRenderer.invoke('wallet:request', action),
     onLock: callback => {
         ipcRenderer.on('wallet:locked', () => callback());
     },
     onGuarded: callback => {
-        ipcRenderer.on('wallet:guarded', (_event, unattended, recovering) => callback(unattended === true, recovering === true));
+        ipcRenderer.on('wallet:guarded', (_event, unattended, recovering, cleanupOnly, running, needsBackup) =>
+            callback(unattended === true, recovering === true, cleanupOnly === true, running !== false, needsBackup === true));
     },
 };
 contextBridge.exposeInMainWorld('wallet', desktop);

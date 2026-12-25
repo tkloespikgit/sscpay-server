@@ -11,6 +11,7 @@ import { JournalError } from '../src/core/auto-journal.js';
 import { checkAmount, makePolicy, settingsOf } from '../src/core/auto-policy.js';
 import { AutoRunner } from '../src/core/auto-runner.js';
 import type { AutoAction, AutoSettings, AutoTrial } from '../src/core/auto-types.js';
+import { networkPreset } from '../src/core/network-presets.js';
 import { WalletSession } from '../src/core/session.js';
 import { deviceKey, hash, type Transport } from '../src/core/sync-protocol.js';
 import { scopeId, SyncStore } from '../src/core/sync-store.js';
@@ -125,6 +126,7 @@ async function setup(t: TestContext) {
 test('the default and a dry run are inert; only a verified, fresh, personally approved preview opens a grant', async t => {
     const f = await setup(t);
     assert.equal((await f.status()).rows[0]!.enabled, false);
+    await assert.rejects(f.trial({ ...f.settings, nodeUrl: networkPreset('ethereum-mainnet')!.url }), /其他网络/);
     f.state.manual = false;
     const trial = await f.trial();
     assert.ok(trial.example && !trial.verified);
@@ -302,22 +304,46 @@ test('alert export excludes secrets, addresses, raw errors and full references',
     assert.ok(json.includes(f.scope.id.slice(0, 10)));
 });
 
-test('idle wallet hides all manual operations while the grant continues; a manual lock aborts background execution', async t => {
+test('an idle or manually locked view keeps the original automatic grant until an emergency stop', async t => {
     const f = await setup(t);
     const { session } = f;
+    const network = f.scope.binding.network;
+    const nodeUrl = 'https://manual.example.test/rpc';
+    const read = { kind: 'networkSettings' } as const;
+    const save = { kind: 'saveNetwork', network, nodeUrl } as const;
+    const probe = { kind: 'testNetwork', network, nodeUrl } as const;
+    const request = t.mock.method(globalThis, 'fetch', async () => Response.json({ jsonrpc: '2.0', id: 1, result: '0xaa36a7' }));
+    for (const action of [read, save, probe]) assert.equal((await session.request(action)).kind, 'error');
     assert.equal(session.hide(), false);
     const result = await session.request({ kind: 'open', password: f.password, passphrase: f.passphrase });
     assert.equal(result.kind, 'opened');
+    assert.equal((await session.request(probe)).kind, 'networkChecked');
+    const saved = { ...read, nodes: { [network]: nodeUrl } };
+    assert.deepEqual(await session.request(save), saved);
     const plan = await session.request({ kind: 'autoTrial', id: f.scope.id, settings: f.settings });
     assert.ok(plan.kind === 'autoTrial');
     const enabled = await session.request({ kind: 'autoEnable', id: plan.trial.id, password: f.password,
         passphrase: f.passphrase, target: f.target });
     assert.ok(enabled.kind === 'autoStatus' && enabled.rows[0]?.enabled);
+    assert.notEqual(f.settings.nodeUrl, nodeUrl);
+    assert.equal(enabled.rows[0].settings?.nodeUrl, f.settings.nodeUrl);
+    assert.equal((await session.request({ ...save, nodeUrl: '' })).kind, 'error');
+    assert.equal((await session.request(probe)).kind, 'error');
+    assert.deepEqual(await session.request(read), saved);
+    assert.equal(request.mock.callCount(), 1);
     assert.equal((await session.request({ kind: 'forgetScope', id: f.scope.id })).kind, 'error');
     assert.ok(session.hide());
     assert.equal((await session.request({ kind: 'sources' })).kind, 'guarded');
+    assert.equal((await session.request(read)).kind, 'guarded');
+    assert.equal((await session.request({ kind: 'unlockView', password: 'invalid' })).kind, 'error');
     await session.tick();
     assert.equal(f.state.sent, 1);
+    assert.equal((await session.request({ kind: 'unlockView', password: f.password })).kind, 'opened');
+    const status = await session.request({ kind: 'autoStatus' });
+    assert.ok(status.kind === 'autoStatus' && status.rows[0]?.enabled);
+    assert.equal(status.rows[0].expires, enabled.rows[0].expires);
+    const guard = await session.request({ kind: 'lockView' });
+    assert.ok(guard.kind === 'guarded' && guard.running && !guard.needsBackup);
     assert.equal((await session.request({ kind: 'lock' })).kind, 'locked');
     assert.equal(f.runner.active, false);
     f.advance();
@@ -325,11 +351,58 @@ test('idle wallet hides all manual operations while the grant continues; a manua
     assert.equal(f.state.probes, 0);
 });
 
+test('saving a destination invalidates dry runs made with the old target', async t => {
+    const f = await setup(t);
+    const { session, password, passphrase } = f;
+    assert.equal((await session.request({ kind: 'open', password, passphrase })).kind, 'opened');
+    const preview = await session.request({ kind: 'autoTrial', id: f.scope.id, settings: f.settings });
+    assert.ok(preview.kind === 'autoTrial');
+    const address = '0x' + '55'.repeat(20);
+    assert.notEqual(address, f.target);
+    const saved = await session.request({ kind: 'saveTarget', address, confirm: address, note: '', scope: '',
+        fingerprint: f.scope.binding.source_fingerprint, password, passphrase });
+    assert.equal(saved.kind, 'walletProfile');
+    const enabled = await session.request({ kind: 'autoEnable', id: preview.trial.id, password, passphrase, target: f.target });
+    assert.equal(enabled.kind, 'error');
+    assert.equal(f.state.approvals, 0);
+    assert.equal(f.runner.active, false);
+});
+
+test('native pause locks the open wallet and preserves same-run password unlock', async t => {
+    const f = await setup(t);
+    const { session, password, passphrase } = f;
+    assert.equal((await session.request({ kind: 'open', password, passphrase })).kind, 'opened');
+    await f.enable(await f.trial());
+    assert.ok(f.runner.active && !session.viewLocked);
+    session.pauseAutomation();
+    assert.ok(session.viewLocked && !session.running);
+    assert.equal((await session.request({ kind: 'sources' })).kind, 'guarded');
+    assert.equal((await session.request({ kind: 'unlockView', password })).kind, 'opened');
+    await session.tick();
+    assert.equal(f.state.sent, 0);
+});
+
+test('locking invalidates an uncommitted automation preview and never grants new background work', async t => {
+    const f = await setup(t);
+    const { session, password, passphrase } = f;
+    assert.equal((await session.request({ kind: 'open', password, passphrase })).kind, 'opened');
+    const preview = await session.request({ kind: 'autoTrial', id: f.scope.id, settings: f.settings });
+    assert.ok(preview.kind === 'autoTrial');
+    assert.ok(session.hide());
+    assert.equal((await session.request({ kind: 'unlockView', password })).kind, 'opened');
+    const enabled = await session.request({ kind: 'autoEnable', id: preview.trial.id, password, passphrase, target: f.target });
+    assert.equal(enabled.kind, 'error');
+    await session.tick();
+    assert.equal(f.state.approvals, 0);
+    assert.equal(f.state.sent, 0);
+});
+
 test('integer fee ratios and per-network limits reject malformed or inflated authorizations', async t => {
     const f = await setup(t);
     const limits: Partial<AutoSettings>[] = [
         { minimum: '0' }, { maxAmount: '0' }, { dailyAmount: '1' }, { maxFunding: '1' },
-        { maxDelegate: '1000000' }, { maxRate: 42 }, { intervalMinutes: 0 }, { durationMinutes: 1441 },
+        { maxDelegate: '1000000' }, { maxBandwidth: '1000000' }, { allowCreate: true }, { waitForResources: true },
+        { allowTopUp: true }, { maxRate: 42 }, { intervalMinutes: 0 }, { durationMinutes: 1441 },
         { durationMinutes: 0 }, { durationMinutes: 'continuous' },
         { confirmations: 0 }, { maxFeeBps: 501 }, { maxCost: '1e2' }, { maxCost: '9007199254740992' },
         { target: f.wallet.feeAddress! }, { nodeUrl: 'http://node.example.test' },

@@ -1,9 +1,10 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, win32 } from 'node:path';
 import { restartAfterCrash, setUnattendedStartup } from '../src/startup.js';
+import { Preferences } from '../src/preferences.js';
 
 type Host = NonNullable<Parameters<typeof setUnattendedStartup>[1]>;
 
@@ -38,6 +39,122 @@ test('register and remove only the current user wallet without credentials or ar
     await setUnattendedStartup(false, windows.host);
     const item = { name: 'SSCPay Wallet', path: windows.host.executable, args: [] };
     assert.deepEqual(windows.calls, [{ openAtLogin: true, ...item }, { openAtLogin: false, ...item }]);
+});
+
+test('desktop preferences survive restart and optional login startup is independent from unattended authorization', async t => {
+    const { host, calls } = fixture(t, 'darwin');
+    const support = { startup: true, notifications: true, protect() {}, register: (enabled: boolean) => setUnattendedStartup(enabled, host) };
+    const app = new Preferences(host.profile, support);
+    const initial = { idleMinutes: 5, lockOnMinimize: true, closeToTray: true, notifications: true, startup: false,
+        startHidden: false, allowRemoteDisplay: false };
+    assert.deepEqual(app.current, initial);
+    const settings = { ...initial, idleMinutes: 10, startup: true, startHidden: true, notifications: false };
+    await app.save(settings, false);
+    assert.deepEqual(calls, [{ openAtLogin: true }]);
+    await app.unattended(false);
+    assert.deepEqual(calls, [{ openAtLogin: true }]);
+    const restored = new Preferences(host.profile, support);
+    assert.deepEqual(restored.current, settings);
+    const relocated = new Preferences(host.profile, { ...support, startup: false });
+    assert.equal(relocated.status(false).startHidden, false);
+    assert.equal(relocated.status(true).startHidden, false);
+    await assert.rejects(restored.save({ ...settings, startup: false }, true), /无人值守/);
+    await restored.save({ ...initial, startHidden: true }, false);
+    assert.deepEqual(restored.current, initial);
+    await restored.unattended(true);
+    assert.ok(restored.status(true).startup && restored.status(true).startupRequired);
+    await restored.save({ ...settings, closeToTray: false }, true);
+    await restored.unattended(false);
+    assert.equal(restored.status(false).startup, false);
+    assert.equal(restored.status(false).startHidden, false);
+    assert.deepEqual(calls, [true, false, true, false].map(openAtLogin => ({ openAtLogin })));
+});
+
+test('old preferences retain their startup and lock settings while remote display requires an explicit opt-in', async t => {
+    const { host } = fixture(t, 'darwin');
+    const path = join(host.profile, 'desktop-preferences-v1.json');
+    const previous = { idleMinutes: 10, lockOnMinimize: false, closeToTray: true,
+        notifications: false, startup: true, startHidden: true };
+    writeFileSync(path, JSON.stringify(previous), { mode: 0o600 });
+    const calls: boolean[] = [];
+    const support = { startup: true, notifications: true, async register() { assert.fail('unexpected startup change'); },
+        protect(enabled: boolean) { calls.push(enabled); } };
+    const prefs = new Preferences(host.profile, support);
+    assert.deepEqual(prefs.current, { ...previous, allowRemoteDisplay: false });
+    assert.deepEqual(calls, [true]);
+    assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), previous);
+    await prefs.save({ ...previous, allowRemoteDisplay: true }, false);
+    assert.deepEqual(calls, [true, false]);
+    const reloaded = new Preferences(host.profile, support);
+    assert.ok(reloaded.current.allowRemoteDisplay && reloaded.current.startHidden);
+    assert.deepEqual(calls, [true, false, false]);
+    await reloaded.save({ ...previous, allowRemoteDisplay: false }, false);
+    assert.deepEqual(calls, [true, false, false, true]);
+});
+
+test('remote display stays blocked until the draft ends and the renderer replaces its sensitive page', async t => {
+    const { host } = fixture(t, 'darwin');
+    const calls: boolean[] = [];
+    const prefs = new Preferences(host.profile, { startup: false, notifications: true, async register() {},
+        protect(enabled) { calls.push(enabled); } });
+    await prefs.save({ ...prefs.current, allowRemoteDisplay: true }, false);
+    prefs.protectSensitive();
+    assert.throws(() => prefs.finishSensitive());
+    prefs.draftEnded();
+    assert.equal(calls.at(-1), true);
+    prefs.protectSensitive();
+    assert.throws(() => prefs.finishSensitive());
+    prefs.draftEnded();
+    prefs.finishSensitive();
+    assert.deepEqual(calls, [true, false, true, true, false]);
+    await prefs.save({ ...prefs.current, allowRemoteDisplay: false }, false);
+    prefs.protectSensitive();
+    await prefs.save({ ...prefs.current, allowRemoteDisplay: true }, false);
+    assert.equal(calls.at(-1), true);
+    prefs.draftEnded();
+    prefs.finishSensitive();
+    assert.equal(calls.at(-1), false);
+});
+
+test('a native display error keeps the previous preference and blocks the sensitive request', async t => {
+    const { host } = fixture(t, 'darwin');
+    let blocked = false;
+    const prefs = new Preferences(host.profile, { startup: false, notifications: true, async register() {},
+        protect() { if (blocked) throw new Error('unavailable'); } });
+    blocked = true;
+    assert.throws(() => prefs.protectSensitive());
+    await assert.rejects(prefs.save({ ...prefs.current, allowRemoteDisplay: true }, false));
+    assert.equal(prefs.current.allowRemoteDisplay, false);
+    assert.equal(existsSync(join(host.profile, 'desktop-preferences-v1.json')), false);
+});
+
+test('insecure preference files cannot disable locking or hide the next launch', { skip: !process.getuid }, t => {
+    const { host } = fixture(t, 'darwin');
+    const support = { startup: true, notifications: true, protect() {}, async register() { assert.fail('unexpected registration'); } };
+    const initial = new Preferences(host.profile, support).current;
+    const file = join(host.profile, 'desktop-preferences-v1.json');
+    writeFileSync(file, JSON.stringify({ ...initial, idleMinutes: 0, startup: true, startHidden: true }));
+    chmodSync(file, 0o644);
+    const prefs = new Preferences(host.profile, support);
+    assert.deepEqual(prefs.current, initial);
+    assert.equal(prefs.status(false).startHidden, false);
+});
+
+test('unsupported login items, invalid preference fields and failed system writes cannot silently disable locking', async t => {
+    const { host } = fixture(t, 'win32');
+    const support = { startup: false, notifications: false, protect() {}, async register() { throw new Error('blocked'); } };
+    const app = new Preferences(host.profile, support);
+    const initial = { ...app.current };
+    for (const change of [{ idleMinutes: 2 }, { idleMinutes: '0' }, { startup: true }, { extra: true }, { lockOnMinimize: 0 },
+        { allowRemoteDisplay: 'true' }, { allowRemoteDisplay: 1 }]) {
+        await assert.rejects(app.save({ ...initial, ...change } as typeof initial, false));
+    }
+    const installed = new Preferences(host.profile, { ...support, startup: true });
+    await assert.rejects(installed.save({ ...initial, startup: true, idleMinutes: 0 }, false), /登录启动/);
+    assert.deepEqual(installed.current, initial);
+    assert.equal(existsSync(join(host.profile, 'desktop-preferences-v1.json')), false);
+    writeFileSync(join(host.profile, 'desktop-preferences-v1.json'), '{"idleMinutes":0}');
+    assert.deepEqual(new Preferences(host.profile, support).current, initial);
 });
 
 test('declined or disabled operating system login permission rolls registration back', async t => {

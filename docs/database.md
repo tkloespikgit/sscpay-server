@@ -442,7 +442,7 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 | combined_orders 金额 | original_amount、auto_discount、amount、converted_amount、paid_amount、paid_converted_amount、remaining_amount、remaining_converted_amount 均 decimal(15,2)；汇率 decimal(15,6) |
 | combined_orders 快照 | exchange_snapshot / order_snapshot JSON；客户、商品、物流跟踪开关和建单信息，不保存应用 API Key |
 | combined_orders 进度 | status、current_order_id、next_sequence、付款 version；current_quote JSON 只缓存当前报价（金额/渠道/版本/有效期），不是预生成子单 |
-| combined_orders 链接及时间 | 不可猜 payment_link_token、checkout_host/origin、三个 URL、通知协议快照、邮件状态、首次/全部付款时间、到期时间及错误码 |
+| combined_orders 链接及时间 | 不可猜 payment_link_token、checkout_host/origin、三个 URL、通知协议快照、邮件状态、首次/全部付款时间、到期时间及错误码。[expires_at 可空](../database/migrations/2026_12_25_132852_allow_non_expiring_payment_links_on_combined_orders_table.php)，NULL 表示建单时链接不设期限，已有截止时间保持不变 |
 | orders | 可空 combined_order_id / combined_sequence；risk_reservation_status / risk_reserved_at；商户号及原生成列扩至 80；`webhook_version` 为 unsigned tinyint，普通单按建单时支付组组合开关保存 1/2，子单沿用父单版本 |
 | order_notification_attempts | 可空 combined_order_id、event_id、event_version；沿用原尝试表保存逐笔付款时的不可变业务快照 |
 
@@ -482,7 +482,7 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 
 [来源指纹索引](../database/migrations/2026_12_19_032840_add_source_fingerprint_index_to_crypto_wallet_bindings.php)为非唯一索引 `wallet_binding_fingerprint_index`，供跨保管方冲突检查使用。既有归属联合唯一约束与历史绑定保留。主网导入锁定模板后检查整包各来源，不允许拆分给其他保管方。旧有冲突不自动合并、解绑或改账。主网配对复用钱包、站点及保管方对应的设备公钥，密封凭据仅在桌面 SQLite 的 `mainnet_devices` 中存放，删除单个来源不解除保管方绑定。
 
-[主网开关迁移](../database/migrations/2026_12_19_031705_add_crypto_mainnet_switches_to_system_configs.php)在 `system_configs` 中补两个主网总开关、每项资产分别收款和归集的十个开关，以及全网 `crypto.sweep_paused`。均为 boolean 类型、初始字符串 `false`，升级保留已选值，回退不删除。急停缺失、格式错误也阻断归集。[平台自动归集迁移](../database/migrations/2026_12_22_120428_add_crypto_mainnet_platform_automatic_to_system_configs.php)补充布尔值 `crypto.mainnet_platform_automatic_enabled`，默认 `false`，回退保留。此键沿用原名，现控制所有主网配对自动归集。商户自有和系统级钱包都要求明确的设备授权。自动启动、补费和委托仍须本机确认。核查和归集不新增账本写入。
+[主网开关迁移](../database/migrations/2026_12_19_031705_add_crypto_mainnet_switches_to_system_configs.php)在 `system_configs` 中补两个主网总开关、每项资产分别收款和归集的十个开关，以及全网 `crypto.sweep_paused`。均为 boolean 类型、初始字符串 `false`，升级保留已选值，回退不删除。急停缺失、格式错误也阻断归集。[平台自动归集迁移](../database/migrations/2026_12_22_120428_add_crypto_mainnet_platform_automatic_to_system_configs.php)补充布尔值 `crypto.mainnet_platform_automatic_enabled`，默认 `false`，回退保留。此键沿用原名，控制服务端对主网配对自动归集的许可，不能让 1.1.1 桌面钱包恢复自动归集。商户自有和系统级钱包都要求明确的设备授权。自动启动、补费和委托仍须本机确认。核查和归集不新增账本写入。
 
 [后台授权迁移](../database/migrations/2026_12_22_234342_create_crypto_btc_xpub_authorizations_table.php)补充 `crypto.mainnet_merchant_checkout.<资产>` 五个布尔值，默认 `true` 表示跟随对应主网收款开关。首次迁移保留旧非空收款范围，不覆盖后台现有选择。旧归集配置不会产生授权。
 
@@ -522,6 +522,16 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 
 桌面 SQLite 的 `local_proofs` 按本机范围、地址引用保存当前轮次的区块证据和最低确认数。历史签名档案保留原交易和原证明。独立范围没有设备凭证。`sweep_reports` 按链类型和本机交易记录 ID 保存接收方、已确认送达的地址索引和重试进度。链上交易仍以原封存记录为准。授权或配对变化不会解锁已签输入。迁移后新机重新扫描和授权，重报由服务端去重。
 
+### 桌面钱包待归集与运行报告
+
+自 1.1.0 起，[币种统计](../wallet/src/core/dashboard.ts)读取本机 SQLite，按当前钱包、网络和收款分支汇总。不同代币合约只能逐条查看，不合并金额。统计只供查看，不创建签名、不预占额度，也不改变平台结算。
+
+- [地址缓存](../wallet/src/core/sync-store.ts)升级时为 `scopes` 增加 `synced_at`，记录整段本机扫描或最后一页配对同步完成的 Unix 毫秒。旧库、重新配对、迁移后和分页未结束时为 0，表示完成时间未知。首页时间取各来源最早值。覆盖数按派生索引去重，表示已完成收款凭证同步或扫描的已知地址数量。离线清单与过期授权不提供待归集金额。
+- [刷新](../wallet/src/core/sync.ts)只访问已登记的索引范围和有效配对。本机须先保存当前网络的节点，无法读取时不发送地址。每批最多查询 100 个地址，整段成功再替换快照。配对按每页最多 100 条、每轮最多 5 页续传，未完成的来源暂不计入。刷新失败保留可用的旧快照，同一会话内保留提示直至重新同步。最近归集的索引只描述该笔交易，旧址的新增来款仍须核对。
+- 待归集按已确认、未占用的新来款合计，使用最小单位整数，尚未扣除转出手续费。`address_dashboard` 索引按来源、索引编号筛选含来款凭证或状态待核实的地址。同一合约下按交易哈希及输出序号或事件位置跨来源去重。不同配对来源同时声明同一地址时列入复核。未确认、复核中和已签在途分别展示。转出完成后仍需撤销委托或收回资源时，`local_proofs.observation` 可暂存同址新观察值，原签名证明保持不变。解除占用后须重新扫描，观察值不能直接用于签名，也不会带到新设备。
+- 已归集取本机已核验的手动及历史自动转出净额，以首次查到确认的 `observed` 事件为准。后续复查不改变时间，发生冲突时撤下对应成功记录。BTC 和 LTC 每批计一笔并保留全部地址索引。今日按本机自然日，最近 24 小时、7 天、30 天采用滚动窗口，累计限本机保存的记录。失败数只统计转出步骤执行失败或过期的次数。费用按各步骤首次确认或执行失败时的实际网络费计算，包含补费、资源操作、回收及按批次去重的撤销费用，排除补款本金、委托本金与独立质押。旧版自动额度按 UTC 日控制。
+- 1.1.1 的[统计结果](../wallet/src/contracts.ts)在 `last` 之外增加 `recent`。按本机首次确认时间 `at`（Unix 毫秒）从新到旧取最多三笔，逐笔返回地址索引数组 `indices` 和以最小单位表示的转出净额字符串 `units`。失败、在途、补费及撤销等步骤不计入。不同代币合约并存时 `last` 为 `null`，`recent` 为空数组。两者均从现有记录计算，不另存表，也不能作为扫描起点。
+
 ### 钱包手动归集记录
 
 第八阶段保留全部既有表。系统渠道解除分配后，可按历史记录取得只读范围，但 `assignment_id` 为空时不能取得转出凭证。受影响的原授权不会随重新分配恢复。商户自有渠道按原商户身份核验。五个分支都检查已分配的收款地址和其他渠道可通过对应公钥证明的恢复地址。
@@ -556,19 +566,33 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 | `tron_jobs` | 按来源地址摘要及范围内收款引用查找多轮任务。`deposits` 记录本轮来款、确认要求、分支、合约、起始高度和上轮转出信息。钱包、站点与保管方摘要、范围、收款引用、总钱包和手续费账户摘要在首次签名后固定。跨 BTC、LTC、Sepolia 和 Shasta 检查同一钱包的保管方。 |
 | `tron_legs` | 首笔 ID 等于任务 ID，后继唯一引用前一笔，交易 ID 唯一。保存发送方摘要、操作、失效毫秒时间、状态和系统密钥库加密档案。已签未知先占用，过期也保留记录。交易本金、委托额度和实际费用为 sun 整数字符串，代币数量按六位最小单位。 |
 | `tron_events` | 追加签名、发送前拦截、发送、重播、超时和查链记录。回执保存高度、区块哈希、确认数、实际费用、能量和带宽。状态包括 `unknown`、`pending`、`confirmed`、`failed`、`expired` 和 `conflict`。失败计实际费用，过期不计补款，冲突不能自动清除。 |
+| [`tron_stakes`](../wallet/src/core/tron-stake-journal.ts) | 本机打开数据库时幂等创建。按交易 ID 唯一保存钱包 ID、专户地址摘要、保管方摘要、加密的质押操作和签名原文、最新查链状态。未决时阻止同专户归集、换机导出和程序更新安装。已结束的专户操作记录只留在原设备，当前质押与待提取款从链上重查。 |
+
+2026-12-24 工作区扩展了归集步骤，无服务端迁移。TRON 的 `create` 直接激活只计网络费，旧 `activate` 的 1 SUN 计入补款。能量和带宽分别以 `delegate`、`delegateBandwidth` 登记，逐项确认 `reclaim` 和 `reclaimBandwidth` 后才清除对应委托占用。委托本金不计为订单支出。EVM 的首次补费与可选补差在 `evm_legs.step` 中分别为 `fund` 和 `topup`，沿用任务与步骤唯一约束。两笔签名意图均为 `fund`，后者记录非零累计已补额。以首次补费的首条已确认观察事件和创建时间中较晚者计算等待期。[迁移校验](../wallet/src/core/migration-records.ts)复核步骤关联、原授权和累计金额。
+
+Sepolia 专户代付的 `evm_jobs.source` 仍对应订单地址，唯一的 `evm_legs` 步骤为 `token`，`sender` 和 `nonce` 对应手续费专户。订单的授权序号为加密快照的 `sourceNonce`，`sponsor` 保存委托合约和指令截止的 Unix 秒数。实际费用取专户回执，补款预占与累计补款均为零。自动策略将 `sponsorDelegate` 计入版本摘要。迁移时校验原签名、期限与创建时间、单步任务和在途策略的委托地址。指令过期仍可查询原交易，不能重新签发或重播。须先完成委托撤销才能迁移。TRON 预计笔数由实时快照推算，不落库、不作为授权额度。
+
+[本机 SQLite 撤销记录](../wallet/src/core/evm-revoke-journal.ts)与原交易使用同一数据库，不涉及服务端商户账务。
+
+- 原代付交易的加密档案含节点地址及零地址授权签名。写入交易时在同一事务新增 `evm_revoke_tasks`，以原步骤 ID 为主键。表内留摘要、批次 ID、需复核标记、首次观测原交易最终确认或执行失败的 `ready_at` 和逐址核实清除的 `cleared_at`，时间均为 Unix 毫秒。授权签名、节点地址和原始交易不写明文列。
+- `evm_revoke_batches` 保存专户发送者摘要、nonce、加密交易、整批签名费用上限、确认要求、状态和创建时间。新签名前与 `evm_legs` 交叉检查专户序号及未决占用，事务内复查。整批实际费用只按一个撤销交易哈希计一次。`evm_revoke_events` 记录回执变化和已核实的成员 ID。原交易的失败、冲突不会因委托清除而改为归集成功。
+- 存在待清理地址时阻止迁移导出和应用内安装更新。清理完毕才允许迁移原交易，剔除节点及授权，撤销回执与事件保留在原设备。锁定或退出清除内存授权，再次打开同一钱包后按本机日志恢复。
+
 
 0.9.6 在[钱包本机 SQLite](../wallet/src/core/sync-store.ts)幂等创建 `update_handoff`。唯一一行 `id=1` 的 `expected` 仅保存待核对的目标版本，启动时取出并删除，用于报告升级结果。该行不能触发安装、恢复用户同意或开启归集。更新程序以 `scopes` 中仍有效的在线配对访问原站，安装前检查全部 `sweep_jobs`、`evm_legs` 和 `tron_legs` 的未决记录。私有缓存 `updates-v1/` 只存归档及临时文件。原交易、占用、额度、系统密钥库与授权按原规则保留。平台无新增表或迁移。见[钱包内置更新](../doc/deployment.md#钱包内置更新)。
 
-第七阶段新增以下[本机 SQLite 记录](../wallet/src/core/auto-journal.ts)，0.9.5 另为无人值守增加本地授权表。平台没有新增表。限时与持续运行的签名授权只留在内存。所有模式均不保存备份密码、附加口令或明文签名密钥。平台沿用设备审计，用 `auto-sweep-check` 和 `auto-sweep-denied` 区分逐笔自动核查。设备状态查询另记 `auto-status-ready`、`auto-status-paused` 或 `auto-status-denied`。
+**1.1.1 工作区**　自动归集暂停。升级保留历史交易、预算、在途占用和原授权密文，不重置历史记录。[授权读取](../wallet/src/core/auto-journal.ts)仅识别以 `sscpay-unattended-v2` 和一个零字节开头的 `sealed`，密文内部也核对[授权格式](../wallet/src/core/unattended.ts)。旧格式不列举、不解封、不自动转换或恢复。版本隔离沿用原列，无需新表。见 [D-142](decisions.md#d-142-钱包暂停自动归集与远程显示)。
+
+**历史实现**　第七阶段新增以下[本机 SQLite 记录](../wallet/src/core/auto-journal.ts)，0.9.5 另为无人值守增加本地授权表。平台没有新增表。限时与持续运行的签名授权只留在内存。所有模式均不保存备份密码、附加口令或明文签名密钥。平台沿用设备审计，用 `auto-sweep-check` 和 `auto-sweep-denied` 区分逐笔自动核查。设备状态查询另记 `auto-status-ready`、`auto-status-paused` 或 `auto-status-denied`。
 
 | 本机表 | 约束及金额口径 |
 | --- | --- |
 | `auto_books` | 每个钱包一份系统安全存储加密的当前快照。按原在线范围 ID 保存策略、版本、在途引用、已补款标记、上次检查与确认时间、每日预占和最近 200 条脱敏异常。来款与费用分币种按最小单位整数字符串保存，UTC 日期切换只影响额度，不删除在途交易 |
 | `auto_events` | 钱包和递增版本联合主键，保存范围摘要、事件、时间和密文摘要。写入前验证最近版本，和快照在同一即时事务提交。运行中拒绝回退与并发覆盖。完整系统快照同步回退不在本机可检测范围内 |
 | `auto_attempts` | 以预览 ID 为主键，绑定钱包、范围与预占版本。三类链上归档表的插入触发器在同一事务内标记已有签名。未落签名时可重核该步，曾有签名而原件丢失时停签。已签交易的加密原件内另有策略版本，手动记录无此字段 |
-| `unattended_grants` | 仅供无人值守模式。主键 `scope` 同时引用 `scopes.id`，`sealed` 保存[系统安全存储封存的授权](../wallet/src/core/unattended.ts)。校验原配对、设备、钱包、授权版本及完整策略。删除来源、替换配对或主动停签会移除对应授权。该表不进入迁移包。仅删除授权不重置在途记录或预算 |
+| `unattended_grants` | 仅供无人值守模式。主键 `scope` 同时引用 `scopes.id`，`sealed` 保存[系统安全存储封存的授权](../wallet/src/core/unattended.ts)。校验原配对、设备、钱包、授权版本及完整策略。旧版删除来源、替换配对或主动停签会移除对应授权。该表不进入迁移包。仅删除授权不重置在途记录或预算 |
 
-自动任务以单一收款地址推进，预占原始来款、最高费用和最高补款。一个任务在同一 UTC 日只预占一次，跨日继续签名时在新一天重新校验额度。各步骤以回执记录实际支出，补款和委托本金不计网络费。重新授权不为原范围重置日限额。
+自动任务以单一收款地址推进，预占原始来款、最高费用和最高补款。一个任务在同一 UTC 日只预占一次，跨日继续签名时在新一天重新校验额度。各步骤以回执记录实际支出，补款和委托本金不计网络费。重新授权不为原范围重置日限额。`auto_books` 可按来源保存 `waiting` 队列，仅接收有前序交易且没有未决签名的任务。恢复及迁移保留原记录引用、当日预占和策略版本。新策略字段只在显式设置时纳入摘要，旧授权不自动增加权限。
 
 归集表不随只读来源删除而级联清空。撤权后仍可凭本地归档查原交易，重播需要有效在线授权。钱包加密备份不含本地归集记录，复制数据库也不保证能在另一台设备解密。输入占用只在同一本地数据库内生效，换机或恢复旧副本前应先停用旧设备并核对全部在途交易。
 
@@ -604,3 +628,13 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 - `order_gateway_status_events.monitor_snapshot` 保存支付差异监控所需的查单与平台状态，`monitor_pending` 标记待采集记录。历史审计不回填。`platform_payment_discrepancies` 保留逐笔渠道尝试的首末证据、发现和恢复时间、复查计划。采集锁定渠道观测行和订单行，明细与告警在同一事务更新。
 
 Healthchecks.io 回传令牌保存于 `system_configs` 的 `platform_monitoring.healthchecks_token`，HetrixTools 使用 `platform_monitoring.hetrixtools_token`。两者的令牌都存入加密的 `secret_value`。
+
+## 桌面钱包的网络设置
+
+1.0.0 工作区由 [SyncStore](../wallet/src/core/sync-store.ts) 在桌面 SQLite 幂等创建 `network_nodes(wallet, network, sealed)`，联合主键为钱包 ID 和完整网络名。1.1.0 工作区沿用原表和普通节点密文格式，另加本机钱包偏好表。平台数据库没有新增表。
+
+- [WalletSync](../wallet/src/core/sync.ts) 通过系统安全存储加密 `wallet`、`network`、`nodeUrl`。只有对应网络的 Tatum 预设在同一密文中另存 `apiKey`，ETH 与 USDT-ERC20 共用同网记录，TRON 独立保存。[读取凭证](../wallet/src/core/node-credentials.ts)时复验钱包、网络和预设地址，界面只取连接信息。验证新密钥失败保留原行。切换到其他服务商时替换密文，清除设置时删除该行。使用此节点的待撤销委托处理完毕前只允许替换密钥。历史自动归集策略单独保存获准的连接，不复制密钥。
+- 1.1.2 的 [BTC 和 LTC 节点](decisions.md#d-143-btc-和-ltc-支持-tatum-节点)继续使用 `network_nodes`。同一钱包的 `bitcoin-mainnet`、`bitcoin-testnet`（Testnet3）、`litecoin-mainnet`、`litecoin-testnet` 分别保存设置。同一网络的 Tatum Core RPC 和 V4 Data API 共同使用该行的加密凭证，数据接口地址由[请求白名单](../wallet/src/core/node-credentials.ts)确定。保存前须通过[两项创世块核验](../wallet/src/core/probe-connection.ts)。原有 Esplora 记录继续有效，本次不新增本机或平台数据表。
+- `wallet_profiles(wallet, sealed)` 以钱包 ID 为主键。[钱包偏好](../wallet/src/core/profile.ts)密文封装钱包 ID 和 `profile`。其中 `name` 为本机显示名，`lowEth`、`lowTrx` 为以 wei、sun 计的十进制整数字符串，`lowCapacity` 为预计可归集笔数提醒下限。`scanMinutes` 取 0、5、15、30 或 60，0 表示仅手动查链。`targets` 按分支指纹和来源保存地址及备注，来源为空时作为币种默认地址，仅用于预填。
+- 上述本机偏好和节点凭证不写入支付配置、普通加密备份或换机包。[应用偏好](../wallet/src/preferences.ts)按系统用户另存于 `desktop-preferences-v1.json`，包括闲置锁定、最小化、关闭窗口、通知和登录启动选项，不含钱包密钥、备份密码或签名授权。
+- 1.1.1 在该偏好文件中增加布尔值 `allowRemoteDisplay`，默认 `false`。读取缺少该字段的旧文件时补入默认值并保留其他有效偏好。创建、导入和查看助记词时临时请求窗口保护，不覆盖用户保存的选择。

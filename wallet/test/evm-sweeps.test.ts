@@ -1,17 +1,22 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Transaction } from 'ethers';
 import type { EvmAction, EvmPreview, Scope } from '../src/contracts.js';
 import { encryptBackup } from '../src/core/backup.js';
 import type { EvmNode, EvmSigned, EvmSnapshot, EvmStatus } from '../src/core/evm.js';
+import { EvmRevocations, reservedForRevocations } from '../src/core/evm-revocations.js';
+import { revokeGrant, signRevoke } from '../src/core/evm-revoke-sign.js';
+import { revokeGas, type RevokeBatch, type RevokeNode } from '../src/core/evm-revoke.js';
+import { WalletSession } from '../src/core/session.js';
 import { signEvm } from '../src/core/evm-sign.js';
 import { EvmSweeps } from '../src/core/evm-sweeps.js';
 import { derivePublicAddress } from '../src/core/hd.js';
 import { activateMainnet, clearMainnet } from '../src/core/mainnet.js';
 import { contracts } from '../src/core/payment-config.js';
+import { ResourceWait } from '../src/core/sweep-errors.js';
 import { custodian } from '../src/core/sweep-journal.js';
 import { deviceKey, hash, type Binding, type Item, type Transport } from '../src/core/sync-protocol.js';
 import { scopeId, SyncStore } from '../src/core/sync-store.js';
@@ -30,7 +35,7 @@ const receipt = (fee: string, failed = false): EvmStatus => ({
     state: failed ? 'failed' : 'confirmed', confirmations: 96, height: 72, blockHash: '0x' + hash(fee), fee,
 });
 
-async function fixture(t: TestContext, token = true, mainnet = false) {
+async function fixture(t: TestContext, token = true, mainnet = false, lifetime = 3600000) {
     const currentWallet = mainnet ? newDraft({ ...setup, environment: 'mainnet' }) : wallet;
     const backup = mainnet ? await encryptBackup(currentWallet.payload, password) : encrypted;
     const { feeAddress } = feeAccounts(currentWallet);
@@ -75,8 +80,8 @@ async function fixture(t: TestContext, token = true, mainnet = false) {
         issued.set('Bearer ' + credential.token, { scope, item });
         return { scope, item };
     };
-    const { scope, item } = await register();
-    const state = { allowed: true, payerAllowed: true, timeout: false, signed: 0, approve: true, afterSign: () => {}, beforeSend: () => {},
+    const { scope, item } = await register(2, '7', 'user:42', lifetime);
+    const state = { allowed: true, payerAllowed: true, timeout: false, replayAfterPriceDrop: false, signed: 0, approve: true, afterSign: () => {}, beforeSend: () => {},
         blockHash: '0x' + hash('block'), minimum: 3, checks: 0 };
     const rpc: EvmSnapshot = { sourceWei: token ? '0' : item.evidence[0]!.units, tokenUnits: token ? item.evidence[0]!.units : '0',
         feeWei: '100000000000000000', feeNonce: 5, sourceNonce: 0, gasLimit: token ? 90000 : 21000,
@@ -98,7 +103,10 @@ async function fixture(t: TestContext, token = true, mainnet = false) {
     const sent: EvmSigned[] = [];
     const receipts = new Map<string, EvmStatus>();
     const node: EvmNode = {
-        async inspect() { return { ...rpc }; },
+        async inspect(_, locked, budget) {
+            if (locked && budget && state.replayAfterPriceDrop) throw new ResourceWait('A fresh quote would no longer require a top-up.');
+            return { ...rpc };
+        },
         async broadcast(signed, _, beforeSend, intent) {
             assert.ok(intent);
             if (mainnet) assert.ok(intent.minimum >= 12);
@@ -137,11 +145,315 @@ async function fixture(t: TestContext, token = true, mainnet = false) {
         assert.ok(result.kind === 'evmRecords');
         return result.records.find(r => r.id === id)!;
     };
-    return { plan, sign, check, register, action, run, sent, receipts, rpc, state, item, path, scope, feeAddress,
+    return { plan, sign, check, register, action, run, sent, receipts, rpc, state, item, path, scope, feeAddress, node,
+        get store() { return store; }, get sweeps() { return service; },
+        exportRecords: () => store.exportMigration(currentWallet, secrets), secrets,
         occupied: () => store.page(currentWallet, scope, 0).rows[0]?.reserved,
         restart() { service.lock(); store.close(); store = new SyncStore(path); service = create(); },
         remove() { store.remove(currentWallet, scope.id); }, lock() { service.lock(); } };
 }
+
+const sponsorDelegate = '0x' + '12'.repeat(20);
+
+test('a saved destination invalidates the manual transaction preview before signature', async t => {
+    const f = await fixture(t, false);
+    const path = f.path + '.backup';
+    await writeFile(path, encrypted);
+    const sync = new WalletSync(f.store, f.secrets, async () => undefined);
+    const session = new WalletSession({ async open() { return path; }, async save() { return; }, async saveConfig() { return; } },
+        sync, undefined, f.sweeps);
+    const passphrase = setup.passphrase;
+    assert.equal((await session.request({ kind: 'open', password, passphrase })).kind, 'opened');
+    const preview = await session.request({ ...f.action, maxFunding: '0' });
+    assert.ok(preview.kind === 'evmPreview');
+    const address = '0x' + '55'.repeat(20);
+    const saved = await session.request({ kind: 'saveTarget', fingerprint: f.scope.binding.source_fingerprint,
+        scope: f.scope.id, address, confirm: address, note: '', password, passphrase });
+    assert.equal(saved.kind, 'walletProfile');
+    const result = await session.request({ kind: 'evmConfirm', id: preview.plan.id, target, password, passphrase });
+    assert.equal(result.kind, 'error');
+    assert.equal(f.state.signed, 0);
+    assert.equal(f.sent.length, 0);
+});
+
+test('a Sepolia sponsored sweep pays from the fee account, replays only identical bytes and restores after expiry', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await fixture(t);
+    f.rpc.gasLimit = 190000;
+    const action = { ...f.action, sponsorDelegate, maxFunding: '0' };
+    const plan = await f.plan(action);
+    assert.equal(plan.step, 'token');
+    assert.equal(plan.units, f.rpc.tokenUnits);
+    assert.equal(plan.from, f.feeAddress);
+    assert.equal(plan.nonce, f.rpc.feeNonce);
+    assert.equal(plan.sourceWei, '0');
+    assert.equal(plan.funded, '0');
+    assert.deepEqual(plan.sponsor, { delegate: sponsorDelegate, deadline: Math.floor(Date.now() / 1000) + 900 });
+    f.state.timeout = true;
+    await f.sign(plan);
+    const tx = Transaction.from(f.sent[0]!.raw);
+    assert.equal(tx.type, 4);
+    assert.equal(tx.from, f.feeAddress);
+    assert.equal(tx.to, f.item.address);
+    assert.equal(tx.value, 0n);
+    assert.equal(tx.authorizationList![0]!.address, sponsorDelegate);
+    f.restart();
+    await assert.rejects(f.plan(action), /已签名|已有归集/);
+    const other = await f.register(3, '8');
+    await assert.rejects(f.plan({ ...action, id: other.scope.id, ref: other.item.ref }), /nonce/);
+    const retry = { kind: 'evmRetry', id: plan.id, nodeUrl } as const;
+    await f.sign(await f.plan(retry));
+    assert.equal(f.state.signed, 1);
+    assert.deepEqual(f.sent[1], f.sent[0]);
+    t.mock.timers.tick(900000);
+    await assert.rejects(f.plan(retry), /过期|有效期/);
+    assert.equal(f.sent.length, 2);
+    assert.equal(f.occupied(), true);
+    f.receipts.set(tx.hash!, receipt('100000000000000'));
+    const record = await f.check(plan.id);
+    assert.equal(record.state, 'confirmed');
+    assert.equal(record.next, null);
+    assert.deepEqual(record.sponsor, plan.sponsor);
+    assert.equal(record.revocation?.state, 'waiting');
+    assert.equal(record.revokeReserve, '460000000000000');
+    assert.ok(!JSON.stringify(record).includes('signature') && !JSON.stringify(record).includes(nodeUrl));
+    assert.throws(f.exportRecords, /撤销/);
+    f.store.evm.revocations.cleared(wallet.summary.id, [plan.id]);
+    const data = await f.exportRecords();
+    assert.ok(!JSON.stringify(data).includes(nodeUrl));
+    const restored = new SyncStore(':memory:');
+    t.after(() => restored.close());
+    await restored.importMigration(wallet, data, f.secrets);
+    assert.deepEqual(restored.evm.ids(wallet.summary.id), [plan.id]);
+    const changed = structuredClone(data) as { evm: { archive: { intent: { sponsor: { deadline: number } } } }[] };
+    changed.evm[0]!.archive.intent.sponsor.deadline++;
+    assert.throws(() => restored.inspectMigration(wallet, changed));
+    const stale = structuredClone(data) as { evm: { archive: { created: string } }[] };
+    stale.evm[0]!.archive.created = new Date().toISOString();
+    assert.throws(() => restored.inspectMigration(wallet, stale));
+});
+
+async function cleanupFixture(t: TestContext) {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await fixture(t);
+    const key = wallet.summary.id;
+    const alerts: string[] = [];
+    const broadcasts: RevokeBatch[] = [];
+    const state = { calls: 0, lost: false, stop: false, wait: false, status: { state: 'unknown' } as EvmStatus, limit: 10 };
+    f.rpc.gasLimit = 190000;
+    const action = { ...f.action, sponsorDelegate, maxFunding: '0' };
+    const rpc: RevokeNode = {
+        async inspectRevoke(items) {
+            if (state.wait) throw new ResourceWait('Waiting for lower gas prices.');
+            return { plan: { items, nonce: f.rpc.feeNonce, gasLimit: revokeGas(items.length),
+                maxFeePerGas: f.rpc.maxFeePerGas, maxPriorityFeePerGas: f.rpc.maxPriorityFeePerGas }, cleared: [] };
+        },
+        async broadcastRevoke(batch, guard) {
+            guard();
+            assert.equal(f.store.evm.revocations.pending(key)[0]?.txid, batch.signed.txid);
+            broadcasts.push(batch);
+            if (state.lost) throw new Error('lost response');
+        },
+        async revokeStatus(batch) {
+            return { status: state.status, cleared: state.status.state === 'confirmed'
+                ? batch.plan.items.slice(0, state.limit).map(item => item.id) : [] };
+        },
+    };
+    const create = () => new EvmRevocations(f.store, f.secrets, {
+        grant: revokeGrant, alert(message) { alerts.push(message); },
+        async sign(request) {
+            state.calls++;
+            const signed = await signRevoke(request);
+            if (state.stop) runner.lock();
+            return signed;
+        },
+    }, url => { assert.equal(url, nodeUrl); return { ...rpc, status: f.node.status }; });
+    let runner = create();
+    const resume = () => runner.resume(wallet, encrypted, password, setup.passphrase);
+    const issue = async (index: number, failed = false) => {
+        const { item } = await f.register(index);
+        const plan = await f.plan({ ...action, ref: item.ref });
+        await f.sign(plan);
+        const paid = f.sent.at(-1)!;
+        assert.deepEqual(Object.keys(paid).sort(), ['raw', 'txid']);
+        f.receipts.set(paid.txid, receipt('120000000000000', failed));
+        f.rpc.feeNonce++;
+        await f.check(plan.id);
+        return plan.id;
+    };
+    return { f, action, alerts, broadcasts, state, issue, resume, get runner() { return runner; },
+        tick: () => runner.tick(wallet),
+        info: (id: string) => f.store.evm.revocations.info(key, id)!,
+        restart() { runner.lock(); f.restart(); runner = create(); } };
+}
+
+test('a hidden session starts the ten minute timer at finality, then verifies the revoke before releasing the address', async t => {
+    const c = await cleanupFixture(t);
+    const { f, action, broadcasts, state } = c;
+    const plan = await f.plan(action);
+    await f.sign(plan);
+    const path = f.path + '.backup';
+    await writeFile(path, encrypted);
+    const session = new WalletSession({ async open() { return path; }, async save() { return undefined; }, async saveConfig() { return undefined; } },
+        undefined, undefined, undefined, undefined, undefined, undefined, undefined, c.runner);
+    assert.equal((await session.request({ kind: 'open', password, passphrase: setup.passphrase })).kind, 'opened');
+    assert.ok(session.hide() && session.cleanupOnly && session.needsScreenLock);
+    const guard = await session.request({ kind: 'lockView' });
+    assert.ok(guard.kind === 'guarded' && guard.running && guard.cleanupOnly && !guard.needsBackup);
+    session.pauseAutomation();
+    assert.deepEqual(await session.request({ kind: 'sources' }), guard);
+    t.mock.timers.tick(1200000);
+    f.receipts.set(f.sent[0]!.txid, { state: 'pending' });
+    await session.tick();
+    assert.equal(c.info(plan.id).state, 'watching');
+    assert.equal(state.calls, 0);
+    t.mock.timers.tick(30000);
+    f.rpc.feeNonce++;
+    f.receipts.set(f.sent[0]!.txid, receipt('120000000000000'));
+    await session.tick();
+    assert.deepEqual(c.info(plan.id), { state: 'waiting', readyAt: Date.now() });
+    assert.equal(await reservedForRevocations(f.store, f.secrets, wallet), 460000000000000n);
+    t.mock.timers.tick(599999);
+    await session.tick();
+    assert.equal(state.calls, 0);
+    t.mock.timers.tick(1);
+    await session.tick();
+    assert.equal(broadcasts.length, 1, c.alerts.join());
+    assert.equal(c.info(plan.id).state, 'pending');
+    assert.equal(session.finished, false);
+    const other = await f.register(3);
+    await assert.rejects(f.plan({ ...action, ref: other.item.ref }), /正在撤销/);
+    state.status = receipt('250000000000000');
+    t.mock.timers.tick(30000);
+    await session.tick();
+    assert.equal(c.info(plan.id).state, 'cleared');
+    assert.equal(c.info(plan.id).fee, state.status.fee);
+    assert.equal(session.finished, true);
+    assert.equal((await session.request({ kind: 'unlockView', password })).kind, 'opened');
+    session.lock();
+    assert.equal(await reservedForRevocations(f.store, f.secrets, wallet), 0n);
+    assert.equal(broadcasts.length, 1);
+});
+
+test('ten final Sepolia orders include a revert in one batch and track skipped authorizations separately', async t => {
+    const c = await cleanupFixture(t);
+    const { f, broadcasts, state } = c;
+    for (let i = 0; i < 9; i++) await c.issue(i + 2, i === 0);
+    await c.resume();
+    await c.tick();
+    assert.equal(state.calls, 0);
+    const last = await c.issue(11);
+    await Promise.all([c.tick(), c.tick()]);
+    assert.equal(broadcasts.length, 1, c.alerts.join());
+    const batch = broadcasts[0]!;
+    assert.equal(batch.plan.items.length, 10);
+    assert.equal(batch.plan.items[9]!.id, last);
+    assert.equal(Transaction.from(batch.signed.raw).gasLimit, 271000n);
+    state.limit = 9;
+    state.status = receipt('900000000000000');
+    t.mock.timers.tick(30000);
+    await c.tick();
+    assert.equal(c.info(last).state, 'conflict');
+    assert.equal(c.info(batch.plan.items[0]!.id).state, 'cleared');
+    assert.equal(f.store.evm.read(wallet.summary.id, batch.plan.items[0]!.id).status.state, 'failed');
+    assert.equal(await reservedForRevocations(f.store, f.secrets, wallet), 0n);
+    assert.match(c.alerts.join(), /部分地址/);
+    state.limit = 10;
+    t.mock.timers.tick(30000);
+    await c.tick();
+    assert.equal(c.info(last).state, 'cleared');
+    assert.equal(state.calls, 1);
+    assert.equal(c.runner.active, false);
+});
+
+test('an unaffordable removal retains the original deadline and retries without signing a replacement sweep', async t => {
+    const c = await cleanupFixture(t);
+    const id = await c.issue(2);
+    await c.resume();
+    const readyAt = Date.now();
+    c.state.wait = true;
+    t.mock.timers.tick(600000);
+    await c.tick();
+    assert.deepEqual(c.info(id), { state: 'waiting', readyAt });
+    assert.equal(c.state.calls, 0);
+    assert.match(c.alerts.join(), /费率/);
+    c.state.wait = false;
+    t.mock.timers.tick(30000);
+    await c.tick();
+    assert.equal(c.broadcasts.length, 1);
+    assert.equal(c.f.sent.length, 1);
+    assert.equal(c.info(id).state, 'pending');
+});
+
+test('a lock aborts signing, restart preserves deadlines and lost responses replay only identical signed bytes', async t => {
+    const c = await cleanupFixture(t);
+    const { state, broadcasts, f } = c;
+    const id = await c.issue(2);
+    const second = await f.register(3);
+    f.rpc.feeWei = '2800000000000000';
+    await assert.rejects(f.plan({ ...c.action, ref: second.item.ref }), /待撤销委托/);
+    await c.resume();
+    state.stop = true;
+    t.mock.timers.tick(600000);
+    await c.tick();
+    assert.equal(c.info(id).state, 'waiting');
+    assert.equal(state.calls, 1);
+    assert.equal(broadcasts.length, 0);
+    c.restart();
+    state.stop = false;
+    state.lost = true;
+    await c.resume();
+    await c.tick();
+    assert.equal(broadcasts.length, 1, c.alerts.join());
+    assert.equal(c.info(id).state, 'pending');
+    c.restart();
+    await c.resume();
+    await c.tick();
+    assert.equal(broadcasts.length, 1);
+    state.lost = false;
+    t.mock.timers.tick(60000);
+    await c.tick();
+    assert.equal(broadcasts.length, 2);
+    assert.deepEqual(broadcasts[0], broadcasts[1]);
+    state.status = { state: 'conflict' };
+    t.mock.timers.tick(60000);
+    await c.tick();
+    state.status = { state: 'unknown' };
+    t.mock.timers.tick(60000);
+    await c.tick();
+    assert.equal(c.info(id).state, 'conflict');
+    assert.equal(broadcasts.length, 2);
+    assert.equal(state.calls, 2);
+    assert.match(c.alerts.join(), /暂停重播/);
+});
+
+test('sponsorship cannot silently turn into funding or sign against a stale fee account', async t => {
+    const f = await fixture(t);
+    const action = { ...f.action, sponsorDelegate, maxFunding: '0' };
+    await assert.rejects(f.plan({ ...f.action, sponsorDelegate }), /不能同时/);
+    await assert.rejects(f.plan({ ...action, allowTopUp: false }), /不能同时/);
+    for (const address of [f.item.address, f.feeAddress, target, contract, '']) {
+        await assert.rejects(f.plan({ ...action, sponsorDelegate: address }), /受限归集合约/);
+    }
+    f.rpc.gasLimit = 190000;
+    f.rpc.feeWei = '1';
+    await assert.rejects(f.plan(action), ResourceWait);
+    f.rpc.feeWei = '10000000000000000';
+    await assert.rejects(f.plan({ ...action, maxCost: '1' }), ResourceWait);
+    const plan = await f.plan(action);
+    f.rpc.feeNonce++;
+    await assert.rejects(f.sign(plan), /已变化/);
+    assert.equal(f.state.signed, 0);
+    f.state.afterSign = () => { f.rpc.feeWei = '1'; };
+    await assert.rejects(f.sign(await f.plan(action)), /已变化/);
+    assert.equal(f.sent.length, 0);
+    assert.equal(f.occupied(), false);
+    const eth = await fixture(t, false);
+    await assert.rejects(eth.plan({ ...eth.action, sponsorDelegate, maxFunding: '0' }), /仅限/);
+    const mainnet = await fixture(t, true, true);
+    activateMainnet(mainnet.scope, { auto: false, delegate: false, fund: true });
+    await assert.rejects(mainnet.plan({ ...mainnet.action, sponsorDelegate, maxFunding: '0' }), /仅限/);
+});
 
 test('mainnet ERC20 requires funding permission and rechecks the custodian, payer and grant before publication', async t => {
     const f = await fixture(t, true, true);
@@ -290,6 +602,96 @@ test('unconfirmed shared Gas payer blocks a second merchant while source selecti
     assert.equal(f.sent.length, 1);
 });
 
+async function confirmedFunding(t: TestContext, limits: { allowTopUp?: boolean; maxFunding?: string; maxCost?: string }) {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await fixture(t, true, false, 6 * 3_600_000);
+    const fund = await f.plan({ ...f.action, ...limits });
+    await f.sign(fund);
+    t.mock.timers.tick(60_000);
+    f.receipts.set(f.sent[0]!.txid, receipt('42000000000000'));
+    await f.check(fund.id);
+    f.rpc.sourceWei = fund.units;
+    f.rpc.feeNonce++;
+    f.rpc.maxFeePerGas = '11000000000';
+    return { ...f, next: { kind: 'evmNext', id: fund.id, nodeUrl } as const };
+}
+
+test('a single opt-in top-up waits an hour from confirmation and preserves its nonce, recovery and refund history', async t => {
+    const f = await confirmedFunding(t, { allowTopUp: true });
+    t.mock.timers.tick(3_599_999);
+    await assert.rejects(f.plan(f.next), ResourceWait);
+    t.mock.timers.tick(1);
+    f.restart();
+    const gap = await f.plan(f.next);
+    assert.equal(gap.step, 'fund');
+    assert.equal(gap.allowTopUp, true);
+    assert.equal(gap.funded, '900000000000000');
+    assert.equal(gap.spent, '42000000000000');
+    assert.equal(gap.units, '90000000000000');
+    assert.equal(gap.nonce, 6);
+    f.state.timeout = true;
+    await f.sign(gap);
+    f.restart();
+    await assert.rejects(f.plan(f.next));
+    await assert.rejects(f.plan({ ...f.next, id: gap.id }), /确认/);
+    f.state.timeout = false;
+    f.state.replayAfterPriceDrop = true;
+    await f.sign(await f.plan({ kind: 'evmRetry', id: gap.id, nodeUrl }));
+    f.state.replayAfterPriceDrop = false;
+    assert.deepEqual(f.sent[2], f.sent[1]);
+    assert.equal(f.state.signed, 2);
+
+    f.receipts.set(f.sent[1]!.txid, receipt('55000000000000'));
+    await f.check(gap.id);
+    f.rpc.feeNonce++;
+    f.rpc.sourceWei = '990000000000000';
+    f.rpc.maxFeePerGas = '12000000000';
+    t.mock.timers.tick(3_600_000);
+    const onward = { ...f.next, id: gap.id };
+    await assert.rejects(f.plan(onward), ResourceWait);
+    f.rpc.maxFeePerGas = '11000000000';
+    const token = await f.plan(onward);
+    assert.equal(token.step, 'token');
+    assert.equal(token.funded, '990000000000000');
+    assert.equal(token.spent, '97000000000000');
+    await f.sign(token);
+    f.receipts.set(f.sent[3]!.txid, receipt('100000000000000'));
+    f.rpc.sourceWei = '890000000000000';
+    f.rpc.sourceNonce++;
+    f.rpc.tokenUnits = '0';
+    f.rpc.gasLimit = 21000;
+    const refund = await f.plan({ ...f.next, id: token.id });
+    assert.equal(refund.units, '659000000000000');
+    assert.equal(refund.spent, '197000000000000');
+    await f.sign(refund);
+
+    const data = await f.exportRecords();
+    const restored = new SyncStore(':memory:');
+    t.after(() => restored.close());
+    await restored.importMigration(wallet, data, f.secrets);
+    assert.deepEqual(restored.evm.ids(wallet.summary.id), [refund.id, token.id, gap.id, f.next.id]);
+    await restored.exportMigration(wallet, f.secrets);
+    const changed = structuredClone(data) as { evm: { archive: { intent: { allowTopUp: boolean } } }[] };
+    changed.evm[0]!.archive.intent.allowTopUp = false;
+    assert.throws(() => restored.inspectMigration(wallet, changed));
+});
+
+for (const [name, limits] of [
+    ['default denial', {}],
+    ['cumulative funding', { allowTopUp: true, maxFunding: '989999999999999' }],
+    ['combined gas', { allowTopUp: true, maxCost: '1262999999999999' }],
+] as const) {
+    test('an ERC20 top-up respects ' + name + ' and never blocks a later affordable transfer', async t => {
+        const f = await confirmedFunding(t, limits);
+        t.mock.timers.tick(3_600_000);
+        await assert.rejects(f.plan(f.next), ResourceWait);
+        await assert.rejects(f.plan({ ...f.next, allowTopUp: true } as EvmAction));
+        assert.equal(f.sent.length, 1);
+        f.rpc.maxFeePerGas = '10000000000';
+        assert.equal((await f.plan(f.next)).step, 'token');
+    });
+}
+
 test('funding is capped and a smaller gap, revoked permission or changed proof stops publication', async t => {
     const f = await fixture(t);
     await assert.rejects(f.plan({ ...f.action, maxFunding: '0' }), /上限/);
@@ -312,7 +714,7 @@ test('funding is capped and a smaller gap, revoked permission or changed proof s
 test('new-address funding signs the estimated gas within the original funding and total fee budgets', async t => {
     const f = await fixture(t);
     f.rpc.fundingGasLimit = 207391;
-    await assert.rejects(f.plan({ ...f.action, maxCost: '2000000000000000' }), /预算/);
+    await assert.rejects(f.plan({ ...f.action, maxCost: '2000000000000000' }), ResourceWait);
     await assert.rejects(f.plan({ ...f.action, maxFunding: '899999999999999' }), /上限/);
     const plan = await f.plan();
     assert.equal(plan.gasLimit, 207391);

@@ -1,4 +1,4 @@
-import { test, type TestContext } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -7,7 +7,6 @@ import { join, resolve } from 'node:path';
 import { _electron, type ElectronApplication } from 'playwright-core';
 import type { Action, AddressPage, EvmRecord, EvmView, Result, Scope, SweepRecord, SweepView } from '../src/contracts.js';
 import type { TronRecord, TronView } from '../src/contracts.js';
-import type { AutoReport, AutoTrial } from '../src/core/auto-types.js';
 import { derivePublicAddress } from '../src/core/hd.js';
 import { newDraft, restoreBackup } from '../src/core/wallet.js';
 import { encryptBackup, writeBackupFile } from '../src/core/backup.js';
@@ -54,7 +53,7 @@ test('Electron: create, confirm, encrypt, inspect branches, lock and recover by 
     }
     await click('networks');
     assert.equal(await page.locator('.network-sheet tbody tr').count(), 5);
-    assert.equal(await page.getByText('未开放', { exact: true }).count(), 5);
+    assert.deepEqual(await page.locator('.network-sheet tbody th').allTextContents(), ['BTC', 'LTC', 'ETH', 'USDT · ERC20', 'USDT · TRC20']);
     assert.equal(await page.locator('#lock').isVisible(), false);
     assert.ok(await page.evaluate(() => document.body.scrollWidth <= window.innerWidth));
     if (process.env.WALLET_PREVIEW_DIR) {
@@ -62,6 +61,7 @@ test('Electron: create, confirm, encrypt, inspect branches, lock and recover by 
     }
     await click('home');
     await click('new');
+    await page.locator('#name').waitFor();
     assert.equal(await page.locator('#networks').isVisible(), false);
     await fill('name', '离线测试钱包');
     await submit();
@@ -92,9 +92,12 @@ test('Electron: create, confirm, encrypt, inspect branches, lock and recover by 
     assert.equal(restored.summary.id, id);
     const branches = page.locator('#branches button');
     assert.equal(await branches.count(), 5);
+    assert.equal(await page.evaluate(async () => (await window.wallet.request({ kind: 'autoStatus' })).kind), 'error');
+    assert.equal(await page.locator('#autoCenter, #automationMenu, #pairMenu, #settingsMenu').count(), 0);
     for (let i = 0; i < 5; i++) {
         await branches.nth(i).click();
         assert.equal(await page.locator('#addresses div').count(), 3);
+        await page.locator('#branchDetails > summary').click();
         await fill('index', '2147483647');
         await page.locator('.lookup button').click();
         await page.locator('#result:not(:empty)').waitFor();
@@ -103,9 +106,11 @@ test('Electron: create, confirm, encrypt, inspect branches, lock and recover by 
     if (process.env.WALLET_PREVIEW_DIR) {
         await page.screenshot({ path: join(process.env.WALLET_PREVIEW_DIR, 'overview.png') });
     }
+    await page.locator('#actionsMenu > summary').click();
     await click('copy');
     await page.getByText(/已校验加密副本/).waitFor();
     assert.ok((await readFile(file)).equals(await readFile(second)));
+    await page.locator('#actionsMenu > summary').click();
     await click('exportConfig');
     assert.match(await page.locator('#submit').innerText(), /3 项配置/);
     await fill('sepolia', '0xdac17f958d2ee523a2206206994597c13d831ec7');
@@ -124,7 +129,19 @@ test('Electron: create, confirm, encrypt, inspect branches, lock and recover by 
     assert.equal(data.entries.length, 5);
     assert.ok(data.entries[4].config.extended_public_key === restored.branches[4]!.xpub);
     assert.ok(!await page.evaluate(() => document.body.innerText.includes('tpub')));
-    await click('lock');
+    await page.locator('#actionsMenu > summary').click();
+    await click('lockView');
+    await page.locator('#unlockPassword').waitFor();
+    assert.equal(await page.locator('#id').count(), 0);
+    assert.equal(await page.evaluate(async () => (await window.wallet.request({ kind: 'walletProfile' })).kind), 'guarded');
+    await fill('unlockPassword', password + 'x');
+    await click('unlockView');
+    await page.getByText(/钱包密码不正确/).waitFor();
+    await fill('unlockPassword', password);
+    await click('unlockView');
+    assert.equal(await page.locator('#id').innerText(), id);
+    await page.locator('#actionsMenu > summary').click();
+    await click('emergency');
     await click('open');
     await fill('password', password + 'x');
     await submit();
@@ -230,6 +247,7 @@ test('offline migration between separate Electron profiles requires review and p
             await page.locator('#open').click();
             await page.locator('#password').fill(password);
             await page.locator('#submit').click();
+            await page.locator('#actionsMenu > summary').click();
             await page.locator('#moveOut').click();
             await page.locator('#moveAgain').fill(transfer);
         } else await page.locator('#moveIn').click();
@@ -288,20 +306,31 @@ test('a separate desktop profile opens a Node-created encrypted wallet only with
     assert.match(await page.locator('summary').innerText(), /仍生效/);
     await page.locator('#submit').click();
     assert.equal(await page.locator('#id').innerText(), draft.summary.id);
+    await page.locator('#preferences').click();
     await page.locator('#mainnetSettings').click();
-    assert.match(await page.locator('#mainnetHint').innerText(), /主网签名、广播、补费和自动归集均关闭/);
-    assert.deepEqual(await page.locator('#mainnetFees code').allTextContents(),
-        [draft.mainnetFees!.feeAddress, draft.mainnetFees!.tronFeeAddress]);
+    assert.match(await page.locator('#mainnetHint').innerText(), /主网签名、广播和补费均关闭/);
+    assert.equal(await page.locator('#mainnetFees').count(), 0);
     assert.equal(await page.locator('#mainnetRows button').count(), 0);
     assert.equal(await page.evaluate(async () => (await window.wallet.request({ kind: 'mainnetAuthorize', id: 'a'.repeat(64),
         permissions: { auto: true, fund: true, delegate: true } })).kind), 'error');
     await page.locator('#back').click();
     for (const [i, branch] of draft.branches.entries()) {
         await page.locator('#branches button').nth(i).click();
+        await page.locator('#branchDetails > summary').click();
+        await page.locator('#branchDetails details summary').click();
+        assert.ok((await page.locator('#path').innerText()).includes(branch.path));
         assert.equal(await page.locator('#fingerprint').innerText(), branch.fingerprint);
         const rows = await page.locator('#addresses div').allTextContents();
         assert.deepEqual(rows, branch.addresses.map((address, position) => '/' + position + address));
+        if (branch.asset === 'USDT') {
+            await page.locator('#manageFees').click();
+            const fees = draft.mainnetFees!;
+            assert.equal(await page.locator('#fees .address-card code').innerText(),
+                branch.network === 'ethereum-mainnet' ? fees.feeAddress : fees.tronFeeAddress);
+            await page.locator('#back').click();
+        }
     }
+    await page.locator('#actionsMenu > summary').click();
     await page.locator('#exportConfig').click();
     await page.getByText(/已导出 5 项/).waitFor();
     const exported = JSON.parse(await readFile(config, 'utf8'));
@@ -323,7 +352,8 @@ test('a separate desktop profile opens a Node-created encrypted wallet only with
     await app.evaluate(({ dialog }, file) => {
         dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
     }, manifest);
-    await page.locator('#sync').click();
+    await page.locator('#preferences').click();
+    await page.locator('#pairSettings').click();
     await page.locator('#origin').fill('https://other.example.test');
     await page.locator('#manifest').click();
     await page.getByText(/手动输入的站点与资料不一致/).waitFor();
@@ -337,9 +367,157 @@ test('a separate desktop profile opens a Node-created encrypted wallet only with
     assert.match(records, /1\.000000000000000001 ETH/);
     assert.match(records, /尚未核实/);
     assert.equal(await page.locator('#refresh').isVisible(), false);
-    await page.locator('#lock').click();
+    await page.locator('#actionsMenu > summary').click();
+    await page.locator('#emergency').click();
     await page.locator('#new').waitFor();
     assert.equal(await page.evaluate(async () => (await window.wallet.request({ kind: 'sources' })).kind), 'error');
+    assert.equal(await page.evaluate(async () => (await window.wallet.request({ kind: 'networkSettings' })).kind), 'error');
+});
+
+test('Electron UI with stubbed IPC: network defaults follow the wallet, share Sepolia and allow one-off scans', { timeout: 60000 }, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'sscpay-networks-ui-'));
+    let app: ElectronApplication | undefined;
+    t.after(async () => {
+        try { await app?.close(); }
+        finally { await rm(dir, { recursive: true, force: true }); }
+    });
+    const application = app = await _electron.launch({
+        executablePath: createRequire(import.meta.url)('electron') as string,
+        args: [resolve('.'), '--user-data-dir=' + join(dir, 'profile')], timeout: 20000,
+    });
+    const page = await application.firstWindow();
+    page.setDefaultTimeout(8000);
+    await page.bringToFront();
+    const wallet = (name: string) => newDraft({ name, environment: 'testnet', passphrase: '' }).summary;
+    const first = wallet('测试钱包一');
+    const other = wallet('测试钱包二');
+    const eth = first.branches.find(b => b.asset === 'ETH')!;
+    const token = first.branches.find(b => b.asset === 'USDT' && b.network === eth.network)!;
+    const btc = first.branches.find(b => b.asset === 'BTC')!;
+    const rpc = 'https://ethereum-sepolia-rpc.publicnode.com';
+    const explorer = 'https://bitcoin.example.test/api';
+    const temporary = 'https://alternate.example.test/sepolia';
+    const requests = await application.evaluateHandle(({ ipcMain }, { first, other, temporary, eth }) => {
+        const nodes: Record<string, string> = {};
+        const checked: string[][] = [];
+        const saved: string[][] = [];
+        let current: typeof first | undefined;
+        ipcMain.removeHandler('wallet:request');
+        ipcMain.handle('wallet:request', (_event, action: Action): Result => {
+            switch (action.kind) {
+                case 'open':
+                    current = action.password === 'second-wallet-test' ? other : first;
+                    return { kind: 'opened', summary: current };
+                case 'lock':
+                    current = undefined;
+                    return { kind: 'locked' };
+                case 'networkSettings':
+                    if (current) return { kind: 'networkSettings', nodes: current === first ? nodes : {} };
+                    break;
+                case 'walletProfile':
+                case 'dashboard': return { kind: 'cancelled' };
+                case 'saveNetwork':
+                    if (current !== first || !first.branches.some(b => b.network === action.network)) break;
+                    saved.push([action.network, action.nodeUrl]);
+                    if (action.nodeUrl) nodes[action.network] = action.nodeUrl;
+                    else delete nodes[action.network];
+                    return { kind: 'networkSettings', nodes };
+                case 'testNetwork':
+                    checked.push([action.network, action.nodeUrl]);
+                    return { kind: 'networkChecked' };
+                case 'scanLocal':
+                    if (current === first && action.fingerprint === eth.fingerprint && action.nodeUrl === temporary) {
+                        return { kind: 'error', message: '临时节点暂时不可用' };
+                    }
+                    break;
+            }
+            return { kind: 'error', message: '非预期的网络配置请求' };
+        });
+        return { checked, saved };
+    }, { first, other, temporary, eth });
+    const click = (id: string) => page.locator('#' + id).click();
+    const open = async (second = false) => {
+        await click('open');
+        await page.locator('#password').fill(second ? 'second-wallet-test' : 'first-wallet-test');
+        await click('submit');
+        assert.equal(await page.locator('#id').innerText(), second ? other.id : first.id);
+    };
+    const network = page.locator('#connectionNetwork');
+    const url = page.locator('#connectionUrl');
+    const asset = page.locator('#scanAsset');
+    const endpoint = page.locator('#endpoint');
+    const configure = async (index: number) => {
+        await page.locator('#branches button').nth(index).click();
+        await click('networkSettings');
+        assert.equal(await network.inputValue(), first.branches[index]!.network);
+    };
+    await open();
+    await configure(2);
+    await click('publicChoice');
+    await click('usePublicNode');
+    await page.locator('#notice.success').waitFor();
+    assert.deepEqual(await requests.jsonValue(), { checked: [], saved: [[eth.network, rpc]] });
+    await click('testNetwork');
+    await page.locator('#connectionFeedback').filter({ hasText: '网络匹配' }).waitFor();
+    assert.deepEqual((await requests.jsonValue()).checked, [[eth.network, rpc]]);
+    await click('back');
+    await configure(0);
+    assert.equal(await url.isVisible(), false);
+    await click('customChoice');
+    assert.equal(await url.inputValue(), '');
+    await url.fill(explorer);
+    await click('saveNetwork');
+    await page.locator('#notice.success').waitFor();
+    await click('back');
+    await click('scanWallet');
+    await asset.selectOption(eth.fingerprint);
+    assert.equal(await endpoint.inputValue(), rpc);
+    assert.equal(await endpoint.isVisible(), false);
+    assert.equal(await page.locator('#editConnection, #usePublicNode').count(), 0);
+    await asset.selectOption(btc.fingerprint);
+    assert.equal(await endpoint.inputValue(), explorer);
+    await asset.selectOption(token.fingerprint);
+    assert.equal(await endpoint.inputValue(), rpc);
+    assert.equal(await endpoint.isVisible(), false);
+    assert.equal(await page.locator('#contract').isVisible(), true);
+
+    await page.locator('#actionsMenu > summary').click();
+    await click('emergency');
+    await open(true);
+    await click('scanWallet');
+    await asset.selectOption(other.branches.find(b => b.asset === 'ETH')!.fingerprint);
+    assert.equal(await endpoint.inputValue(), '');
+    assert.equal(await endpoint.isVisible(), true);
+    await page.locator('#actionsMenu > summary').click();
+    await click('emergency');
+    await open();
+    await configure(0);
+    await click('customChoice');
+    assert.equal(await url.inputValue(), explorer);
+    await click('back');
+    await configure(3);
+    await click('clearNetwork');
+    await page.locator('#notice.success').waitFor();
+    await page.locator('#actionsMenu > summary').click();
+    await click('emergency');
+    await open();
+    await click('scanWallet');
+    await asset.selectOption(token.fingerprint);
+    assert.equal(await endpoint.inputValue(), '');
+    assert.equal(await endpoint.isVisible(), true);
+    await asset.selectOption(eth.fingerprint);
+    await endpoint.fill(temporary);
+    await click('startScan');
+    await page.getByText('临时节点暂时不可用', { exact: true }).waitFor();
+    await asset.selectOption(btc.fingerprint);
+    assert.equal(await endpoint.inputValue(), explorer);
+    await asset.selectOption(eth.fingerprint);
+    assert.equal(await endpoint.inputValue(), '');
+    assert.deepEqual(await requests.jsonValue(), {
+        checked: [[eth.network, rpc]],
+        saved: [[eth.network, rpc], [btc.network, explorer], [eth.network, '']],
+    });
+    await requests.dispose();
 });
 
 function sweepFixture(environment: 'testnet' | 'mainnet') {
@@ -406,6 +584,10 @@ test('Electron UI with stubbed IPC: only eligible independent or paired testnet 
         ipcMain.handle('wallet:request', (_event, action: Action): Result => {
             switch (action.kind) {
                 case 'open': return { kind: 'opened', summary: wallet.summary };
+                case 'preferences':
+                case 'walletProfile':
+                case 'dashboard': return { kind: 'cancelled' };
+                case 'networkSettings': return { kind: 'networkSettings', nodes: { [wallet.data.scope.binding.network]: nodeUrl } };
                 case 'lock':
                     wallet = mainnet;
                     return { kind: 'locked' };
@@ -471,11 +653,11 @@ test('Electron UI with stubbed IPC: only eligible independent or paired testnet 
     await click('scanWallet');
     assert.equal(await page.locator('#first').inputValue(), '2');
     assert.equal(await page.locator('#last').inputValue(), '21');
-    assert.match(await page.locator('#nodeType').innerText(), /Esplora/);
-    await fill('endpoint', nodeUrl);
+    assert.equal(await page.locator('#endpoint').isVisible(), false);
+    assert.equal(await page.locator('#endpoint').inputValue(), nodeUrl);
     await click('startScan');
     await page.locator('#selection').waitFor();
-    assert.match(await page.locator('#scopeInfo').innerText(), /独立钱包.*收款索引 2-21/);
+    assert.match(await page.locator('#scopeInfo').innerText(), /独立钱包.*收款地址编号 2-21/);
     assert.match(await page.locator('#subtotal').innerText(), /0\.001 BTC/);
     assert.match(await page.locator('#records').innerText(), /新增来款/);
     assert.equal(await choices.count(), 1);
@@ -483,11 +665,18 @@ test('Electron UI with stubbed IPC: only eligible independent or paired testnet 
     await click('refresh');
     assert.ok(await page.locator('#first').isEditable() === false);
     await click('back');
-    await click('back');
-    await click('sweepStart');
+    await click('preferences');
+    await click('pairSettings');
     await page.getByText('查看清单', { exact: true }).click();
     await readOnly();
     await click('back');
+    await page.locator('#pairData').waitFor();
+    await click('back');
+    await click('sweepStart');
+    await page.locator('#manualSweep').waitFor();
+    assert.equal(await page.locator('#pair, #pairData, #manifest, #origin').count(), 0);
+    assert.equal(await page.getByText('查看清单', { exact: true }).count(), 0);
+    assert.equal(await page.locator('#sources .scope').count(), 1);
     await page.getByText('继续同步', { exact: true }).click();
     await page.locator('#selection').waitFor();
     assert.equal(await page.locator('#records article').count(), 3);
@@ -498,7 +687,8 @@ test('Electron UI with stubbed IPC: only eligible independent or paired testnet 
     assert.match(await page.locator('#selectionHint').innerText(), /1\/5 个地址，1\/20 个输入/);
     await click('prepare');
     await fill('target', target);
-    await fill('nodeUrl', nodeUrl);
+    assert.equal(await page.locator('#nodeUrl').inputValue(), nodeUrl);
+    assert.equal(await page.locator('#nodeUrl').isVisible(), false);
     await fill('rate', '5');
     await fill('fee', '1000');
     await click('preview');
@@ -523,13 +713,18 @@ test('Electron UI with stubbed IPC: only eligible independent or paired testnet 
     const records = await page.locator('#records').innerText();
     assert.match(records, /等待确认/);
     assert.ok(records.includes(record.txid) && records.includes(target));
-    await click('lock');
+    await page.locator('#actionsMenu > summary').click();
+    await click('emergency');
     await open();
-    assert.equal(await page.locator('#sweepStart').isVisible(), false);
+    await click('sweepStart');
+    await page.locator('#manualSweep').waitFor();
+    assert.equal(await page.locator('#sources .scope').count(), 0);
+    assert.equal(await page.locator('#pair, #pairData, #manifest, #origin').count(), 0);
+    await click('back');
     await click('sweepLog');
     await page.getByText(/结果未知　·/).waitFor();
     assert.equal(await page.getByText('核对并重播原交易').count(), 0);
-    await fill('nodeUrl', nodeUrl);
+    assert.equal(await page.locator('#nodeUrl').inputValue(), nodeUrl);
     await page.getByText('重新查链', { exact: true }).click();
     await page.getByText(/已确认　·/).waitFor();
     await click('back');
@@ -539,7 +734,9 @@ test('Electron UI with stubbed IPC: only eligible independent or paired testnet 
     await click('evmLog');
     await page.getByRole('heading', { name: 'Ethereum 主网 归集记录' }).waitFor();
     await click('back');
-    await click('sync');
+    await click('preferences');
+    await click('pairSettings');
+    await page.locator('#origin').waitFor();
     assert.equal(await page.locator('#evmLog').isVisible(), true);
     assert.equal(await page.locator('#tronLog').isVisible(), true);
     await page.getByText('继续同步', { exact: true }).click();
@@ -563,8 +760,8 @@ test('Electron UI with stubbed IPC: only eligible independent or paired testnet 
     assert.match(channelRows, /订单商户 #8 · 分配 #52/);
 });
 
-async function pairedAutoSetup(t: TestContext, mode: 'continuous' | 'unattended', owner: 'channel' | 'merchant' = 'channel') {
-    const dir = await mkdtemp(join(tmpdir(), 'sscpay-' + mode + '-'));
+test('Electron UI: permanent pairing permits manual mainnet authorization without starting automatic collection', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'sscpay-permanent-pairing-'));
     let app: ElectronApplication | undefined;
     t.after(async () => {
         try { await app?.close(); }
@@ -572,149 +769,53 @@ async function pairedAutoSetup(t: TestContext, mode: 'continuous' | 'unattended'
     });
     app = await _electron.launch({
         executablePath: createRequire(import.meta.url)('electron') as string,
-        args: [resolve('.'), '--user-data-dir=' + join(dir, 'profile')],
-        timeout: 20000,
+        args: [resolve('.'), '--user-data-dir=' + join(dir, 'profile')], timeout: 20000,
     });
     const { summary, data: { scope } } = sweepFixture('mainnet');
-    if (owner === 'channel') scope.binding.merchant_id = 'channel';
-    else scope.binding.owner = 'merchant:' + scope.binding.merchant_id;
+    scope.binding.merchant_id = 'channel';
     scope.timestamp = null;
-    const target = newDraft({ environment: 'mainnet', name: '总钱包', passphrase: '' }).branches[0]!.addresses[0]!;
-    // Simulate the platform and signer. No login item or persistent grant is created on the test host.
-    await app.evaluate(({ ipcMain }, { summary, scope, target, mode }) => {
-        const row: AutoReport = { scope, settings: null, enabled: false, expires: 0, next: 0, checked: 0, lastConfirmed: 0,
-            pending: 0, pendingUnits: '0', oldest: 0, funded: 0, failures: 0, message: '', usedAmount: '0', usedCost: '0', usedFunding: '0' };
-        const status = (): Result => ({ kind: 'autoStatus', rows: [row], warnings: [] });
+    const requests = await app.evaluateHandle(({ ipcMain }, { summary, scope }) => {
+        const calls: Action[] = [];
         ipcMain.removeHandler('wallet:request');
         ipcMain.handle('wallet:request', (_event, action: Action): Result => {
             switch (action.kind) {
                 case 'open': return { kind: 'opened', summary };
-                case 'mainnetStatus':
-                    return { kind: 'mainnetStatus', available: true, fees: [], rows: [{ scope,
-                        permissions: { auto: true, delegate: false, fund: false } }] };
-                case 'autoStatus': return status();
-                case 'autoTrial':
-                    if (action.id !== scope.id || action.settings.durationMinutes !== mode || action.settings.target !== target) break;
-                    row.settings = action.settings;
-                    return { kind: 'autoTrial', trial: { id: 'trial', verified: true, count: 0, units: '0', message: '',
-                        feeAddress: null, example: null, policy: { ...action.settings, scope, walletId: summary.id,
-                            version: 'a'.repeat(64), issuedAt: Date.now(), expires: null } } };
-                case 'autoEnable':
-                    if (action.id !== 'trial' || action.target !== target || !action.password) break;
-                    row.enabled = true;
-                    row.expires = null;
-                    return status();
-                case 'autoStop':
-                    row.enabled = false;
-                    row.expires = 0;
-                    return status();
-                case 'lock':
-                    row.enabled = false;
-                    return { kind: 'locked' };
+                case 'networkSettings': return { kind: 'networkSettings', nodes: {} };
+                case 'preferences':
+                case 'walletProfile':
+                case 'dashboard': return { kind: 'cancelled' };
+                case 'mainnetStatus': return { kind: 'mainnetStatus', available: true, fees: [], rows: [{ scope, permissions: null }] };
+                case 'mainnetAuthorize':
+                    calls.push(action);
+                    return { kind: 'mainnetStatus', available: true, fees: [], rows: [{ scope, permissions: action.permissions }] };
+                default:
+                    calls.push(action);
+                    return { kind: 'error', message: '非预期的主网授权请求' };
             }
-            return { kind: 'error', message: '检查自动运行模式' };
         });
-    }, { summary, scope, target, mode });
+        return calls;
+    }, { summary, scope });
     const page = await app.firstWindow();
-    page.setDefaultTimeout(10000);
+    page.setDefaultTimeout(8000);
     await page.bringToFront();
     const click = (id: string) => page.locator('#' + id).click();
-    const fill = (id: string, text: string) => page.locator('#' + id).fill(text);
     await click('open');
-    await fill('password', 'local-test-password');
+    await page.locator('#password').fill('local-test-password');
     await click('submit');
+    await click('preferences');
     await click('mainnetSettings');
     await page.getByText(/设备配对 · 永久有效/).waitFor();
+    assert.equal(await page.locator('#mainnetRows input[type=checkbox]').count(), 0);
+    await page.getByRole('switch', { name: /主网交易/ }).click();
+    await page.getByText('已授权 · 点击关闭', { exact: true }).waitFor();
     await click('back');
-    await click('autoCenter');
-    await page.getByRole('switch').click();
-    for (const [name, value] of Object.entries({ target, nodeUrl: 'https://node.example.test', minimum: '0.001',
-        maxAmount: '0.02', dailyAmount: '0.05', maxCost: '400', dailyCost: '2000', maxRate: '8' })) {
-        await fill(name, value);
-    }
-    return { app, page, click, fill, target, summary };
-}
-
-test('Electron UI: permanent pairing and an explicit continuous run have separate controls', async t => {
-    const { page, click, fill, target } = await pairedAutoSetup(t, 'continuous');
-    const option = page.getByRole('radio', { name: '持续运行' });
-    assert.equal(await option.isChecked(), false);
-    assert.equal(await page.locator('#durationMinutes').inputValue(), '60');
-    await option.check();
-    assert.equal(await page.locator('#durationMinutes').isDisabled(), true);
-    await page.getByRole('radio', { name: '限时运行' }).check();
-    assert.equal(await page.locator('#durationMinutes').isEnabled(), true);
-    await option.check();
-    await click('trial');
-    await page.getByText(/持续运行 · 不设到期时间/).waitFor();
-    await click('back');
-    assert.equal(await option.isChecked(), true);
-    await click('trial');
-    await fill('target', target);
-    await fill('backupKey', 'local-test-password');
-    await click('enableAuto');
-    await page.getByText(/持续运行中/).waitFor();
-    assert.doesNotMatch(await page.locator('#autoRows').innerText(), /1970|Invalid Date|null/);
-    await click('stopAll');
-    await page.getByText('自动归集已关闭', { exact: true }).waitFor();
-});
-
-for (const owner of ['channel', 'merchant'] as const) test('Electron UI: ' + owner +
-    ' unattended mode requires consent and can be stopped from the protected login screen', async t => {
-    const { app, page, click, fill, target, summary } = await pairedAutoSetup(t, 'unattended', owner);
-    const preview = async (name: string, sensitive: string) => {
-        const directory = process.env.WALLET_PREVIEW_DIR;
-        if (owner !== 'merchant' || !directory) return;
-        await page.mouse.move(0, 0);
-        await page.locator('.sheet').screenshot({ path: join(directory, name + '.png'), scale: 'css',
-            mask: [page.locator(sensitive)], maskColor: '#e1e7ef' });
-    };
-    if (owner === 'merchant') {
-        const info = await page.locator('#scopeInfo').innerText();
-        assert.match(info, /钱包归属 商户 #7.*订单商户 #7/);
-        assert.doesNotMatch(info, /全渠道|新增商户|仅供核对/);
-    }
-    const option = page.getByRole('radio', { name: '无人值守' });
-    assert.equal(await option.isChecked(), false);
-    await option.check();
-    assert.equal(await page.locator('#durationMinutes').isVisible(), false);
-    assert.match(await page.locator('#modeHint').innerText(), /专用电脑.*锁屏.*登录.*无需再输入钱包密码/);
-    await preview('merchant-settings', '#target');
-    await click('trial');
-    await page.getByText(/无人值守 · 后台常驻/).waitFor();
-    await click('back');
-    assert.equal(await option.isChecked(), true);
-    await click('trial');
-    assert.match(await page.locator('#storageRisk').innerText(), /系统密钥库.*资金损失/);
-    await preview('merchant-review', '#preview .tron-resources > div:first-child dd');
-    await fill('target', target);
-    await fill('backupKey', 'local-test-password');
-    await click('enableAuto');
-    const consent = page.locator('#allowRecovery');
-    assert.equal(await consent.evaluate(el => el.matches(':invalid')), true);
-    await consent.check();
-    await click('enableAuto');
-    await page.getByText(/无人值守已开启 · 登录后自动恢复/).waitFor();
-    await preview('merchant-enabled', '#autoRows .scope > code');
-    assert.doesNotMatch(await page.locator('#autoRows').innerText(), /持续运行中|1970|Invalid Date|null/);
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.webContents.send('wallet:guarded', true));
-    await page.getByRole('button', { name: '停止全部归集并清除自动恢复授权' }).waitFor();
-    assert.match(await page.locator('#mainnetState').innerText(), /主网 · 自动归集已授权/);
-    assert.equal(await page.locator('input').count(), 0);
-    const protectedText = await page.locator('body').innerText();
-    assert.ok(!protectedText.includes(target) && !protectedText.includes(summary.id));
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.webContents.send('wallet:locked'));
-    await page.locator('#open').waitFor();
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.webContents.send('wallet:guarded', false, true));
-    await page.getByRole('heading', { name: '等待恢复无人值守归集' }).waitFor();
-    const waiting = await page.locator('body').innerText();
-    assert.match(waiting, /原用户登录.*系统密钥库/);
-    assert.doesNotMatch(waiting, /主网只读|测试网|已授权|已开启|运行中/);
-    assert.equal(await page.locator('input').count(), 0);
-    await page.getByRole('button', { name: '停止全部归集并清除自动恢复授权' }).waitFor();
-    await click('stopAndLock');
-    await page.getByText(/已停止自动归集并清除本机自动恢复授权/).waitFor();
-    await page.locator('#open').waitFor();
+    await page.locator('#sweepStart').waitFor();
+    assert.equal(await page.locator('#autoCenter, #automationMenu, #pauseAuto, #autoDashboard').count(), 0);
+    assert.doesNotMatch(await page.locator('body').innerText(), /自动归集|无人值守|持续运行/);
+    assert.deepEqual(await requests.jsonValue(), [
+        { kind: 'mainnetAuthorize', id: scope.id, permissions: { auto: false, fund: false, delegate: false } },
+    ]);
+    await requests.dispose();
 });
 
 function sepoliaFixture() {
@@ -753,15 +854,18 @@ function sepoliaFixture() {
     const source = eth.rows[0]!.item.address;
     const native: EvmView = { ...common, id: 'a'.repeat(64), scope: eth.scope, step: 'eth', source, from: source,
         units: '999958000000000001', sourceWei: '1000000000000000001', tokenUnits: '0', maxFunding: '0' };
-    const fund: EvmView = { ...common, id: 'b'.repeat(64), scope: token.scope, step: 'fund',
+    const fund: EvmView = { ...common, id: 'b'.repeat(64), scope: token.scope, step: 'fund', allowTopUp: true,
         source: token.rows[0]!.item.address, from: feeAddress, nonce: 7, units: '180000000000000',
         sourceWei: '0', tokenUnits: '5000056', maxFunding: '500000000000001' };
     const transfer: EvmView = { ...fund, id: 'd'.repeat(64), step: 'token', from: fund.source, nonce: 0,
         units: fund.tokenUnits, gasLimit: 90000, sourceWei: fund.units, funded: fund.units, spent: '31500000000000' };
-    return { summary, eth, token, native, fund, transfer, nodeUrl: 'https://rpc.example.test/sepolia' };
+    const sponsored: EvmView = { ...common, id: 'c'.repeat(64), scope: token.scope, step: 'token', source: fund.source,
+        from: feeAddress, nonce: 6, units: fund.tokenUnits, sourceWei: '0', tokenUnits: fund.tokenUnits, maxFunding: '0',
+        revokeReserve: '92000000000000', sponsor: { delegate: '0x' + '12'.repeat(20), deadline: Math.floor(Date.now() / 1000) + 900 }, gasLimit: 190000 };
+    return { summary, eth, token, native, fund, transfer, sponsored, nodeUrl: 'https://rpc.example.test/sepolia' };
 }
 
-test('Electron UI with stubbed IPC: Sepolia budgets, fee address and confirmed top-up before token transfer', { timeout: 60000 }, async t => {
+test('Electron UI with stubbed IPC: Sepolia direct sponsorship, budgets, fee address and confirmed top-up before token transfer', { timeout: 60000 }, async t => {
     const dir = await mkdtemp(join(tmpdir(), 'sscpay-sepolia-ui-'));
     let app: ElectronApplication | undefined;
     t.after(async () => {
@@ -777,7 +881,7 @@ test('Electron UI with stubbed IPC: Sepolia budgets, fee address and confirmed t
     page.setDefaultTimeout(8000);
     await page.bringToFront();
     const fixture = sepoliaFixture();
-    await application.evaluate(({ ipcMain }, { summary, eth, token, native, fund, transfer, nodeUrl }) => {
+    await application.evaluate(({ ipcMain }, { summary, eth, token, native, fund, transfer, sponsored, nodeUrl }) => {
         const records: EvmRecord[] = [];
         let preview: EvmView | undefined;
         const next = (view: EvmView): Result => {
@@ -790,6 +894,9 @@ test('Electron UI with stubbed IPC: Sepolia budgets, fee address and confirmed t
         ipcMain.handle('wallet:request', (_event, action: Action): Result => {
             switch (action.kind) {
                 case 'open': return { kind: 'opened', summary };
+                case 'walletProfile':
+                case 'dashboard': return { kind: 'cancelled' };
+                case 'networkSettings': return { kind: 'networkSettings', nodes: { [eth.scope.binding.network]: nodeUrl } };
                 case 'sources': return { kind: 'sources', sources: [eth.scope, token.scope] };
                 case 'evmHistory': return history();
                 case 'evmFeeAddress': return { kind: 'evmFeeAddress', address: fund.feeAddress };
@@ -799,14 +906,16 @@ test('Electron UI with stubbed IPC: Sepolia budgets, fee address and confirmed t
                     return { kind: 'addresses', data };
                 }
                 case 'evmPlan': {
-                    const view = action.id === eth.scope.id ? native : fund;
+                    const view = action.id === eth.scope.id ? native : action.sponsorDelegate ? sponsored : fund;
                     if (action.id !== view.scope.id || action.ref !== '2'.repeat(64) || action.nodeUrl !== nodeUrl ||
-                        action.maxCost !== view.maxCost || action.maxFunding !== view.maxFunding || action.target !== view.target) break;
+                        action.maxCost !== view.maxCost || action.maxFunding !== view.maxFunding || action.target !== view.target ||
+                        action.allowTopUp !== view.allowTopUp || action.sponsorDelegate !== view.sponsor?.delegate) break;
                     return next(view);
                 }
                 case 'evmConfirm':
                     if (!preview || action.id !== preview.id || action.target !== preview.target || !action.password) break;
-                    records.unshift({ ...preview, txid: '0x' + preview.id, state: 'pending', next: null });
+                    records.unshift({ ...preview, txid: '0x' + preview.id, state: 'pending', next: null,
+                        ...(preview.sponsor ? { revocation: { state: 'watching' as const } } : {}) });
                     preview = undefined;
                     return history();
                 case 'evmCheck':
@@ -823,7 +932,7 @@ test('Electron UI with stubbed IPC: Sepolia budgets, fee address and confirmed t
         });
     }, fixture);
 
-    const { native, fund, transfer, nodeUrl } = fixture;
+    const { native, fund, transfer, sponsored, nodeUrl } = fixture;
     const click = (id: string) => page.locator('#' + id).click();
     const fill = (id: string, text: string) => page.locator('#' + id).fill(text);
     const button = (name: string) => page.getByRole('button', { name, exact: true });
@@ -837,13 +946,18 @@ test('Electron UI with stubbed IPC: Sepolia budgets, fee address and confirmed t
     await click('submit');
     await click('evmLog');
     await page.getByText(/还没有 Sepolia 归集记录/).waitFor();
-    await click('feeAddress');
-    assert.equal(await page.locator('#feeInfo code').innerText(), fund.feeAddress);
-    assert.match(await page.locator('#feeInfo').innerText(), /m\/44'\/60'\/4'\/0\/0/);
-    for (const plan of [native, fund]) {
+    assert.equal(await page.locator('#feeAddress, #feeInfo').count(), 0);
+    await click('back');
+    await page.locator('#branches button').nth(3).click();
+    await click('manageFees');
+    assert.equal(await page.locator('#fees .address-card code').innerText(), fund.feeAddress);
+    for (const plan of [native, sponsored, fund]) {
         const eth = plan.step === 'eth';
         await click('back');
+        await page.locator('#branches button').nth(eth ? 2 : 3).click();
         await click('sweepStart');
+        await page.locator('#manualSweep').waitFor();
+        assert.equal(await page.locator('#sources .scope').count(), 1);
         await page.locator('#sources .scope').filter({ hasText: '订单商户 #' + plan.scope.binding.merchant_id })
             .getByText('继续同步', { exact: true }).click();
         const collect = button(eth ? '归集 ETH' : '归集 USDT-ERC20');
@@ -855,14 +969,24 @@ test('Electron UI with stubbed IPC: Sepolia budgets, fee address and confirmed t
         await page.locator('#evmTitle').waitFor();
         const scope = await page.locator('#scopeInfo').innerText();
         assert.ok(scope.includes(plan.source));
-        assert.equal(await page.locator('#fundField').isVisible(), !eth);
-        if (!eth) {
+        assert.equal(await page.locator('#fundField').isVisible(), false);
+        assert.equal(await page.locator('#allowTopUp').isVisible(), false);
+        assert.equal(await page.locator('#directGas').isVisible(), !eth);
+        if (plan.sponsor) {
+            assert.equal(await page.locator('#directGas').isChecked(), true);
+            await fill('sponsorDelegate', plan.sponsor.delegate);
+        } else if (!eth) {
+            await page.locator('#directGas').uncheck();
+            assert.equal(await page.locator('#sponsorDelegate').isVisible(), false);
             assert.ok(scope.includes(fund.feeAddress) && scope.includes(fund.contract!));
             assert.equal(await page.locator('#fundBudget').inputValue(), '0');
+            assert.equal(await page.locator('#allowTopUp').isChecked(), false);
+            await page.locator('#allowTopUp').check();
             await fill('fundBudget', '0.000500000000000001');
         }
         await fill('target', plan.target);
-        await fill('nodeUrl', nodeUrl);
+        assert.equal(await page.locator('#nodeUrl').inputValue(), nodeUrl);
+        assert.equal(await page.locator('#nodeUrl').isVisible(), false);
         await fill('gasBudget', '0.100000000000000001');
         await click('preview');
         await page.getByText(/请按 ETH 输入有效额度/).waitFor();
@@ -870,10 +994,16 @@ test('Electron UI with stubbed IPC: Sepolia budgets, fee address and confirmed t
         await click('preview');
         await page.locator('#confirm').waitFor();
         assert.deepEqual(await page.locator('#preview .sweep-amounts strong').allTextContents(),
-            [eth ? '0.999958000000000001 ETH' : '0.00018 ETH', '0.000042 ETH', '0.001000000000000001 ETH']);
+            [eth ? '0.999958000000000001 ETH' : plan.sponsor ? '5.000056 USDT' : '0.00018 ETH',
+                plan.sponsor ? '0.00038 ETH' : '0.000042 ETH', '0.001000000000000001 ETH']);
         const preview = await page.locator('#preview').innerText();
         assert.ok(preview.includes(plan.target) && preview.includes(plan.source));
-        if (!eth) {
+        if (plan.sponsor) {
+            assert.ok(preview.includes(plan.sponsor.delegate) && preview.includes(fund.feeAddress));
+            assert.match(preview, /订单地址不收 ETH.*归集最终确认后自动撤销.*10 个地址.*10 分钟/);
+            assert.ok(preview.includes('撤销预留 0.000092 ETH'));
+            assert.doesNotMatch(preview, /补费上限/);
+        } else if (!eth) {
             assert.ok(preview.includes(fund.feeAddress) && preview.includes('0.000500000000000001 ETH'));
             assert.match(preview, /渠道管理员 #42.*支付渠道 #13.*订单商户 #8/);
         }
@@ -885,21 +1015,22 @@ test('Electron UI with stubbed IPC: Sepolia budgets, fee address and confirmed t
         assert.equal(await page.locator('#nodeUrl').inputValue(), nodeUrl);
         const latest = await page.locator('#records article').first().innerText();
         assert.ok(latest.includes('0x' + plan.id) && latest.includes('等待最终确认'));
+        if (plan.sponsor) assert.match(latest, /EIP-7702 委托 · 等待归集最终确认/);
         assert.equal(await button('继续转出代币').count(), 0);
     }
     await page.locator('#records article').first().getByText('重新查链', { exact: true }).click();
     await button('继续转出代币').waitFor();
-    assert.match(await page.locator('#records article').first().innerText(), /实际 Gas 0\.0000315 ETH/);
+    assert.match(await page.locator('#records article').first().innerText(), /实际手续费 0\.0000315 ETH/);
     await button('继续转出代币').click();
     await page.getByRole('heading', { name: '确认 · 转出 USDT-ERC20' }).waitFor();
     assert.deepEqual(await page.locator('#preview .sweep-amounts strong').allTextContents(),
         ['5.000056 USDT', '0.00018 ETH', '0.001000000000000001 ETH']);
     const details = await page.locator('#preview').innerText();
     assert.ok(details.includes(transfer.source) && details.includes(transfer.target) && details.includes(transfer.contract!));
-    assert.match(details, /此前已用 Gas 0\.0000315 ETH/);
+    assert.match(details, /此前已付手续费 0\.0000315 ETH/);
     await confirm(transfer.target);
     await page.getByRole('heading', { name: 'Sepolia 归集记录' }).waitFor();
-    assert.equal(await page.locator('#records article').count(), 3);
+    assert.equal(await page.locator('#records article').count(), 4);
     assert.match(await page.locator('#records article').first().innerText(), /订单商户 #8.*渠道 #13.*5\.000056 USDT/);
     assert.equal(await button('继续转出代币').count(), 0);
 });
@@ -931,19 +1062,123 @@ function shastaFixture() {
     const source = receipts.rows[0]!.item.address;
     const feeAddress = wallet.tronFeeAddress!;
     const fund: TronView = {
-        id: 'f'.repeat(64), scope, source, feeAddress, target, contract, step: 'fund', from: feeAddress, to: source,
-        units: '7200000', tokenUnits, sourceSun: '0', payerSun: '100000000', energy: 0, bandwidth: 0, freeBandwidth: 600,
+        id: 'f'.repeat(64), scope, source, feeAddress, target, contract, step: 'delegate', from: feeAddress, to: source,
+        units: '1800000000', tokenUnits, sourceSun: '0', payerSun: '100000000', energy: 0, bandwidth: 0, freeBandwidth: 600,
         energyRequired: 60000, energyBudget: 72000, energyPrice: 100, bandwidthPrice: 1000, bandwidthRequired: 268,
         feeLimit: '0', cost: '268000', spent: '0', funded: '0', delegated: '0',
-        maxCost: '15000001', maxFunding: '10000000', maxDelegate: '2000000000',
+        maxCost: '15000001', maxFunding: '0', maxDelegate: '10000000000',
+        maxBandwidth: '10000000000', allowCreate: true, waitForResources: true,
         timestamp, expiration: timestamp + 180000, heightRef: 1600,
     };
     const token: TronView = { ...fund, id: 'c'.repeat(64), step: 'token', from: source, to: target, units: tokenUnits,
-        sourceSun: fund.units, feeLimit: fund.units, cost: fund.units, spent: fund.cost, funded: fund.units, bandwidthRequired: 345 };
-    const refund: TronView = { ...token, id: 'd'.repeat(64), step: 'refund', to: feeAddress, units: fund.units,
+        feeLimit: '7200000', cost: '0', spent: fund.cost, delegated: fund.units, bandwidthRequired: 345 };
+    const refund: TronView = { ...token, id: 'd'.repeat(64), step: 'reclaim', from: feeAddress, to: source, units: fund.units,
         cost: '0', feeLimit: '0', energyBudget: 0, bandwidthRequired: 268 };
     return { summary: wallet.summary, receipts, fund, token, refund, nodeUrl: 'https://shasta.example.test' };
 }
+
+test('Electron UI with stubbed IPC: the TRX resource account checks the dedicated address and waits for settlement', { timeout: 60000 }, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'sscpay-stake-ui-'));
+    let app: ElectronApplication | undefined;
+    t.after(async () => {
+        try { await app?.close(); }
+        finally { await rm(dir, { recursive: true, force: true }); }
+    });
+    const application = app = await _electron.launch({
+        executablePath: createRequire(import.meta.url)('electron') as string,
+        args: [resolve('.'), '--user-data-dir=' + join(dir, 'profile')], timeout: 20000,
+    });
+    const page = await application.firstWindow();
+    page.setDefaultTimeout(8000);
+    await page.bringToFront();
+    const fixture = shastaFixture();
+    await application.evaluate(({ ipcMain }, { summary, fund, nodeUrl }) => {
+        const { scope, feeAddress } = fund;
+        const resources = { feeAddress, active: true, sun: '100000000', energy: 21000, bandwidth: 180, freeBandwidth: 200,
+            energyStaked: '60000000', bandwidthStaked: '15000000', energyAvailable: '49000000', bandwidthAvailable: '13000000',
+            withdrawing: '33000000', withdrawable: '2000000', delayDays: 14, latest: null,
+            capacity: { count: 7, reason: '受可委托能量限制', energyPerOrder: 156000 } };
+        let step = 'stake';
+        let preview = false;
+        ipcMain.removeHandler('wallet:request');
+        ipcMain.handle('wallet:request', (_event, action: Action): Result => {
+            if ('nodeUrl' in action && action.nodeUrl !== nodeUrl) return { kind: 'error', message: '节点不一致' };
+            switch (action.kind) {
+                case 'open': return { kind: 'opened', summary };
+                case 'walletProfile':
+                case 'dashboard': return { kind: 'cancelled' };
+                case 'networkSettings': return { kind: 'networkSettings', nodes: { [scope.binding.network]: nodeUrl } };
+                case 'sources': return { kind: 'sources', sources: [scope] };
+                case 'tronFeeAddress': return { kind: 'tronFeeAddress', address: feeAddress };
+                case 'tronResources':
+                    if (action.id === scope.id && !preview) return { kind: 'tronResources', resources };
+                    break;
+                case 'tronStakePlan': {
+                    if (preview || action.step !== step || action.id !== scope.id || action.units !== '12000000' ||
+                        action.maxCost !== '1000001' || action.resource !== (step === 'stake' ? 'energy' : 'bandwidth')) break;
+                    preview = true;
+                    return { kind: 'tronStakePreview', plan: { id: fund.id, scope, nodeUrl, feeAddress, step: action.step,
+                        resource: action.resource, units: action.units, maxCost: action.maxCost, cost: '245000', delayDays: 14,
+                        expires: new Date(Date.now() + 120000).toISOString() } };
+                }
+                case 'tronStakeCancel':
+                    if (!preview) break;
+                    preview = false;
+                    step = 'unstake';
+                    return { kind: 'cancelled' };
+                case 'tronStakeConfirm':
+                    if (action.id !== fund.id || step !== 'unstake' || !preview || action.feeAddress !== feeAddress ||
+                        !action.password || !action.passphrase) break;
+                    preview = false;
+                    return { kind: 'tronResources', resources: { ...resources, latest: {
+                        txid: fund.id, step: 'unstake', resource: 'bandwidth', units: '12000000', state: 'unknown' } } };
+            }
+            return { kind: 'error', message: '非预期的资源管理操作' };
+        });
+    }, fixture);
+    const click = (id: string) => page.locator('#' + id).click();
+    const fill = (id: string, text: string) => page.locator('#' + id).fill(text);
+    await click('open');
+    await fill('password', 'unused-test-password');
+    await click('submit');
+    await page.locator('#branches button').nth(4).click();
+    await click('manageFees');
+    await click('tronCenter');
+    for (const step of ['stake', 'unstake']) {
+        await page.getByText('7 笔', { exact: true }).waitFor();
+        assert.equal(await page.locator('#trxBalance').innerText(), '100 TRX');
+        assert.equal(await page.locator('#trxToggle').count(), 0);
+        assert.equal(await page.locator('#stakePreview').isVisible(), false);
+        await page.locator('#resourceAdmin summary').click();
+        await page.locator('#stakePreview').waitFor();
+        assert.equal(await page.locator('#resourceStatus code').innerText(), fixture.fund.feeAddress);
+        assert.deepEqual(await page.locator('#resourceDetail dd').allTextContents(),
+            ['60 TRX', '15 TRX', '49 TRX', '13 TRX', '33 TRX', '2 TRX']);
+        await page.selectOption('#operation', step);
+        await page.selectOption('#resource', step === 'stake' ? 'energy' : 'bandwidth');
+        await fill('stakeUnits', '12');
+        await fill('stakeCost', '1.000001');
+        await click('stakePreview');
+        await page.getByRole('heading', { name: step === 'stake' ? '质押 · 能量' : '解除质押 · 带宽', exact: true }).waitFor();
+        assert.match(await page.locator('#stakeDetails').innerText(), /14 天/);
+        assert.deepEqual(await page.locator('#stakeDetails .sweep-amounts strong').allTextContents(),
+            ['12 TRX', '0.245 TRX', '1.000001 TRX']);
+        if (step === 'stake') await click('back');
+    }
+    const confirm = async (payer: string) => {
+        await fill('payer', payer);
+        await fill('backupKey', 'unused-test-password');
+        await fill('extraKey', 'unused-test-passphrase');
+        await click('confirm');
+    };
+    await confirm(fixture.fund.source);
+    await page.getByText(/专户地址不一致/).waitFor();
+    for (const id of ['backupKey', 'extraKey']) assert.equal(await page.locator('#' + id).inputValue(), '');
+    await confirm(fixture.fund.feeAddress);
+    await page.getByText(/结果未知/).waitFor();
+    assert.ok((await page.locator('#resourceStatus').innerText()).includes(fixture.fund.id));
+    assert.equal(await page.locator('#stakePreview').isVisible(), false);
+});
 
 test('Electron UI with stubbed IPC: Shasta budgets, custody, replay, continue and stop for recovery', { timeout: 60000 }, async t => {
     const dir = await mkdtemp(join(tmpdir(), 'sscpay-shasta-ui-'));
@@ -974,6 +1209,9 @@ test('Electron UI with stubbed IPC: Shasta budgets, custody, replay, continue an
             if ('nodeUrl' in action && action.nodeUrl !== nodeUrl) return { kind: 'error', message: '节点不一致' };
             switch (action.kind) {
                 case 'open': return { kind: 'opened', summary };
+                case 'walletProfile':
+                case 'dashboard': return { kind: 'cancelled' };
+                case 'networkSettings': return { kind: 'networkSettings', nodes: { [receipts.scope.binding.network]: nodeUrl } };
                 case 'sources': return { kind: 'sources', sources: [receipts.scope] };
                 case 'tronHistory': return history();
                 case 'tronFeeAddress': return { kind: 'tronFeeAddress', address: fund.feeAddress };
@@ -982,7 +1220,8 @@ test('Electron UI with stubbed IPC: Shasta budgets, custody, replay, continue an
                     return { kind: 'addresses', data: receipts };
                 case 'tronPlan':
                     if (action.id !== fund.scope.id || action.ref !== '2'.repeat(64) || action.target !== fund.target ||
-                        action.maxCost !== fund.maxCost || action.maxFunding !== fund.maxFunding || action.maxDelegate !== fund.maxDelegate) break;
+                        action.maxCost !== fund.maxCost || action.maxFunding !== fund.maxFunding || action.maxDelegate !== fund.maxDelegate ||
+                        action.maxBandwidth !== fund.maxBandwidth || action.allowCreate !== true || action.waitForResources !== true) break;
                     return next(fund);
                 case 'tronConfirm':
                     if (!preview || preview.id !== action.id || action.target !== fund.target || !action.password || !action.passphrase) break;
@@ -1019,9 +1258,11 @@ test('Electron UI with stubbed IPC: Shasta budgets, custody, replay, continue an
     await click('submit');
     await click('tronLog');
     await page.getByText(/还没有 Shasta 归集记录/).waitFor();
-    await click('feeAddress');
-    assert.equal(await page.locator('#feeInfo code').innerText(), fund.feeAddress);
-    assert.match(await page.locator('#feeInfo').innerText(), /m\/44'\/195'\/2'\/0\/0/);
+    assert.equal(await page.locator('#feeAddress, #feeInfo').count(), 0);
+    await click('back');
+    await page.locator('#branches button').nth(4).click();
+    await click('manageFees');
+    assert.equal(await page.locator('#fees .address-card code').innerText(), fund.feeAddress);
     await click('back');
     await click('sweepStart');
     await button('继续同步').click();
@@ -1035,14 +1276,13 @@ test('Electron UI with stubbed IPC: Shasta budgets, custody, replay, continue an
     const scope = await page.locator('#scopeInfo').innerText();
     assert.ok(scope.includes(fund.source) && scope.includes(fund.feeAddress) && scope.includes(fund.contract));
     assert.match(scope, /渠道管理员 #42.*支付渠道 #13.*订单商户 #8/);
-    assert.equal(await page.locator('#fundBudget').inputValue(), '0');
-    assert.equal(await page.locator('#delegateBudget').inputValue(), '0');
+    assert.equal(await page.locator('#costBudget').inputValue(), '3');
+    assert.equal(await page.locator('#fundBudget,#delegateBudget,#bandwidthBudget,#allowCreate,#waitForResources').count(), 0);
     await fill('target', fund.target);
-    await fill('nodeUrl', nodeUrl);
+    assert.equal(await page.locator('#nodeUrl').inputValue(), nodeUrl);
+    assert.equal(await page.locator('#nodeUrl').isVisible(), false);
     for (const [id, bad, good, message] of [
         ['costBudget', '200.000001', '15.000001', '手续费上限须'],
-        ['fundBudget', '10.0000001', '10', '补款上限为'],
-        ['delegateBudget', '1.2', '2000', '委托上限须'],
     ] as const) {
         await fill(id, bad);
         await click('preview');
@@ -1050,9 +1290,10 @@ test('Electron UI with stubbed IPC: Shasta budgets, custody, replay, continue an
         await fill(id, good);
     }
     await click('preview');
-    await page.getByRole('heading', { name: '确认 · 补充 TRX' }).waitFor();
+    await page.getByRole('heading', { name: '确认 · 委托能量' }).waitFor();
     assert.deepEqual(await page.locator('#preview .sweep-amounts strong').allTextContents(),
-        ['7.2 TRX', '0.268 TRX', '15.000001 TRX']);
+        ['1800 TRX', '0.268 TRX', '15.000001 TRX']);
+    await page.locator('#preview summary').click();
     assert.match(await page.locator('#preview').innerText(), /60000 \/ 72000/);
     assert.equal(await page.evaluate(() => document.body.scrollWidth <= window.innerWidth), true);
     const confirm = async (address: string) => {
@@ -1066,7 +1307,7 @@ test('Electron UI with stubbed IPC: Shasta budgets, custody, replay, continue an
     for (const id of ['backupKey', 'extraKey']) assert.equal(await page.locator('#' + id).inputValue(), '');
     await confirm(fund.target);
     await button('核对并重播原交易').click();
-    await page.getByRole('heading', { name: '重播原交易 · 补充 TRX' }).waitFor();
+    await page.getByRole('heading', { name: '重播原交易 · 委托能量' }).waitFor();
     assert.ok((await page.locator('#preview').innerText()).includes(fund.id));
     await click('back');
     await button('重新查链').click();
@@ -1075,212 +1316,11 @@ test('Electron UI with stubbed IPC: Shasta budgets, custody, replay, continue an
     await button('继续归集').click();
     await page.getByRole('heading', { name: '确认 · 转出 USDT-TRC20' }).waitFor();
     assert.deepEqual(await page.locator('#preview .sweep-amounts strong').allTextContents(),
-        ['5.000056 USDT', '7.2 TRX', '15.000001 TRX']);
+        ['5.000056 USDT', '0 TRX', '15.000001 TRX']);
     assert.ok((await page.locator('#preview').innerText()).includes(fund.target));
     await click('back');
     await button('停止归集并核对回收').click();
-    await page.getByRole('heading', { name: '确认 · 回收剩余 TRX' }).waitFor();
+    await page.getByRole('heading', { name: '确认 · 收回能量委托' }).waitFor();
     const info = await page.locator('#preview').innerText();
     assert.ok(info.includes(fund.source) && info.includes(fund.feeAddress) && info.includes(fund.target));
-});
-
-test('Electron UI: automatic sweep switches require trial, explicit local consent and the original merchant and target', { timeout: 60000 }, async t => {
-    const dir = await mkdtemp(join(tmpdir(), 'sscpay-auto-ui-'));
-    let app: ElectronApplication | undefined;
-    t.after(async () => {
-        try { await app?.close(); }
-        finally { await rm(dir, { recursive: true, force: true }); }
-    });
-    const application = app = await _electron.launch({
-        executablePath: createRequire(import.meta.url)('electron') as string,
-        args: [resolve('.'), '--user-data-dir=' + join(dir, 'profile')],
-        timeout: 20000,
-    });
-    const page = await application.firstWindow();
-    page.setDefaultTimeout(8000);
-    await page.bringToFront();
-    const setup = { environment: 'testnet', name: '自动测试钱包', passphrase: 'test' } as const;
-    const { summary, feeAddress, tronFeeAddress } = newDraft(setup);
-    const targets = newDraft(setup).branches.map(b => b.addresses[0]!);
-    const timestamp = new Date(Date.now() + 86400000).toISOString();
-    const sources: Scope[] = summary.branches.map((b, i) => ({
-        id: String(i + 1).repeat(64), origin: 'https://pay.example.test', offline: false, timestamp,
-        binding: { ref: String(i + 1).repeat(64), version: 1, owner: 'user:42', merchant_id: String(i + 7),
-            method_id: String(i + 12), environment: 'testnet', network: b.network, asset: b.asset,
-            source_fingerprint: b.fingerprint, path: b.path, script: b.script,
-            contract_address: i === 4 ? 'TBaMsCRNTxUD6jdncyoSaLRggXJfPSYyX5' : i === 3 ? '0x' + 'c'.repeat(40) : null },
-    }));
-    sources.push({ ...sources[0]!, offline: true, id: 'e'.repeat(64) });
-    await application.evaluate(({ ipcMain, BrowserWindow }, { summary, sources, feeAddress, tronFeeAddress, targets }) => {
-        BrowserWindow.getAllWindows()[0]!.setSize(820, 650);
-        const rows: AutoReport[] = sources.map(scope => ({
-            scope, settings: null, enabled: false, expires: 0, next: 0, checked: 0, lastConfirmed: 0, pending: 0,
-            pendingUnits: '0', oldest: 0, funded: 0, failures: 0, message: '', usedAmount: '0', usedCost: '0', usedFunding: '0',
-        }));
-        const status = (): Result => ({ kind: 'autoStatus', rows, warnings: ['检查 #123 <img src="test">'] });
-        let trial: AutoTrial | undefined;
-        let verified = false;
-        ipcMain.removeHandler('wallet:request');
-        ipcMain.handle('wallet:request', (_event, action: Action): Result => {
-            switch (action.kind) {
-                case 'open': return { kind: 'opened', summary };
-                case 'autoStatus': return status();
-                case 'autoExport': return { kind: 'autoExported', count: 1 };
-                case 'autoTrial': {
-                    const index = rows.findIndex(row => row.scope.id === action.id);
-                    const s = action.settings;
-                    if (s.target !== targets[index] || s.nodeUrl !== 'https://node.example.test' || s.maxFeeBps !== 125 ||
-                        s.confirmations !== 10 || s.intervalMinutes !== 5 || s.durationMinutes !== 60) break;
-                    if (index < 2 && (s.maxRate !== 9 || s.maxCost !== '100' || s.minimum !== '12345678')) break;
-                    if (index === 2 && s.minimum !== '123456789012345678') break;
-                    if (index > 2 && (s.nativePrice !== '2345678' || s.minimum !== '12345678' ||
-                        s.maxFunding !== (index === 3 ? '1000000000000001' : '1000001') ||
-                        s.dailyFunding !== s.maxFunding || s.maxDelegate !== (index === 4 ? '12000000' : '0'))) break;
-                    const now = Date.now();
-                    trial = {
-                        id: 'trial-' + index, verified, count: 1, units: s.minimum, message: '',
-                        feeAddress: index === 4 ? tronFeeAddress : index === 3 ? feeAddress : null,
-                        policy: { ...s, scope: rows[index]!.scope, walletId: summary.id, version: 'a'.repeat(64),
-                            issuedAt: now, expires: now + 3600000 },
-                        example: index > 2 ? { id: 'sample', step: 'fund', units: s.maxFunding, cost: s.maxCost } : null,
-                    };
-                    rows[index]!.settings = s;
-                    verified = true;
-                    return { kind: 'autoTrial', trial };
-                }
-                case 'autoEnable': {
-                    if (!trial?.verified || trial.id !== action.id || trial.policy.target !== action.target ||
-                        !action.password || !action.passphrase) break;
-                    const id = trial.policy.scope.id;
-                    const row = rows.find(row => row.scope.id === id)!;
-                    row.enabled = true;
-                    row.expires = trial.policy.expires;
-                    trial = undefined;
-                    return status();
-                }
-                case 'autoStop':
-                    for (const row of rows) {
-                        if ((action.level === 'scope' && action.id === row.scope.id) ||
-                            (action.level === 'network' && action.id === row.scope.binding.network) ||
-                            (action.level === 'all' && action.id === '')) row.enabled = false;
-                    }
-                    return status();
-                case 'lock':
-                    for (const row of rows) row.enabled = false;
-                    return { kind: 'locked' };
-            }
-            return { kind: 'error', message: '未通过授权范围或数字精度检查' };
-        });
-    }, { summary, sources, feeAddress: feeAddress!, tronFeeAddress: tronFeeAddress!, targets });
-    const click = (id: string) => page.locator('#' + id).click();
-    const fill = (id: string, text: string) => page.locator('#' + id).fill(text);
-    const open = async () => {
-        await click('open');
-        await fill('password', 'local-test-password');
-        await click('submit');
-        await click('autoCenter');
-        await page.locator('#autoRows .scope').first().waitFor();
-    };
-    const switches = page.getByRole('switch');
-    const snapshot = async (name: string) => {
-        assert.equal(await page.evaluate(() => document.body.scrollWidth <= window.innerWidth), true);
-        if (process.env.WALLET_PREVIEW_DIR) {
-            await page.screenshot({ path: join(process.env.WALLET_PREVIEW_DIR, name + '.png'), fullPage: true });
-        }
-    };
-    await open();
-    assert.equal(await switches.count(), 5);
-    assert.equal(await page.getByRole('switch', { checked: true }).count(), 0);
-    assert.ok(await page.locator('#stopAll').isDisabled());
-    assert.equal(await page.locator('#autoAlerts img').count(), 0);
-    await click('exportAuto');
-    await page.getByText('已导出 1 条脱敏记录。').waitFor();
-    for (let i = 0; i < 5; i++) {
-        await switches.nth(i).press('Space');
-        await page.locator('#trial').waitFor();
-        assert.equal(await page.locator('#continuous').isVisible(), false);
-        assert.equal(await page.locator('#unattended').isVisible(), false);
-        assert.match(await page.locator('#scopeInfo').innerText(), new RegExp('订单商户 #' + (i + 7)));
-        assert.equal(await page.locator('input[type=password]').count(), 0);
-        await fill('target', targets[i]!);
-        await fill('nodeUrl', 'https://node.example.test');
-        await fill('minimum', i < 2 ? '0.12345678' : i === 2 ? '0.123456789012345678' : '12.345678');
-        await fill('maxAmount', '200');
-        await fill('dailyAmount', '400');
-        await fill('maxCost', i < 2 ? '100' : i === 4 ? '1' : '0.001');
-        await fill('dailyCost', i < 2 ? '1000' : '2');
-        await fill('maxFeeBps', '1.25');
-        await fill('confirmations', '10');
-        if (i < 2) await fill('maxRate', '9');
-        if (i > 2) {
-            assert.equal(await page.locator('#maxFunding').inputValue(), '0');
-            await fill('nativePrice', '2.345678');
-            const limit = i === 4 ? '1.000001' : '0.001000000000000001';
-            await fill('maxFunding', limit);
-            await fill('dailyFunding', limit);
-        }
-        if (i === 4) {
-            await fill('maxDelegate', '1.5');
-            await click('trial');
-            await page.getByText('委托质押额需填写整数 TRX。').waitFor();
-            await fill('maxDelegate', '12');
-            await snapshot('auto-settings');
-        }
-        await click('trial');
-        if (!i) {
-            await page.getByText(/请先完成本来源/).waitFor();
-            assert.ok(!await page.locator('#enableAuto').count());
-            await click('back');
-            await click('trial');
-        }
-        await page.locator('#enableAuto').waitFor();
-        assert.equal(await switches.first().getAttribute('aria-checked'), 'false');
-        assert.equal(await page.evaluate(() => document.body.scrollWidth <= window.innerWidth), true);
-        const preview = await page.locator('#preview').innerText();
-        if (i === 4) await snapshot('auto-trial');
-        assert.ok(preview.includes(targets[i]!));
-        if (i > 2) {
-            assert.ok(preview.includes((i === 4 ? tronFeeAddress : feeAddress)!));
-            assert.ok(preview.includes(i === 4 ? '1.000001 TRX' : '0.001000000000000001 ETH'));
-        }
-        const authorize = async (address: string) => {
-            await fill('target', address);
-            await fill('backupKey', 'local-test-password');
-            await fill('extraKey', 'local-test-passphrase');
-            await click('enableAuto');
-        };
-        if (!i) {
-            await authorize(targets[1]!);
-            await page.getByText('总钱包地址与本次试运行不一致。').waitFor();
-            assert.equal(await page.locator('#backupKey').inputValue(), '');
-            assert.equal(await page.locator('#extraKey').inputValue(), '');
-        }
-        await authorize(targets[i]!);
-        await page.locator('#autoDashboard').waitFor();
-        assert.equal(await page.getByRole('switch', { checked: true }).count(), i + 1);
-    }
-    await switches.nth(1).click();
-    await page.getByText(/4 个来源已开启/).waitFor();
-    await page.getByRole('button', { name: '关闭 ethereum-sepolia 网络的自动归集' }).click();
-    await page.getByText(/2 个来源已开启/).waitFor();
-    await snapshot('auto-status');
-    assert.deepEqual(await page.getByRole('switch', { checked: true }).evaluateAll(buttons =>
-        buttons.map(button => button.getAttribute('aria-label')?.split(' ')[0])), ['BTC', 'USDT-TRC20']);
-    await click('stopAll');
-    await page.getByText('自动归集已关闭').waitFor();
-    await switches.first().click();
-    await click('trial');
-    await fill('target', targets[0]!);
-    await fill('backupKey', 'local-test-password');
-    await fill('extraKey', 'local-test-passphrase');
-    await click('enableAuto');
-    await page.getByText(/1 个来源已开启/).waitFor();
-    await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.webContents.send('wallet:guarded'));
-    await page.locator('#stopAndLock').waitFor();
-    assert.equal(await page.locator('input').count(), 0);
-    const protectedText = await page.locator('body').innerText();
-    assert.ok(!protectedText.includes(targets[0]!) && !protectedText.includes(summary.id));
-    await click('stopAndLock');
-    await open();
-    assert.equal(await page.getByRole('switch', { checked: true }).count(), 0);
 });

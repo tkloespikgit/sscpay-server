@@ -5,11 +5,11 @@ import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { entropyToMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
-import { getBytes, HDNodeWallet, keccak256, Transaction } from 'ethers';
+import { getBytes, HDNodeWallet, keccak256, Transaction, verifyAuthorization, ZeroAddress } from 'ethers';
 import { autoGrant, autoSign } from '../src/core/auto-grant.js';
 import { makePolicy } from '../src/core/auto-policy.js';
 import { encryptBackup } from '../src/core/backup.js';
-import { checkEvmIntent, feeAddress, signEvm, verifyEvm } from '../src/core/evm-sign.js';
+import { checkEvmIntent, feeAddress, signEvm, verifyEvm, verifyEvmArchive } from '../src/core/evm-sign.js';
 import type { EvmIntent, EvmSignRequest, EvmStep } from '../src/core/evm.js';
 import { derivePublicAddress } from '../src/core/hd.js';
 import { activateMainnet, clearMainnet } from '../src/core/mainnet.js';
@@ -73,6 +73,71 @@ function request(intent: EvmIntent): EvmSignRequest {
     return { kind: 'evm', intent, backup: Buffer.from(intent.scope.binding.environment === 'mainnet' ? productionBackup : backup),
         password, passphrase: setup.passphrase, expires: Date.now() + 120000 };
 }
+
+function sponsored(selected = wallet): EvmIntent {
+    const intent = plan('token', selected);
+    intent.sponsor = { delegate: '0x' + '71'.repeat(20), deadline: Math.floor(Date.now() / 1000) + 900 };
+    intent.snapshot.sourceWei = intent.maxFunding = intent.spent = intent.funded = '0';
+    intent.gasLimit = intent.snapshot.gasLimit = 300000;
+    intent.maxCost = '692000000000000';
+    intent.from = intent.feeAddress;
+    intent.nonce = intent.snapshot.feeNonce;
+    return intent;
+}
+
+test('Sepolia sponsorship uses the order authorization and an independent gas payer, with no native payment', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const intent = sponsored();
+    const input = request(intent);
+    const { revokeSignature, ...signed } = await signEvm(input);
+    assert.ok(revokeSignature);
+    assert.equal(verifyAuthorization({ chainId: 11155111, address: ZeroAddress, nonce: intent.snapshot.sourceNonce + 1 },
+        revokeSignature), intent.item.address);
+    assert.ok(!input.backup.some(Boolean));
+    assert.deepEqual(Object.keys(signed).sort(), ['raw', 'txid']);
+    const tx = Transaction.from(signed.raw);
+    assert.equal(tx.type, 4);
+    assert.equal(tx.chainId, 11155111n);
+    assert.equal(tx.from, treasury);
+    assert.equal(tx.to, intent.item.address);
+    assert.equal(tx.nonce, intent.snapshot.feeNonce);
+    assert.equal(tx.value, 0n);
+    assert.equal(tx.authorizationList?.length, 1);
+    const authorization = tx.authorizationList![0]!;
+    assert.equal(authorization.address, intent.sponsor!.delegate);
+    assert.equal(authorization.chainId, tx.chainId);
+    assert.equal(authorization.nonce, BigInt(intent.snapshot.sourceNonce));
+    assert.equal(verifyAuthorization(authorization, authorization.signature), intent.item.address);
+    assert.throws(() => verifyEvm({ ...intent, snapshot: { ...intent.snapshot, sourceNonce: 4 } }, signed));
+    assert.throws(() => verifyEvm({ ...intent, sponsor: { ...intent.sponsor!, deadline: intent.sponsor!.deadline - 1 } }, signed));
+    t.mock.timers.tick(900000);
+    verifyEvmArchive(wallet, intent, signed);
+    assert.throws(() => checkEvmIntent(wallet, intent));
+    await assert.rejects(signEvm(request(intent)));
+});
+
+test('sponsorship rejects mixed modes, unrelated keys, overspending and stale or ambiguous approvals', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    t.after(() => clearMainnet());
+    const intent = sponsored();
+    const { sponsor, snapshot } = intent;
+    for (const delegate of [treasury, target, contract, intent.item.address, wallet.branches[2]!.addresses[0]!,
+        wallet.branches[3]!.addresses[1]!, '0x' + '0'.repeat(40), target.toLowerCase()]) {
+        assert.throws(() => checkEvmIntent(wallet, { ...intent, sponsor: { ...sponsor!, delegate } }));
+    }
+    for (const change of [
+        { step: 'fund' as const }, { from: intent.item.address }, { nonce: snapshot.sourceNonce },
+        { maxFunding: '1' }, { funded: '1' }, { spent: '1', maxCost: '692000000000001' }, { allowTopUp: false },
+        { maxCost: '691999999999999' }, { snapshot: { ...snapshot, feeWei: '691999999999999' } },
+        { gasLimit: 121000, snapshot: { ...snapshot, gasLimit: 121000 } },
+        { maxCost: '692002000000000', gasLimit: 300001, snapshot: { ...snapshot, gasLimit: 300001 } },
+        { snapshot: { ...snapshot, fundingGasLimit: 30000 } }, { units: '1' }, { proofs: [] },
+        { sponsor: { ...sponsor!, deadline: sponsor!.deadline + 1 } }, { sponsor: { ...sponsor!, arbitrary: true } },
+    ]) assert.throws(() => checkEvmIntent(wallet, { ...intent, ...change }));
+    const mainnet = sponsored(production);
+    activateMainnet(mainnet.scope, { auto: true, fund: true, delegate: false });
+    await assert.rejects(signEvm(request(mainnet)), /Sepolia/);
+});
 
 test('the fee account is a distinct hardened Sepolia account and does not change the original backup format', () => {
     assert.equal(feeAddress(phrase, setup.passphrase), treasury);
@@ -161,12 +226,27 @@ test('a second ETH signature cannot include leftover gas, a previously consumed 
     }
 });
 
-test('only the exact one-time token deficit is eligible for fee funding and only proven economical gas can return', () => {
+test('only the exact token deficit is eligible for fee funding and only proven economical gas can return', () => {
     deny('fund', i => i.funded = '1', i => i.spent = '1', i => i.units = '170000000000001',
         i => i.maxFunding = '169999999999999', i => i.maxFunding = '50000000000000001', i => i.maxCost = '221999999999999',
         i => i.snapshot.feeWei = '211999999999999', i => i.nonce = i.snapshot.sourceNonce, i => i.from = i.item.address);
     deny('refund', i => i.funded = '99999999999999', i => i.refund = false, i => i.snapshot.tokenUnits = '1',
         i => { i.snapshot.sourceWei = '84000000000000'; i.units = '42000000000000'; });
+});
+
+test('the signer checks explicit top-up authorization and both cumulative budgets independently', () => {
+    const intent = plan('fund');
+    intent.allowTopUp = true;
+    intent.funded = '10000000000000';
+    intent.spent = '18000000000000';
+    checkEvmIntent(wallet, intent);
+    for (const changes of [
+        { allowTopUp: false }, { maxFunding: '179999999999999' }, { maxCost: '239999999999999' },
+        { spent: '0' }, { funded: '0' }, { funded: '10000000000001', maxFunding: '190000000000000' },
+    ]) {
+        assert.throws(() => checkEvmIntent(wallet, { ...intent, ...changes }));
+    }
+    deny('eth', i => i.allowTopUp = true);
 });
 
 test('modified signatures, identifiers, approve calldata and changed payees fail even after rehashing', async () => {

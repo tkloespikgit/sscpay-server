@@ -112,7 +112,7 @@ async function encrypt(payload: unknown, password: string, format: Format): Prom
     }
 }
 
-async function decrypt(data: Uint8Array, password: string, format: Format): Promise<unknown> {
+async function decrypt(data: Uint8Array, password: string, format: Format, authenticateOnly = false): Promise<unknown> {
     let key: Buffer | undefined;
     let plaintext: Buffer | undefined;
     try {
@@ -126,6 +126,7 @@ async function decrypt(data: Uint8Array, password: string, format: Format): Prom
         plaintext = decipher.update(file.subarray(headerSize, -tagSize));
         // GCM emits all bytes in update, but they are unauthenticated until final.
         decipher.final();
+        if (authenticateOnly) return;
         return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext));
     } catch {
         throw new Error('无法解密备份，请检查密码、文件完整性及版本。');
@@ -133,6 +134,11 @@ async function decrypt(data: Uint8Array, password: string, format: Format): Prom
         key?.fill(0);
         plaintext?.fill(0);
     }
+}
+
+/** Verify the cached encrypted backup without parsing its seed or retaining a separate password verifier. */
+export async function verifyBackupPassword(data: Uint8Array, password: string): Promise<void> {
+    await decrypt(data, password, 'backup', true);
 }
 
 export function encryptBackup(payload: unknown, password: string): Promise<Buffer> {

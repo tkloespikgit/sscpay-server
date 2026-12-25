@@ -6,10 +6,14 @@ import type { AutomaticRun } from './auto-engine.js';
 import type { EvmArchive } from './evm-journal.js';
 import { assertEvmAllowed } from './evm-network.js';
 import { EthereumNode } from './evm-node.js';
+import { revokeGas } from './evm-revoke.js';
+import { verifyRevokeItem } from './evm-revoke-sign.js';
+import { reservedForRevocations, type EvmRevocations } from './evm-revocations.js';
 import { checkEvmIntent, verifyEvm, verifyEvmArchive } from './evm-sign.js';
-import { nativeGas, type EvmContext, type EvmIntent, type EvmNode, type EvmSigned, type EvmSignRequest, type EvmSnapshot, type EvmStatus } from './evm.js';
+import { nativeGas, sponsorLifetime, type EvmContext, type EvmFundingBudget, type EvmIntent, type EvmNode, type EvmSigned, type EvmSignRequest, type EvmSnapshot, type EvmStatus } from './evm.js';
 import { mainnetDepth } from './mainnet.js';
-import { AutomaticBlocked, UneconomicRefund } from './sweep-errors.js';
+import { walletCredentials, type NodeCredentials } from './node-credentials.js';
+import { AutomaticBlocked, ResourceWait, UneconomicRefund } from './sweep-errors.js';
 import { assignmentOf, fields, ref, scopeExpiry, sweepEligible, valid, type Item } from './sync-protocol.js';
 import type { SyncStore } from './sync-store.js';
 import type { SecretStorage, WalletSync } from './sync.js';
@@ -23,6 +27,7 @@ interface Plan extends Step {
     nodeUrl: string;
 }
 type Verified = EvmArchive & { status: EvmStatus; autoPolicy?: string };
+const topUpDelay = 60 * 60_000;
 
 // A renewed pairing may change only the expiry. It cannot change any transaction or owner field.
 function renewed(intent: EvmIntent, scope: Scope): EvmIntent {
@@ -35,7 +40,9 @@ function view({ id, intent, created }: Step): EvmView {
         maxPriorityFeePerGas, maxCost, maxFunding, funded, spent, snapshot, item } = intent;
     const { sourceWei, tokenUnits, feeWei } = snapshot;
     return structuredClone({ id, scope, ...assignmentOf(item), created, step, source: item.address, target, contract, feeAddress, from, nonce,
-        units, sourceWei, tokenUnits, feeWei, gasLimit, maxFeePerGas, maxPriorityFeePerGas, maxCost, maxFunding, funded, spent });
+        units, sourceWei, tokenUnits, feeWei, gasLimit, maxFeePerGas, maxPriorityFeePerGas, maxCost, maxFunding, funded, spent,
+        ...(intent.sponsor ? { sponsor: intent.sponsor, revokeReserve: String(BigInt(revokeGas(1)) * BigInt(maxFeePerGas)) } : {}),
+        ...(intent.allowTopUp === undefined ? {} : { allowTopUp: intent.allowTopUp }) });
 }
 
 function preview(plan: Plan): EvmPreview {
@@ -54,7 +61,8 @@ function alive(plan: Plan, signal: AbortSignal): void {
 function originMatches(a: EvmContext, b: EvmContext): boolean {
     return a.scope.id === b.scope.id && same(a.scope.binding, b.scope.binding) &&
         same({ ...a.item, version: b.item.version }, b.item) && same(a.proofs, b.proofs) &&
-        same(a.previousSweep, b.previousSweep) && a.minimum === b.minimum && a.target === b.target && a.feeAddress === b.feeAddress && a.contract === b.contract;
+        same(a.previousSweep, b.previousSweep) && same(a.sponsor, b.sponsor) &&
+        a.minimum === b.minimum && a.target === b.target && a.feeAddress === b.feeAddress && a.contract === b.contract;
 }
 
 export function canRefund(entry: Verified): boolean {
@@ -64,25 +72,62 @@ export function canRefund(entry: Verified): boolean {
         BigInt(intent.funded) > BigInt(status.fee);
 }
 
-function planIntent(context: EvmContext, snapshot: EvmSnapshot, maxCost: string, maxFunding: string, prior?: Verified): EvmIntent {
+function topUpReady(prior: EvmArchive, confirmedAt: number, now: number): boolean {
+    return prior.id === prior.job && prior.intent.allowTopUp === true && prior.intent.funded === '0' &&
+        now >= Math.max(Date.parse(prior.created), confirmedAt) + topUpDelay;
+}
+
+/** Reconstruct both the balance and the cumulative budgets from sealed transactions and their receipts. */
+export function checkFundingLink(prior: EvmArchive, status: EvmStatus, next: EvmArchive, confirmedAt: number): void {
+    const first = prior.intent;
+    const { intent } = next;
+    valid(first.step === 'fund' && prior.job === next.job && status.state === 'confirmed' && status.fee &&
+        originMatches(first, intent) && first.allowTopUp === intent.allowTopUp &&
+        first.maxFunding === intent.maxFunding && first.maxCost === intent.maxCost &&
+        intent.snapshot.sourceNonce === first.snapshot.sourceNonce &&
+        BigInt(intent.snapshot.sourceWei) === BigInt(first.snapshot.sourceWei) + BigInt(first.units) &&
+        BigInt(intent.funded) === BigInt(first.funded) + BigInt(first.units) &&
+        BigInt(intent.spent) === BigInt(first.spent) + BigInt(status.fee));
+    if (intent.step === 'fund') {
+        valid(topUpReady(prior, confirmedAt, Date.parse(next.created)) && intent.nonce > first.nonce &&
+            intent.maxPriorityFeePerGas === first.maxPriorityFeePerGas);
+    } else valid(intent.step === 'token');
+}
+
+function planIntent(context: EvmContext, snapshot: EvmSnapshot, limits: Pick<EvmIntent, 'maxCost' | 'maxFunding' | 'allowTopUp'>,
+    prior?: Verified, budget?: EvmFundingBudget): EvmIntent {
+    const { maxCost, maxFunding, allowTopUp } = limits;
     const { maxFeePerGas, maxPriorityFeePerGas } = snapshot;
     const amount = BigInt(snapshot.sourceWei);
-    const cost = BigInt(snapshot.gasLimit) * BigInt(maxFeePerGas);
+    const cost = BigInt(snapshot.gasLimit + (context.sponsor ? revokeGas(1) : 0)) * BigInt(maxFeePerGas);
     const eth = context.scope.binding.asset === 'ETH';
-    let step: EvmIntent['step'] = eth ? 'eth' : amount < cost ? 'fund' : 'token';
+    const sponsored = context.sponsor !== undefined;
+    if (sponsored) {
+        valid(!eth && !context.refund && !prior && maxFunding === '0' && allowTopUp === undefined);
+        if (BigInt(snapshot.feeWei) < cost) throw new ResourceWait('手续费专户 ETH 不足，请补充专户余额。');
+    }
+    let step: EvmIntent['step'] = eth ? 'eth' : !sponsored && amount < cost ? 'fund' : 'token';
     let funded = '0';
     let spent = 0n;
     if (prior) {
         const { intent, status } = prior;
         valid(status.state === 'confirmed' && status.fee && originMatches(intent, context) &&
-            maxCost === intent.maxCost && maxFunding === intent.maxFunding);
+            maxCost === intent.maxCost && maxFunding === intent.maxFunding && allowTopUp === intent.allowTopUp);
         spent = BigInt(intent.spent) + BigInt(status.fee);
         if (intent.step === 'fund') {
-            funded = intent.units;
-            if (amount !== BigInt(intent.snapshot.sourceWei) + BigInt(funded) || snapshot.sourceNonce !== intent.snapshot.sourceNonce) {
+            valid(budget);
+            funded = String(BigInt(intent.funded) + BigInt(intent.units));
+            if (amount !== budget.sourceWei || snapshot.sourceNonce !== budget.sourceNonce) {
                 throw new InputError('补费后的余额或交易序号不符，请复核。');
             }
-            if (step !== 'token') throw new InputError('补费后 Gas 仍不足。请等待费率回落，不会再次补费。');
+            if (step === 'fund') {
+                if (!budget.allowTopUp) throw new ResourceWait('补费后 Gas 仍不足，请等待费率回落。');
+                valid(snapshot.feeNonce > intent.nonce && maxPriorityFeePerGas === intent.maxPriorityFeePerGas);
+                const extraFee = BigInt(snapshot.fundingGasLimit ?? nativeGas) * BigInt(maxFeePerGas);
+                if (cost + extraFee > budget.remainingCost || cost - amount > budget.remainingFunding) {
+                    throw new ResourceWait('补差将超出累计补款或总手续费上限，请等待费率回落。');
+                }
+            }
         } else {
             step = 'refund';
             funded = intent.funded;
@@ -92,11 +137,19 @@ function planIntent(context: EvmContext, snapshot: EvmSnapshot, maxCost: string,
         }
     }
     const funding = step === 'fund';
+    const paysFromReserve = funding || sponsored;
     const deposits = context.item.evidence.reduce((sum, e) => sum + BigInt(e.units), 0n);
     const units = funding ? String(cost - amount) : step === 'token' ? snapshot.tokenUnits : String((eth ? deposits : amount) - cost);
-    if (funding && BigInt(units) > BigInt(maxFunding)) throw new InputError('补费缺口超过授权额度，请核对单次补费上限。');
-    return { ...context, step, snapshot, gasLimit: funding ? snapshot.fundingGasLimit ?? nativeGas : snapshot.gasLimit, maxFeePerGas, maxPriorityFeePerGas,
-        from: funding ? context.feeAddress : context.item.address, nonce: funding ? snapshot.feeNonce : snapshot.sourceNonce,
+    if (funding && BigInt(units) > BigInt(maxFunding)) {
+        throw new ResourceWait('补费缺口超过累计补费上限，请等待费率回落或核对授权。');
+    }
+    const fundingCost = funding ? BigInt(snapshot.fundingGasLimit ?? nativeGas) * BigInt(maxFeePerGas) : 0n;
+    if (!eth && spent + cost + fundingCost > BigInt(maxCost)) {
+        throw new ResourceWait('当前 Gas 费用超出全程手续费预算，请等待费率回落。');
+    }
+    return { ...context, ...(allowTopUp === undefined ? {} : { allowTopUp }), step, snapshot,
+        gasLimit: funding ? snapshot.fundingGasLimit ?? nativeGas : snapshot.gasLimit, maxFeePerGas, maxPriorityFeePerGas,
+        from: paysFromReserve ? context.feeAddress : context.item.address, nonce: paysFromReserve ? snapshot.feeNonce : snapshot.sourceNonce,
         units, maxCost, maxFunding, funded, spent: String(spent) };
 }
 
@@ -107,8 +160,9 @@ export class EvmSweeps {
     constructor(private readonly store: SyncStore, private readonly secrets: SecretStorage, private readonly sync: WalletSync,
         private readonly approve: (plan: EvmPreview) => Promise<boolean>,
         private readonly sign: (request: EvmSignRequest, signal: AbortSignal) => Promise<EvmSigned>,
-        private readonly connect: (url: string, signal: AbortSignal) => EvmNode = (url, signal) => new EthereumNode(url, signal),
-        private readonly automatic?: AutomaticRun) {}
+        private readonly connect: (url: string, signal: AbortSignal, credentials: NodeCredentials) => EvmNode =
+            (url, signal, credentials) => new EthereumNode(url, signal, credentials),
+        private readonly automatic?: AutomaticRun, private readonly cleanup?: EvmRevocations) {}
 
     lock(): void {
         this.plan = undefined;
@@ -136,14 +190,15 @@ export class EvmSweeps {
                 const source = entry.intent.scope.binding.network + ':' + entry.intent.item.address;
                 const next = seen.has(source) || status.state !== 'confirmed' ? null :
                     intent.step === 'fund' ? 'token' : canRefund(entry) ? 'refund' : null;
-                records.push({ ...view(entry), ...status, txid: signed.txid, next });
+                const revocation = intent.sponsor && this.store.evm.revocations.info(wallet.summary.id, id);
+                records.push({ ...view(entry), ...status, txid: signed.txid, next, ...(revocation ? { revocation } : {}) });
                 seen.add(source);
             } catch {
                 warning = '部分记录无法核验，请保留原设备和交易档案。未解除任何占用。';
             }
         }
         signal.throwIfAborted();
-        return { kind: 'evmRecords', records, warning };
+        return { kind: 'evmRecords', records, warning: warning || this.cleanup?.warning || '' };
     }
 
     private async current(wallet: PublicWallet, id: string, node: EvmNode, signal: AbortSignal, recheckConflict = false): Promise<Verified> {
@@ -162,19 +217,36 @@ export class EvmSweeps {
         if (this.automatic) valid(prior.autoPolicy === this.automatic.version);
         const ids = this.store.evm.ids(wallet.summary.id, prior.job);
         if (prior.status.state !== 'confirmed' || !prior.status.fee) throw new InputError('上一步尚未最终确认或出现冲突，请查链。');
-        if (prior.intent.step === 'token') {
-            const fund = await this.current(wallet, prior.job, node, signal);
+        valid(prior.intent.step === 'fund' || canRefund(prior));
+        const index = ids.indexOf(id);
+        valid(index >= 0 && ids.at(-1) === prior.job && ids.length - index <= 3);
+        let next = prior;
+        for (const parent of ids.slice(index + 1)) {
+            const fund = await this.current(wallet, parent, node, signal);
             if (this.automatic) valid(fund.autoPolicy === this.automatic.version);
-            valid(canRefund(prior) && fund.intent.step === 'fund' && fund.status.state === 'confirmed' &&
-                fund.intent.snapshot.sourceWei === '0' && fund.intent.units === prior.intent.funded &&
-                fund.status.fee === prior.intent.spent && originMatches(fund.intent, prior.intent) &&
-                fund.intent.snapshot.sourceNonce === prior.intent.nonce && ids.includes(fund.id));
-        } else valid(prior.intent.step === 'fund' && prior.job === prior.id);
+            checkFundingLink(fund, fund.status, next, this.store.evm.firstConfirmation(fund.id));
+            next = fund;
+        }
+        valid(next.intent.step === 'fund' && next.intent.funded === '0' &&
+            (prior.intent.step !== 'token' || next.intent.snapshot.sourceWei === '0'));
         return prior;
     }
 
+    private fundingBudget(prior?: Verified): EvmFundingBudget | undefined {
+        if (prior?.intent.step !== 'fund') return;
+        const { intent, status } = prior;
+        valid(status.state === 'confirmed' && status.fee);
+        return {
+            sourceWei: BigInt(intent.snapshot.sourceWei) + BigInt(intent.units), sourceNonce: intent.snapshot.sourceNonce,
+            maxFeePerGas: BigInt(intent.maxFeePerGas), maxPriorityFeePerGas: BigInt(intent.maxPriorityFeePerGas),
+            remainingCost: BigInt(intent.maxCost) - BigInt(intent.spent) - BigInt(status.fee),
+            remainingFunding: BigInt(intent.maxFunding) - BigInt(intent.funded) - BigInt(intent.units),
+            allowTopUp: topUpReady(prior, this.store.evm.firstConfirmation(prior.id), Date.now()),
+        };
+    }
+
     private async context(wallet: PublicWallet, scope: Scope, item: Item, target: string, refund: boolean,
-        signal: AbortSignal, floor = 1, original?: EvmContext): Promise<EvmContext> {
+        signal: AbortSignal, floor = 1, original?: EvmContext, sponsor = original?.sponsor): Promise<EvmContext> {
         const { feeAddress } = feeAccounts(wallet);
         assertEvmAllowed(scope, undefined, !!this.automatic);
         const { environment, network } = scope.binding;
@@ -190,6 +262,18 @@ export class EvmSweeps {
         try {
             valid(getAddress(target) === target && BigInt(target) > 65535n);
         } catch { throw new InputError('总钱包地址必须使用正确的 EIP-55 校验大小写。'); }
+        if (sponsor) {
+            const { delegate } = sponsor;
+            if (refund || environment !== 'testnet' || network !== 'ethereum-sepolia' || scope.binding.asset !== 'USDT') {
+                throw new InputError('直接代付仅限 Sepolia 测试网 USDT。');
+            }
+            try {
+                valid(typeof delegate === 'string' && /^0x[\da-fA-F]{40}$/.test(delegate) && getAddress(delegate) === delegate &&
+                    BigInt(delegate) > 65535n && delegate !== target && delegate !== feeAddress && delegate !== item.address &&
+                    delegate !== getAddress(scope.binding.contract_address!) && !this.store.isOrderAddress(delegate) &&
+                    !wallet.branches.some(branch => branch.addresses.includes(delegate)));
+            } catch { throw new InputError('请使用独立的受限归集合约地址，并核对 EIP-55 校验大小写。'); }
+        }
         if (refund) {
             valid(original);
             const settled = this.store.settled(wallet, scope, original.item);
@@ -206,7 +290,7 @@ export class EvmSweeps {
             if (!archived && !this.automatic && environment === 'testnet') valid(same(proof, await this.sync.checkEvm(wallet, scope, item, feeAddress, signal)));
         }
         return { scope, item: refund ? original!.item : item, target, feeAddress, refund, ...proof,
-            ...(previousSweep ? { previousSweep } : {}),
+            ...(previousSweep ? { previousSweep } : {}), ...(sponsor ? { sponsor } : {}),
             minimum: Math.max(proof.minimum, floor, mainnetDepth(network), this.automatic?.confirmations ?? 1) };
     }
 
@@ -219,6 +303,16 @@ export class EvmSweeps {
         return { scope, item };
     }
 
+    private async checkReserve(wallet: PublicWallet, intent: EvmIntent): Promise<void> {
+        if (intent.from !== intent.feeAddress || intent.scope.binding.network !== 'ethereum-sepolia') return;
+        const reserved = await reservedForRevocations(this.store, this.secrets, wallet);
+        const gas = BigInt(intent.gasLimit + (intent.sponsor ? revokeGas(1) : 0));
+        const spend = gas * BigInt(intent.maxFeePerGas) + (intent.step === 'fund' ? BigInt(intent.units) : 0n);
+        if (spend + reserved > BigInt(intent.snapshot.feeWei)) {
+            throw new ResourceWait('专户余额不足以同时支付本次操作和待撤销委托，请补充专户余额。');
+        }
+    }
+
     private async refresh(wallet: PublicWallet, plan: Plan, node: EvmNode, signal: AbortSignal): Promise<void> {
         alive(plan, signal);
         const { intent, previous, replay } = plan;
@@ -229,22 +323,29 @@ export class EvmSweeps {
             valid(entry.status.state === 'unknown' && replay.txid === entry.signed.txid && same(intent, renewed(entry.intent, intent.scope)));
         }
         const prior = previous ? await this.predecessor(wallet, previous, node, signal) : undefined;
-        const snapshot = await node.inspect(intent, intent.snapshot);
+        const budget = this.fundingBudget(prior);
+        // Replays verify the archived quote. A cheaper block must not turn signed top-up bytes into a token plan.
+        const snapshot = await node.inspect(intent, intent.snapshot, replay ? undefined : budget);
         const fresh = await this.context(wallet, scope, item, intent.target, intent.refund, signal, intent.minimum, intent);
         if (!originMatches(fresh, intent)) throw new InputError('来款区块、确认要求或合约已经变化，请复核。');
         const old = intent.snapshot;
-        const changedFunding = intent.step === 'fund' && (old.feeNonce !== snapshot.feeNonce || old.feeWei !== snapshot.feeWei ||
+        const changedPayer = (intent.step === 'fund' || intent.sponsor !== undefined) &&
+            (old.feeNonce !== snapshot.feeNonce || old.feeWei !== snapshot.feeWei);
+        const changedFunding = intent.step === 'fund' && (
             (snapshot.fundingGasLimit ?? nativeGas) > (old.fundingGasLimit ?? nativeGas) ||
             BigInt(snapshot.gasLimit) * BigInt(snapshot.maxFeePerGas) - BigInt(snapshot.sourceWei) !== BigInt(intent.units));
         if (old.sourceWei !== snapshot.sourceWei || old.sourceNonce !== snapshot.sourceNonce || old.tokenUnits !== snapshot.tokenUnits ||
             snapshot.gasLimit > old.gasLimit || old.maxFeePerGas !== snapshot.maxFeePerGas ||
             old.maxPriorityFeePerGas !== snapshot.maxPriorityFeePerGas ||
-            changedFunding) {
+            changedPayer || changedFunding) {
             throw new InputError('余额、交易序号或 Gas 预算已变化，请重新核对。');
         }
-        const expected = planIntent(fresh, old, intent.maxCost, intent.maxFunding, prior);
+        const expected = planIntent(fresh, old, intent, prior, budget);
         valid(same({ ...expected, scope: intent.scope, item: intent.item }, intent));
-        if (!replay) this.store.evm.check(wallet.summary.id, intent, previous);
+        if (!replay) {
+            await this.checkReserve(wallet, intent);
+            this.store.evm.check(wallet.summary.id, intent, previous);
+        }
         assertEvmAllowed(intent.scope, intent.step, !!this.automatic);
         alive(plan, signal);
     }
@@ -252,20 +353,33 @@ export class EvmSweeps {
     private async prepare(wallet: PublicWallet, action: Extract<EvmAction, {kind:'evmPlan' | 'evmNext' | 'evmRetry' | 'evmCheck'}>,
         signal: AbortSignal): Promise<Result> {
         const key = wallet.summary.id;
-        const node = this.connect(action.nodeUrl, signal);
+        const node = this.connect(action.nodeUrl, signal, walletCredentials(this.store, this.secrets, wallet.summary.id));
         let intent: EvmIntent;
         let previous: string | null = null;
         let replay: Plan['replay'] = null;
         let job: string | undefined;
         if (action.kind === 'evmPlan') {
-            fields(action, ['kind','nodeUrl','id','ref','target','maxCost','maxFunding']);
-            const { maxCost, maxFunding } = action;
+            fields(action, ['kind','nodeUrl','id','ref','target','maxCost','maxFunding',
+                ...(action.sponsorDelegate === undefined ? [] : ['sponsorDelegate']),
+                ...(action.allowTopUp === undefined ? [] : ['allowTopUp'])]);
+            const { maxCost, maxFunding, allowTopUp } = action;
             valid(typeof maxCost === 'string' && /^[1-9]\d{0,17}$/.test(maxCost) && BigInt(maxCost) <= 100000000000000000n &&
                 typeof maxFunding === 'string' && /^(0|[1-9]\d{0,16})$/.test(maxFunding) && BigInt(maxFunding) <= 50000000000000000n);
             const { scope, item } = this.selection(wallet, action.id, action.ref);
+            valid(allowTopUp === undefined || (typeof allowTopUp === 'boolean' && scope.binding.asset === 'USDT' &&
+                (!allowTopUp || BigInt(maxFunding) > 0n)));
             this.store.assertAvailable(wallet, scope, item);
-            const context = await this.context(wallet, scope, item, action.target, false, signal);
-            intent = planIntent(context, await node.inspect(context), maxCost, maxFunding);
+            if (scope.binding.network === 'ethereum-sepolia' && scope.binding.asset === 'USDT' &&
+                this.store.evm.revocations.pending(key).length) {
+                throw new ResourceWait('手续费专户正在撤销委托，等待链上确认后再继续。');
+            }
+            const sponsor = action.sponsorDelegate === undefined ? undefined :
+                { delegate: action.sponsorDelegate, deadline: Math.floor(Date.now() / 1000) + sponsorLifetime };
+            if (sponsor && (maxFunding !== '0' || allowTopUp !== undefined)) {
+                throw new InputError('直接代付不能同时授权补费。');
+            }
+            const context = await this.context(wallet, scope, item, action.target, false, signal, 1, undefined, sponsor);
+            intent = planIntent(context, await node.inspect(context), action);
         } else {
             fields(action, ['kind','id','nodeUrl']);
             const old = await this.load(wallet, action.id);
@@ -278,6 +392,9 @@ export class EvmSweeps {
             valid(ids[0] === old.id);
             if (action.kind === 'evmRetry') {
                 if ((await this.current(wallet, old.id, node, signal)).status.state !== 'unknown') return this.history(wallet, signal);
+                if (old.intent.sponsor && Date.now() >= old.intent.sponsor.deadline * 1000) {
+                    throw new InputError('代付转账指令已过期，请按原交易哈希查链。');
+                }
                 const { scope } = this.selection(wallet, old.intent.scope.id, old.intent.item.ref);
                 intent = renewed(old.intent, scope);
                 replay = { id: old.id, txid: old.signed.txid };
@@ -285,20 +402,23 @@ export class EvmSweeps {
             } else {
                 const prior = await this.predecessor(wallet, old.id, node, signal);
                 const { scope, item } = this.selection(wallet, old.intent.scope.id, old.intent.item.ref);
-                const { target, maxCost, maxFunding } = old.intent;
-                const context = await this.context(wallet, scope, item, target, old.intent.step === 'token', signal, old.intent.minimum, old.intent);
-                intent = planIntent(context, await node.inspect(context), maxCost, maxFunding, prior);
+                const context = await this.context(wallet, scope, item, old.intent.target, old.intent.step === 'token', signal, old.intent.minimum, old.intent);
+                const budget = this.fundingBudget(prior);
+                intent = planIntent(context, await node.inspect(context, undefined, budget), old.intent, prior, budget);
                 previous = old.id;
             }
         }
         assertEvmAllowed(intent.scope, intent.step, !!this.automatic);
         checkEvmIntent(wallet, intent);
-        if (!replay) this.store.evm.check(key, intent, previous);
+        if (!replay) {
+            await this.checkReserve(wallet, intent);
+            this.store.evm.check(key, intent, previous);
+        }
         const id = randomBytes(32).toString('hex');
         const now = Date.now();
         const deadline = scopeExpiry(this.store.load(wallet, intent.scope.id).scope);
         const plan = { id, job: job ?? id, created: new Date(now).toISOString(), intent, previous, replay,
-            expires: Math.min(now + 180000, deadline ?? now + 180000), nodeUrl: action.nodeUrl };
+            expires: Math.min(now + 180000, deadline ?? Infinity, intent.sponsor ? intent.sponsor.deadline * 1000 : Infinity), nodeUrl: action.nodeUrl };
         if (replay) await this.refresh(wallet, plan, node, signal);
         alive(plan, signal);
         this.plan = plan;
@@ -312,7 +432,7 @@ export class EvmSweeps {
         alive(plan, signal);
         assertEvmAllowed(plan.intent.scope, plan.intent.step, !!this.automatic);
         if (!await this.approve(preview(plan))) return { kind: 'cancelled' };
-        const node = this.connect(plan.nodeUrl, signal);
+        const node = this.connect(plan.nodeUrl, signal, walletCredentials(this.store, this.secrets, wallet.summary.id));
         const { intent, replay, previous, expires } = plan;
         const key = wallet.summary.id;
         await this.refresh(wallet, plan, node, signal);
@@ -321,12 +441,21 @@ export class EvmSweeps {
             valid(restored.summary.id === key);
             await this.refresh(wallet, plan, node, signal);
         } else {
-            const signed = await this.sign({ kind: 'evm', intent: structuredClone(intent), expires, backup: Buffer.from(backup),
+            if (intent.sponsor && !this.automatic) {
+                await this.cleanup?.authorize(wallet, intent.scope, backup, action.password, action.passphrase);
+                alive(plan, signal);
+            }
+            const { revokeSignature, ...signed } = await this.sign({ kind: 'evm', intent: structuredClone(intent), expires, backup: Buffer.from(backup),
                 password: action.password, passphrase: action.passphrase }, signal);
             alive(plan, signal);
             verifyEvm(intent, signed);
             const archive: EvmArchive = { id: plan.id, job: plan.job, created: plan.created, intent, signed,
                 ...(this.automatic ? { autoPolicy: this.automatic.version } : {}) };
+            if (intent.sponsor) {
+                valid(revokeSignature);
+                verifyRevokeItem({ id: archive.id, intent, signed, signature: revokeSignature });
+                archive.cleanup = { nodeUrl: plan.nodeUrl, signature: revokeSignature };
+            } else valid(revokeSignature === undefined);
             const sealed = await this.secrets.seal(JSON.stringify(archive));
             valid(same(JSON.parse(await this.secrets.unseal(sealed)), archive));
             await this.refresh(wallet, plan, node, signal);

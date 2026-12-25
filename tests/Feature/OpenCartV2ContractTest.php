@@ -116,6 +116,25 @@ class OpenCartV2ContractTest extends TestCase
         ];
     }
 
+    public function test_an_old_unpaid_combined_order_is_cancelled_only_if_its_link_expired(): void
+    {
+        $this->setupCombinedPayments();
+
+        foreach (['pending' => null, 'cancelled' => now()->subDay()] as $expected => $deadline) {
+            $parent = $this->combinedParent(['platform' => 'opencart', 'created_at' => now()->subYear(), 'expires_at' => $deadline]);
+            $record = [
+                'merchant_order_no' => $parent->merchant_order_no, 'remote_order_no' => $parent->order_no,
+                'currency' => $parent->currency, 'amount' => $parent->amount, 'state' => [],
+            ];
+
+            $body = $this->signedCombinedRequest('/api/order/query', ['order_no' => $parent->order_no])->assertOk()->json('data');
+            $state = PaymentState::apply($record, $body, 'query');
+
+            $this->assertSame($expected, $state['stage']);
+            $this->assertFalse($state['paid_once']);
+        }
+    }
+
     public function test_chain_verification_and_review_keep_the_shared_store_payment_state_pending(): void
     {
         $this->setupCombinedPayments();

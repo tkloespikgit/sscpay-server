@@ -1,7 +1,7 @@
 import { getAddress } from 'ethers';
 import type { Scope } from '../contracts.js';
 import type { AutoPolicy, AutoSettings } from './auto-types.js';
-import { nodeReader } from './balances.js';
+import { parseNodeUrl } from './balances.js';
 import { contracts } from './payment-config.js';
 import { assertMainnetOwner, fields, hash, ref, scopeExpiry, scopeOrigin, sweepEligible, valid, verifyBinding, type Item } from './sync-protocol.js';
 import { scopeId } from './sync-store.js';
@@ -13,8 +13,14 @@ import { assertScopeAllowed, mainnetDepth } from './mainnet.js';
 const keys = ['target', 'nodeUrl', 'minimum', 'maxAmount', 'dailyAmount', 'maxCost', 'dailyCost', 'maxFunding',
     'dailyFunding', 'maxDelegate', 'nativePrice', 'maxFeeBps', 'maxRate', 'confirmations', 'intervalMinutes', 'durationMinutes'] as const;
 
+// Missing options must stay absent so existing grants and interrupted jobs retain their digest.
+function settingsKeys(settings: AutoSettings) {
+    const optional = ['maxBandwidth', 'allowCreate', 'waitForResources', 'allowTopUp', 'sponsorDelegate'] as const;
+    return [...keys, ...optional.filter(key => Object.hasOwn(settings, key))];
+}
+
 export function settingsOf(policy: AutoSettings): AutoSettings {
-    return Object.fromEntries(keys.map(k => [k, policy[k]])) as unknown as AutoSettings;
+    return Object.fromEntries(settingsKeys(policy).map(k => [k, policy[k]])) as unknown as AutoSettings;
 }
 
 function positive(value: string, zero = false): bigint {
@@ -51,7 +57,7 @@ export function checkPreview(policy: AutoPolicy): void {
 }
 
 export function makePolicy(wallet: PublicWallet, scope: Scope, settings: AutoSettings): AutoPolicy {
-    fields(settings, [...keys]);
+    fields(settings, settingsKeys(settings));
     const issuedAt = Date.now();
     const expires = expiry(scope, issuedAt, settings.durationMinutes);
     const policy = { ...settingsOf(settings), walletId: wallet.summary.id, scope, version: version(scope, settings), issuedAt, expires };
@@ -60,7 +66,7 @@ export function makePolicy(wallet: PublicWallet, scope: Scope, settings: AutoSet
 }
 
 export function checkPolicy(wallet: PublicWallet, policy: AutoPolicy): void {
-    fields(policy, [...keys, 'scope', 'walletId', 'version', 'issuedAt', 'expires']);
+    fields(policy, [...settingsKeys(policy), 'scope', 'walletId', 'version', 'issuedAt', 'expires']);
     const { scope, issuedAt, expires, durationMinutes } = policy;
     fields(scope, ['id', 'origin', 'binding', 'offline', 'timestamp']);
     ref(scope.id);
@@ -76,13 +82,30 @@ export function checkPolicy(wallet: PublicWallet, policy: AutoPolicy): void {
         throw new InputError('自动授权已到期或设备时间异常。');
     }
     verifySettings(wallet, scope, settingsOf(policy), policy.version);
-    if (policy.maxFunding !== '0') assertScopeAllowed(scope, 'fund');
+    if (policy.maxFunding !== '0' || policy.allowCreate) assertScopeAllowed(scope, 'fund');
     if (policy.maxDelegate !== '0') assertScopeAllowed(scope, 'delegate');
+    if ((policy.maxBandwidth ?? '0') !== '0') assertScopeAllowed(scope, 'bandwidth');
+}
+
+export function validateTarget(wallet: PublicWallet, b: Pick<Scope['binding'], 'network' | 'source_fingerprint' | 'contract_address'>, target: string): void {
+    const evm = b.network.startsWith('ethereum-');
+    const tron = b.network.startsWith('tron-');
+    try {
+        valid(typeof target === 'string' && target.length <= 90 && target !== b.contract_address &&
+            !wallet.branches.some(branch => branch.addresses.includes(target)));
+        if (evm) {
+            valid(target.toLowerCase() !== feeAccounts(wallet).feeAddress.toLowerCase() && /^0x[0-9a-fA-F]{40}$/.test(target) &&
+                getAddress(target) === target && BigInt(target) > 65535n && target.toLowerCase() !== contracts('mainnet').ethereum.toLowerCase());
+        } else if (tron) {
+            valid(target !== feeAccounts(wallet).tronFeeAddress && target !== contracts('mainnet').tron);
+            tronAddressBytes(target);
+        } else scriptFor(wallet.branches.find(branch => branch.fingerprint === b.source_fingerprint)!, target);
+    } catch { throw new InputError('请使用独立且符合当前网络的总钱包地址。'); }
 }
 
 // Archived settings must remain verifiable without granting a new session.
 export function verifySettings(wallet: PublicWallet, scope: Scope, settings: AutoSettings, digest: string): void {
-    fields(settings, [...keys]);
+    fields(settings, settingsKeys(settings));
     valid(digest === version(scope, settings));
     const { binding: b } = scope;
     const { target, nodeUrl } = settings;
@@ -97,27 +120,38 @@ export function verifySettings(wallet: PublicWallet, scope: Scope, settings: Aut
     range(policy.intervalMinutes, 1, 60);
     range(policy.confirmations, Math.max(1, mainnetDepth(b.network)), 100000);
     range(policy.maxFeeBps, 1, 500);
-    nodeReader(nodeUrl, new AbortController().signal);
+    parseNodeUrl(nodeUrl);
     const token = b.asset === 'USDT';
     const evm = b.network.startsWith('ethereum-');
     const tron = b.network.startsWith('tron-');
     const utxo = b.network.startsWith('bitcoin-') || b.network.startsWith('litecoin-');
     valid(utxo || evm || tron);
-    try {
-        valid(typeof target === 'string' && target.length <= 90 && target !== b.contract_address &&
-            !wallet.branches.some(branch => branch.addresses.includes(target)));
-        if (evm) {
-            valid(target.toLowerCase() !== feeAccounts(wallet).feeAddress.toLowerCase() && /^0x[0-9a-fA-F]{40}$/.test(target) &&
-                getAddress(target) === target && BigInt(target) > 65535n && target.toLowerCase() !== contracts('mainnet').ethereum.toLowerCase());
-        } else if (tron) {
-            valid(target !== feeAccounts(wallet).tronFeeAddress && target !== contracts('mainnet').tron);
-            tronAddressBytes(target);
-        } else scriptFor(wallet.branches.find(branch => branch.fingerprint === b.source_fingerprint)!, target);
-    } catch { throw new InputError('请使用独立且符合当前网络的总钱包地址。'); }
+    validateTarget(wallet, b, target);
     const amount = positive(policy.maxAmount);
     const cost = positive(policy.maxCost);
     const funding = positive(policy.maxFunding, true);
     const stake = positive(policy.maxDelegate, true);
+    if (Object.hasOwn(settings, 'sponsorDelegate')) {
+        const address = settings.sponsorDelegate;
+        valid(b.environment === 'testnet' && b.network === 'ethereum-sepolia' && token &&
+            !funding && settings.dailyFunding === '0' && settings.allowTopUp === undefined &&
+            typeof address === 'string' && /^0x[0-9a-fA-F]{40}$/.test(address) && BigInt(address) > 65535n);
+        try {
+            valid(getAddress(address) === address && address !== target && address !== feeAccounts(wallet).feeAddress &&
+                address.toLowerCase() !== contracts('mainnet').ethereum.toLowerCase() &&
+                address !== getAddress(b.contract_address!) && !wallet.branches.some(branch => branch.addresses.includes(address)));
+        } catch { throw new InputError('请使用独立的测试网代付合约地址。'); }
+    }
+    if (Object.hasOwn(settings, 'maxBandwidth')) {
+        const bandwidth = positive(policy.maxBandwidth!, true);
+        valid(tron && bandwidth <= 10000000000n && bandwidth % 1000000n === 0n);
+    }
+    for (const key of ['allowCreate', 'waitForResources'] as const) {
+        if (Object.hasOwn(settings, key)) valid(tron && typeof settings[key] === 'boolean');
+    }
+    if (Object.hasOwn(settings, 'allowTopUp')) {
+        valid(evm && token && typeof settings.allowTopUp === 'boolean' && (!settings.allowTopUp || funding > 0n));
+    }
     const price = positive(policy.nativePrice, true);
     range(policy.maxRate, utxo ? 1 : 0, utxo ? 100000 : 0);
     if (positive(policy.minimum) > amount || amount > positive(policy.dailyAmount) || cost > positive(policy.dailyCost) ||

@@ -17,6 +17,7 @@ use App\Services\TelegramNotificationSettings;
 use App\Support\CryptoRuntimeSettings;
 use App\Support\CryptoSettings;
 use App\Support\OrderStatusColor;
+use App\Support\PaymentLinkExpiry;
 use App\Support\PlatformMonitoringSettings;
 use Filament\Actions\Action;
 use Filament\Actions\EditAction;
@@ -180,6 +181,7 @@ class SystemConfigResource extends Resource
                     ->rules(fn (?SystemConfig $record): array => SystemConfigForm::numberRules($record))
                     ->helperText(fn (?SystemConfig $record): ?string => match ($record?->config_key) {
                         PaymentMethod::MAX_FAILED_TIMES_CONFIG_KEY => __('admin.system_config.max_failed_times.helper'),
+                        PaymentLinkExpiry::CONFIG_KEY => __('admin.system_config.payment_link_expiry.helper'),
                         'logistics_tracking.stale_days' => __('admin.system_config.logistics_anomaly.stale_days_helper'),
                         'logistics_tracking.no_delivery_days' => __('admin.system_config.logistics_anomaly.no_delivery_days_helper'),
                         default => null,

@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { isDeepStrictEqual as same } from 'node:util';
 import type { AutoPolicy } from './auto-types.js';
+import { unattendedGrantFormat } from './collection-mode.js';
 import { assertMainnetPairing, fields, valid } from './sync-protocol.js';
 import type { SyncStore } from './sync-store.js';
 import type { SecretStorage } from './sync.js';
@@ -14,7 +15,7 @@ function binding(store: SyncStore, wallet: PublicWallet, policy: AutoPolicy, rev
     const device = store.mainnetDevice(wallet, scope);
     valid(sealed && device && same(scope, policy.scope) && policy.durationMinutes === 'unattended' &&
         policy.expires === null && wallet.summary.id === policy.walletId);
-    return Buffer.from(JSON.stringify(['sscpay-unattended-v1', revision, policy, wallet,
+    return Buffer.from(JSON.stringify([unattendedGrantFormat, revision, policy, wallet,
         sealed.toString('base64'), device.toString('base64')]));
 }
 

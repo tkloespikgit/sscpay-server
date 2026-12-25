@@ -92,7 +92,7 @@
 .wt-compare tbody th { min-width: 9rem; }
 .wt-compare .wt-active { background: var(--soft); color: var(--accent); }
 .wt-chapters {
-    @apply mb-4 grid grid-cols-5 gap-2;
+    @apply mb-4 grid grid-cols-6 gap-2;
 }
 .wt-chapters button {
     @apply justify-center rounded-xl px-2 py-3 font-semibold;
@@ -270,8 +270,9 @@ body:has(.wt-viewer[open]) { overflow: hidden; }
     .wt-select select { width: 100%; }
     .wt-paging { justify-content: space-between; gap: .25rem; }
     .wt-paging button { padding-inline: .5rem; }
+    .wt-label { flex-wrap: wrap; }
     .wt-label, .wt-caption { font-size: .75rem; }
-    .wt-chapters { gap: .25rem; }
+    .wt-chapters { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .375rem; }
     .wt-chapters button { font-size: .73rem; line-height: 1.2; word-break: normal; }
     .wt-notice { font-size: .8rem; align-items: start; }
     .wt-instructions li { gap: .6rem; }

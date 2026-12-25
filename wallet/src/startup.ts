@@ -59,6 +59,10 @@ export function installed(host: Pick<Startup, 'platform' | 'home' | 'executable'
     return platform === 'linux' && executable === join(home, '.local/opt/sscpay-wallet/sscpay-wallet');
 }
 
+export function supportsLoginStartup(): boolean {
+    return installed(runtime());
+}
+
 function linuxLogin(host: Startup, enabled: boolean): void {
     const directory = join(host.config, 'autostart');
     const path = join(directory, 'sscpay-wallet.desktop');

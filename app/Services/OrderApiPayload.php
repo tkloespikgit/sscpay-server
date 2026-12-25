@@ -14,7 +14,7 @@ class OrderApiPayload
         $shipped = $children->filter(fn (Order $order): bool => $order->shipping !== null)->count();
         $paid = $children->filter(fn (Order $order): bool => $order->paid_at !== null)->count();
 
-        $status = in_array($parent->status, ['pending', 'partially_paid'], true) && $parent->expires_at->isPast()
+        $status = in_array($parent->status, ['pending', 'partially_paid'], true) && $parent->isPaymentLinkExpired()
             ? 'expired' : $parent->status;
 
         return [

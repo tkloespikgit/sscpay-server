@@ -1,12 +1,20 @@
+import timers from 'node:timers/promises';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { bech32, createBase58check } from '@scure/base';
+import { Transaction } from '@scure/btc-signer';
 import { ethereumAddress } from './hd.js';
-import { mainnetGenesis } from './mainnet.js';
+import { networkGenesis } from './mainnet.js';
+import { isOtherPreset, networkPreset } from './network-presets.js';
+import { checkApiKey, tatumEndpoint, type NodeCredentials } from './node-credentials.js';
 import { contracts } from './payment-config.js';
 import type { Item } from './sync-protocol.js';
+import { tatumAddress, tatumAddressScript, tatumUnits } from './tatum-index.js';
+import { tatumProof } from './tatum-proof.js';
+import { TatumRpc } from './tatum-rpc.js';
+import { InputError } from './wallet.js';
 
-/** The endpoint and identity pins come from the local operator, never from a sync response. */
+/** Network pins come from local configuration, never from a sync response. */
 export interface BalanceConfig {
     network: string;
     asset: string;
@@ -59,24 +67,95 @@ function fresh(header: Header, utxo = false): void {
         '节点区块时间异常或数据陈旧，请检查节点及本机时间。');
 }
 
-export function nodeReader(endpoint: string, signal: AbortSignal): Read {
-    check(typeof endpoint === 'string' && endpoint.length <= 2048 && !/[\s\\?#]/u.test(endpoint));
-    const url = new URL(endpoint);
-    const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-    check(!url.username && !url.password && (url.protocol === 'https:' || (local && url.protocol === 'http:')),
-        '节点须使用 HTTPS 或本机 HTTP，网址不得包含凭据。');
+// Synchronous syntax check for archived policies. All live reads use networkReader.
+export function parseNodeUrl(endpoint: string): URL {
+    try {
+        check(typeof endpoint === 'string' && endpoint.length <= 2048 && !/[\s\\?#]/u.test(endpoint));
+        const url = new URL(endpoint);
+        const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+        check(!url.username && !url.password && (url.protocol === 'https:' || (local && url.protocol === 'http:')));
+        return url;
+    } catch {
+        throw new InputError('节点须使用 HTTPS 或本机 HTTP，网址不得包含账号、密码、查询参数或片段。');
+    }
+}
+
+export async function verifyNodeUrl(network: string, endpoint: string): Promise<URL> {
+    const url = parseNodeUrl(endpoint);
+    if (await isOtherPreset(network, url.href)) throw new InputError('此预设节点属于其他网络，请核对所选网络。');
+    if (/(^|\.)tatum\.io\.?$/.test(url.hostname) && endpoint !== networkPreset(network)?.tatumUrl) {
+        throw new InputError('请在节点设置中选择当前网络的 Tatum 预设，密钥不能填写在网址中。');
+    }
+    return url;
+}
+
+function tronRead(path: string, body: object | string | undefined): boolean {
+    if (body === undefined) return /^\/v1\/accounts\/[A-Za-z0-9]+\/transactions\/trc20(?:\?[^#]*)?$/.test(path);
+    return typeof body === 'object' && /^\/wallet(?:solidity)?\/(?:get[a-z0-9]+|triggerconstantcontract)$/.test(path);
+}
+
+function utxoRead(path: string, body: object | string | undefined): boolean {
+    if (!body) return path.startsWith('/v4/data/');
+    return typeof body === 'object' && 'method' in body && (body.method === 'estimatesmartfee' ||
+        (typeof body.method === 'string' && body.method.startsWith('get')));
+}
+
+function retryDelay(header: string | null): number {
+    if (!header) return 1700;
+    const ms = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now();
+    if (Number.isNaN(ms) || ms < 0) return 1700;
+    check(ms <= 5000, '节点访问过于频繁，请稍后重试。');
+    return ms;
+}
+
+// Bind the immutable endpoint before the first request. Reuse the reader through
+// the final broadcast so no extra async work occurs after the signing guard.
+export async function networkReader(network: string, endpoint: string, signal: AbortSignal, credentials?: NodeCredentials): Promise<Read> {
+    const url = await verifyNodeUrl(network, endpoint);
+    signal.throwIfAborted();
+    const preset = networkPreset(network);
+    let apiKey: string | undefined;
+    if (preset?.tatumUrl === endpoint) {
+        if (!credentials) throw new InputError('请先设置本钱包的 Tatum API Key。');
+        apiKey = await credentials(network);
+        signal.throwIfAborted();
+        checkApiKey(apiKey);
+    }
+    const tronGrid = preset?.provider === 'TronGrid' && preset.url === url.href.replace(/\/$/, '');
+    const tatumUtxo = !!apiKey && (network.startsWith('bitcoin-') || network.startsWith('litecoin-'));
     return async (path, body, fullBlock = false) => {
         // Full blocks include every transaction. Keep ordinary responses on the smaller budget.
         const maxResponse = fullBlock ? 8 * 1024 * 1024 : 512 * 1024;
         signal.throwIfAborted();
-        const response = await fetch(path ? url.href.replace(/\/$/, '') + path : url.href, {
+        const address = apiKey ? tatumEndpoint(network, path, body) : path ? url.href.replace(/\/$/, '') + path : url.href;
+        const options: RequestInit = {
             ...(body ? {
                 method: 'POST', headers: { 'Content-Type': typeof body === 'string' ? 'text/plain' : 'application/json' },
                 body: typeof body === 'string' ? body : JSON.stringify(body),
             } : {}),
             signal, redirect: 'error', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer',
-        });
-        if (response.status !== 200 || response.redirected) {
+        };
+        if (apiKey) options.headers = { ...options.headers, 'x-api-key': apiKey };
+        let response = await fetch(address, options);
+        if (response.status === 429 && !response.redirected &&
+            ((tronGrid && tronRead(path, body)) || (tatumUtxo && utxoRead(path, body)))) {
+            await response.body?.cancel();
+            await timers.setTimeout(retryDelay(response.headers.get('retry-after')), undefined, { signal });
+            signal.throwIfAborted();
+            response = await fetch(address, options);
+        }
+        if (apiKey && [401, 403, 429].includes(response.status)) {
+            await response.body?.cancel();
+            if (response.status === 403 && path.startsWith('/v4/data/blockchains/utxo/info?')) {
+                throw new InputError('Tatum 无法核实未花费输出，该输出可能已花费。请重新查链并核对访问权限。');
+            }
+            throw new InputError(response.status === 429 ? 'Tatum 请求已限流，请稍后重试。' :
+                'Tatum 拒绝访问，请核对 API Key 所属网络、访问限制与套餐权限。');
+        }
+        const legacyLookupError = response.status === 500 && tatumUtxo && path === '' && typeof body === 'object' &&
+            body && 'method' in body && body.method === 'getrawtransaction' && 'params' in body &&
+            Array.isArray(body.params) && body.params.length === 2 && body.params[1] === true;
+        if ((response.status !== 200 && !legacyLookupError) || response.redirected) {
             await response.body?.cancel();
             if (response.status === 404 && !response.redirected && !body) throw new NodeNotFound('节点未找到该记录。');
             throw new ObservationError('节点暂不可用。');
@@ -97,7 +176,12 @@ export function nodeReader(endpoint: string, signal: AbortSignal): Read {
         } finally {
             await stream.cancel();
         }
-        return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+        if (legacyLookupError) {
+            const envelope = record(JSON.parse(text));
+            check(envelope.result === null && record(envelope.error).code === -5 && !('jsonrpc' in envelope));
+        }
+        return text;
     };
 }
 
@@ -303,10 +387,48 @@ export function parseEsplora(text: string): unknown {
     });
 }
 
+async function tatumBalances(read: Read, config: BalanceConfig, addresses: string[]): Promise<BalanceObservation[]> {
+    const rpc = new TatumRpc(read, config.network);
+    check(await rpc.blockHash(0) === config.genesisHash, '节点创世块不符。');
+    const tip = await rpc.bestHash();
+    const block = await rpc.header(tip);
+    const header = { height: block.height, hash: tip, milliseconds: block.timestamp * 1000 };
+    fresh(header, true);
+    const results: BalanceObservation[] = [];
+    for (const address of addresses) {
+        const script = tatumAddressScript(config.network, address);
+        // A paired receipt can already be spent. Prove its original transfer separately
+        // from the address's current unspent balance.
+        for (const event of payments(config, address)) {
+            const found = await rpc.transaction(event.tx);
+            check(found.blockHash && found.confirmations <= block.height &&
+                await rpc.blockHash(block.height - found.confirmations + 1) === found.blockHash);
+            const proof = tatumProof(await rpc.proof(event.tx, found.blockHash), event.tx, found.blockHash);
+            check(proof.pos > 0 && found.raw.length <= 1048576);
+            const tx = Transaction.fromRaw(hexToBytes(found.raw), { allowUnknownOutputs: true });
+            const output = tx.getOutput(event.index);
+            check(tx.id === event.tx && tx.hex === found.raw && output.amount === event.units &&
+                output.script && bytesToHex(output.script) === script);
+        }
+        const data = await tatumAddress(read, config.network, address);
+        check(!data.pending, '地址有未确认交易。');
+        for (const { txid, vout, value, height } of data.outputs) {
+            const out = await rpc.output(txid, vout, tip);
+            check(out && out.script === script && tatumUnits(out.amount) === value && height <= block.height &&
+                out.confirmations === block.height - height + 1);
+        }
+        results.push(observation(header, address, data.balance));
+    }
+    check(await rpc.bestHash() === tip, '链头已变化，请重新查询。');
+    fresh(header, true);
+    return results;
+}
+
 async function utxo(read: Read, config: BalanceConfig, addresses: string[]): Promise<BalanceObservation[]> {
     const bitcoin = config.network.startsWith('bitcoin-');
     check(config.asset === (bitcoin ? 'BTC' : 'LTC'));
     addresses.forEach(address => validateUtxoAddress(address, bitcoin, config.network.endsWith('-mainnet')));
+    if (config.nodeUrl === networkPreset(config.network)?.tatumUrl) return tatumBalances(read, config, addresses);
     const genesis = hash(config.genesisHash);
     check(hash((await read('/block-height/0')).trim()) === genesis, '节点创世块不符。');
     const tip = hash((await read('/blocks/tip/hash')).trim());
@@ -358,12 +480,13 @@ async function utxo(read: Read, config: BalanceConfig, addresses: string[]): Pro
 }
 
 /** Query one bounded page of rederived addresses. The caller marks the whole page stale on failure. */
-export async function observeBalances(config: BalanceConfig, addresses: string[], signal?: AbortSignal): Promise<BalanceObservation[]> {
+export async function observeBalances(config: BalanceConfig, addresses: string[], signal?: AbortSignal,
+    credentials?: NodeCredentials): Promise<BalanceObservation[]> {
     const stop = new AbortController();
     try {
         const settings = { ...config };
-        if (Object.hasOwn(mainnetGenesis, settings.network)) {
-            check(settings.genesisHash === mainnetGenesis[settings.network as keyof typeof mainnetGenesis], '主网创世块不符。');
+        if (Object.hasOwn(networkGenesis, settings.network)) {
+            check(settings.genesisHash === networkGenesis[settings.network as keyof typeof networkGenesis], '网络起始区块不符。');
         }
         check(Array.isArray(addresses) && addresses.length > 0 && addresses.length <= 5, '每批查询 1 至 5 个地址。');
         const batch = [...addresses];
@@ -371,7 +494,7 @@ export async function observeBalances(config: BalanceConfig, addresses: string[]
         check(typeof settings.genesisHash === 'string' && typeof settings.contractAddress === 'string' &&
             (settings.asset === 'USDT' ? settings.contractAddress.length > 0 : settings.contractAddress === ''));
         const deadline = AbortSignal.any([stop.signal, AbortSignal.timeout(25_000), ...(signal ? [signal] : [])]);
-        const read = nodeReader(settings.nodeUrl, deadline);
+        const read = await networkReader(settings.network, settings.nodeUrl, deadline, credentials);
         switch (settings.network) {
             case 'bitcoin-mainnet':
             case 'bitcoin-testnet':

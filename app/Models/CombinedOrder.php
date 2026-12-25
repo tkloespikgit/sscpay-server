@@ -73,7 +73,12 @@ class CombinedOrder extends Model
     public function isPayable(): bool
     {
         return in_array($this->status, ['pending', 'partially_paid'], true)
-            && $this->expires_at->isFuture() && bccomp($this->remaining_amount, '0', 2) > 0;
+            && ! $this->isPaymentLinkExpired() && bccomp($this->remaining_amount, '0', 2) > 0;
+    }
+
+    public function isPaymentLinkExpired(): bool
+    {
+        return $this->expires_at !== null && ! $this->expires_at->isFuture();
     }
 
     /** 仅供既有邮件模板渲染，不保存这份订单对象。 */

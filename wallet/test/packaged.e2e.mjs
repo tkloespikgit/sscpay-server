@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmS
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { archiveName, manifest, releaseName, sha256 } from '../scripts/verify-release.mjs';
-import { releaseUi, updateTrust } from '../scripts/release.mjs';
+import { releaseUi, releaseUiFiles, updateTrust } from '../scripts/release.mjs';
 
 const { version } = JSON.parse(readFileSync('package.json'));
 const host = process.platform + '-' + process.arch;
@@ -50,14 +50,21 @@ async function inspect(t, platform) {
     assert.equal(pkg.windowsCertSha256, pins.windowsCertSha256);
     const sources = readdirSync('src', { recursive: true })
         .filter(file => file.endsWith('.ts') || file.endsWith('.cts'))
-        .map(file => join('dist/src', file.replace(/ts$/, 'js')));
-    for (const path of [...sources, 'ui/index.html', 'ui/logo.png', 'ui/styles.css']) {
-        if (path === 'ui/index.html' || path === 'dist/src/renderer.js') {
-            assert.equal(readFileSync(join(app, path), 'utf8'), releaseUi(path, readFileSync(path, 'utf8'), version, stable, dev ? 'dev' : 'main'));
+        .map(file => 'dist/src/' + file.replaceAll('\\', '/').replace(/ts$/, 'js'));
+    for (const path of [...sources, 'ui/index.html', 'ui/logo.png', 'ui/styles.css', 'ui/qr.js']) {
+        if (releaseUiFiles.includes(path)) {
+            assert.equal(readFileSync(join(app, path), 'utf8'), releaseUi(path, readFileSync(path, 'utf8'), version, stable, channel));
         } else {
             assert.equal(await sha256(join(app, path)), await sha256(path), path);
         }
     }
+    const presets = readFileSync(join(app, 'dist/src/core/network-presets.js'), 'utf8');
+    assert.equal(presets.match(/https:\/\//g)?.length, 8);
+    assert.equal(presets.match(/\.gateway\.tatum\.io/g)?.length, 4);
+    for (const coin of ['bitcoin', 'litecoin']) {
+        assert.ok(presets.includes('https://' + coin + (channel === 'main' ? '-mainnet' : '-testnet') + '.gateway.tatum.io'));
+    }
+    assert.doesNotMatch(presets, channel === 'main' ? /-sepolia|-shasta|-testnet/ : /-mainnet/);
     for (const dev of ['electron', 'typescript', 'playwright-core']) {
         assert.equal(existsSync(join(app, 'node_modules', dev)), false);
     }

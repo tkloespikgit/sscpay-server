@@ -9,6 +9,7 @@ import { custodian } from './sweep-journal.js';
 import { assertSingleAssignment, assignmentOf, fields, hash, ref, sweepEligible, valid, type Item } from './sync-protocol.js';
 import type { SecretStorage, WalletSync } from './sync.js';
 import type { SyncStore } from './sync-store.js';
+import { walletCredentials, type NodeCredentials } from './node-credentials.js';
 import { EsploraNode } from './utxo-node.js';
 import { verifySigned } from './utxo-sign.js';
 import type { FundingProof, Inspection, Quote, Signed, UtxoNode } from './utxo.js';
@@ -34,7 +35,7 @@ interface Archived extends Intent {
 
 type Approval = (plan: SweepPreview, replay: boolean) => Promise<boolean>;
 type Signer = (request: SignRequest, signal: AbortSignal) => Promise<Signed>;
-type Connect = (url: string, network: string, signal: AbortSignal) => UtxoNode;
+type Connect = (url: string, network: string, signal: AbortSignal, credentials: NodeCredentials) => UtxoNode;
 
 function view(plan: Plan | Archived): SweepView {
     const { id, scope, created, spend } = plan;
@@ -85,7 +86,7 @@ export class ManualSweeps {
         private readonly sync: WalletSync,
         private readonly approve: Approval,
         private readonly sign: Signer,
-        private readonly connect: Connect = (url, network, signal) => new EsploraNode(url, network, signal),
+        private readonly connect: Connect = (url, network, signal, credentials) => new EsploraNode(url, network, signal, credentials),
         private readonly automatic?: AutomaticRun,
     ) {}
 
@@ -176,7 +177,7 @@ export class ManualSweeps {
         const items = this.store.selected(wallet, scope, refs);
         eligible(items);
         for (const item of items) this.store.assertAvailable(wallet, scope, item);
-        const node = this.connect(nodeUrl, branch.network, signal);
+        const node = this.connect(nodeUrl, branch.network, signal, walletCredentials(this.store, this.secrets, wallet.summary.id));
         await this.verifyPrevious(wallet, scope, items, node, signal);
         const proofs = await this.sync.checkSpend(wallet, scope, items, target, signal);
         const inspection = await node.inspect(items);
@@ -251,7 +252,7 @@ export class ManualSweeps {
         checkTime(plan, signal);
         if (!await this.approve(preview(plan), false)) return { kind: 'cancelled' };
         checkTime(plan, signal);
-        const node = this.connect(plan.nodeUrl, plan.scope.binding.network, signal);
+        const node = this.connect(plan.nodeUrl, plan.scope.binding.network, signal, walletCredentials(this.store, this.secrets, wallet.summary.id));
         await this.refresh(wallet, plan, node, signal);
         const { id, scope, spend, items, quote, expires, created } = plan;
         assertScopeAllowed(scope, this.automatic ? 'auto' : 'sweep');
@@ -281,7 +282,7 @@ export class ManualSweeps {
         fields(action, ['kind','id','nodeUrl', ...(retry ? ['target','password','passphrase'] : [])]);
         const archive = await this.archive(wallet, action.id);
         const { id, scope, spend, signed, items } = archive;
-        const node = this.connect(action.nodeUrl, scope.binding.network, signal);
+        const node = this.connect(action.nodeUrl, scope.binding.network, signal, walletCredentials(this.store, this.secrets, wallet.summary.id));
         const result = await node.status(spend, signed);
         signal.throwIfAborted();
         const journal = this.store.journal;

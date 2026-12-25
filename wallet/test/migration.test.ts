@@ -22,13 +22,13 @@ const binding: Binding = { ref: hash('channel'), version: 1, owner: 'user:31', m
 const preview = { kind: 'migrationPreview', ...credentials } as const;
 const save = { kind: 'migrationExport', ...credentials } as const;
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, originalBackup = encrypted) {
     const dir = await mkdtemp(join(tmpdir(), 'sscpay-transfer-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
     const original = join(dir, 'old.backup');
     const move = join(dir, 'wallet.sscmove');
     const copy = join(dir, 'new.backup');
-    await writeBackupFile(original, encrypted);
+    await writeBackupFile(original, originalBackup);
     function computer(options: Partial<FilePicker> = {}) {
         const store = new SyncStore(':memory:');
         const vault: string[] = [];
@@ -47,7 +47,8 @@ async function fixture(t: TestContext) {
         const picker: FilePicker = { async open() { return original; }, async save() { return copy; },
             async openMigration() { return move; }, async saveMigration() { return move; },
             async confirmMigration() { return true; }, async saveConfig() { return undefined; }, ...options };
-        const session = new WalletSession(picker, sync, undefined, undefined, undefined, undefined, new WalletMigration(store, secrets));
+        const migration = new WalletMigration(store, secrets);
+        const session = new WalletSession(picker, sync, undefined, undefined, undefined, undefined, migration);
         t.after(() => { session.lock(); store.close(); });
         const open = async () => {
             const { password, passphrase } = credentials;
@@ -63,7 +64,7 @@ async function fixture(t: TestContext) {
             assert.deepEqual(await session.request({ kind: 'deviceFingerprint', id }), { kind: 'deviceFingerprint', fingerprint });
             return { id, fingerprint };
         }
-        return { store, session, open, pair, vault };
+        return { store, session, open, pair, vault, migration, picker };
     }
     const old = computer();
     await old.open();
@@ -104,6 +105,25 @@ test('offline move authenticates both layers, preserves the original wallet and 
     const newDevice = await fresh.pair();
     assert.equal(newDevice.id, device.id);
     assert.notEqual(newDevice.fingerprint, device.fingerprint);
+});
+
+test('mainnet builds reject testnet migrations at preview and before publishing an already reviewed backup', async t => {
+    const testnet = newDraft({ name: 'Testnet', environment: 'testnet', passphrase: credentials.passphrase });
+    const backup = await encryptBackup(testnet.payload, credentials.password);
+    const { old, copy, computer } = await fixture(t, backup);
+    assert.equal((await old.session.request(save)).kind, 'migrationSaved');
+    const mainnet = computer({ mainnetOnly: true });
+    const denied = await mainnet.session.request(preview);
+    assert.ok(denied.kind === 'error' && denied.message.includes('仅支持正式网络'));
+    assert.equal(mainnet.migration.reviewing, false);
+    const fresh = computer({ testnetOnly: true });
+    const review = await fresh.session.request(preview);
+    assert.ok(review.kind === 'migrationPreview' && review.info.environment === 'testnet');
+    await assert.rejects(fresh.migration.restore(review.id, true, mainnet.picker, () => true), /仅支持正式网络/);
+    await assert.rejects(readFile(copy), { code: 'ENOENT' });
+    const result = await fresh.session.request({ kind: 'migrationRestore', id: review.id, confirmed: true });
+    assert.equal(result.kind, 'migrationRestored');
+    assert.deepEqual(await readFile(copy), backup);
 });
 
 test('invalid credentials, altered files, test-only builds and cancelled or locked reviews cannot publish a migration', async t => {

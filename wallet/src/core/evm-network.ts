@@ -9,10 +9,13 @@ export const sepoliaChainId = 11155111n;
 export const ethereumChainId = 1n;
 
 // These checks are also used for read-only verification of archived transactions.
-export function evmChainId({ scope, minimum, contract }: EvmContext): bigint {
+export function evmChainId({ scope, minimum, contract, sponsor }: EvmContext): bigint {
     const { environment, network, asset, contract_address, path, script } = scope.binding;
     const mainnet = environment === 'mainnet';
     const token = asset === 'USDT';
+    if (sponsor !== undefined && (mainnet || !token || network !== 'ethereum-sepolia')) {
+        throw new InputError('直接代付仅限 Sepolia 测试配置。');
+    }
     const account = (mainnet ? 0 : 2) + Number(token);
     if (scope.offline !== false || (!mainnet && environment !== 'testnet') ||
         network !== (mainnet ? 'ethereum-mainnet' : 'ethereum-sepolia') ||

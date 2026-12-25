@@ -2,6 +2,65 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策，本文不反推未核实的历史。
 
+## 2026-12-25 桌面钱包 1.1.2 为 BTC 和 LTC 接入 Tatum（工作区未提交，未发布）
+
+- 五个币种都可在[币种页](../wallet/src/renderer.ts)选择 Tatum。BTC 和 LTC 保留公共节点与自定义 Esplora 节点。客户按钱包和网络填写 API Key，沿用本机加密存储，无需迁移。部分 RPC 网关允许匿名查询，[保存前](../wallet/src/core/probe-connection.ts)增加 V4 区块哈希接口鉴权，两次创世块核对均通过后才替换原设置。见 [D-143](decisions.md#d-143-btc-和-ltc-支持-tatum-节点)。
+- [扫描与余额核对](../wallet/src/core/balances.ts)结合 [V4 地址索引](../wallet/src/core/tatum-index.ts)和 [Core RPC](../wallet/src/core/tatum-rpc.ts)。[手动归集](../wallet/src/core/utxo-node.ts)复核输入、原始交易、[区块证明](../wallet/src/core/tatum-proof.ts)和费率后在本机签名。广播超时或限流后保留原交易待查，不自动重发。自动归集继续暂停。同步[操作指南](../doc/blockchain-local-sweep-guide.md#使用自己的-tatum-api-key)、[部署手册](../doc/deployment.md)和中英文教程。
+- 钱包测试 570 项、Electron 桌面测试 25 项、隔离 SQLite 内存库的 WalletReleaseDownloadTest 24 项（1,384 个断言）均通过。两份教程语言文件通过 PHP 语法与 Pint 检查。测试网候选包通过 macOS ARM64 隔离启动和本地签名校验、Linux x64 归档与 Windows x64 安装包内容检查。未在 Linux 和 Windows 实机安装，未正式签发或上传。
+- 用公开 RPC 只读核对 BTC 主网、Testnet3、LTC 主网和测试网的创世块与费率，并在 BTC Testnet3 和 LTC 主网验证公开交易原文与包含证明。未带密钥的 V4 查询返回 401，部分后续 RPC 请求遇到 429。[四个网络的归集回归](../wallet/test/tatum-utxo.test.ts)使用模拟节点和临时钱包，未使用客户密钥联调受保护的接口，未广播真实交易。
+
+## 2026-12-25 桌面钱包 1.1.1 统一界面、暂停自动归集和远程显示开关（工作区未提交，未发布）
+
+- [工作区](../wallet/src/workspace.ts)和[样式](../wallet/ui/styles.css)沿用总览的外框与侧栏，固定扫描和手动归集入口。节点、归集地址在币种页展开，手续费账户只在两种 USDT 下展示。地址与配对移入左下角的钱包设置。[最近归集](../wallet/src/core/dashboard.ts)显示最多三笔已确认记录的时间、索引和金额。
+- [应用偏好](../wallet/src/preferences.ts)新增「允许远程显示」，本机默认关闭，旧版偏好继续生效。[主进程](../wallet/src/main.ts)与[界面](../wallet/src/renderer.ts)在助记词流程期间请求窗口保护。暂停自动归集与旧授权恢复，保留手动归集和已授权的 Sepolia 委托撤销。旧程序可能仍识别旧授权。见 [D-142](decisions.md#d-142-钱包暂停自动归集与远程显示)。
+- 更新[操作指南](../doc/blockchain-local-sweep-guide.md)、[部署手册](../doc/deployment.md)和中英文钱包教程。标明旧图差异。钱包测试 539 项、Electron 桌面测试 25 项、隔离 SQLite 内存库的 WalletReleaseDownloadTest 24 项（1,384 个断言）均通过。两份教程语言文件通过 PHP 语法与 Pint 检查。
+- 本地测试网候选包通过 macOS ARM64 隔离启动、Linux x64 归档和 Windows x64 安装包内容检查。用临时钱包验证 macOS 原生窗口保护标志、保存、重启、创建、恢复和关闭开关。未连接真实远程软件、使用客户密钥或广播交易，未在 Windows 和 Linux 桌面实装，未正式签发或上传。
+
+## 2026-12-25 付款链接有效期支持 0 天（工作区未提交，未发布）
+
+- [后台配置](../app/Filament/Resources/SystemConfigResource.php)接受非负整数。0 表示链接永不过期，正数按建单时间计算。[普通订单](../app/Models/Order.php)的旧链接随当前配置生效，保留状态、软删除和[链上付款条件](../app/Support/CryptoCheckoutGuard.php)。虚拟币报价和地址订阅期限不变。默认邮件在无期限时省略截止日期。
+- [组合父单](../app/Models/CombinedOrder.php)在建单时保存可空截止时间，已有父单未改写。迁移及回退条件见[部署说明](../doc/deployment.md#9-日常自动部署)和 [D-141](decisions.md#d-141-付款链接允许永不过期)。查询和通知字段未变。WordPress 两包 1.3.3、OpenCart 3 和 4 两包 1.2.3 已在本地构建，沿用原状态映射。
+- PHP 8.3 隔离 SQLite 回归 484 项、6,937 个断言通过。MySQL 8.0 回归 239 项、4,151 个断言及独立组合订单并发测试 1 项、13 个断言通过。补齐后台查单测试缺少的结算金额，修正测试加载器覆盖 WordPress 渠道变量的问题。验证了迁移、回滚、重跑及索引，Pint、插件协议与版本、ZIP 和差异检查通过。未改运行配置，未在真实商城安装、发布或实际收款。
+
+## 2026-12-25 钱包 1.1.0 界面锁定、节点密钥与归集总览（工作区未提交，未发布）
+
+- [主进程](../wallet/src/main.ts)及[会话](../wallet/src/core/session.ts)分开处理界面锁定、暂停自动归集、紧急停签和退出。锁定后同次打开用原备份密码重新进入，手动主网权限需重新批准。已授权的自动归集和 Sepolia 直接代付的委托撤销可继续。系统锁屏只保留明确授权的无人值守归集。行为边界见 [D-138](decisions.md#d-138-钱包界面锁定与后台签名授权分离)。
+- [钱包界面](../wallet/src/workspace.ts)按本机显示名、钱包 ID 和网络标识当前钱包。增加归集地址、手续费账户、节点、安全与预警设置，以及归集报告。[节点密钥](../wallet/src/core/node-credentials.ts)按方案 A 由客户提供并在本机加密。更换前验证网络和密文回读，打包不带平台凭证。见 [D-139](decisions.md#d-139-钱包使用客户自有的-tatum-api-key)。
+- [币种统计](../wallet/src/core/dashboard.ts)使用本机已有扫描范围和有效配对，显示最近归集时间与地址索引，分列已确认待归集、在途、待确认和复核项。缺失或不完整的数据有明确标记。费用和笔数为估算。新增的 [SQLite 数据](database.md#桌面钱包待归集与运行报告)由钱包本机初始化，不需要平台迁移。保留原授权、交易与账务边界，见 [D-140](decisions.md#d-140-钱包待归集金额和归集地址设置)。
+- 同步[归集教程](../doc/blockchain-local-sweep-guide.md)、[部署手册](../doc/deployment.md#无人值守自动归集)和中英文后台文案。部分图示沿用 1.0.0 并已注明。钱包目录执行 `npm test` 通过 534 项，`npm run test:desktop` 通过 27 项。后台 `WalletReleaseDownloadTest` 使用隔离的 SQLite 内存库通过 24 项、1,384 个断言。两份语言文件通过 PHP 语法和 Pint 检查。
+- 本地生成三个测试网候选包。`npm run test:package` 通过 macOS ARM64 隔离启动和 Linux x64 内容检查，`npm run test:windows` 通过 Windows x64 安装包内容检查。未在 Windows 和 Linux 桌面实装，未用真实 Tatum 密钥或连接真实链，未执行正式签发、上传或主网交易。
+
+## 2026-12-24 钱包 1.0.0 网络设置与打包隔离（工作区未提交，未发布）
+
+- [钱包界面](../wallet/src/renderer.ts)增加「网络设置」，用户点选公共节点或保存自己的网址。扫描、余额、手续费专户、手动归集、记录和新自动归集共用本机选择。地址生成信息、费率细节和检查间隔按需展开。更新[图文教程](../app/Filament/Resources/PaymentMethodResource/Pages/WalletTutorial.php)的 51 张桌面截图及[操作说明](../doc/blockchain-local-sweep-guide.md)。
+- [打包流程](../wallet/scripts/release.mjs)只写入对应网络的预设。[钱包会话](../wallet/src/core/session.ts)校验备份和迁移环境。三个打包渠道使用独立本机目录。主网更新查询跳过旧测试设备。见 [D-137](decisions.md#d-137-按安装包隔离钱包网络)。
+- 钱包 500 项、Electron 23 项、隔离 SQLite 教程与下载 24 项通过。中英文 244 个页面状态和 61 页离线教程通过桌面及窄屏验证。临时 macOS Apple Silicon 三渠道包启动自检通过。Linux 三渠道和 Windows 候选包检验了归档，未在 Linux 或 Windows 上原生运行。
+- 实测 8 个预设的公开标识及相关只读接口。BTC 两网、ETH 两网、LTC 主网及 TRON Shasta 可读。Litecoin Space 主网估费采用同站推荐费率。LTC 测试网返回 502 或 503，TRON 主网部分请求返回 429。TronGrid 仅对指定只读接口限次重试，广播不重试。未发送钱包地址和交易，未验证实际资金转出，未发布安装包。
+
+## 2026-12-24 SSCPay Wallet 源码版本升至 1.0.0（工作区未提交，未发布）
+
+- 按用户要求同步[应用版本](../wallet/package.json)、[锁文件](../wallet/package-lock.json)和[桌面页脚](../wallet/ui/index.html)。更新[操作教程](../doc/blockchain-local-sweep-guide.md)、中英文图文教程和 47 张桌面演示图。保留[主网配对最低版本](../app/Support/CryptoMainnetRollout.php)、主网开关与旧签名包。
+- 构建通过，实测 Electron 运行版本和界面均为 1.0.0。版本比较接受从 0.11.0 升级。钱包测试 473 项、桌面测试 19 项、隔离 SQLite 教程及下载测试 24 项通过。中英文教程 240 个页面状态与离线版 60 页通过桌面及窄屏检查。未生成或发布正式安装包。
+
+## 2026-12-24 归集后批量清除 Sepolia 委托并重做钱包教程（工作区未提交，未发布）
+
+- [撤销调度](../wallet/src/core/evm-revocations.ts)在原代付交易最终确认后按组等待，满 10 个地址或首笔等满 10 分钟时尝试撤销。回滚时核实残留。[签名器](../wallet/src/core/evm-revoke-sign.ts)只为原订单的下一序号签署清除授权，专户支付手续费。[本地账本](../wallet/src/core/evm-revoke-journal.ts)与归集共用专户序号保护，按地址记录核验结果。未清除时锁定同址再次归集、迁移和内置更新。详见 [D-136](decisions.md#d-136-归集后批量撤销-sepolia-代码委托)。
+- [中英文图文教程](../app/Filament/Resources/PaymentMethodResource/Pages/WalletTutorial.php)按当前 0.11.0 桌面界面更新 33 张、新增 14 张演示图，沿用 13 张后台、收款和主网演示图，共 60 个步骤。[手续费对照与专户示例](assets/sscpay-wallet-tutorial.png)可从支付方式页打开。分开说明独立扫描、配对和主网授权，增加 TRC20 专户与 ERC20 撤销快捷入口。同步[本地操作教程](../doc/blockchain-local-sweep-guide.md)。
+- 钱包构建、核心测试 473 项、Electron 测试 19 项、[本机 Anvil Prague 测试](../wallet/test/sponsor-chain.local.mjs) 1 项通过。覆盖最终确认前等待、超时、满批、费率超限、回滚、部分授权被跳过、签名中断、重启及原交易重播。同一订单地址在本地链完成两轮收款、代付和清除，最终代码为空，两笔归集仍可核实。
+- PHP 8.3 与隔离 SQLite 内存库运行[教程和下载回归](../tests/Feature/Filament/WalletReleaseDownloadTest.php)，24 项、1,369 个断言通过。Pint、前端构建、文档相对链接和差异空白检查通过。本机无头 Chrome 检查中英文 1,336 和 390 像素视口共 240 个页面状态，含明暗主题、快捷跳转、刷新定位和放大。未连接公链，未使用真实资产或生产数据库，未发布安装包或部署合约。
+
+## 2026-12-24 桌面钱包简化 TRC20 操作并增加 ERC20 专户直接代付（工作区未提交，未发布）
+
+- [TRC20 面板](../wallet/src/renderer.ts)汇总可用 TRX、[预计可归集笔数](../wallet/src/core/tron-capacity.ts)和[自动运行状态](../wallet/src/core/auto-runner.ts)。新建策略使用原生账户激活、资源委托及回收，资源不足时等待。质押类操作保留独立确认。未接入智能合约激活。
+- [Sepolia 代付](../wallet/src/core/evm-sweeps.ts)接入手动和自动流程。订单地址签署代码委托和限时指令，[专户签名](../wallet/src/core/evm-sponsor.ts)支付交易费用。[节点](../wallet/src/core/evm-node.ts)核对固定代码、来款、回执和后续追加来款。[授权](../wallet/src/core/auto-grant.ts)及[迁移](../wallet/src/core/migration-records.ts)核对同一受限合约与任务。见 [D-135](decisions.md#d-135-资源专户简化与-sepolia-直接代付) 和[操作说明](../doc/blockchain-local-sweep-guide.md#代币手续费与资源专户)。
+- 在 `wallet/` 运行 `npm test` 459 项、`npm run test:desktop` 19 项均通过。离线 Solidity 0.8.30 [重编译比对](../wallet/scripts/compile-sponsor.mjs)通过。[隔离 Anvil 1.7.1 Prague 测试](../wallet/test/sponsor-chain.local.mjs)用临时测试账户和六位精度模拟代币验证零 ETH 订单地址、专户实际扣费、全额转账、最终回执、回滚、过期及重放拒绝。TRON 使用节点夹具测试。无公链联调、真实资金操作、打包或部署。未改平台数据库、商户协议和部署流程。
+
+## 2026-12-24 桌面钱包 TRC20 专户资源与 ERC20 补费优化（工作区未提交，未发布）
+
+- [TRX 资源专户](../wallet/src/core/tron-stake.ts)复用原手续费分支，支持查询、手动质押、解质押及提取到期款。[TRON 归集](../wallet/src/core/tron-policy.ts)支持专户直接激活地址、按独立限额委托和收回能量及带宽。新策略默认等待资源，取消等待才可按授权补转币缺口。主网质押须单独授权。未决操作占用专户，已结束的质押管理记录不随换机包迁移。
+- [ERC20](../wallet/src/core/evm-sweeps.ts)补费后按原上限和剩余预算重新模拟。首次确认满一小时后须有原授权才允许再补一次差额，原生 ETH 流程不变。[自动归集](../wallet/src/core/auto-runner.ts)在确认上一步后允许等待费率或资源的订单让其他订单先执行，保留原预算和历史。沿用旧授权摘要，更新[本机记录和迁移规则](database.md#钱包手动归集记录)、[操作说明](../doc/blockchain-local-sweep-guide.md#代币手续费与资源专户)与 [D-134](decisions.md#d-134-代币归集的资源委托和补费限额)。无服务端接口、账务或部署步骤变化。
+- 在 `wallet/` 运行 `npm test` 435 项和 `npm run test:desktop` 19 项均通过，包含 TypeScript 构建、[跨订单和换机恢复](../wallet/test/auto-engine.test.ts)、[专户未决保护](../wallet/test/tron-stake.test.ts)、[界面操作](../wallet/test/desktop.e2e.ts)及[独立签名进程](../wallet/test/sweep.e2e.ts)。文档新增相对链接和 `git diff --check` 已核对。本轮未联调真实节点、未广播交易、未打包或部署。上线前需验证目标节点能否以未激活地址模拟 USDT 转出，并在测试链核实实际资源扣费与回收。
+
 ## 2026-12-23 钱包兼容 Sepolia 新地址补费和原生 ETH 回执（本地提交，未部署）
 
 - [节点估算](../wallet/src/core/evm-node.ts)按目标地址动态计算 ERC20 补费交易的 Gas，单笔补费 Gas 单位有独立校验上限。[签名与预览](../wallet/src/core/evm-sign.ts)继续按原全程手续费和单次补款额度校验，补费账户须同时覆盖转账额与该笔 Gas，签名前重新核对额度。旧记录没有单独的补费 Gas 字段时沿用原 21,000 Gas。

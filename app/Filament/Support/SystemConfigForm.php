@@ -8,6 +8,7 @@ use App\Services\PlatformMonitoring\ExternalMonitorProvider;
 use App\Support\CryptoRuntimeSettings;
 use App\Support\CryptoSettings;
 use App\Support\OrderStatusColor;
+use App\Support\PaymentLinkExpiry;
 use App\Support\PlatformMonitoringSettings;
 use Closure;
 use Illuminate\Support\Arr;
@@ -208,6 +209,7 @@ class SystemConfigForm
 
         return match ($record?->config_key) {
             PaymentMethod::MAX_FAILED_TIMES_CONFIG_KEY => ['integer', 'min:1', 'max:4294967295'],
+            PaymentLinkExpiry::CONFIG_KEY => ['integer', 'min:0'],
             'logistics_tracking.stale_days', 'logistics_tracking.no_delivery_days' => ['integer', 'min:1', 'max:3650'],
             default => [],
         };

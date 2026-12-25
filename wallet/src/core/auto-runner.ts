@@ -7,9 +7,10 @@ import { accountFor, allocation, DailyLimit, JournalError, today, usageOf,
 import { amountOf, checkAmount, checkPolicy, checkPreview, makePolicy, settingsOf } from './auto-policy.js';
 import type { AutoAction, AutoGrant, AutoGrantRequest, AutoPolicy, AutoQuote, AutoReport, AutoSignRequest,
     AutoTrial, ChainRequest, ChainSigned } from './auto-types.js';
+import { verifyNodeUrl } from './balances.js';
 import { writeNewLocalFile } from './local-file.js';
-import { AutomaticBlocked, AwaitingConfirmations } from './sweep-errors.js';
-import { activateMainnet, clearMainnet, mainnetGrant } from './mainnet.js';
+import { AutomaticBlocked, AwaitingConfirmations, ResourceWait } from './sweep-errors.js';
+import { activateMainnet, clearMainnet, mainnetGrant, retainAutomaticGrants } from './mainnet.js';
 import { fields, ref, sweepEligible, valid, type Item } from './sync-protocol.js';
 import type { SyncStore } from './sync-store.js';
 import { AutomationUnavailable, PairingLost, SweepDenied, type SecretStorage, type WalletSync } from './sync.js';
@@ -17,15 +18,20 @@ import { openGrant, sealGrant } from './unattended.js';
 import { feeAccounts, InputError, type PublicWallet } from './wallet.js';
 
 interface AutoServices {
+    cleanup?: import('./evm-revocations.js').EvmRevocations;
     startup?(enabled: boolean): Promise<void>;
     approve(trial: AutoTrial): Promise<boolean>;
     grant(request: AutoGrantRequest, signal: AbortSignal): Promise<AutoGrant>;
     sign(request: AutoSignRequest, signal: AbortSignal): Promise<ChainSigned>;
     exportPath(): Promise<string | undefined>;
-    alert(message: string): void;
+    alert(message: string, urgent?: boolean): void;
 }
 
 interface Active extends AutoGrant {
+    automaticOnly?: boolean;
+    phase?: AutoReport['phase'];
+    tryFresh?: boolean;
+    afterIndex?: number;
     awaiting: boolean;
     recheck: number;
     credential?: Buffer;
@@ -45,20 +51,29 @@ const stopped = '授权已停止，原交易及额度记录已保留。';
 class Pause extends InputError {}
 class Wait extends InputError {}
 
-function discover(wallet: PublicWallet, store: SyncStore, policy: AutoPolicy) {
+function discover(wallet: PublicWallet, store: SyncStore, policy: AutoPolicy, account: AutoAccount, afterIndex = -1) {
     let count = 0;
     let total = 0n;
     let first: Item | undefined;
+    let after: Item | undefined;
+    const reserved = new Set(account.waiting?.map(w => w.ref));
+    if (account.work?.previous) reserved.add(account.work.ref);
     for (const item of store.automaticReceipts(wallet, policy.scope)) {
+        if (reserved.has(item.ref)) continue;
         const units = amountOf(item);
         if (BigInt(units) < BigInt(policy.minimum)) continue;
         if (BigInt(units) > BigInt(policy.maxAmount)) throw new Pause('有来款超过单笔额度，请先人工核对。');
         try { checkAmount(policy, units); } catch { continue; }
         first ??= item;
+        if (item.index > afterIndex) after ??= item;
         count++;
         total += BigInt(units);
     }
-    return { count, units: String(total), first };
+    for (const work of account.waiting ?? []) {
+        count++;
+        total += BigInt(work.units);
+    }
+    return { count, units: String(total), first: after ?? first };
 }
 
 function needsDeviceCheck({ scope }: AutoPolicy): boolean {
@@ -69,7 +84,7 @@ function checkSource(wallet: PublicWallet, store: SyncStore, policy: AutoPolicy)
     checkPolicy(wallet, policy);
     const { scope, sealed } = store.load(wallet, policy.scope.id);
     if ((!sealed && scope.origin !== 'local') || !same(scope, policy.scope) || store.isOrderAddress(policy.target) ||
-        store.conflictingOwner(wallet, scope)) {
+        (policy.sponsorDelegate && store.isOrderAddress(policy.sponsorDelegate)) || store.conflictingOwner(wallet, scope)) {
         throw new Pause('配对、保管方或总钱包用途发生变化，请核对原来源。');
     }
 }
@@ -132,6 +147,7 @@ export class AutoRunner {
         const active = this.enabled.get(id);
         if (!active) return;
         this.enabled.delete(id);
+        if (active.automaticOnly) clearMainnet(id);
         active.controller.abort();
         active.key.fill(0);
         active.sealed.fill(0);
@@ -142,11 +158,18 @@ export class AutoRunner {
         this.notices.set(id, message);
     }
 
-    // A screen lock may keep only previously committed unattended policies.
-    protect(): void {
+    // Cancel any approval in progress without extending or dropping the committed policies.
+    lockView(): void {
         this.pending.abort();
         this.pending = new AbortController();
         this.trial = undefined;
+        retainAutomaticGrants(new Set(this.enabled.keys()));
+        for (const active of this.enabled.values()) active.automaticOnly = true;
+    }
+
+    // A screen lock may keep only previously committed unattended policies.
+    protect(): void {
+        this.lockView();
         for (const [id, active] of this.enabled) {
             if (!active.credential) this.drop(id, stopped);
         }
@@ -178,11 +201,12 @@ export class AutoRunner {
                 const account = book.accounts[id];
                 valid(account && account.version === policy.version && same(account.settings, settingsOf(policy)) &&
                     credential.equals(this.store.auto.credential(id)));
-                activateMainnet(policy.scope, { auto: true, fund: policy.maxFunding !== '0', delegate: policy.maxDelegate !== '0' });
+                activateMainnet(policy.scope, { auto: true, fund: policy.maxFunding !== '0' || !!policy.allowCreate,
+                    delegate: policy.maxDelegate !== '0', bandwidth: (policy.maxBandwidth ?? '0') !== '0' });
                 checkSource(grant.wallet, this.store, policy);
                 wallet = grant.wallet;
                 this.walletId = wallet.summary.id;
-                this.enabled.set(id, { policy, key, sealed, credential, awaiting: !!account.work?.pending, recheck: 0,
+                this.enabled.set(id, { policy, key, sealed, credential, automaticOnly: true, awaiting: !!account.work?.pending, recheck: 0,
                     next: Date.now(), controller: new AbortController(),
                     wall: Date.now(), monotonic: performance.now() });
                 grant = undefined;
@@ -286,6 +310,8 @@ export class AutoRunner {
         }
         if (this.enabled.has(scope.id)) throw new InputError('请先关闭该来源的自动归集，再变更策略。');
         const policy = makePolicy(wallet, scope, action.settings);
+        await verifyNodeUrl(scope.binding.network, policy.nodeUrl);
+        signal.throwIfAborted();
         checkSource(wallet, this.store, policy);
         if (policy.durationMinutes === 'unattended' && !this.services.startup) {
             throw new InputError('只有支持登录启动的正式版才能启用无人值守。');
@@ -296,7 +322,7 @@ export class AutoRunner {
         const account = accountFor(policy, previous);
         await this.synchronize(wallet, policy, signal);
         const manual = await this.engine.verifyManual(wallet, policy, signal);
-        const { count, units, first } = discover(wallet, this.store, policy);
+        const { count, units, first } = discover(wallet, this.store, policy, account);
         const work = account.work;
         const resolution = await this.review(wallet, policy, account, signal);
         let example: AutoQuote | null = null;
@@ -305,14 +331,23 @@ export class AutoRunner {
             message = resolution === 'transferred' ? '上次任务已由人工完成。开启后保留原占用及预算并处理其他来款。'
                 : '原交易已失败、过期或手动收尾。请先核对余款与资源，重新开启只处理其他来款，保留原地址占用及预算。';
         } else if (work) {
-            message = '有未完成的自动任务。开启后先按原记录核对，完成前不会开始新任务。';
+            message = '有未完成的自动任务。开启后先按原记录核对，交易结果未明时只查链。';
+        } else if (account.waiting?.length) {
+            message = '将继续核对 ' + account.waiting.length + ' 个等待费率或资源的原任务，沿用原授权和预算。';
         } else if (first) {
             allocation(policy, previous, amountOf(first));
-            const prepared = await this.engine.prepare(wallet, policy, first.ref, null, signal);
-            example = prepared.quote;
-            message = '仅预演第一笔可执行操作，未签名、未占用额度。';
+            try {
+                const prepared = await this.engine.prepare(wallet, policy, first.ref, null, signal);
+                example = prepared.quote;
+                message = '仅预演第一笔可执行操作，未签名、未占用额度。';
+            } catch (error) {
+                if (!(error instanceof ResourceWait)) throw error;
+                message = error.message;
+            }
         }
-        if (!manual) message = '先在同一来源向这个总钱包手动归集一笔，查链确认后再开启。';
+        if (!manual) message = policy.sponsorDelegate
+            ? '请先用同一受限合约手动代付归集到该总钱包，并查链确认。'
+            : '先在同一来源向这个总钱包手动归集一笔，查链确认后再开启。';
         checkSource(wallet, this.store, policy);
         signal.throwIfAborted();
         const feeAddress = scope.binding.asset !== 'USDT' ? null :
@@ -363,6 +398,10 @@ export class AutoRunner {
         const request = { kind: 'autoGrant' as const, key: Buffer.from(key), policy: structuredClone(policy),
             password: action.password, passphrase: action.passphrase, backup: Buffer.from(backup) };
         try {
+            if (policy.sponsorDelegate) {
+                await this.services.cleanup?.authorize(wallet, policy.scope, backup, action.password, action.passphrase);
+                verify();
+            }
             const { sealed } = await this.services.grant(request, signal);
             valid(sealed instanceof Uint8Array && sealed.length > 32);
             verify();
@@ -409,12 +448,16 @@ export class AutoRunner {
             const active = this.enabled.get(scope.id);
             const a = book.accounts[scope.id];
             const usage = usageOf(a);
-            const message = this.notices.get(scope.id) ?? (active ? a?.message : a?.work
+            const waiting = a?.waiting ?? [];
+            const message = this.notices.get(scope.id) ?? (active ? a?.message : a?.work || waiting.length
                 ? '自动归集已关闭，原任务待核对。请按原策略重新授权。' : '自动归集已关闭。');
             return { scope, settings: a?.settings ?? null, enabled: Boolean(active), expires: active ? active.policy.expires : 0,
+                phase: !active ? 'stopped' : a?.work?.pending ? 'confirming' : active.phase ?? (waiting.length ? 'resources' : 'idle'),
                 next: active?.next ?? 0, checked: a?.checked ?? 0, lastConfirmed: a?.lastConfirmed ?? 0,
-                pending: a?.count ?? 0, pendingUnits: a?.units ?? '0', oldest: a?.work?.opened ?? 0,
-                funded: a?.work?.funded ? 1 : 0, failures: a?.failures ?? 0, message: message ?? '',
+                pending: a?.count ?? 0, pendingUnits: a?.units ?? '0',
+                oldest: waiting.reduce((old, w) => !old || w.opened < old ? w.opened : old, a?.work?.opened ?? 0),
+                funded: waiting.filter(w => w.funded).length + Number(!!a?.work?.funded), failures: a?.failures ?? 0,
+                message: (message ?? '') + (waiting.length ? ' 等待费率或资源 ' + waiting.length + ' 笔。' : ''),
                 usedAmount: usage.amount, usedCost: usage.cost, usedFunding: usage.funding };
         });
         const warnings = book.warnings.slice(-10).reverse().map(e =>
@@ -437,6 +480,10 @@ export class AutoRunner {
             }
             if (action.kind === 'autoEnable') return await this.enable(wallet, backup, action, signal);
             fields(action, ['kind']);
+            // Opening a fresh wallet must not prompt for OS storage or initialize a signing grant.
+            if (action.kind === 'autoStatus' && !this.active && !this.store.auto.hasHistory(wallet.summary.id)) {
+                return this.report(wallet, { wallet: wallet.summary.id, revision: 0, at: Date.now(), accounts: {}, warnings: [] });
+            }
             const book = await this.store.auto.read(wallet.summary.id, this.secrets);
             signal.throwIfAborted();
             if (action.kind === 'autoStatus') return this.report(wallet, book);
@@ -473,6 +520,8 @@ export class AutoRunner {
         const { policy } = active;
         const { scope } = policy;
         const signal = active.controller.signal;
+        await verifyNodeUrl(scope.binding.network, policy.nodeUrl);
+        signal.throwIfAborted();
         const save = (event: string) => this.store.auto.commit(book, scope.id, event, this.secrets, signal);
         const guard = () => {
             this.expire();
@@ -529,26 +578,42 @@ export class AutoRunner {
         guard();
         if (this.draining) return;
         account.checked = Date.now();
-        const { first, count, units } = discover(wallet, this.store, policy);
+        const { first, count, units } = discover(wallet, this.store, policy, account, active.afterIndex);
         account.count = count;
         account.units = units;
         if (account.work?.previous) {
             account.count++;
             account.units = String(BigInt(units) + BigInt(account.work.units));
+        } else if (!account.work && account.waiting?.length && (!first || !active.tryFresh)) {
+            account.work = account.waiting.shift()!;
+            valid(account.work.previous && !account.work.pending);
+            active.tryFresh = true;
+            const resolved = await this.review(wallet, policy, account, signal);
+            if (resolved) {
+                if (resolved === 'transferred') account.lastConfirmed = Date.now();
+                finish(account);
+                account.message = '已核对等待期间的手动处理记录。';
+                return;
+            }
         } else if (!account.work && !first) {
             account.message = '本轮无符合条件的来款。';
             return;
         }
+        if (!account.work) active.tryFresh = false;
         const receipt = account.work?.ref ?? first!.ref;
         const [item] = this.store.selected(wallet, scope, [receipt]);
         if (!item || !sweepEligible(item)) throw new Pause('收款状态已变化，请人工复核。');
         // A deposit arriving during fee recovery belongs to the next budget reservation.
-        const cleanup = account.work?.previous && ['token', 'reclaim', 'refund'].includes(account.work.step);
+        const cleanup = account.work?.previous && ['token', 'reclaim', 'reclaimBandwidth', 'refund'].includes(account.work.step);
         const amount = cleanup ? account.work!.units : amountOf(item);
         if (account.work && account.work.units !== amount) throw new Pause('来款金额发生变化，请人工复核。');
         checkAmount(policy, amount);
         allocation(policy, account, amount);
-        const prepared = await this.engine.prepare(wallet, policy, receipt, account.work?.previous ?? null, signal);
+        const prepared = await this.engine.prepare(wallet, policy, receipt, account.work?.previous ?? null, signal)
+            .catch(error => {
+                if (error instanceof ResourceWait && !account.work) active.afterIndex = item.index;
+                throw error;
+            });
         guard();
         if (this.draining) return;
         const { id, step } = prepared.quote;
@@ -589,10 +654,12 @@ export class AutoRunner {
             await prepared.confirm(sign, authorize);
             authorize();
             valid(invoked && this.engine.has(wallet, policy, id));
+            if (!prior.work) delete active.afterIndex;
             account.message = '已经提交，等待查链确认。';
         } catch (error) {
             if (!this.engine.has(wallet, policy, id)) {
                 Object.assign(account, prior);
+                if (error instanceof ResourceWait && !prior.work) active.afterIndex = item.index;
                 if (!signal.aborted) await save('unsigned');
             }
             throw error;
@@ -628,7 +695,9 @@ export class AutoRunner {
             let pause = false;
             let event = 'checked';
             try {
+                active.phase = 'checking';
                 await this.process(wallet, active, book, account);
+                active.phase = account.waiting?.length ? 'resources' : 'idle';
                 account.failures = 0;
             } catch (failure) {
                 if (failure instanceof JournalError) throw failure;
@@ -642,8 +711,20 @@ export class AutoRunner {
                     } catch { signal.throwIfAborted(); }
                 }
                 const error = paused ? new Wait('后台已暂停，等待恢复后重新核查。') : failure;
-                if (error instanceof UneconomicRefund && account.work?.previous) {
+                active.phase = error instanceof ResourceWait ? 'resources' : error instanceof DailyLimit ? 'limit' : 'waiting';
+                if ((error instanceof ResourceWait || (error instanceof DailyLimit && account.work?.previous)) && !account.work?.pending) {
+                    // Never rotate an unknown broadcast or a nonce reservation. Only a settled
+                    // checkpoint may wait while the next order uses the same resource account.
+                    if (account.work?.previous) {
+                        if (!account.waiting?.length) active.tryFresh = true;
+                        (account.waiting ??= []).push(account.work);
+                        account.work = null;
+                    }
+                    account.message = error.message;
+                    account.failures = 0;
+                } else if (error instanceof UneconomicRefund && account.work?.previous) {
                     finish(account);
+                    active.phase = 'idle';
                     account.message = '已完成转出，余费不足以经济回收。';
                 } else if (error instanceof Wait || error instanceof AwaitingConfirmations || error instanceof DailyLimit ||
                     (active.credential && error instanceof AutomationUnavailable)) {
@@ -664,7 +745,7 @@ export class AutoRunner {
                     event = pause ? 'paused' : 'delayed';
                     book.warnings.push({ at: Date.now(), scope: id, message: account.message });
                     book.warnings = book.warnings.slice(-200);
-                    this.services.alert(account.message);
+                    this.services.alert(account.message, pause || unknown);
                 }
             }
             signal.throwIfAborted();

@@ -94,7 +94,7 @@ class CombinedOrderService
         foreach ($parents as $parent) {
             $expired += DB::transaction(function () use ($parent): int {
                 $parent = $this->lock($parent);
-                if (! in_array($parent->status, ['pending', 'partially_paid'], true) || $parent->expires_at->isFuture()) {
+                if (! in_array($parent->status, ['pending', 'partially_paid'], true) || ! $parent->isPaymentLinkExpired()) {
                     return 0;
                 }
                 $parent->update(['status' => 'expired', 'current_quote' => null]);

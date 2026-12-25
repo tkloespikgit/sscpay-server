@@ -8,9 +8,11 @@ import { derivePublicAddress } from '../src/core/hd.js';
 import { scanLocal } from '../src/core/local-scan.js';
 import { localSource } from '../src/core/local-source.js';
 import { mainnetGenesis, tronMainnetGenesis } from '../src/core/mainnet.js';
+import { networkPreset } from '../src/core/network-presets.js';
 import { contracts } from '../src/core/payment-config.js';
 import { hash, sweepEligible, verifyItem } from '../src/core/sync-protocol.js';
 import { tronAddressBytes } from '../src/core/tron-codec.js';
+import { EsploraNode } from '../src/core/utxo-node.js';
 import { newDraft } from '../src/core/wallet.js';
 
 const wallet = newDraft({ environment: 'mainnet', name: 'Local test', passphrase: '' });
@@ -24,14 +26,14 @@ function scopeFor(branchIndex: number): Scope {
         first: 2, last: 102, nodeUrl: url, contractAddress: '' });
 }
 
-function mockNode(t: TestContext, lookup: (path: string, body: Record<string, unknown>) => unknown) {
+function mockNode(t: TestContext, lookup: (path: string, body: Record<string, unknown>) => unknown, base = url) {
     return t.mock.method(globalThis, 'fetch', async (endpoint: string, options: RequestInit) => {
-        assert.ok(endpoint.startsWith(url));
+        assert.ok(endpoint.startsWith(base));
         assert.equal(options.credentials, 'omit');
         assert.equal(options.redirect, 'error');
         assert.ok(options.signal);
         const body = options.body ? JSON.parse(String(options.body)) : {};
-        const result = lookup(endpoint.slice(url.length), body);
+        const result = lookup(endpoint.slice(base.length), body);
         return typeof result === 'string' ? new Response(result) : Response.json(result);
     });
 }
@@ -50,6 +52,16 @@ test('a local scan validates origin, allocation range, branch, token and cancell
     assert.equal(mock.mock.callCount(), 0);
 });
 
+test('temporary scan nodes from a different network are refused before the first request', async t => {
+    const mock = mockNode(t, () => assert.fail('no node access'));
+    const wrong = ['bitcoin-testnet', 'bitcoin-mainnet', 'ethereum-sepolia', 'tron-mainnet', 'tron-shasta'];
+    for (const [index, network] of wrong.entries()) {
+        const endpoint = networkPreset(network)!.url + '/';
+        await assert.rejects(scanLocal(wallet, scopeFor(index), endpoint, 2, 2, signal), /其他网络/);
+    }
+    assert.equal(mock.mock.callCount(), 0);
+});
+
 function doubleHash(bytes: Buffer) {
     return createHash('sha256').update(createHash('sha256').update(bytes).digest()).digest();
 }
@@ -57,6 +69,7 @@ function doubleHash(bytes: Buffer) {
 for (const branchIndex of [0, 1]) {
     const branch = wallet.branches[branchIndex]!;
     test(branch.asset + ' scans across gaps and verifies each unspent output against its raw transaction and Merkle branch', async t => {
+        const endpoint = networkPreset(branch.network)!.url;
         const scope = scopeFor(branchIndex);
         const minimum = branchIndex ? 12 : 6;
         const address = derivePublicAddress(branch, 6);
@@ -78,6 +91,8 @@ for (const branchIndex of [0, 1]) {
         let spent = false;
         mockNode(t, path => {
             switch (path) {
+                case '/fee-estimates': return { '6': 4.3 };
+                case '/v1/fees/recommended': return { halfHourFee: 2, hourFee: 1, fastestFee: 3 };
                 case '/block-height/0': return mainnetGenesis[branchIndex ? 'litecoin-mainnet' : 'bitcoin-mainnet'];
                 case '/blocks/tip/hash': return tip;
                 case '/block/' + tip: return { id: tip, height: head, timestamp: Math.floor(Date.now() / 1000) };
@@ -95,8 +110,8 @@ for (const branchIndex of [0, 1]) {
                 funded_txo_count: Number(owner === address), funded_txo_sum: owner === address ? units : 0,
                 spent_txo_count: 0, spent_txo_sum: 0,
             } };
-        });
-        const range = await scanLocal(wallet, scope, url, 2, 6, signal);
+        }, endpoint);
+        const range = await scanLocal(wallet, scope, endpoint, 2, 6, signal);
         assert.deepEqual(range.map(value => value.item.status), ['empty', 'empty', 'empty', 'empty', 'confirmed']);
         const { item, proofs } = range[4]!;
         assert.equal(range[4]!.minimum, minimum);
@@ -104,7 +119,9 @@ for (const branchIndex of [0, 1]) {
         assert.equal(sweepEligible(item), true);
         assert.deepEqual(item.evidence, [{ tx_hash: txid, position: 'vout:0', units: '1234567' }]);
         assert.deepEqual(proofs, [{ tx_hash: txid, position: 'vout:0', height: 100, block_hash: block }]);
-        const one = () => scanLocal(wallet, scope, url, 6, 6, signal);
+        const preview = await new EsploraNode(endpoint, branch.network, signal).inspect([item]);
+        assert.equal(preview.rate, branchIndex ? 2 : 5);
+        const one = () => scanLocal(wallet, scope, endpoint, 6, 6, signal);
         head--;
         const immature = (await one())[0]!;
         assert.equal(immature.item.ref, item.ref);
@@ -266,7 +283,7 @@ for (const branchIndex of [2, 3]) {
     });
 }
 
-test('TRC20 uses only indexed transaction IDs and rechecks the receipt against a solidified canonical block', async t => {
+for (const provider of ['TronGrid', 'Tatum']) test(provider + ' TRC20 uses only indexed transaction IDs and rechecks the receipt against a solidified canonical block', async t => {
     const scope = scopeFor(4);
     const source = derivePublicAddress(wallet.branches[4]!, 4);
     const amount = 9007199254740993n;
@@ -286,7 +303,23 @@ test('TRC20 uses only indexed transaction IDs and rechecks the receipt against a
     let solidHeight = 200;
     let indexUnavailable = false;
     let wrong = false;
-    mockNode(t, (path, body) => {
+    const endpoint = provider === 'Tatum' ? networkPreset('tron-mainnet')!.tatumUrl! : url;
+    const key = 'fixture-tron-test';
+    const historyUrl = 'https://api.tatum.io/v3/tron/transaction/account/' + source + '/trc20?onlyTo=true&contractAddress=' + tokens.tron;
+    const mock = t.mock.method(globalThis, 'fetch', async (address: string, options: RequestInit) => {
+        assert.equal(new Headers(options.headers).get('x-api-key'), provider === 'Tatum' ? key : null);
+        assert.equal(options.redirect, 'error');
+        if (provider === 'Tatum' && address === historyUrl) {
+            assert.equal(options.body, undefined);
+            return Response.json({ transactions: indexUnavailable ? [] : (repeated ? [old.txID, tx.txID] : [tx.txID]).map(txID => ({
+                type: 'Transfer', to: source, tokenInfo: { address: tokens.tron }, txID, value: '1',
+            })) });
+        }
+        assert.ok(address.startsWith(endpoint + '/'));
+        const body = options.body ? JSON.parse(String(options.body)) : {};
+        return Response.json(lookup(address.slice(endpoint.length), body));
+    });
+    function lookup(path: string, body: Record<string, unknown>) {
         const solid = path.startsWith('/walletsolidity/');
         if (path.endsWith('/getblock')) {
             const n = Number(body.id_or_num ?? (solid ? solidHeight : 220));
@@ -314,9 +347,14 @@ test('TRC20 uses only indexed transaction IDs and rechecks the receipt against a
         return { id: body.value, blockNumber: at, blockTimeStamp: timestamp(at), receipt: { result: 'SUCCESS' },
             log: [{}, { address: contract.slice(2), data: amount.toString(16).padStart(64, '0'),
                 topics: [topic.slice(2), outgoing ? receiver : counterparty, outgoing ? counterparty : wrong ? 'a'.repeat(64) : receiver] }] };
-    });
-    const scan = () => scanLocal(wallet, scope, url, 4, 4, signal);
+    }
+    const credentials = async (network: string) => {
+        assert.equal(network, 'tron-mainnet');
+        return key;
+    };
+    const scan = () => scanLocal(wallet, scope, endpoint, 4, 4, signal, undefined, credentials);
     const result = (await scan())[0]!;
+    assert.equal(mock.mock.calls.some(call => String(call.arguments[0]) === historyUrl), provider === 'Tatum');
     assert.equal(result.minimum, 20);
     assert.equal(sweepEligible(verifyItem(wallet, scope.binding, result.item)), true);
     assert.deepEqual(result.item.evidence, [{ tx_hash: tx.txID, position: 'log:1', units: String(amount) }]);
@@ -332,7 +370,7 @@ test('TRC20 uses only indexed transaction IDs and rechecks the receipt against a
     indexUnavailable = false;
     repeated = true;
     const previous = { height: 181, txid: swept.txID, blockHash: block(181), startHeight: 170, consumed: [old.txID + ':log:1'] };
-    const rescan = () => scanLocal(wallet, scope, url, 4, 4, signal, new Map([[4, previous]]));
+    const rescan = () => scanLocal(wallet, scope, endpoint, 4, 4, signal, new Map([[4, previous]]), credentials);
     assert.deepEqual((await rescan())[0]!.item.evidence, result.item.evidence);
     previous.blockHash = block(181).slice(0, 16) + 'd'.repeat(48);
     await assert.rejects(rescan(), /回执与原记录不一致/);

@@ -119,6 +119,7 @@ export function accountHistory<S extends EvmStatus | TronStatus>(db: DatabaseSyn
         }
         let transferred = false;
         let delegated = false;
+        let bandwidth = false;
         let expired = false;
         for (const leg of legs.iterate(job.id!)) {
             const status = check(JSON.parse(String(leg.status)));
@@ -130,6 +131,8 @@ export function accountHistory<S extends EvmStatus | TronStatus>(db: DatabaseSyn
             }
             if (leg.step === 'delegate') delegated = true;
             if (leg.step === 'reclaim') delegated = false;
+            if (leg.step === 'delegateBandwidth') bandwidth = true;
+            if (leg.step === 'reclaimBandwidth') bandwidth = false;
             if (leg.step !== 'eth' && leg.step !== 'token') continue;
             valid(!transferred);
             transferred = true;
@@ -137,7 +140,7 @@ export function accountHistory<S extends EvmStatus | TronStatus>(db: DatabaseSyn
             const boundary = transferBoundary(data, String(leg.txid), status, leg.step === 'eth' ? Number(leg.nonce) : undefined);
             result.last = { ...boundary, id: String(leg.id), fee: status.fee! };
         }
-        if (!transferred || delegated || expired) result.busy = true;
+        if (!transferred || delegated || bandwidth || expired) result.busy = true;
     }
     return result;
 }
@@ -154,8 +157,9 @@ export function assertJournalOwner(db: DatabaseSync, wallet: string, scope: Scop
     if (scope.origin === 'local') valid(owner === local && scope.binding.merchant_id === 'local');
     const paired = db.prepare(`SELECT owner FROM sweep_jobs WHERE wallet=? AND owner<>?
         UNION SELECT owner FROM evm_jobs WHERE wallet=? AND owner<>?
-        UNION SELECT owner FROM tron_jobs WHERE wallet=? AND owner<>? LIMIT 2`)
-        .all(wallet, local, wallet, local, wallet, local);
+        UNION SELECT owner FROM tron_jobs WHERE wallet=? AND owner<>?
+        UNION SELECT owner FROM tron_stakes WHERE wallet=? AND owner<>? LIMIT 2`)
+        .all(wallet, local, wallet, local, wallet, local, wallet, local);
     if (paired.length > 1 || (owner !== local && paired.length && paired[0]!.owner !== owner)) {
         throw new InputError('该钱包已归属另一保管方，请分别保管资金。');
     }

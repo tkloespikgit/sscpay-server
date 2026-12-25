@@ -3,6 +3,7 @@ import { isDeepStrictEqual as same } from 'node:util';
 import type { Result, TronAction, TronPreview, TronRecord, TronView } from '../contracts.js';
 import type { AutomaticRun } from './auto-engine.js';
 import { assertScopeAllowed, mainnetDepth } from './mainnet.js';
+import { walletCredentials, type NodeCredentials } from './node-credentials.js';
 import { AutomaticBlocked } from './sweep-errors.js';
 import { assignmentOf, fields, ref, scopeExpiry, sweepEligible, valid } from './sync-protocol.js';
 import type { SyncStore } from './sync-store.js';
@@ -10,7 +11,7 @@ import type { SecretStorage, WalletSync } from './sync.js';
 import { tronAddressBytes } from './tron-codec.js';
 import type { TronArchive } from './tron-journal.js';
 import { TronRpcNode } from './tron-node.js';
-import { assertTronAuthority, buildTronIntent, validateBudget } from './tron-policy.js';
+import { assertTronAuthority, buildTronIntent, tronBudget, validateBudget } from './tron-policy.js';
 import { checkTronIntent, checkTronRecord, verifyTron } from './tron-sign.js';
 import type { TronBudget, TronContext, TronIntent, TronNode, TronProgress, TronSigned, TronSignRequest, TronStatus } from './tron.js';
 import { feeAccounts, InputError, restoreBackup, type PublicWallet } from './wallet.js';
@@ -24,15 +25,14 @@ interface Plan extends Omit<TronArchive, 'signed'> {
 }
 
 function view({ id, intent }: Pick<Plan, 'id' | 'intent'>): TronView {
-    const { scope, target, feeAddress, contract, item, tx, snapshot, energyBudget, cost, spent, funded, delegated,
-        maxCost, maxFunding, maxDelegate } = intent;
+    const { scope, target, feeAddress, contract, item, tx, snapshot, energyBudget, cost, spent, funded, delegated } = intent;
     const { step, from, to, units, feeLimit, timestamp, expiration } = tx;
     const { source, payer, energyPrice, bandwidthPrice, energyRequired, tokenUnits } = snapshot;
     return structuredClone({ id, scope, ...assignmentOf(item), step, target, feeAddress, contract, source: item.address, from, to, units,
         sourceSun: source.sun, payerSun: payer.sun, tokenUnits, energy: source.energy, bandwidth: source.bandwidth,
         freeBandwidth: source.freeBandwidth, energyRequired, energyBudget, energyPrice, bandwidthPrice,
         bandwidthRequired: intent.bandwidth, feeLimit, cost, spent, funded, delegated, timestamp, expiration,
-        heightRef: tx.block.height, maxCost, maxFunding, maxDelegate });
+        delegatedBandwidth: intent.delegatedBandwidth ?? '0', heightRef: tx.block.height, ...tronBudget(intent) });
 }
 
 function preview(plan: Plan): TronPreview {
@@ -43,10 +43,6 @@ function preview(plan: Plan): TronPreview {
 function alive(plan: Plan, signal: AbortSignal): void {
     signal.throwIfAborted();
     if (Date.now() >= plan.expires || Date.now() < plan.intent.tx.timestamp) throw new InputError('TRON 预览已过期，请重新核对。');
-}
-
-function budget({ maxCost, maxFunding, maxDelegate }: TronBudget): TronBudget {
-    return { maxCost, maxFunding, maxDelegate };
 }
 
 function progress(initialSun: string): TronProgress {
@@ -69,6 +65,7 @@ function advance(p: TronProgress, { intent, status }: Verified): void {
     if (step === 'token' || step === 'refund') p.tokenFee = String(BigInt(p.tokenFee) + BigInt(status.fee));
     if (status.state === 'failed') return;
     switch (step) {
+        case 'create': p.didActivate = true; break;
         case 'activate':
         case 'fund':
             p.funded = String(BigInt(p.funded) + BigInt(units));
@@ -77,6 +74,8 @@ function advance(p: TronProgress, { intent, status }: Verified): void {
             break;
         case 'delegate': p.didDelegate = true; p.delegated = units; break;
         case 'reclaim': p.didReclaim = true; p.delegated = '0'; break;
+        case 'delegateBandwidth': p.didDelegateBandwidth = true; p.delegatedBandwidth = units; break;
+        case 'reclaimBandwidth': p.didReclaimBandwidth = true; p.delegatedBandwidth = '0'; break;
         case 'refund': p.didRefund = true; break;
     }
 }
@@ -87,12 +86,12 @@ export function tronOptions(entry: Verified, latest: boolean) {
     const retry = latest && status.state === 'unknown' && Date.now() < expiration - 5000;
     const final = latest && ['confirmed', 'failed', 'expired'].includes(status.state);
     const next = final && (status.state === 'expired' ||
-        (status.state === 'confirmed' && ['activate', 'delegate', 'fund'].includes(step)));
+        (status.state === 'confirmed' && ['activate', 'create', 'delegate', 'delegateBandwidth', 'fund'].includes(step)));
     let cleanup = false;
     if (final) {
         const p = { ...intent };
         advance(p, entry);
-        cleanup = !p.didRefund && (p.delegated !== '0' ||
+        cleanup = !p.didRefund && (p.delegated !== '0' || (p.delegatedBandwidth ?? '0') !== '0' ||
             (p.initialSun === '0' && BigInt(p.funded) > BigInt(p.tokenFee)));
     }
     return { next, cleanup, retry };
@@ -105,7 +104,8 @@ export class TronSweeps {
     constructor(private readonly store: SyncStore, private readonly secrets: SecretStorage, private readonly sync: WalletSync,
         private readonly approve: (plan: TronPreview) => Promise<boolean>,
         private readonly sign: (request: TronSignRequest, signal: AbortSignal) => Promise<TronSigned>,
-        private readonly connect: (url: string, signal: AbortSignal) => TronNode = (url, signal) => new TronRpcNode(url, signal),
+        private readonly connect: (url: string, signal: AbortSignal, credentials: NodeCredentials) => TronNode =
+            (url, signal, credentials) => new TronRpcNode(url, signal, credentials),
         private readonly automatic?: AutomaticRun) {}
 
     lock(): void {
@@ -185,7 +185,7 @@ export class TronSweeps {
         job: string, parent: string | null, cleanup: boolean, node: TronNode, signal: AbortSignal,
         locked?: TronIntent, replay?: Verified | null): Promise<TronIntent> {
         const key = wallet.summary.id;
-        const limits = budget(base);
+        const limits = tronBudget(base);
         validateBudget(limits);
         const ids = this.store.tron.ids(key, job);
         if (replay) {
@@ -202,7 +202,7 @@ export class TronSweeps {
             const entry = await this.current(wallet, id, node, signal);
             const { intent, status } = entry;
             if (this.automatic) valid(entry.autoPolicy === this.automatic.version && status.state === 'confirmed');
-            valid(entry.job === job && entry.parent === (prior?.id ?? null) && same(limits, budget(intent)));
+            valid(entry.job === job && entry.parent === (prior?.id ?? null) && same(limits, tronBudget(intent)));
             if (!prior) valid(id === job);
             else valid(matches(intent, prior.intent));
             if (!['confirmed', 'expired', 'failed'].includes(status.state)) throw new InputError('前序交易尚未固化或存在冲突，已暂停操作。');
@@ -221,7 +221,7 @@ export class TronSweeps {
         const floor = locked?.minimum ?? prior?.intent.minimum;
         const context = await this.authorize(wallet, base.id, base.ref, base.target, signal, transferred, cleanup || stopped, floor, prior?.intent);
         if (prior && !matches(context, prior.intent)) throw new InputError('保管方、收款证据或确认要求已变化，请人工复核。');
-        const snapshot = await node.inspect(context, locked?.snapshot);
+        const snapshot = await node.inspect(context, locked?.snapshot, limits);
         const fresh = buildTronIntent(context, snapshot, limits, p ?? progress(snapshot.source.sun), locked?.tx.timestamp ?? Date.now());
         if (prior?.status.state === 'expired' && !fresh.cleanup && prior.intent.tx.step !== fresh.tx.step) {
             throw new InputError('过期后所需步骤发生变化，请停止并复核资金。');
@@ -229,6 +229,7 @@ export class TronSweeps {
         if (locked) {
             const old = locked.snapshot;
             if (!matches(locked, context) || !same(fresh.tx, locked.tx) || fresh.cost !== locked.cost ||
+                (locked.tx.step === 'create' && locked.waitForResources && old.energyRequired !== snapshot.energyRequired) ||
                 fresh.energyBudget !== locked.energyBudget || old.payer.sun !== snapshot.payer.sun ||
                 old.source.sun !== snapshot.source.sun || old.energyPrice !== snapshot.energyPrice ||
                 old.bandwidthPrice !== snapshot.bandwidthPrice || !same({ ...fresh, scope: locked.scope, item: locked.item, snapshot: old }, locked)) {
@@ -246,7 +247,7 @@ export class TronSweeps {
     private async refresh(wallet: PublicWallet, plan: Plan, node: TronNode, signal: AbortSignal): Promise<void> {
         alive(plan, signal);
         const { intent, job, parent, replay } = plan;
-        await this.derive(wallet, { ...budget(intent), id: intent.scope.id, ref: intent.item.ref, target: intent.target },
+        await this.derive(wallet, { ...tronBudget(intent), id: intent.scope.id, ref: intent.item.ref, target: intent.target },
             job, parent, intent.cleanup, node, signal, intent, replay);
         alive(plan, signal);
     }
@@ -254,7 +255,7 @@ export class TronSweeps {
     private async prepare(wallet: PublicWallet, action: Extract<TronAction, { nodeUrl: string }>,
         signal: AbortSignal): Promise<Result> {
         const key = wallet.summary.id;
-        const node = this.connect(action.nodeUrl, signal);
+        const node = this.connect(action.nodeUrl, signal, walletCredentials(this.store, this.secrets, key));
         const id = randomBytes(32).toString('hex');
         let job = id;
         let parent: string | null = null;
@@ -262,7 +263,8 @@ export class TronSweeps {
         let replay: Verified | null = null;
         let replaces: string | null = null;
         if (action.kind === 'tronPlan') {
-            fields(action, ['kind', 'id', 'ref', 'nodeUrl', 'target', 'maxCost', 'maxFunding', 'maxDelegate']);
+            fields(action, ['kind', 'id', 'ref', 'nodeUrl', 'target', 'maxCost', 'maxFunding', 'maxDelegate',
+                ...['maxBandwidth', 'allowCreate', 'waitForResources'].filter(k => k in action)]);
             const { scope } = this.store.load(wallet, action.id);
             const [item] = this.store.selected(wallet, scope, [action.ref]);
             valid(item);
@@ -289,7 +291,7 @@ export class TronSweeps {
                 const { scope, item, target } = entry.intent;
                 if (entry.status.state === 'expired') replaces = entry.signed.txid;
                 parent = entry.id;
-                intent = await this.derive(wallet, { ...budget(entry.intent), id: scope.id, ref: item.ref, target },
+                intent = await this.derive(wallet, { ...tronBudget(entry.intent), id: scope.id, ref: item.ref, target },
                     job, parent, cleanup || entry.intent.cleanup, node, signal);
             }
         }
@@ -310,7 +312,7 @@ export class TronSweeps {
         assertTronAuthority(plan.intent, Boolean(this.automatic));
         alive(plan, signal);
         if (!await this.approve(preview(plan))) return { kind: 'cancelled' };
-        const node = this.connect(plan.nodeUrl, signal);
+        const node = this.connect(plan.nodeUrl, signal, walletCredentials(this.store, this.secrets, wallet.summary.id));
         const { intent, replay, expires, job, parent, id } = plan;
         const key = wallet.summary.id;
         await this.refresh(wallet, plan, node, signal);

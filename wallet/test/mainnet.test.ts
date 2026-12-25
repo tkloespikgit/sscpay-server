@@ -247,6 +247,7 @@ test('forged renderer fields, cancelled native approval, lock during confirmatio
     assert.equal((await session.request(open)).kind, 'opened');
     const forged = { ...approve, owner: 'user:1', approved: true };
     assert.equal((await session.request(forged)).kind, 'error');
+    assert.equal((await session.request({ ...approve, permissions: { ...options, auto: true } })).kind, 'error');
     assert.equal((await session.request({ ...approve, permissions: { ...options, delegate: true } })).kind, 'error');
     assert.equal(attempts, 0);
     assert.equal((await session.request(approve)).kind, 'cancelled');
@@ -261,6 +262,11 @@ test('forged renderer fields, cancelled native approval, lock during confirmatio
     assert.throws(() => assertScopeAllowed(scope, 'auto'));
     await session.request({ kind: 'mainnetDisable', id: scope.id });
     assert.equal(mainnetGrant(scope), null);
+    await session.request(approve);
+    assert.ok(session.hide());
+    assert.equal(mainnetGrant(scope), null);
+    assert.equal((await session.request({ kind: 'unlockView', password })).kind, 'opened');
+    assert.throws(() => assertScopeAllowed(scope));
     await session.request(approve);
     session.lock();
     assert.equal((await session.request(open)).kind, 'opened');

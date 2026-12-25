@@ -32,18 +32,21 @@ export function checkPassphrase(passphrase: string): void {
     }
 }
 
-function assemble(setup: Setup, phrase: string, createdAt: string) {
-    if (typeof setup?.name !== 'string' || !setup.name.isWellFormed() || setup.name.length > 96 ||
-        !setup.name.trim() || [...setup.name.trim()].length > 48 ||
-        /[\p{Cc}\p{Cf}]/u.test(setup.name)) {
+export function walletName(name: string): string {
+    if (typeof name !== 'string' || !name.isWellFormed() || name.length > 96 ||
+        !name.trim() || [...name.trim()].length > 48 || /[\p{Cc}\p{Cf}]/u.test(name)) {
         throw new InputError('请输入 1 到 48 个字符的钱包名称，不要使用控制字符。');
     }
+    return name.trim();
+}
+
+function assemble(setup: Setup, phrase: string, createdAt: string) {
+    const name = walletName(setup?.name);
     const { environment, passphrase } = setup;
     if (environment !== 'mainnet' && environment !== 'testnet') {
         throw new InputError('请选择测试网络或正式网络。');
     }
     checkPassphrase(passphrase);
-    const name = setup.name.trim();
     const branches = deriveBranches(phrase, passphrase, environment);
     // Identity covers the ordered public source fingerprints, independent of name and backup password.
     const source = ['sscpay-hd-v1', environment, ...branches.map(b => b.fingerprint)].join(':');

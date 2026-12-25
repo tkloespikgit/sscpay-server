@@ -5,6 +5,7 @@ import { mnemonicToSeedSync } from '@scure/bip39';
 import { bip32Path } from '@scure/btc-signer';
 import { amountOf, checkAmount, checkPolicy, checkPreview } from './auto-policy.js';
 import type { AutoGrant, AutoGrantRequest, AutoPolicy, AutoSignRequest, ChainRequest, ChainSigned } from './auto-types.js';
+import { verifyNodeUrl } from './balances.js';
 import { checkEvmIntent, signEvmWithKey } from './evm-sign.js';
 import { checkIntent } from './sign-request.js';
 import { fields, valid } from './sync-protocol.js';
@@ -31,7 +32,13 @@ function validate(wallet: PublicWallet, policy: AutoPolicy) {
 
 function payerPath(policy: AutoPolicy): string | null {
     const { asset, network, environment } = policy.scope.binding;
-    if (asset !== 'USDT' || (policy.maxFunding === '0' && policy.maxDelegate === '0')) return null;
+    if (policy.sponsorDelegate !== undefined) {
+        valid(asset === 'USDT' && environment === 'testnet' && network === 'ethereum-sepolia' &&
+            policy.maxFunding === '0' && policy.dailyFunding === '0' && policy.allowTopUp === undefined);
+        return feePath(environment, 'ETH');
+    }
+    if (asset !== 'USDT' || (policy.maxFunding === '0' && policy.maxDelegate === '0' &&
+        (policy.maxBandwidth ?? '0') === '0' && !policy.allowCreate)) return null;
     if (network === (environment === 'mainnet' ? 'ethereum-mainnet' : 'ethereum-sepolia')) return feePath(environment, 'ETH');
     valid(network === (environment === 'mainnet' ? 'tron-mainnet' : 'tron-shasta'));
     return feePath(environment, 'TRX');
@@ -64,6 +71,7 @@ export async function autoGrant(request: AutoGrantRequest): Promise<AutoGrant> {
     try {
         fields(request, ['kind', 'policy', 'key', 'backup', 'password', 'passphrase']);
         valid(request.kind === 'autoGrant' && key instanceof Uint8Array && key.length === keySize && key.some(Boolean));
+        await verifyNodeUrl(policy.scope.binding.network, policy.nodeUrl);
         const restored = await verifiedBackup(backup, password, passphrase);
         const branch = validate(restored, policy);
         checkPreview(policy);
@@ -112,20 +120,27 @@ function sign(wallet: PublicWallet, policy: AutoPolicy, receiving: HDKey, payer:
         intent.maxFunding === policy.maxFunding && intent.minimum >= policy.confirmations);
     let usePayer: boolean;
     if (request.kind === 'evm') {
+        valid(request.intent.allowTopUp === policy.allowTopUp && request.intent.sponsor?.delegate === policy.sponsorDelegate);
         checkEvmIntent(wallet, request.intent);
         usePayer = request.intent.step === 'fund';
     } else {
-        valid(request.kind === 'tron' && request.intent.maxDelegate === policy.maxDelegate);
+        valid(request.kind === 'tron' && request.intent.maxDelegate === policy.maxDelegate &&
+            request.intent.maxBandwidth === policy.maxBandwidth && request.intent.allowCreate === policy.allowCreate &&
+            request.intent.waitForResources === policy.waitForResources);
         checkTronIntent(wallet, request.intent);
         usePayer = request.intent.tx.from === request.intent.feeAddress;
     }
     checkAmount(policy, amountOf(intent.item));
-    if (usePayer && !payer) throw new InputError('未授权手续费账户。');
+    const sponsored = request.kind === 'evm' && request.intent.sponsor !== undefined;
+    if ((usePayer || sponsored) && !payer) throw new InputError('未授权手续费账户。');
     const leaf = usePayer ? new HDKey({ privateKey: payer! }) : receiving.deriveChild(intent.item.index);
+    let feeLeaf: HDKey | undefined;
     try {
         valid(usePayer || leaf.index === intent.item.index);
-        return request.kind === 'evm' ? signEvmWithKey(request.intent, leaf) : signTronWithKey(request, leaf);
+        if (sponsored) feeLeaf = new HDKey({ privateKey: payer! });
+        return request.kind === 'evm' ? signEvmWithKey(request.intent, leaf, true, feeLeaf) : signTronWithKey(request, leaf);
     } finally {
+        feeLeaf?.wipePrivateData();
         leaf.wipePrivateData();
     }
 }
@@ -137,6 +152,7 @@ export async function autoSign(input: AutoSignRequest): Promise<ChainSigned> {
     let receiving: HDKey | undefined;
     try {
         fields(input, ['kind', 'key', 'sealed', 'policy', 'request']);
+        await verifyNodeUrl(policy.scope.binding.network, policy.nodeUrl);
         const now = Date.now();
         valid(input.kind === 'autoSign' && key instanceof Uint8Array && key.length === keySize && key.some(Boolean) &&
             sealed instanceof Uint8Array && sealed.length <= 16384 && Number.isSafeInteger(request.expires) &&

@@ -13,6 +13,7 @@ use App\Models\Order;
 use App\Models\OrderNotificationAttempt;
 use App\Models\PaymentGroup;
 use App\Models\PaymentMethod;
+use App\Models\SystemConfig;
 use App\Services\AdConversionService;
 use App\Services\BalanceService;
 use App\Services\CombinedOrderService;
@@ -574,6 +575,29 @@ class CombinedPaymentTest extends TestCase
         $this->assertDatabaseCount('orders', 0);
     }
 
+    public function test_zero_expiry_preserves_a_partially_paid_parent_but_not_its_quote(): void
+    {
+        $this->freezeTime();
+        SystemConfig::set('payment_link.expire_days', '0');
+        $this->combinedMethod();
+        $this->fakeCombinedGateway();
+        $this->createCombined()->assertOk()->assertJsonPath('data.order_status', 'pending');
+        $parent = CombinedOrder::sole();
+        $this->assertNull($parent->expires_at);
+
+        $this->payNextCombinedPart($parent, false);
+        $this->assertSame('partially_paid', OrderNotificationAttempt::sole()->request_payload['order_status']);
+        $this->postJson($parent->pay_url.'/quote')->assertOk()->assertJsonStructure(['data' => ['quote' => ['id']]]);
+
+        SystemConfig::set('payment_link.expire_days', '7');
+        $this->travel(1)->year();
+        $this->artisan('combined-orders:expire')->assertSuccessful();
+        $this->assertSame('partially_paid', $parent->fresh()->status);
+        $this->getJson($parent->pay_url.'/status')->assertOk()->assertJsonPath('data.status', 'pending')
+            ->assertJsonPath('data.order_status', 'partially_paid')->assertJsonPath('data.payable', true)
+            ->assertJsonPath('data.quote', null);
+    }
+
     public function test_expiry_preserves_unresolved_payment_and_late_confirmation_without_reopening_checkout(): void
     {
         $this->freezeTime();
@@ -583,6 +607,7 @@ class CombinedPaymentTest extends TestCase
         $parent = CombinedOrder::sole();
         $payments = app(CombinedOrderService::class);
         $child = $payments->pay($parent, $payments->quote($parent)['id']);
+        SystemConfig::set('payment_link.expire_days', '0');
         $this->travelTo($parent->expires_at->addSecond());
         $this->artisan('combined-orders:expire')->assertSuccessful();
         $this->assertSame('expired', $parent->fresh()->status);
@@ -604,14 +629,17 @@ class CombinedPaymentTest extends TestCase
             'mail_credentials' => ['token' => 'test-token'], 'is_order_email_enabled' => true,
         ]);
         $this->combinedMethod();
+        SystemConfig::set('payment_link.expire_days', '0');
         $this->createCombined(['send_mail' => 'Y'])->assertOk();
         $parent = CombinedOrder::sole();
+        SystemConfig::set('payment_link.expire_days', '7');
         Queue::assertPushed(SendPaymentLinkJob::class,
             fn ($job): bool => $job->orderId === $parent->id && $job->orderType === 'combine');
         (new SendPaymentLinkJob($parent->id, 'combine'))->handle();
         Mail::assertSent(PaymentLinkMail::class, function ($mail) use ($parent): bool {
             $this->assertSame($parent->pay_url, $mail->order->pay_url);
             $this->assertSame('4000.00', $mail->order->amount);
+            $this->assertNull($mail->content()->with['expireDate']);
 
             return true;
         });

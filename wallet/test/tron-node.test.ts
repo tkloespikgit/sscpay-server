@@ -5,9 +5,11 @@ import { encryptBackup } from '../src/core/backup.js';
 import { derivePublicAddress } from '../src/core/hd.js';
 import { activateMainnet, clearMainnet, tronMainnetGenesis } from '../src/core/mainnet.js';
 import { contracts } from '../src/core/payment-config.js';
+import { ResourceWait } from '../src/core/sweep-errors.js';
 import { scopeId } from '../src/core/sync-store.js';
 import { shastaGenesis, type TronContext, type TronSigned } from '../src/core/tron.js';
 import { tronAddressBytes } from '../src/core/tron-codec.js';
+import { tronMaxDelegate } from '../src/core/tron-defaults.js';
 import { TronRpcNode } from '../src/core/tron-node.js';
 import { buildTronIntent } from '../src/core/tron-policy.js';
 import { signTron } from '../src/core/tron-sign.js';
@@ -89,17 +91,22 @@ function fixture(t: TestContext, mainnet = false) {
             }
             case 'getaccountresource':
                 return { EnergyLimit: 12000, EnergyUsed: 2000, NetLimit: 1000, NetUsed: 1500, freeNetLimit: 600,
+                    TotalNetLimit: 43_200_000_000, TotalNetWeight: 1_000_000_000,
                     freeNetUsed: 40, TotalEnergyLimit: 80_000_000_000, TotalEnergyWeight: 2_000_000_000 };
             case 'getdelegatedresourcev2':
                 assert.deepEqual(body, { fromAddress: hex(payer), toAddress: hex(source) });
                 return state.delegated.length ? { delegatedResource: state.delegated } : {};
             case 'getcandelegatedmaxsize':
+                if (body.type === 0) {
+                    assert.equal(body.owner_address, hex(payer));
+                    return { max_size: solid ? 45_000_000 : 50_000_000 };
+                }
                 assert.deepEqual(body, { owner_address: hex(payer), type: 1 });
                 return state.capacity ? { max_size: state.capacity } : {};
             case 'getchainparameters':
                 return { chainParameter: Object.entries(state.fees).map(([key, value]) => ({ key, value })) };
             case 'triggerconstantcontract': {
-                assert.equal(body.owner_address, hex(state.active ? source : payer));
+                assert.equal(body.owner_address, hex(state.active || body.function_selector === 'transfer(address,uint256)' ? source : payer));
                 assert.equal(body.contract_address, hex(contract));
                 const base = { result: { result: true }, transaction: { ret: [{}] } };
                 if (body.function_selector === 'decimals()') return { ...base, constant_result: [word(6n)] };
@@ -133,15 +140,16 @@ function fixture(t: TestContext, mainnet = false) {
         return new Response(JSON.stringify(data).replace('"balance":"9007199254740993"', '"balance":9007199254740993'));
     });
     const node = new TronRpcNode(endpoint, new AbortController().signal);
-    const plan = async () => {
+    const plan = async (allowCreate = false) => {
         const snapshot = await node.inspect(context);
-        return buildTronIntent(context, snapshot, { maxCost: '80000000', maxFunding: '50000000', maxDelegate: '2000000000' }, {
+        return buildTronIntent(context, snapshot, { maxCost: '80000000', maxFunding: '50000000', maxDelegate: '2000000000',
+            ...(allowCreate ? { allowCreate } : {}) }, {
             spent: '0', funded: '0', delegated: '0', didActivate: false, didFund: false, didDelegate: false, didReclaim: false,
             didRefund: false, initialSun: snapshot.source.sun, tokenFee: '0',
         }, state.now);
     };
-    const sign = async () => {
-        const intent = await plan();
+    const sign = async (allowCreate = false) => {
+        const intent = await plan(allowCreate);
         const backup = mainnet ? await encryptBackup(wallet.payload, password) : testBackup;
         const signed = await signTron({ kind: 'tron', intent, expires: state.now + 100_000, backup: Uint8Array.from(backup), password, passphrase: '' });
         state.signed = signed;
@@ -246,6 +254,101 @@ test('resource decisions use activated accounts, same-pair Stake 2.0 principal a
         state.delegated = delegated;
         await assert.rejects(node.inspect(context), InputError);
     }
+});
+
+test('dual Stake 2.0 leases must match both views and exclude locked or unrelated resources', async t => {
+    const { node, context, state } = fixture(t);
+    const record = { from: hex(payer), to: hex(source), frozen_balance_for_energy: 250_000_000, frozen_balance_for_bandwidth: 9_000_000 };
+    state.delegated = [record];
+    const limits = { maxBandwidth: '50000000' };
+    const snapshot = await node.inspect(context, undefined, limits);
+    assert.equal(snapshot.bandwidthDebt, 500);
+    assert.equal(snapshot.delegatedSun, '250000000');
+    assert.equal(snapshot.delegatedBandwidthSun, '9000000');
+    assert.equal(snapshot.delegatableBandwidthSun, '45000000');
+    assert.equal(snapshot.totalNetLimit, '43200000000');
+    assert.equal(snapshot.totalNetWeight, '1000000000');
+    state.delegated = [{ ...record, expire_time_for_bandwidth: 123 }];
+    await assert.rejects(node.inspect(context, undefined, limits), /锁定/);
+    state.delegated = [record];
+    state.mutate = (view, method, _body, data) => {
+        if (view === 'wallet' && method === 'getdelegatedresourcev2') data.delegatedResource = [
+            { ...record, frozen_balance_for_bandwidth: 8_000_000 },
+        ];
+    };
+    await assert.rejects(node.inspect(context, undefined, limits), /尚未固化/);
+    state.mutate = (_view, method, body, data) => {
+        if (method === 'getaccountresource' && body.address === hex(source)) data.TotalNetWeight = 1;
+    };
+    await assert.rejects(node.inspect(context, undefined, limits), /带宽权重/);
+});
+
+test('a sponsored account creation has no transferred principal and its receipt includes the activation fee', async t => {
+    const { state, node, sign, mine, context } = fixture(t);
+    state.active = false;
+    const estimate = await node.inspect(context, undefined, { waitForResources: true });
+    assert.equal(estimate.energyRequired, 60000);
+    assert.equal(estimate.newAccountFreeBandwidth, 600);
+    const { intent, signed } = await sign(true);
+    assert.equal(intent.tx.step, 'create');
+    assert.equal(intent.tx.units, '0');
+    mine(false);
+    state.confirmed = 126;
+    state.info.fee = 1_100_000;
+    state.info.receipt = { net_fee: 100_000 };
+    assert.equal((await node.status(intent, signed)).state, 'confirmed');
+    state.info.fee = 90_000;
+    assert.deepEqual(await node.status(intent, signed), { state: 'conflict' });
+});
+
+test('an inactive or unsettled TRX payer waits without signing and inspection resumes after activation', async t => {
+    const { state, node, context } = fixture(t);
+    const inspect = () => node.inspect(context, undefined, { waitForResources: true, maxBandwidth: tronMaxDelegate });
+    state.active = false;
+    let credited = false;
+    state.mutate = (view, method, body, data) => {
+        if (method === 'getaccount' && body.address === hex(payer) && (!credited || view === 'walletsolidity')) {
+            for (const key of Object.keys(data)) delete data[key];
+        }
+    };
+    await assert.rejects(inspect(), ResourceWait);
+    credited = true;
+    await assert.rejects(inspect(), ResourceWait);
+    assert.equal(state.simulations, 0);
+    state.mutate = () => {};
+    assert.equal((await inspect()).energyRequired, 60000);
+    assert.equal(state.broadcasts, 0);
+});
+
+test('only an explicit missing owner before activation allows a provisional energy check', async t => {
+    const { state, node, context } = fixture(t);
+    const inspect = () => node.inspect(context, undefined, { waitForResources: true, maxBandwidth: tronMaxDelegate });
+    state.active = false;
+    const rejected = (message: string, code = 'CONTRACT_VALIDATE_ERROR') => ({ result: { code, message } });
+    const absent = rejected(Buffer.from('contract validate error : account [' + hex(source) + '] does not exist').toString('hex'));
+    let reply: Json = absent;
+    state.mutate = (_view, method, body, data) => {
+        if (method !== 'triggerconstantcontract' || body.function_selector !== 'transfer(address,uint256)') return;
+        for (const key of Object.keys(data)) delete data[key];
+        Object.assign(data, reply);
+    };
+    assert.equal((await inspect()).energyRequired, 0);
+    reply = rejected('Owner account does not exist.');
+    assert.equal((await inspect()).energyRequired, 0);
+    state.tokens--;
+    await assert.rejects(inspect(), /余额/);
+    state.tokens++;
+    for (reply of [
+        rejected('Account does not exist'), rejected('Account [' + hex(target) + '] does not exist'),
+        rejected('Owner account does not exist', 'CONTRACT_EXE_ERROR'), rejected('REVERT'),
+        { ...absent, transaction: { ret: [{ contractRet: 'REVERT' }] } }, { ...absent, energy_used: 1 },
+    ]) await assert.rejects(inspect(), InputError);
+    reply = absent;
+    state.active = true;
+    await assert.rejects(inspect(), /未找到/);
+    state.mutate = () => {};
+    assert.equal((await inspect()).energyRequired, 60000);
+    assert.equal(state.broadcasts, 0);
 });
 
 test('wrong chain, forged payment evidence, pending balances, failed simulation and incomplete resources stop inspection', async t => {

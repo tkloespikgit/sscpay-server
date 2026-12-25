@@ -33,6 +33,27 @@ class WordPressV2ContractTest extends TestCase
     }
 
     #[DataProvider('channels')]
+    public function test_an_old_unpaid_combined_order_is_cancelled_only_if_its_link_expired(string $channel): void
+    {
+        $gateway = $this->setupStorefront($channel);
+        $state = 'SSCPay_'.ucfirst($channel).'_Order_State';
+
+        foreach (['pending' => null, 'cancelled' => now()->subDay()] as $expected => $deadline) {
+            $parent = $this->combinedParent(['created_at' => now()->subYear(), 'expires_at' => $deadline]);
+            $storeOrder = new \WC_Order(42, $gateway->id, $parent->amount);
+            $storeOrder->meta = ['_sscpay_merchant_order_no' => $parent->merchant_order_no, '_sscpay_order_no' => $parent->order_no];
+            $storeOrder->save();
+
+            $body = $this->signedCombinedRequest('/api/order/query', ['order_no' => $parent->order_no])->assertOk()->json('data');
+            $result = $this->pluginCall(fn () => $state::apply($gateway, $storeOrder, $body, 'query'));
+
+            $this->assertNotInstanceOf(\WP_Error::class, $result);
+            $this->assertSame($expected, wc_get_order(42)->status);
+            $this->assertSame(0, wc_get_order(42)->paidCalls);
+        }
+    }
+
+    #[DataProvider('channels')]
     public function test_chain_verification_and_review_keep_the_store_order_unpaid(string $channel): void
     {
         $this->setupCombinedPayments();

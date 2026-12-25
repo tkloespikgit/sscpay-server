@@ -44,7 +44,7 @@ class CombinedPaymentAdminTest extends TestCase
 
     public function test_parent_list_is_read_only_and_isolated_by_merchant(): void
     {
-        $own = $this->combinedParent(['order_snapshot' => ['checkout_customer_ip' => '198.51.100.51']]);
+        $own = $this->combinedParent(['expires_at' => null, 'order_snapshot' => ['checkout_customer_ip' => '198.51.100.51']]);
         $pendingChild = $this->makeOrder('COMBINED-CHILD-NEXT', 'COMBINED-CHILD-S002', [
             'combined_order_id' => $own->id, 'combined_sequence' => 2, 'status' => 'pending',
         ]);
@@ -62,6 +62,7 @@ class CombinedPaymentAdminTest extends TestCase
         $page = Livewire::test(ViewCombinedOrder::class, ['record' => $own->getRouteKey()])
             ->assertOk()
             ->assertSeeHtml('fi-in-table-repeatable')
+            ->assertSee(__('combined.admin.never_expires'))
             ->assertSeeInOrder([$child->merchant_order_no, $pendingChild->merchant_order_no])
             ->assertSee(__('combined.part', ['number' => 1]))
             ->assertSee('42.35')
@@ -185,6 +186,7 @@ class CombinedPaymentAdminTest extends TestCase
         $child = $this->makeOrder('COMBINED-QUERY', 'COMBINED-QUERY-S001', [
             'combined_order_id' => $parent->id, 'combined_sequence' => 1,
             'payment_method_id' => $method->id, 'payment_method' => $method->method_code,
+            'settlement_amount' => '100.00',
         ]);
         $parent->update(['current_order_id' => $child->id]);
         Http::fake(['*/wp-json/payment-plugin/v1/order-query*' => Http::response([

@@ -1,15 +1,15 @@
 {
     "slug": "sscpay-payment-paypal",
     "name": "SSCPay Payment — PayPal",
-    "version": "1.3.2",
+    "version": "1.3.3",
     "platform": "wordpress",
     "api_version": "2.0",
-    "protocol_hash": "e7da6849d7d39f53a86944ce88036507176b4ba7aa60d78d465b7bd7a3ccc4a1",
+    "protocol_hash": "8d8d6fc40686942b8d229cf8a22fda64da22e3139cada73732635be85a1a9e6b",
     "requires": "6.0",
     "requires_php": "7.4",
     "tested": "",
     "wc_requires": "8.0",
     "description": "WooCommerce PayPal支付插件，支持普通订单与组合付款。",
-    "changelog": "商户 API 不再校验美国和加拿大的邮编格式，邮编选填，最多 20 个字符。州省代码仍必填。更新结账页地址纠错提示，兼容 V1 / V2 和旧版服务端。",
+    "changelog": "兼容服务端设置为永不过期的付款链接。组合订单仍按服务端返回的付款进度处理，付清后才确认付款。V1 / V2 字段和签名规则保持不变。",
     "imported_commit": "fde6757fcfee648e75f40a0d05769f3701415e2d"
 }

@@ -98,17 +98,27 @@ class WalletReleaseDownloadTest extends TestCase
         $tutorial = Livewire::test(WalletTutorial::class)->assertOk();
         $paths = $tutorial->viewData('paths');
 
-        $this->assertSame(['trx', 'manual', 'top-up', 'history', 'transfer'], $paths['trc20']['manual']);
-        $this->assertSame(['erc20-fee', 'erc20-setup', 'erc20-fund', 'erc20-history', 'erc20-transfer', 'erc20-recover', 'erc20-refund'], $paths['erc20']['manual']);
+        $this->assertSame(['trx', 'trx-query', 'trx-status', 'trx-stake', 'manual', 'top-up', 'history', 'transfer', 'trx-recover', 'trx-reclaim'], $paths['trc20']['manual']);
+        $this->assertSame(['erc20-fee', 'erc20-setup', 'erc20-sponsor', 'erc20-revoke', 'erc20-cleared', 'erc20-legacy', 'erc20-fund', 'erc20-history', 'erc20-transfer', 'erc20-recover', 'erc20-refund'], $paths['erc20']['manual']);
         $this->assertSame(['eth-setup', 'eth-preview'], $paths['eth']['manual']);
+        $this->assertSame('connections', $paths['btc']['setup'][array_key_last($paths['btc']['setup'])]);
+        $this->assertSame(['local-scan', 'local-results'], $paths['btc']['local']);
+        $this->assertContains('main-access', $paths['trc20']['pairing']);
         $visited = [];
         foreach (['trc20' => 'policy', 'erc20' => 'erc20-policy', 'eth' => 'eth-policy', 'btc' => 'utxo-policy', 'ltc' => 'utxo-policy'] as $asset => $policy) {
             $path = $paths[$asset];
-            foreach (['setup', 'import', 'pairing'] as $chapter) {
+            foreach (['setup', 'local', 'import', 'pairing'] as $chapter) {
                 $this->assertSame($paths['trc20'][$chapter], $path[$chapter]);
             }
-            $this->assertSame(['auto', $policy, 'trial', 'merchant-settings', 'merchant-review', 'merchant-enabled', 'stop'], $path['auto']);
+            $this->assertSame(['auto', $policy, $asset === 'erc20' ? 'erc20-trial' : 'trial',
+                'merchant-settings', 'merchant-review', 'merchant-enabled', $asset === 'erc20' ? 'erc20-stop' : 'stop'], $path['auto']);
             $steps = array_merge(...array_values($path));
+            foreach ($tutorial->viewData('shortcuts') as $source => $target) {
+                if (in_array($source, $steps, true)) {
+                    $this->assertContains($target, $steps);
+                    $this->assertNotEmpty(__("wallet_tutorial.steps.{$source}")['skip']);
+                }
+            }
             $this->assertSame($steps, array_unique($steps), $asset);
             $visited = array_merge($visited, $steps);
         }

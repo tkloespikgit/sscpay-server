@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { MigrationCredentials, MigrationInfo, Result } from '../contracts.js';
 import { decryptMigration, encryptMigration, migrationFileLimit, migrationPayloadLimit, readBackupFile, writeBackupFile } from './backup.js';
 import { LocalFileExistsError, LocalFilePublishedError, readLocalFile, writeNewLocalFile } from './local-file.js';
-import type { FilePicker } from './session.js';
+import { assertWalletEnvironment, type FilePicker } from './session.js';
 import type { SecretStorage } from './sync.js';
 import { fields, timestamp, valid } from './sync-protocol.js';
 import type { SyncStore } from './sync-store.js';
@@ -98,9 +98,7 @@ export class WalletMigration {
             valid(backup.toString('base64') === payload.backup);
             const wallet = await restoreBackup(backup, input.password, input.passphrase);
             valid(payload.walletId === wallet.summary.id);
-            if (picker.testnetOnly && wallet.summary.environment !== 'testnet') {
-                throw new InputError('测试发布版不能恢复正式钱包。');
-            }
+            assertWalletEnvironment(picker, wallet.summary.environment);
             if (!active()) return { kind: 'locked' };
             this.store.assertMigrationDestination(wallet);
             const summary = this.store.inspectMigration(wallet, payload.records);
@@ -125,6 +123,7 @@ export class WalletMigration {
             throw new InputError('请重新打开迁移包并核对钱包和归集目标。');
         }
         const { wallet, info, backup, records } = pending;
+        assertWalletEnvironment(picker, wallet.summary.environment);
         if (!await picker.confirmMigration?.(structuredClone(info))) return { kind: 'cancelled' };
         if (!current()) return { kind: 'locked' };
         const path = await picker.save(info.walletId);

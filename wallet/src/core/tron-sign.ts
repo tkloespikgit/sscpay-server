@@ -64,7 +64,9 @@ function transaction(intent: TronIntent): Uint8Array {
     check(tx.contract === contract);
     fields(snapshot, ['block', 'source', 'payer', 'tokenUnits', 'energyRequired', 'energyPrice', 'bandwidthPrice',
         'activationFee', 'activationBandwidthFee', 'activationBandwidthRate', 'maxFeeLimit', 'delegatableSun',
-        'delegatedSun', 'totalEnergyLimit', 'totalEnergyWeight']);
+        'delegatedSun', 'totalEnergyLimit', 'totalEnergyWeight',
+        ...['delegatedBandwidthSun', 'delegatableBandwidthSun', 'totalNetLimit', 'totalNetWeight',
+            'newAccountFreeBandwidth', 'bandwidthDebt'].filter(k => k in snapshot)]);
     fields(snapshot.block, ['height', 'hash', 'timestamp']);
     for (const account of [snapshot.payer, snapshot.source]) {
         fields(account, ['active', 'sun', 'energy', 'bandwidth', 'freeBandwidth']);
@@ -98,8 +100,11 @@ function checkSigner(publicKey: Uint8Array, address: string): void {
 }
 
 export function verifyTron(intent: TronIntent, signed: TronSigned): void {
+    guarded(() => verifyTronWire(transaction(intent), intent.tx.from, signed));
+}
+
+export function verifyTronWire(data: Uint8Array, from: string, signed: TronSigned): void {
     guarded(() => {
-        const data = transaction(intent);
         const digest = sha256(data);
         fields(signed, ['txid', 'raw', 'rawData']);
         check(signed.txid === bytesToHex(digest) && signed.rawData === bytesToHex(data) &&
@@ -112,7 +117,7 @@ export function verifyTron(intent: TronIntent, signed: TronSigned): void {
         const recovered = concatBytes(Uint8Array.of(recovery), compact);
         const key = secp256k1.recoverPublicKey(recovered, digest, { prehash: false });
         check(secp256k1.verify(compact, digest, key, { prehash: false, format: 'compact', lowS: true }));
-        checkSigner(key, intent.tx.from);
+        checkSigner(key, from);
     });
 }
 
@@ -128,18 +133,22 @@ export function signTronWithKey(request: TronSignRequest, key: HDKey, automatic 
     checkExpiry(request);
     const { intent } = request;
     assertTronAuthority(intent, automatic);
+    const signed = signTronWire(transaction(intent), intent.tx.from, key);
+    checkExpiry(request);
+    return signed;
+}
+
+export function signTronWire(data: Uint8Array, from: string, key: HDKey): TronSigned {
     const secret = key.privateKey;
     try {
         check(key.publicKey && secret);
-        checkSigner(key.publicKey, intent.tx.from);
-        const data = transaction(intent);
+        checkSigner(key.publicKey, from);
         const digest = sha256(data);
         const recovered = secp256k1.sign(digest, secret, { prehash: false, format: 'recovered', lowS: true });
         // TronWeb serializes r || s || (27 + recovery), while noble puts recovery first.
         const signature = concatBytes(recovered.subarray(1), Uint8Array.of(27 + recovered[0]!));
         const signed = { txid: bytesToHex(digest), rawData: bytesToHex(data), raw: bytesToHex(tronWire(data, signature)) };
-        verifyTron(intent, signed);
-        checkExpiry(request);
+        verifyTronWire(data, from, signed);
         return signed;
     } finally {
         secret?.fill(0);
@@ -152,7 +161,11 @@ function sign(request: TronSignRequest, phrase: string): TronSigned {
     const { tx, item, scope } = request.intent;
     const source = tx.step === 'token' || tx.step === 'refund';
     const path = source ? scope.binding.path + '/' + item.index : feePath(scope.binding.environment, 'TRX');
-    const seed = mnemonicToSeedSync(normalizeMnemonic(phrase), request.passphrase);
+    return withTronKey(phrase, request.passphrase, path, key => signTronWithKey(request, key, false));
+}
+
+export function withTronKey(phrase: string, passphrase: string, path: string, callback: (key: HDKey) => TronSigned): TronSigned {
+    const seed = mnemonicToSeedSync(normalizeMnemonic(phrase), passphrase);
     let key: HDKey | undefined;
     try {
         key = HDKey.fromMasterSeed(seed);
@@ -162,7 +175,7 @@ function sign(request: TronSignRequest, phrase: string): TronSigned {
             parent.wipePrivateData();
             check(key.index === part);
         }
-        return signTronWithKey(request, key, false);
+        return callback(key);
     } finally {
         key?.wipePrivateData();
         seed.fill(0);

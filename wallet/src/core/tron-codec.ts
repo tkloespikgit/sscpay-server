@@ -1,7 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { concatBytes, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import { createBase58check } from '@scure/base';
-import type { TronTx } from './tron.js';
+import type { TronBlock, TronTx } from './tron.js';
 import { InputError } from './wallet.js';
 
 const base58 = createBase58check(sha256);
@@ -17,7 +17,7 @@ export function tronAddressBytes(address: string): Uint8Array {
     return account;
 }
 
-// Only the positive int64 and length-delimited fields used by these four TRON contracts.
+// Only the positive int64 and length-delimited fields used by the supported TRON contracts.
 function varint(value: bigint): Uint8Array {
     check(value >= 0n && value < 1n << 63n);
     const bytes = [];
@@ -28,23 +28,29 @@ function varint(value: bigint): Uint8Array {
     return Uint8Array.from([...bytes, Number(value)]);
 }
 
-function integer(field: number, value: bigint): Uint8Array {
+export function integer(field: number, value: bigint): Uint8Array {
     return concatBytes(varint(BigInt(field * 8)), varint(value));
 }
 
-function bytes(field: number, value: Uint8Array): Uint8Array {
+export function bytes(field: number, value: Uint8Array): Uint8Array {
     return concatBytes(varint(BigInt(field * 8 + 2)), varint(BigInt(value.length)), value);
 }
 
-function contract(type: number, name: string, value: Uint8Array): Uint8Array {
+export function contract(type: number, name: string, value: Uint8Array): Uint8Array {
     const parameter = concatBytes(bytes(1, utf8ToBytes('type.googleapis.com/protocol.' + name)), bytes(2, value));
-    return concatBytes(integer(1, BigInt(type)), bytes(2, parameter));
+    // Proto3 omits the default enum value (AccountCreateContract).
+    return type === 0 ? bytes(2, parameter) : concatBytes(integer(1, BigInt(type)), bytes(2, parameter));
 }
 
 function operation(tx: TronTx): Uint8Array {
     const owner = bytes(1, tronAddressBytes(tx.from));
     const destination = tronAddressBytes(tx.to);
-    check(tx.from !== tx.to && typeof tx.units === 'string' && /^[1-9]\d{0,77}$/.test(tx.units));
+    check(tx.from !== tx.to && typeof tx.units === 'string');
+    if (tx.step === 'create') {
+        check(tx.units === '0');
+        return contract(0, 'AccountCreateContract', concatBytes(owner, bytes(2, destination)));
+    }
+    check(/^[1-9]\d{0,77}$/.test(tx.units));
     const amount = BigInt(tx.units);
     switch (tx.step) {
         case 'activate':
@@ -59,10 +65,13 @@ function operation(tx: TronTx): Uint8Array {
             return contract(31, 'TriggerSmartContract', concatBytes(owner, bytes(2, tronAddressBytes(tx.contract)), bytes(4, data)));
         }
         case 'delegate':
-        case 'reclaim': {
-            // ENERGY = 1. Never lock a delegation or supply a lock period.
-            const resource = concatBytes(owner, integer(2, 1n), integer(3, amount), bytes(4, destination));
-            return tx.step === 'delegate' ? contract(57, 'DelegateResourceContract', resource)
+        case 'reclaim':
+        case 'delegateBandwidth':
+        case 'reclaimBandwidth': {
+            // ENERGY = 1, BANDWIDTH = 0 (omitted). Neither resource is locked.
+            const energy = tx.step === 'delegate' || tx.step === 'reclaim';
+            const resource = concatBytes(owner, energy ? integer(2, 1n) : new Uint8Array(), integer(3, amount), bytes(4, destination));
+            return tx.step === 'delegate' || tx.step === 'delegateBandwidth' ? contract(57, 'DelegateResourceContract', resource)
                 : contract(58, 'UnDelegateResourceContract', resource);
         }
         default:
@@ -72,15 +81,18 @@ function operation(tx: TronTx): Uint8Array {
 
 /** protocol.Transaction.raw is rebuilt locally. Never accept a node-provided wire payload. */
 export function tronRawData(tx: TronTx): Uint8Array {
-    const { hash, height } = tx.block;
+    check(typeof tx.feeLimit === 'string' && (tx.step === 'token' ? /^[1-9]\d{0,18}$/.test(tx.feeLimit) : tx.feeLimit === '0'));
+    return tronTransactionData(tx.block, tx.timestamp, tx.expiration, operation(tx), BigInt(tx.feeLimit));
+}
+
+export function tronTransactionData({ hash, height }: TronBlock, timestamp: number, expiration: number,
+    payload: Uint8Array, feeLimit = 0n): Uint8Array {
     check(Number.isSafeInteger(height) && height > 0 && typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash) &&
         hash.startsWith(height.toString(16).padStart(16, '0')));
-    check(Number.isSafeInteger(tx.timestamp) && tx.timestamp > 0 && Number.isSafeInteger(tx.expiration) &&
-        tx.expiration > tx.timestamp);
-    check(typeof tx.feeLimit === 'string' && (tx.step === 'token' ? /^[1-9]\d{0,18}$/.test(tx.feeLimit) : tx.feeLimit === '0'));
+    check(Number.isSafeInteger(timestamp) && timestamp > 0 && Number.isSafeInteger(expiration) && expiration > timestamp);
     return concatBytes(bytes(1, hexToBytes(hash.slice(12, 16))), bytes(4, hexToBytes(hash.slice(16, 32))),
-        integer(8, BigInt(tx.expiration)), bytes(11, operation(tx)), integer(14, BigInt(tx.timestamp)),
-        tx.step === 'token' ? integer(18, BigInt(tx.feeLimit)) : new Uint8Array());
+        integer(8, BigInt(expiration)), bytes(11, payload), integer(14, BigInt(timestamp)),
+        feeLimit ? integer(18, feeLimit) : new Uint8Array());
 }
 
 export function tronWire(rawData: Uint8Array, signature: Uint8Array): Uint8Array {

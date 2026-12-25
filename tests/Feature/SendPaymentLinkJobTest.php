@@ -7,6 +7,7 @@ use App\Mail\PaymentLinkMail;
 use App\Models\Application;
 use App\Models\Merchant;
 use App\Models\Order;
+use App\Models\SystemConfig;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Mail\Events\MessageSent;
 use Illuminate\Mail\Transport\ArrayTransport;
@@ -210,6 +211,21 @@ class SendPaymentLinkJobTest extends TestCase
             'payment_link_mail_failed_reason' => __('admin.mail_credentials.send_failed_no_sender'),
         ]);
         Http::assertNothingSent();
+    }
+
+    public function test_default_email_only_includes_a_deadline_for_a_time_limited_link(): void
+    {
+        app()->setLocale('en');
+        $this->travelTo('2026-12-01 08:00:00');
+        $order = $this->mailOrder();
+        $sender = $order->resolveMailSender();
+
+        SystemConfig::set('payment_link.expire_days', '15');
+        (new PaymentLinkMail($order, $sender))->assertSeeInHtml('This link is valid until 2026-12-16.');
+
+        SystemConfig::set('payment_link.expire_days', '0');
+        (new PaymentLinkMail($order, $sender))->assertDontSeeInHtml('This link is valid until')
+            ->assertDontSeeInText('This link is valid until')->assertSeeInHtml($order->pay_url);
     }
 
     #[DataProvider('applicationMailTemplates')]

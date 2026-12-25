@@ -607,6 +607,43 @@ class SystemConfigResourceTest extends TestCase
         $this->assertSame('5', $config->refresh()->config_value);
     }
 
+    public function test_edit_page_explains_and_saves_zero_for_non_expiring_payment_links(): void
+    {
+        $config = $this->config('payment_link.expire_days', 'payment', SystemConfig::TYPE_NUMBER, '7');
+        $this->actingAs($this->superAdmin());
+
+        Livewire::test(EditSystemConfig::class, ['record' => $config->id])
+            ->assertSee(__('admin.system_config.payment_link_expiry.helper'))
+            ->fillForm(['value_number' => '0'])
+            ->call('save')
+            ->assertHasNoFormErrors()
+            ->assertNotified();
+
+        $this->assertSame('0', $config->refresh()->config_value);
+    }
+
+    #[DataProvider('invalidPaymentLinkDays')]
+    public function test_modal_rejects_invalid_payment_link_days(string $days, string $rule): void
+    {
+        $config = $this->config('payment_link.expire_days', 'payment', SystemConfig::TYPE_NUMBER, '7');
+        $this->actingAs($this->superAdmin());
+
+        Livewire::test(ListSystemConfigs::class)
+            ->callAction(TestAction::make('edit')->table($config), ['value_number' => $days])
+            ->assertHasActionErrors(['value_number' => $rule]);
+
+        $this->assertSame('7', $config->refresh()->config_value);
+    }
+
+    /** @return array<string, array{string, string}> */
+    public static function invalidPaymentLinkDays(): array
+    {
+        return [
+            'negative' => ['-1', 'min'],
+            'fraction' => ['0.5', 'integer'],
+        ];
+    }
+
     public function test_modal_order_status_colors_keep_object_validation_and_can_save_an_empty_object(): void
     {
         $config = $this->config(OrderStatusColor::CONFIG_KEY, 'order', SystemConfig::TYPE_JSON, '{"paid":"success"}');
@@ -664,6 +701,7 @@ class SystemConfigResourceTest extends TestCase
                 'boolean_values.false',
                 'fields.updated_at',
                 'actions.edit',
+                'payment_link_expiry.helper',
             ] as $key) {
                 $this->assertTrue(Lang::has('admin.system_config.'.$key, $locale, false));
             }

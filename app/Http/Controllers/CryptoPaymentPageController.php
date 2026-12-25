@@ -4,7 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Http\Requests\OpenCryptoPaymentRequest;
 use App\Models\Order;
-use App\Models\SystemConfig;
+use App\Models\Scopes\MerchantScope;
 use App\Services\CryptoCheckoutPresenter;
 use App\Services\CryptoCheckoutService;
 use DomainException;
@@ -47,8 +47,8 @@ class CryptoPaymentPageController extends Controller
 
         abort_unless(strtolower($request->getHost()) === strtolower((string) parse_url(config('app.url'), PHP_URL_HOST)), 404);
 
-        return Order::query()->withoutGlobalScopes()->where('payment_type', 'crypto')->where('payment_link_token', $token)
-            ->where('created_at', '>', now()->subDays((int) SystemConfig::get('payment_link.expire_days', 7)))
+        return Order::query()->withoutGlobalScope(MerchantScope::class)->where('payment_type', 'crypto')->where('payment_link_token', $token)
+            ->withinPaymentLinkLifetime()
             ->firstOrFail();
     }
 

@@ -34,7 +34,7 @@ if ($channel -cnotin @('main', 'dev') -or $Version -isnot [string] -or
 $dev = $channel -ceq 'dev'
 $product = if ($dev) { 'SSCPay Wallet Dev' } else { 'SSCPay Wallet' }
 $packageName = if ($dev) { 'sscpay-wallet-dev' } else { 'sscpay-wallet' }
-$label = if ($dev) { '测试发布版 · 禁止主网转出' } else { '正式发布版 · 主网默认只读' }
+$label = if ($dev) { '测试发布版 · 仅限测试网' } else { '正式发布版 · 主网默认只读' }
 $wallet = Split-Path -Parent $PSScriptRoot
 
 function Assert-WalletSignature([string] $Path, [string] $ExpectedSha256) {
@@ -100,8 +100,14 @@ function Assert-WalletPayload([string] $Directory, [string] $Uninstaller) {
     }
     $page = Get-Content -LiteralPath (Join-Path $resources 'app\ui\index.html') -Raw
     if (!$page.Contains("v$Version</span>") -or !$page.Contains($label) -or
-        $page.Contains('data-channel="dev"') -ne $dev) {
+        !$page.Contains(('data-channel="' + $channel + '"')) -or
+        ($dev -and $page.Contains('主网')) -or (!$dev -and $page.Contains('测试网'))) {
         throw 'The wallet UI has an incorrect version or distribution channel.'
+    }
+    if (!$page.Contains('src="/qr.js"') -or
+        !(Test-Path -LiteralPath (Join-Path $resources 'app\ui\qr.js') -PathType Leaf) -or
+        !(Test-Path -LiteralPath (Join-Path $resources 'app\dist\src\workspace.js') -PathType Leaf)) {
+        throw 'Missing wallet workspace or QR code resources.'
     }
 }
 

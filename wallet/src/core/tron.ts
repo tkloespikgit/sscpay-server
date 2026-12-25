@@ -4,7 +4,8 @@ import type { Item } from './sync-protocol.js';
 
 export const shastaGenesis = '0000000000000000de1aa88295e1fcf982742f773e0419c5a9c134c994a9059e';
 
-export type TronStep = 'activate' | 'delegate' | 'fund' | 'token' | 'reclaim' | 'refund';
+export type TronStep = 'activate' | 'create' | 'delegate' | 'delegateBandwidth' | 'fund' | 'token' |
+    'reclaim' | 'reclaimBandwidth' | 'refund';
 
 export interface TronProof {
     tx_hash: string;
@@ -57,18 +58,30 @@ export interface TronSnapshot {
     delegatedSun: string;
     totalEnergyLimit: string;
     totalEnergyWeight: string;
+    delegatableBandwidthSun?: string;
+    delegatedBandwidthSun?: string;
+    totalNetLimit?: string;
+    totalNetWeight?: string;
+    newAccountFreeBandwidth?: number;
+    bandwidthDebt?: number;
 }
 
 export interface TronBudget {
     maxCost: string;
     maxFunding: string;
     maxDelegate: string;
+    maxBandwidth?: string;
+    allowCreate?: boolean;
+    waitForResources?: boolean;
 }
 
 export interface TronProgress {
     spent: string;
     funded: string;
     delegated: string;
+    delegatedBandwidth?: string;
+    didDelegateBandwidth?: boolean;
+    didReclaimBandwidth?: boolean;
     didFund: boolean;
     didDelegate: boolean;
     didActivate: boolean;
@@ -124,7 +137,7 @@ export interface TronStatus {
 }
 
 export interface TronNode {
-    inspect(context: TronContext, locked?: TronSnapshot): Promise<TronSnapshot>;
+    inspect(context: TronContext, locked?: TronSnapshot, budget?: Pick<TronBudget, 'maxBandwidth' | 'waitForResources'>): Promise<TronSnapshot>;
     broadcast(signed: TronSigned, expires: number, beforeSend: () => Promise<void>, intent: TronIntent, automatic?: boolean): Promise<void>;
     status(intent: TronIntent, signed: TronSigned): Promise<TronStatus>;
 }

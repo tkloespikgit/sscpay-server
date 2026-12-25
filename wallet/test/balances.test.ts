@@ -3,8 +3,9 @@ import { readFileSync } from 'node:fs';
 import { test, type TestContext } from 'node:test';
 import { createBase58check } from '@scure/base';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { observeBalances, type BalanceConfig } from '../src/core/balances.js';
-import { mainnetGenesis, tronMainnetGenesis } from '../src/core/mainnet.js';
+import { networkReader, observeBalances, type BalanceConfig } from '../src/core/balances.js';
+import { mainnetGenesis, networkGenesis, tronMainnetGenesis } from '../src/core/mainnet.js';
+import { networkPreset } from '../src/core/network-presets.js';
 
 type Call = { path: string; body: Record<string, unknown> };
 const now = Math.floor(Date.now() / 1000);
@@ -22,7 +23,7 @@ function fixture(tag: string, environment = 'mainnet') {
     const config: BalanceConfig = {
         network: entry.config.network, asset: entry.config.asset,
         genesisHash: entry.config.network.startsWith('ethereum-') ? '' :
-            mainnetGenesis[entry.config.network as keyof typeof mainnetGenesis] ?? genesis,
+            networkGenesis[entry.config.network as keyof typeof networkGenesis]!,
         contractAddress: entry.config.contract_address ?? '', nodeUrl: 'https://fixture.invalid/api/',
     };
     return { config, address: entry.config.recovery_address_0 as string, other: entry.config.recovery_address_1 as string };
@@ -49,6 +50,79 @@ function node(t: TestContext, respond: (call: Call) => unknown) {
 function rpc(body: Call['body'], result: unknown) {
     return { id: body.id, jsonrpc: '2.0', result };
 }
+
+test('public TronGrid only retries a throttled read once, releasing the response and respecting Retry-After', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const requests: { url: string; body: unknown }[] = [];
+    let released = 0;
+    let retryAfter = '';
+    const transport = t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+        requests.push({ url, body: options.body });
+        if (requests.length % 2 === 0) return new Response('ok');
+        return new Response(new ReadableStream({ cancel() { released++; } }),
+            { status: 429, headers: retryAfter ? { 'Retry-After': retryAfter } : {} });
+    });
+    for (const [network, path, body, header, wait] of [
+        ['tron-mainnet', '/wallet/getaccount', { visible: true }, '', 1700],
+        ['tron-shasta', '/walletsolidity/triggerconstantcontract', { visible: false }, '2', 2000],
+        ['tron-mainnet', '/v1/accounts/TExample/transactions/trc20?only_confirmed=true', undefined, '1', 1000],
+    ] as const) {
+        const endpoint = networkPreset(network)!.url;
+        const read = await networkReader(network, endpoint, new AbortController().signal);
+        retryAfter = header;
+        const before = requests.length;
+        const pending = read(path, body);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(released, before / 2 + 1);
+        t.mock.timers.tick(wait - 1);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(transport.mock.callCount(), before + 1);
+        t.mock.timers.tick(1);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(transport.mock.callCount(), before + 2);
+        assert.equal(await pending, 'ok');
+        assert.equal(requests[before]?.url, endpoint + path);
+        assert.deepEqual(requests[before + 1], requests[before]);
+    }
+});
+
+test('TronGrid never delays or repeats writes, custom nodes, other failures or long rate limits', async t => {
+    const endpoint = networkPreset('tron-shasta')!.url;
+    let status = 429;
+    let retry = '0';
+    const calls = node(t, () => new Response('', { status, headers: { 'Retry-After': retry } }));
+    const signal = new AbortController().signal;
+    const read = await networkReader('tron-shasta', endpoint, signal);
+    for (const path of ['/wallet/broadcasthex', '/wallet/broadcasttransaction', '/wallet/triggersmartcontract',
+        '/wallet/freezebalancev2', '/v1/accounts/TExample/transactions/trc20']) {
+        const before = calls.length;
+        await assert.rejects(read(path, {}));
+        assert.equal(calls.length, before + 1);
+    }
+    const custom = await networkReader('tron-shasta', endpoint + '/custom', signal);
+    const before = calls.length;
+    await assert.rejects(custom('/wallet/getblock', {}));
+    status = 503;
+    await assert.rejects(read('/wallet/getblock', {}));
+    status = 429;
+    retry = '120';
+    await assert.rejects(read('/wallet/getblock', {}));
+    assert.equal(calls.length, before + 3);
+    retry = '0';
+    await assert.rejects(read('/wallet/getblock', {}));
+    assert.equal(calls.length, before + 5);
+});
+
+test('locking during a TronGrid rate limit cancels the delayed read', async t => {
+    const controller = new AbortController();
+    const calls = node(t, () => new Response('', { status: 429 }));
+    const read = await networkReader('tron-mainnet', networkPreset('tron-mainnet')!.url, controller.signal);
+    const pending = read('/walletsolidity/getblock', {});
+    await new Promise(resolve => setImmediate(resolve));
+    controller.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+    assert.equal(calls.length, 1);
+});
 
 test('ETH uses a canonical finalized block pin and preserves every wei', async t => {
     const { config, address } = fixture('crypto_ethereum_eth');
@@ -112,7 +186,7 @@ function tronNode(t: TestContext, failure = '', receipt?: object) {
     return node(t, ({ path, body }) => {
         if (path === '/walletsolidity/gettransactioninfobyid' && body.value === txid) return receipt;
         if (path === '/walletsolidity/getblock') {
-            if (body.id_or_num === '0') return { blockID: failure ? genesis : tronMainnetGenesis, block_header: { raw_data: {} } };
+            if (body.id_or_num === '0') return { blockID: failure === 'genesis' ? tronMainnetGenesis : failure ? networkGenesis['tron-shasta'] : tronMainnetGenesis, block_header: { raw_data: {} } };
             const number = failure === 'tip' && heads++ ? 43 : 42;
             return {
                 blockID: number.toString(16).padStart(16, '0') + 'b'.repeat(48),
@@ -147,7 +221,6 @@ test('TRC20 reads solidified state and encodes a 20-byte account in the ABI word
 for (const failure of ['genesis', 'tip', 'reverted']) {
     test('rejects an unverified TRON observation on ' + failure, async t => {
         const { config, address } = fixture('crypto_tron_usdt', 'testnet');
-        if (failure === 'genesis') config.genesisHash = '1'.repeat(64);
         const calls = tronNode(t, failure);
         await assert.rejects(observeBalances(config, [address]));
         assert.equal(calls.length, failure === 'genesis' ? 1 : failure === 'tip' ? 5 : 3);
@@ -158,7 +231,8 @@ function esplora(t: TestContext, address: string, failure = '') {
     let tips = 0;
     return node(t, ({ path }) => {
         if (path === '/block-height/0') return address.startsWith('bc1') ? mainnetGenesis['bitcoin-mainnet']
-            : address.startsWith('L') ? mainnetGenesis['litecoin-mainnet'] : genesis;
+            : address.startsWith('L') ? mainnetGenesis['litecoin-mainnet']
+                : failure === 'genesis' ? mainnetGenesis['bitcoin-mainnet'] : networkGenesis['bitcoin-testnet'];
         if (path === '/blocks/tip/hash') return failure === 'tip' && tips++ ? 'c'.repeat(64) : hash;
         if (path === '/block/' + hash) return { id: hash, height: 42, timestamp: now };
         if (path === '/tx/' + txid) return { txid, status: { block_height: 41, block_hash: 'd'.repeat(64), confirmed: true },
@@ -193,7 +267,6 @@ for (const tag of ['crypto_bitcoin_btc', 'crypto_litecoin_ltc']) {
 for (const failure of ['genesis', 'tip', 'pending', 'unconfirmed', 'difference', 'duplicate']) {
     test('rejects ambiguous UTXO observations on ' + failure, async t => {
         const { config, address } = fixture('crypto_bitcoin_btc', 'testnet');
-        if (failure === 'genesis') config.genesisHash = '1'.repeat(64);
         const calls = esplora(t, address, failure);
         await assert.rejects(observeBalances(config, [address]));
         if (failure === 'genesis') assert.equal(calls.length, 1);
@@ -203,7 +276,8 @@ for (const failure of ['genesis', 'tip', 'pending', 'unconfirmed', 'difference',
 test('invalid identity, credential URLs, cancellation and out-of-budget batches make no node requests', async t => {
     const calls = node(t, () => null);
     const { config, address } = fixture('crypto_ethereum_eth');
-    for (const nodeUrl of ['http://example.com', 'https://a:b@example.com', 'https://example.com/?secret=1', 'file:///tmp/data']) {
+    for (const nodeUrl of ['http://example.com', 'https://a:b@example.com', 'https://example.com/?secret=1', 'file:///tmp/data',
+        networkPreset('ethereum-sepolia')!.url]) {
         await assert.rejects(observeBalances({ ...config, nodeUrl }, [address]));
     }
     for (const batch of [[], [address, address], ['invalid'], Array.from({ length: 6 }, (_, i) => '0x' + String(i + 1).repeat(40))]) {
@@ -217,6 +291,8 @@ test('invalid identity, credential URLs, cancellation and out-of-budget batches 
     for (const tag of ['crypto_bitcoin_btc', 'crypto_litecoin_ltc', 'crypto_tron_usdt']) {
         const entry = fixture(tag);
         await assert.rejects(observeBalances({ ...entry.config, genesisHash: genesis }, [entry.address]));
+        const testEntry = fixture(tag, 'testnet');
+        await assert.rejects(observeBalances({ ...testEntry.config, genesisHash: entry.config.genesisHash }, [testEntry.address]));
     }
     await assert.rejects(observeBalances(config, [address], AbortSignal.abort()));
     assert.equal(calls.length, 0);

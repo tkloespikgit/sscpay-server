@@ -91,7 +91,8 @@ class CombinedOrderResource extends Resource
                     ->badge()
                     ->formatStateUsing(fn (string $state): string => __('combined.admin.states.'.$state))
                     ->color(fn (string $state): string => static::statusColor($state)),
-                TextEntry::make('expires_at')->label(__('combined.admin.expires_at'))->dateTime(),
+                TextEntry::make('expires_at')->label(__('combined.admin.expires_at'))->dateTime()
+                    ->placeholder(__('combined.admin.never_expires')),
                 TextEntry::make('amount')->label(__('combined.total'))
                     ->suffix(fn (CombinedOrder $record): string => ' '.$record->currency)->weight(FontWeight::Bold),
                 TextEntry::make('paid_amount')->label(__('combined.paid'))

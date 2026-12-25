@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { archiveName, manifest, releaseName, sha256 } from '../scripts/verify-release.mjs';
-import { releaseUi, updateTrust } from '../scripts/release.mjs';
+import { releaseUi, releaseUiFiles, updateTrust } from '../scripts/release.mjs';
 
 const { version, productName, devDependencies } = JSON.parse(readFileSync('package.json'));
 const stable = process.env.WALLET_RELEASE_TEST === '1';
@@ -60,10 +60,10 @@ test('NSIS contains the correct Windows x64 wallet, hardened runtime and indepen
     assert.equal(components.zip, 'electron-v' + devDependencies.electron + '-win32-x64.zip');
     assert.equal(components.checksum, JSON.parse(readFileSync('node_modules/electron/checksums.json'))[components.zip]);
     const sources = readdirSync('src', { recursive: true }).filter(path => /\.(ts|cts)$/.test(path))
-        .map(path => join('dist/src', path.replace(/ts$/, 'js')));
-    for (const path of [...sources, 'ui/index.html', 'ui/styles.css', 'ui/logo.png']) {
-        if (path === 'ui/index.html' || path === 'dist/src/renderer.js') {
-            assert.equal(readFileSync(join(app, path), 'utf8'), releaseUi(path, readFileSync(path, 'utf8'), version, stable, dev ? 'dev' : 'main'));
+        .map(path => 'dist/src/' + path.replaceAll('\\', '/').replace(/ts$/, 'js'));
+    for (const path of [...sources, 'ui/index.html', 'ui/styles.css', 'ui/logo.png', 'ui/qr.js']) {
+        if (releaseUiFiles.includes(path)) {
+            assert.equal(readFileSync(join(app, path), 'utf8'), releaseUi(path, readFileSync(path, 'utf8'), version, stable, channel));
         } else {
             assert.equal(await sha256(join(app, path)), await sha256(path), path);
         }

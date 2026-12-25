@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Models\Concerns\BelongsToMerchant;
 use App\Support\MailerCredentials;
+use App\Support\PaymentLinkExpiry;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
@@ -609,16 +610,17 @@ class Order extends Model
         });
     }
 
-    /**
-     * 付款链接当前是否仍然可访问：订单状态为 pending，且未超过有效期。
-     * expire_days 从 system_configs（payment_link.expire_days）读取。
-     */
+    /** 链上付款页还需展示核验中和已付款结果，单独判断访问期限。 */
+    public function scopeWithinPaymentLinkLifetime(Builder $query): Builder
+    {
+        $cutoff = PaymentLinkExpiry::createdAfter();
+
+        return $cutoff === null ? $query : $query->where('created_at', '>', $cutoff);
+    }
+
     public function scopeValidPaymentLink(Builder $query): Builder
     {
-        $expireDays = (int) SystemConfig::get('payment_link.expire_days', 7);
-
-        return $query->where('status', 'pending')
-            ->where('created_at', '>', now()->subDays($expireDays));
+        return $query->where('status', 'pending')->withinPaymentLinkLifetime();
     }
 
     // ------------------------------------------------------------------
@@ -744,17 +746,15 @@ class Order extends Model
         throw new \RuntimeException('Failed to create order after '.$maxAttempts.' attempts.');
     }
 
-    /**
-     * 付款链接是否已过期/失效（订单状态非 pending，或超过有效期）。
-     */
+    public function isWithinPaymentLinkLifetime(): bool
+    {
+        $cutoff = PaymentLinkExpiry::createdAfter();
+
+        return $cutoff === null || $this->created_at->gt($cutoff);
+    }
+
     public function isPaymentLinkExpired(): bool
     {
-        if ($this->status !== 'pending') {
-            return true;
-        }
-
-        $expireDays = (int) SystemConfig::get('payment_link.expire_days', 7);
-
-        return $this->created_at->lt(now()->subDays($expireDays));
+        return $this->trashed() || $this->status !== 'pending' || ! $this->isWithinPaymentLinkLifetime();
     }
 }

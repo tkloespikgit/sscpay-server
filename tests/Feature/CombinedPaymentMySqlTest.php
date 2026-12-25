@@ -21,6 +21,7 @@ class CombinedPaymentMySqlTest extends TestCase
         $this->refreshTestDatabase();
         $this->beforeApplicationDestroyed(function (): void {
             $this->artisan('migrate:rollback', ['--path' => [
+                'database/migrations/2026_12_25_132852_allow_non_expiring_payment_links_on_combined_orders_table.php',
                 'database/migrations/2026_12_15_161448_create_combined_receipt_statements_table.php',
                 'database/migrations/2026_12_15_161436_create_combined_receipts_table.php',
                 'database/migrations/2026_11_13_012113_create_combined_orders_table.php',

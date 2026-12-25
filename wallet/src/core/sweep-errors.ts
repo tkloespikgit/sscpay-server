@@ -6,6 +6,9 @@ export class UneconomicRefund extends InputError {}
 // No transaction is authorized until a later synchronization clears the review.
 export class AwaitingConfirmations extends InputError {}
 
+// The last transaction is settled. This address can wait without occupying the fee sender.
+export class ResourceWait extends InputError {}
+
 // The signed bytes were retained, but the final authorization checks prevented a POST.
 export class AutomaticBlocked extends InputError {
     constructor() {

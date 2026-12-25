@@ -1,9 +1,11 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Address, NETWORK, OutScript, RawTx, TEST_NETWORK, Transaction } from '@scure/btc-signer';
+import { Transaction as EvmTransaction } from 'ethers';
 import { AutoEngine, UneconomicRefund } from '../src/core/auto-engine.js';
 import { autoGrant, autoSign } from '../src/core/auto-grant.js';
 import { makePolicy, settingsOf } from '../src/core/auto-policy.js';
@@ -15,7 +17,7 @@ import { EvmSweeps } from '../src/core/evm-sweeps.js';
 import { derivePublicAddress } from '../src/core/hd.js';
 import { ManualSweeps } from '../src/core/manual-sweeps.js';
 import { WalletSession } from '../src/core/session.js';
-import { activateMainnet, clearMainnet, mainnetDepth, tronMainnetGenesis } from '../src/core/mainnet.js';
+import { activateMainnet, clearMainnet, mainnetDepth, mainnetGrant, tronMainnetGenesis } from '../src/core/mainnet.js';
 import { contracts } from '../src/core/payment-config.js';
 import { custodian } from '../src/core/sweep-journal.js';
 import { reportSweeps } from '../src/core/sweep-reports.js';
@@ -24,7 +26,7 @@ import { signRequest } from '../src/core/sign-request.js';
 import { deviceKey, hash, type Item, type Transport } from '../src/core/sync-protocol.js';
 import { scopeId, SyncStore } from '../src/core/sync-store.js';
 import { type SecretStorage, WalletSync } from '../src/core/sync.js';
-import { shastaGenesis, type TronNode } from '../src/core/tron.js';
+import { shastaGenesis, type TronNode, type TronTx } from '../src/core/tron.js';
 import { signTron } from '../src/core/tron-sign.js';
 import { TronSweeps } from '../src/core/tron-sweeps.js';
 import type { UtxoInput, UtxoNode } from '../src/core/utxo.js';
@@ -148,7 +150,8 @@ async function setup(t: TestContext, coin: number, mainnet = false, path = ':mem
     const evmNode: EvmNode = {
         async inspect(context) {
             if (context.item.ref === manual.ref) {
-                const snapshot = f.ethereum().intent.snapshot;
+                const snapshot = f.ethereum(!!context.sponsor).intent.snapshot;
+                if (context.sponsor) Object.assign(snapshot, { gasLimit: 150000, maxFeePerGas: '1500000000' });
                 if (context.previousSweep) {
                     snapshot.sourceNonce = context.previousSweep.nonce ?? snapshot.sourceNonce + 1;
                     const amount = context.item.evidence[0]!.units;
@@ -195,7 +198,7 @@ async function setup(t: TestContext, coin: number, mainnet = false, path = ':mem
     const observe = (id: string) => engine.observe(wallet, policy, item.ref, id, signal.signal);
     const resolve = (id: string) => engine.resolveManual(wallet, policy, item.ref, id, signal.signal);
     const verify = () => engine.verifyManual(wallet, policy, signal.signal);
-    const trial = async () => {
+    const trial = async (sponsorDelegate?: string) => {
         const common = { id: scope.id, nodeUrl, target };
         const auth = { target, password, passphrase };
         const data = Buffer.from(backup);
@@ -219,7 +222,8 @@ async function setup(t: TestContext, coin: number, mainnet = false, path = ':mem
             return id;
         }
         const sweep = new EvmSweeps(store, secrets, sync, async () => true, signEvm, () => evmNode);
-        const p = await sweep.execute(wallet, data, { ...plan, kind: 'evmPlan' });
+        const p = await sweep.execute(wallet, data, { ...plan, kind: 'evmPlan',
+            ...(sponsorDelegate ? { sponsorDelegate, maxFunding: '0' } : {}) });
         assert.ok(p.kind === 'evmPreview');
         const id = p.plan.id;
         await sweep.execute(wallet, data, { kind: 'evmConfirm', id, ...auth });
@@ -272,6 +276,58 @@ async function unattended(t: TestContext, coin = 2, path = ':memory:', owner: 'c
     return { ...f, create, runner, session, enable, log, advance: () => t.mock.timers.tick(3600001) };
 }
 
+test('a desktop without a runner rejects collection IPC, preserves the journal and never opens a legacy login grant', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'wallet-legacy-login-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const database = join(dir, 'wallet.sqlite');
+    const path = join(dir, 'local.backup');
+    const f = await unattended(t, 2, database);
+    await f.enable();
+    f.session.suspend();
+    writeFileSync(path, f.backup);
+    const { store, wallet, secrets, password, passphrase, scope } = f;
+    const book = await store.auto.read(wallet.summary.id, secrets);
+    const legacy = store.auto.credential(scope.id);
+    const db = new DatabaseSync(database);
+    try {
+        // Older builds stored the vault output directly, with no format prefix.
+        db.prepare('UPDATE unattended_grants SET sealed=? WHERE scope=?').run(legacy, scope.id);
+        const session = new WalletSession({
+            async open() { return path; }, async save() { return; }, async saveConfig() { return; },
+            async approveMainnet() { return true; },
+        }, f.sync);
+        const unseal = t.mock.method(secrets, 'unseal');
+        assert.equal(await session.resume(), false);
+        assert.equal(await f.create().session.resume(), false);
+        assert.equal(unseal.mock.callCount(), 0);
+        assert.equal(f.runner.recoverable, false);
+        assert.throws(() => store.auto.credential(scope.id));
+        assert.equal((await session.request({ kind: 'open', password, passphrase })).kind, 'opened');
+        for (const action of [
+            { kind: 'autoStatus' }, { kind: 'autoExport' }, { kind: 'autoStop', level: 'all', id: '' },
+            { kind: 'autoTrial', id: scope.id, settings: settingsOf(f.policy) },
+            { kind: 'autoEnable', id: scope.id, target: f.policy.target, password, passphrase },
+        ] as const) {
+            assert.deepEqual(await session.request(action), { kind: 'error', message: '此操作不可用。' });
+        }
+        assert.equal((await session.request({ kind: 'mainnetAuthorize', id: scope.id,
+            permissions: { auto: false, fund: false, delegate: false } })).kind, 'mainnetStatus');
+        assert.equal(mainnetGrant(scope)?.permissions.auto, false);
+        assert.ok(session.hide());
+        await session.tick();
+        assert.ok(session.viewLocked && !session.running && !session.unattended);
+        session.lock();
+        assert.equal(f.log.signatures, 0);
+        assert.deepEqual(f.log.starts, [true]);
+        assert.deepEqual(await store.auto.read(wallet.summary.id, secrets), book);
+        const row = db.prepare('SELECT sealed FROM unattended_grants WHERE scope=?').get(scope.id);
+        assert.deepEqual(row?.sealed, new Uint8Array(legacy));
+    } finally {
+        db.close();
+        f.close();
+    }
+});
+
 test('original login restores only guarded unattended collection, including while locked, without re-entering a password', async t => {
     const f = await unattended(t);
     await f.enable();
@@ -281,7 +337,8 @@ test('original login restores only guarded unattended collection, including whil
     const { runner, session } = f.create();
     assert.ok(await session.resume());
     assert.equal(session.screenLock(), true);
-    assert.deepEqual(await session.request({ kind: 'sources' }), { kind: 'guarded', unattended: true });
+    assert.deepEqual(await session.request({ kind: 'sources' }),
+        { kind: 'guarded', unattended: true, running: true, cleanupOnly: false, needsBackup: true });
     assert.equal((await session.request({ kind: 'open', password: '', passphrase: '' })).kind, 'guarded');
     await session.tick();
     assert.equal(f.log.signatures, 1);
@@ -299,6 +356,36 @@ test('original login restores only guarded unattended collection, including whil
     assert.equal(runner.recoverable, false);
     assert.equal(await f.create().session.resume(), false);
     assert.deepEqual(f.log.starts, [true, false]);
+});
+
+test('access after unattended restart requires the original wallet, without stopping its approved background policy', async t => {
+    const f = await unattended(t);
+    await f.enable();
+    f.session.suspend();
+    const { runner } = f.create();
+    const dir = mkdtempSync(join(tmpdir(), 'sscpay-unlock-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const path = join(dir, 'wallet.backup');
+    let opens = 0;
+    const session = new WalletSession({
+        async open() { opens++; return path; }, async save() { return; }, async saveConfig() { return; },
+        async approveMainnet() { return false; },
+    }, f.sync, undefined, undefined, undefined, runner);
+    assert.ok(await session.resume());
+    assert.ok(session.guardStatus().needsBackup);
+    const other = fixture(2, false).grant;
+    writeFileSync(path, other.backup);
+    const result = await session.request({ kind: 'unlockView', password: other.password, passphrase: other.passphrase });
+    assert.equal(result.kind, 'error');
+    assert.ok(session.viewLocked && runner.unattended);
+    writeFileSync(path, f.backup);
+    const opened = await session.request({ kind: 'unlockView', password: f.password, passphrase: f.passphrase });
+    assert.ok(opened.kind === 'opened' && opened.summary.id === f.wallet.summary.id);
+    assert.ok(session.hide());
+    assert.equal((await session.request({ kind: 'unlockView', password: f.password })).kind, 'opened');
+    assert.equal(opens, 2);
+    assert.ok(runner.unattended);
+    session.lock();
 });
 
 for (const owner of ['channel', 'merchant'] as const) test(owner +
@@ -363,6 +450,30 @@ test('merchant continuous collection obeys live device permissions and requires 
     assert.equal(destination.inspectMigration(f.wallet, archived).policies, 1);
 });
 
+test('mainnet continuous collection signs during a view lock but cannot leave manual authority after a stop', async t => {
+    const f = await unattended(t, 2, ':memory:', 'merchant');
+    const dir = mkdtempSync(join(tmpdir(), 'sscpay-continuous-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const path = join(dir, 'wallet.backup');
+    writeFileSync(path, f.backup);
+    const session = new WalletSession({
+        async open() { return path; }, async save() { return; }, async saveConfig() { return; },
+    }, f.sync, undefined, undefined, undefined, f.runner);
+    const { password, passphrase } = f;
+    assert.equal((await session.request({ kind: 'open', password, passphrase })).kind, 'opened');
+    await f.enable('continuous');
+    const status = await session.request({ kind: 'lockView' });
+    assert.ok(status.kind === 'guarded' && status.running && !status.unattended);
+    assert.ok(mainnetGrant(f.scope)?.permissions.auto);
+    await session.tick();
+    assert.equal(f.log.signatures, 1);
+    assert.equal((await session.request({ kind: 'unlockView', password })).kind, 'opened');
+    const result = await session.request({ kind: 'autoStop', level: 'all', id: '' });
+    assert.ok(result.kind === 'autoStatus' && !result.rows[0]?.enabled);
+    assert.equal(mainnetGrant(f.scope), null);
+    session.lock();
+});
+
 test('an interrupted token transfer resumes at the next step without repeating its top-up or exporting a login grant', async t => {
     const f = await unattended(t, 4);
     await f.enable();
@@ -387,9 +498,299 @@ test('an interrupted token transfer resumes at the next step without repeating i
     session.lock();
 });
 
+test('a normal ERC20 manual sweep cannot unlock automatic Sepolia sponsorship', async t => {
+    const f = await setup(t, 3);
+    const manual = await f.trial();
+    assert.equal(await f.verify(), manual);
+    const sponsored = makePolicy(f.wallet, f.scope, { ...settingsOf(f.policy), maxFunding: '0', dailyFunding: '0',
+        sponsorDelegate: '0x' + '71'.repeat(20) });
+    assert.equal(await f.engine.verifyManual(f.wallet, sponsored, f.signal.signal), null);
+    assert.equal(f.sent.length, 1);
+});
+
+test('Sepolia requires a confirmed trial with the same delegate and pays gas from the same account without a top-up', async t => {
+    const now = Date.UTC(2026, 11, 23, 12);
+    t.mock.timers.enable({ apis: ['Date'], now });
+    t.mock.method(performance, 'now', () => Date.now() - now);
+    const f = await setup(t, 3);
+    const { wallet, store, secrets, sync, scope, policy, eth, backup, password, passphrase } = f;
+    assert.ok(eth);
+    eth.gasLimit = 150000;
+    eth.maxFeePerGas = '1500000000';
+    const delegate = '0x' + '71'.repeat(20);
+    const sent: EvmTransaction[] = [];
+    const broadcast = f.evmNode.broadcast;
+    f.evmNode.broadcast = async (signed, expires, beforeSend, intent) => {
+        await broadcast(signed, expires, beforeSend, intent);
+        sent.push(EvmTransaction.from(signed.raw));
+    };
+    const runner = new AutoRunner(store, secrets, sync, {
+        async approve() { return true; },
+        grant: autoGrant,
+        async sign(input) { f.state.signed++; return autoSign(input); },
+        async exportPath() { return undefined; }, alert() {},
+    }, f.engine);
+    const preview = async (sponsorDelegate: string) => {
+        const result = await runner.execute(wallet, backup, { kind: 'autoTrial', id: scope.id,
+            settings: { ...settingsOf(policy), sponsorDelegate, maxFunding: '0', dailyFunding: '0' } });
+        assert.ok(result.kind === 'autoTrial');
+        return result.trial;
+    };
+    const enable = (id: string) => runner.execute(wallet, backup,
+        { kind: 'autoEnable', id, target: policy.target, password, passphrase });
+    const tick = async () => {
+        await runner.tick(wallet);
+        const account = (await store.auto.read(wallet.summary.id, secrets)).accounts[scope.id]!;
+        assert.ok(runner.active, account.message);
+        assert.equal(account.failures, 0, account.message);
+        t.mock.timers.tick(policy.intervalMinutes * 60000 + 1);
+        return account;
+    };
+
+    await f.trial(delegate);
+    eth.feeNonce++;
+    assert.equal(await f.verify(), null);
+    const other = await preview('0x' + '72'.repeat(20));
+    assert.equal(other.verified, false);
+    await assert.rejects(enable(other.id), /手动记录/);
+    f.state.confirmations = policy.confirmations - 1;
+    const immature = await preview(delegate);
+    assert.equal(immature.verified, false);
+    await assert.rejects(enable(immature.id), /手动记录/);
+    assert.equal(runner.active, false);
+    f.state.confirmations = 20;
+    const trial = await preview(delegate);
+    assert.equal(trial.verified, true);
+    assert.equal(trial.example?.step, 'token');
+    assert.equal(trial.example?.units, policy.maxAmount);
+    await enable(trial.id);
+    assert.equal(sent.length, 1);
+    const balance = eth.feeWei;
+    eth.feeWei = '0';
+    const waiting = await tick();
+    assert.equal(waiting.work, null);
+    assert.equal(waiting.usage.cost, '0');
+    assert.equal(f.state.signed, 0);
+    eth.feeWei = balance;
+    const submitted = await tick();
+    assert.equal(submitted.work?.step, 'token', submitted.message);
+    assert.equal(submitted.work.funded, false);
+    assert.throws(() => store.exportMigration(wallet, secrets), /撤销/);
+    assert.equal(store.evm.revocations.tasks(wallet.summary.id).length, 2);
+    assert.equal(eth.sourceWei, '0');
+    assert.deepEqual(sent.map(tx => tx.type), [4, 4]);
+    assert.deepEqual(sent.map(tx => tx.to), [f.manual.address, f.item.address]);
+    assert.deepEqual(sent.map(tx => tx.nonce), [eth.feeNonce - 1, eth.feeNonce]);
+    for (const tx of sent) {
+        assert.equal(tx.from, trial.feeAddress);
+        assert.equal(tx.value, 0n);
+        assert.equal(tx.authorizationList?.[0]?.address, delegate);
+    }
+    f.state.unmined = f.sent[1]!;
+    assert.equal((await tick()).work?.pending, submitted.work.pending);
+    f.state.unmined = '';
+    const finished = await tick();
+    assert.equal(finished.work, null);
+    assert.ok(finished.lastConfirmed > 0);
+    assert.equal(finished.usage.amount, policy.maxAmount);
+    assert.equal(finished.usage.cost, policy.maxCost);
+    assert.equal(finished.usage.funding, '0');
+    assert.equal(f.state.signed, 1);
+    assert.equal(f.sent.length, 2);
+    runner.lock();
+});
+
+test('an unaffordable first ERC20 payment leaves the budget available to the next address', async t => {
+    const f = await unattended(t, 3);
+    const other = f.receipt(4);
+    f.rosters.push([f.manual, f.item, other]);
+    const original = f.evmNode.inspect.bind(f.evmNode);
+    f.evmNode.inspect = async context => {
+        const snapshot = await original(context);
+        if (context.item.ref === f.item.ref) snapshot.maxFeePerGas = '3000000000';
+        return snapshot;
+    };
+    const account = async () => (await f.store.auto.read(f.wallet.summary.id, f.secrets)).accounts[f.scope.id]!;
+    await f.enable();
+    await f.runner.tick(f.wallet);
+    const skipped = await account();
+    assert.match(skipped.message, /累计补费上限/);
+    assert.equal(skipped.failures, 0);
+    assert.equal(skipped.usage.cost, '0');
+    assert.equal(skipped.work, null);
+    assert.equal(f.log.signatures, 0);
+    f.advance();
+    await f.runner.tick(f.wallet);
+    const paid = await account();
+    assert.equal(paid.work?.ref, other.ref, paid.message);
+    assert.equal(paid.work?.step, 'fund');
+    assert.equal(f.log.signatures, 1);
+    assert.equal(paid.usage.funding, f.policy.maxFunding);
+    f.session.lock();
+});
+
+test('a settled ERC20 fee payment waits across restarts while the next order transfers without charging the first order twice', async t => {
+    const f = await unattended(t, 3);
+    const { store, secrets, wallet, scope, policy } = f;
+    const account = async () => (await store.auto.read(wallet.summary.id, secrets)).accounts[scope.id]!;
+    policy.dailyAmount = String(2n * BigInt(policy.maxAmount));
+    policy.dailyCost = String(2n * BigInt(policy.maxCost));
+    policy.dailyFunding = String(2n * BigInt(policy.maxFunding));
+    policy.allowTopUp = true;
+    await f.enable();
+    await f.runner.tick(wallet);
+    const initial = (await account()).work!;
+    assert.equal(initial.step, 'fund');
+    const other = f.receipt(4);
+    f.rosters.push([f.manual, f.item, other]);
+    const original = f.evmNode.inspect.bind(f.evmNode);
+    let expensive = true;
+    f.evmNode.inspect = async context => {
+        const snapshot = await original(context);
+        if (context.item.ref !== f.manual.ref) {
+            snapshot.sourceWei = '180000000000000';
+            snapshot.feeNonce++;
+            if (context.item.ref === f.item.ref && expensive) snapshot.maxFeePerGas = '2100000000';
+        }
+        return snapshot;
+    };
+    f.advance();
+    await f.runner.tick(wallet);
+    const waiting = await account();
+    assert.equal(waiting.failures, 0);
+    assert.equal(waiting.work, null);
+    assert.equal(waiting.waiting?.[0]?.previous, initial.pending);
+    assert.equal(f.log.signatures, 1);
+    assert.deepEqual([...store.automaticReceipts(wallet, scope)].map(row => row.ref), [other.ref]);
+    const migration = await store.exportMigration(wallet, secrets);
+    f.advance();
+    await f.runner.tick(wallet);
+    assert.ok(f.runner.active, (await account()).message);
+    assert.equal((await account()).work?.ref, other.ref, (await account()).message);
+    assert.equal((await account()).work?.step, 'token');
+    assert.equal(f.log.signatures, 2);
+    f.advance();
+    await f.runner.tick(wallet);
+    f.session.suspend();
+    const restored = f.create();
+    assert.ok(await restored.session.resume());
+    expensive = false;
+    await restored.session.tick();
+    const resumed = await account();
+    assert.equal(resumed.work?.ref, initial.ref);
+    assert.equal(resumed.work?.step, 'token');
+    assert.equal(resumed.work?.previous, initial.pending);
+    assert.equal(resumed.usage.funding, policy.dailyFunding);
+    assert.equal(resumed.usage.amount, policy.dailyAmount);
+    assert.equal(resumed.failures, 0);
+    assert.equal(f.log.signatures, 3);
+    restored.session.lock();
+    const fresh = new SyncStore(':memory:');
+    t.after(() => fresh.close());
+    await fresh.importMigration(wallet, migration, secrets);
+    assert.deepEqual((await fresh.auto.read(wallet.summary.id, secrets)).accounts[scope.id]?.waiting, waiting.waiting);
+});
+
+test('unattended TRC20 waits for resources, creates the address, delegates and recovers both resources without a TRX top-up', async t => {
+    const f = await unattended(t, 4);
+    const { policy, scope, wallet, runner, trx } = f;
+    assert.ok(trx);
+    activateMainnet(scope, { auto: true, fund: true, delegate: true, bandwidth: true });
+    Object.assign(policy, { maxCost: '3000000', dailyCost: '3000000', maxFunding: '0', dailyFunding: '0',
+        allowCreate: true, maxDelegate: '10000000000', maxBandwidth: '10000000000', waitForResources: true });
+    trx.source = { active: false, energy: 0, bandwidth: 0, freeBandwidth: 0, sun: '0' };
+    trx.totalNetLimit = '10000000000';
+    trx.totalNetWeight = '10000000';
+    trx.delegatableBandwidthSun = '1000000';
+    trx.delegatedBandwidthSun = '0';
+    const sent: TronTx[] = [];
+    const broadcast = f.tronNode.broadcast;
+    f.tronNode.broadcast = async (signed, expires, beforeSend, intent, automatic) => {
+        await broadcast(signed, expires, beforeSend, intent, automatic);
+        f.state.fee = intent.cost;
+        sent.push(intent.tx);
+    };
+    const tick = async () => {
+        t.mock.timers.tick(policy.intervalMinutes * 60000 + 1);
+        trx.block.timestamp = Date.now() - 50000;
+        await runner.tick(wallet);
+        const account = (await f.store.auto.read(wallet.summary.id, f.secrets)).accounts[scope.id]!;
+        assert.ok(runner.active, account.message);
+        assert.equal(account.failures, 0, account.message);
+        return account;
+    };
+    const step = async (name: TronTx['step']) => {
+        const account = await tick();
+        assert.equal(account.work?.step, name, account.message);
+        assert.equal(sent.at(-1)?.step, name);
+        return sent.at(-1)!.units;
+    };
+
+    await f.enable();
+    for (let n = 0; n < 4; n++) {
+        const waiting = await tick();
+        assert.equal(waiting.work, null);
+        assert.equal(waiting.usage.cost, '0');
+        assert.equal(waiting.usage.amount, '0');
+    }
+    assert.equal(f.log.signatures, 0);
+    trx.delegatableSun = '1800000000';
+    assert.equal(await step('create'), '0');
+    trx.source.active = true;
+    trx.delegatableSun = '0';
+    const paused = await tick();
+    assert.equal(paused.waiting?.[0]?.ref, f.item.ref);
+    assert.equal(paused.usage.cost, policy.maxCost);
+    assert.equal(f.log.signatures, 1);
+
+    trx.delegatableSun = '1800000000';
+    trx.delegatedSun = await step('delegate');
+    assert.equal(trx.delegatedSun, '1800000000');
+    f.state.unmined = f.sent.at(-1)!;
+    assert.equal((await tick()).work?.step, 'delegate');
+    assert.equal(f.log.signatures, 2);
+    f.state.unmined = '';
+    trx.source.energy = 72000;
+    trx.delegatedBandwidthSun = await step('delegateBandwidth');
+    assert.equal(trx.delegatedBandwidthSun, '1000000');
+    trx.source.bandwidth = 1000;
+    assert.equal(await step('token'), policy.maxAmount);
+    assert.equal(sent.at(-1)?.to, policy.target);
+    trx.tokenUnits = '0';
+    assert.equal(await step('reclaimBandwidth'), trx.delegatedBandwidthSun);
+    trx.delegatedBandwidthSun = '0';
+    trx.source.bandwidth = 0;
+    assert.equal(await step('reclaim'), trx.delegatedSun);
+    trx.delegatedSun = '0';
+    trx.source.energy = 0;
+    const finished = await tick();
+    assert.equal(finished.work, null);
+    assert.equal(finished.waiting?.length, 0);
+    assert.equal(finished.usage.amount, policy.maxAmount);
+    assert.equal(finished.usage.cost, policy.maxCost);
+    assert.equal(finished.usage.funding, '0');
+    await tick();
+    assert.deepEqual(sent.map(tx => tx.step), ['create', 'delegate', 'delegateBandwidth', 'token', 'reclaimBandwidth', 'reclaim']);
+    assert.equal(f.log.signatures, 6);
+    f.session.lock();
+});
+
+test('mainnet update checks skip legacy test devices before opening secure storage', async t => {
+    const f = await setup(t, 2);
+    const available = t.mock.method(f.secrets, 'available');
+    const unseal = t.mock.method(f.secrets, 'unseal');
+    const main = await f.store.updateDevices(f.secrets, f.signal.signal, 'mainnet').next();
+    assert.equal(main.done, true);
+    assert.equal(available.mock.callCount(), 0);
+    assert.equal(unseal.mock.callCount(), 0);
+    const testnet = await f.store.updateDevices(f.secrets, f.signal.signal, 'testnet').next();
+    assert.equal(testnet.value?.origin, f.scope.origin);
+    assert.equal(unseal.mock.callCount(), 1);
+});
+
 test('the update device stays bound to its sealed scope without trusting an edited profile or a forgotten site', async t => {
     const f = await setup(t, 2, true);
-    const devices = () => f.store.updateDevices(f.secrets, f.signal.signal).next();
+    const devices = () => f.store.updateDevices(f.secrets, f.signal.signal, 'mainnet').next();
     const { sealed } = f.store.load(f.wallet, f.scope.id);
     assert.equal((await devices()).value?.origin, f.scope.origin);
     f.store.remove(f.wallet, f.scope.id);
@@ -490,6 +891,58 @@ test('opening the on-disk journal after exit requires the original OS vault and 
         available = true;
         assert.equal(await runner.restore(), undefined);
     } finally { store.close(); }
+});
+
+test('native pause revokes a recovered policy without exposing autoStop or the wallet to locked IPC', async t => {
+    const f = await unattended(t);
+    await f.enable();
+    f.session.suspend();
+    const { session, runner } = f.create();
+    assert.ok(await session.resume());
+    assert.equal((await session.request({ kind: 'autoStop', level: 'all', id: '' })).kind, 'guarded');
+    assert.ok(runner.active && runner.recoverable);
+    session.pauseAutomation();
+    assert.deepEqual(await session.request({ kind: 'sources' }),
+        { kind: 'guarded', unattended: false, running: false, cleanupOnly: false, needsBackup: true });
+    assert.equal(mainnetGrant(f.scope), null);
+    assert.equal(runner.recoverable, false);
+    assert.equal(await f.create().session.resume(), false);
+    assert.deepEqual(f.log.starts, [true, false]);
+    await session.tick();
+    assert.equal(f.log.signatures, 0);
+});
+
+test('native pause cancels login even while the OS vault is opening', async t => {
+    const f = await unattended(t);
+    await f.enable();
+    f.session.suspend();
+    const { session, runner } = f.create();
+    const unseal = f.secrets.unseal;
+    f.secrets.unseal = async value => {
+        session.pauseAutomation();
+        return unseal(value);
+    };
+    await assert.rejects(session.resume(), { name: 'AbortError' });
+    assert.equal(session.hasWallet, false);
+    assert.equal(runner.active, false);
+    assert.equal(runner.recoverable, false);
+    assert.equal(f.log.signatures, 0);
+});
+
+test('a storage failure during native pause still stops live signing and permits a retry', async t => {
+    const f = await unattended(t);
+    await f.enable();
+    f.session.suspend();
+    const { session, runner } = f.create();
+    assert.ok(await session.resume());
+    const forget = t.mock.method(f.store.auto, 'forget', () => { throw new Error('read-only'); });
+    assert.throws(() => session.pauseAutomation(), /read-only/);
+    assert.ok(session.viewLocked && runner.recoverable && !runner.active);
+    await session.tick();
+    assert.equal(f.log.signatures, 0);
+    forget.mock.restore();
+    session.pauseAutomation();
+    assert.ok(session.viewLocked && !runner.recoverable);
 });
 
 test('manual lock during asynchronous OS key retrieval cancels login and erases the saved grant', async t => {

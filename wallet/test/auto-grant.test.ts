@@ -4,6 +4,7 @@ import { autoGrant, autoSign } from '../src/core/auto-grant.js';
 import { checkPolicy, makePolicy, settingsOf } from '../src/core/auto-policy.js';
 import type { AutoPolicy, AutoSettings, AutoSignRequest, ChainRequest } from '../src/core/auto-types.js';
 import { verifyEvm } from '../src/core/evm-sign.js';
+import { networkPreset } from '../src/core/network-presets.js';
 import { verifyTron } from '../src/core/tron-sign.js';
 import { verifySigned } from '../src/core/utxo-sign.js';
 import { InputError, restoreBackup } from '../src/core/wallet.js';
@@ -73,6 +74,15 @@ for (const [index, name] of ['BTC', 'LTC', 'ETH', 'ERC20', 'TRC20'].entries()) {
     });
 }
 
+test('even a correctly bound policy cannot authorize a preset from another environment', async () => {
+    const { grant } = fixture(2);
+    const wallet = await restoreBackup(Buffer.from(grant.backup), grant.password, grant.passphrase);
+    const policy = makePolicy(wallet, grant.policy.scope,
+        { ...settingsOf(grant.policy), nodeUrl: networkPreset('ethereum-mainnet')!.url });
+    await assert.rejects(autoGrant({ ...grant, policy }), InputError);
+    assert.ok(!grant.backup.some(Boolean) && !grant.key.some(Boolean));
+});
+
 test('an automatic grant rejects substituted wallet material and clears failed unlock buffers', async () => {
     for (const changed of [{ passphrase: 'other phrase' }, { password: 'bad password' }, { key: Buffer.alloc(32) },
         { policy: { ...fixture(4).policy, walletId: '0'.repeat(24) } }]) {
@@ -109,6 +119,57 @@ test('the sealed capability cannot be moved between policies, hosts, custodians 
     const foreign = structuredClone(request);
     foreign.intent.scope.origin = 'https://elsewhere.example.test';
     await assert.rejects(autoSign(f.input(foreign)), InputError);
+});
+
+test('legacy automatic grants cannot gain resource delegation or a second gas payment in a signing request', async () => {
+    const tron = await authorized(4);
+    const request = tron.shasta(true);
+    for (const change of [{ allowCreate: true }, { maxBandwidth: '1000000' }, { waitForResources: false }]) {
+        await assert.rejects(autoSign(tron.input({ ...request, intent: { ...request.intent, ...change } })), InputError);
+    }
+    const eth = await authorized(3);
+    const fund = eth.ethereum(true);
+    await assert.rejects(autoSign(eth.input({ ...fund, intent: { ...fund.intent, allowTopUp: true } })), InputError);
+});
+
+test('Sepolia automatic sponsorship seals a payer only for the approved delegate and disallows direct transfers', async () => {
+    const f = fixture(3);
+    const { backup, password, passphrase } = f.grant;
+    const wallet = await restoreBackup(Buffer.from(backup), password, passphrase);
+    const settings = { ...settingsOf(f.policy), maxFunding: '0', dailyFunding: '0' };
+    const sponsorDelegate = '0x' + '72'.repeat(20);
+    const policy = makePolicy(wallet, f.policy.scope, { ...settings, sponsorDelegate });
+    const directPolicy = makePolicy(wallet, f.policy.scope, settings);
+    assert.notEqual(policy.version, directPolicy.version);
+    const envelope = await autoGrant({ ...f.grant, backup: Buffer.from(backup), key: Buffer.from(f.key), policy });
+    const directEnvelope = await autoGrant({ ...f.grant, policy: directPolicy });
+    const input = (request: ChainRequest, direct = false): AutoSignRequest => ({
+        kind: 'autoSign', request, key: Buffer.from(f.key), policy: direct ? directPolicy : policy,
+        ...(direct ? directEnvelope : envelope),
+    });
+    const request = f.ethereum();
+    const { intent } = request;
+    intent.maxFunding = '0';
+    const direct = structuredClone(request);
+    intent.from = intent.feeAddress;
+    intent.nonce = intent.snapshot.feeNonce;
+    intent.snapshot.sourceWei = '0';
+    intent.gasLimit = intent.snapshot.gasLimit = 150000;
+    intent.maxFeePerGas = intent.snapshot.maxFeePerGas = '1500000000';
+    intent.sponsor = { delegate: sponsorDelegate, deadline: Math.floor(Date.now() / 1000) + 600 };
+
+    const approved = input(request);
+    const signed = await autoSign(approved);
+    assert.match(signed.raw, /^0x04/);
+    assert.ok('revokeSignature' in signed && signed.revokeSignature);
+    verifyEvm(intent, { raw: signed.raw, txid: signed.txid });
+    assert.ok(!approved.key.some(Boolean));
+    await assert.rejects(autoSign(input(direct)), InputError);
+    await assert.rejects(autoSign(input(request, true)), InputError);
+    const changed = structuredClone(request);
+    changed.intent.sponsor!.delegate = '0x' + '73'.repeat(20);
+    await assert.rejects(autoSign(input(changed)), InputError);
+    verifyEvm(direct.intent, await autoSign(input(direct, true)));
 });
 
 test('no automatic signature after expiration, clock rollback or a policy boundary violation', async t => {

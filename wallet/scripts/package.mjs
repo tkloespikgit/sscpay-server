@@ -4,7 +4,7 @@ import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, re
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { archiveName, manifest, releaseName, sha256 } from './verify-release.mjs';
-import { releaseChannel, releaseUi, updateTrust } from './release.mjs';
+import { releaseChannel, releaseUi, releaseUiFiles, updateTrust } from './release.mjs';
 import { stageWindows } from './windows-installer.mjs';
 
 const project = resolve(import.meta.dirname, '..');
@@ -63,7 +63,7 @@ async function electronArchive() {
 function stageApp(tmp, resources) {
     const app = join(resources, 'app');
     mkdirSync(join(app, 'ui'), { recursive: true });
-    for (const asset of ['index.html', 'styles.css', 'logo.png']) {
+    for (const asset of ['index.html', 'styles.css', 'logo.png', 'qr.js']) {
         const path = join(project, 'ui', asset);
         if (!lstatSync(path).isFile()) throw Error('界面资源无效');
         copyFileSync(path, join(app, 'ui', asset));
@@ -71,9 +71,9 @@ function stageApp(tmp, resources) {
     const compiled = join(tmp, 'compiled');
     run(join(project, 'node_modules/.bin/tsc'), ['-p', 'tsconfig.json', '--outDir', compiled], project);
     cpSync(join(compiled, 'src'), join(app, 'dist/src'), { recursive: true });
-    for (const path of ['ui/index.html', 'dist/src/renderer.js']) {
+    for (const path of releaseUiFiles) {
         const output = join(app, path);
-        writeFileSync(output, releaseUi(path, readFileSync(output, 'utf8'), pkg.version, stable, dev ? 'dev' : 'main'));
+        writeFileSync(output, releaseUi(path, readFileSync(output, 'utf8'), pkg.version, stable, channel));
     }
     for (const file of ['package.json', 'package-lock.json']) copyFileSync(join(project, file), join(app, file));
     run('npm', ['ci', '--offline', '--ignore-scripts', '--omit=dev', '--no-audit', '--no-fund'], app);

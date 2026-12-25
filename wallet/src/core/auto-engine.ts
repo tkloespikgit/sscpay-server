@@ -2,10 +2,12 @@ import { isDeepStrictEqual as same } from 'node:util';
 import type { EvmPreview, Result, Scope, SweepPreview, TronPreview } from '../contracts.js';
 import { amountOf, checkAmount, checkPolicy } from './auto-policy.js';
 import type { AutoPolicy, AutoQuote, ChainRequest, ChainSigned } from './auto-types.js';
+import { revokeGas } from './evm-revoke.js';
 import type { EvmNode, EvmStatus } from './evm.js';
 import { EthereumNode } from './evm-node.js';
 import { canRefund, EvmSweeps } from './evm-sweeps.js';
 import { ManualSweeps } from './manual-sweeps.js';
+import { walletCredentials, type NodeCredentials } from './node-credentials.js';
 import { UneconomicRefund } from './sweep-errors.js';
 import { assignmentOf, ref, valid, type Item } from './sync-protocol.js';
 import type { SyncStore } from './sync-store.js';
@@ -28,8 +30,8 @@ export interface AutomaticRun {
 
 interface Connectors {
     utxo(url: string, network: string, signal: AbortSignal): UtxoNode;
-    evm(url: string, signal: AbortSignal): EvmNode;
-    tron(url: string, signal: AbortSignal): TronNode;
+    evm(url: string, signal: AbortSignal, credentials: NodeCredentials): EvmNode;
+    tron(url: string, signal: AbortSignal, credentials: NodeCredentials): TronNode;
 }
 
 type Sign = (request: ChainRequest, signal: AbortSignal) => Promise<ChainSigned>;
@@ -51,8 +53,8 @@ export interface AutoPrepared {
 
 const nodes: Connectors = {
     utxo: (url, network, signal) => new EsploraNode(url, network, signal),
-    evm: (url, signal) => new EthereumNode(url, signal),
-    tron: (url, signal) => new TronRpcNode(url, signal),
+    evm: (url, signal, credentials) => new EthereumNode(url, signal, credentials),
+    tron: (url, signal, credentials) => new TronRpcNode(url, signal, credentials),
 };
 
 function family({ scope }: AutoPolicy): keyof Connectors {
@@ -72,7 +74,7 @@ function family({ scope }: AutoPolicy): keyof Connectors {
 function quote(plan: Preview): AutoQuote {
     const { id } = plan;
     if ('inputs' in plan) return { id, ...assignmentOf(plan), step: plan.scope.binding.asset.toLowerCase(), units: plan.output, cost: plan.fee };
-    const cost = 'gasLimit' in plan ? String(BigInt(plan.gasLimit) * BigInt(plan.maxFeePerGas)) : plan.cost;
+    const cost = 'gasLimit' in plan ? String(BigInt(plan.gasLimit + (plan.sponsor ? revokeGas(1) : 0)) * BigInt(plan.maxFeePerGas)) : plan.cost;
     return { id, ...assignmentOf(plan), step: plan.step, units: plan.units, cost };
 }
 
@@ -101,6 +103,7 @@ export class AutoEngine {
     private boundary(wallet: PublicWallet, policy: AutoPolicy, signal: AbortSignal): void {
         signal.throwIfAborted();
         checkPolicy(wallet, policy);
+        if (family(policy) === 'tron') this.store.stake.ensureSettled(policy.walletId);
         const { scope, sealed } = this.store.load(wallet, policy.scope.id);
         if ((!sealed && scope.origin !== 'local') || !same(scope, policy.scope) || this.store.isOrderAddress(policy.target) ||
             this.store.conflictingOwner(wallet, scope)) {
@@ -178,7 +181,8 @@ export class AutoEngine {
             return {
                 entry, autoPolicy, items: [item], target, transfer: step === 'eth' || step === 'token',
                 refresh: async () => {
-                    const status = await this.connect.evm(nodeUrl, signal).status(intent, signed);
+                    const status = await this.connect.evm(nodeUrl, signal,
+                        walletCredentials(this.store, this.secrets, walletId)).status(intent, signed);
                     signal.throwIfAborted();
                     entry.status = this.store.evm.record(walletId, id, 'observed', status);
                     const next = step === 'fund' ? 'next' : canRefund(entry) ? 'cleanup' : null;
@@ -197,7 +201,8 @@ export class AutoEngine {
         return {
             entry, autoPolicy, items: [item], target, transfer: tx.step === 'token',
             refresh: async () => {
-                const status = await this.connect.tron(nodeUrl, signal).status(intent, signed);
+                const status = await this.connect.tron(nodeUrl, signal,
+                    walletCredentials(this.store, this.secrets, walletId)).status(intent, signed);
                 signal.throwIfAborted();
                 if (status.state === 'expired') valid(Date.now() > tx.expiration + 60000);
                 entry.status = this.store.tron.record(walletId, id, 'observed', status);
@@ -221,6 +226,7 @@ export class AutoEngine {
             if (meta.scope !== scope.id || meta.status.state !== 'confirmed' || this.store.importedTransfer(id)) continue;
             const leg = await this.leg(wallet, policy, id, signal);
             if (leg.autoPolicy !== undefined || !leg.transfer || leg.target !== policy.target) continue;
+            if (leg.entry && !('parent' in leg.entry) && leg.entry.intent.sponsor?.delegate !== policy.sponsorDelegate) continue;
             if (scope.binding.merchant_id === 'channel' && leg.items.some(item => !this.store.visible(scope, item.ref))) continue;
             const current = leg.items.map(item => this.store.settled(wallet, scope, item));
             if (!current.every((item): item is Item => !!item)) continue;
@@ -276,10 +282,16 @@ export class AutoEngine {
                 same(intent.item, { ...original.item, version: intent.item.version }) && BigInt(intent.spent) === spent);
             if ('parent' in entry) {
                 valid(chain === 'tron' && entry.parent === (previous?.id ?? null) &&
+                    entry.intent.maxBandwidth === policy.maxBandwidth && entry.intent.allowCreate === policy.allowCreate &&
+                    entry.intent.waitForResources === policy.waitForResources &&
                     entry.intent.maxDelegate === policy.maxDelegate && entry.intent.transferred === transferred);
             } else {
-                valid(chain === 'evm' && (!previous ? ['fund', 'token', 'eth'].includes(entry.intent.step)
+                valid(chain === 'evm' && entry.intent.allowTopUp === policy.allowTopUp &&
+                    entry.intent.sponsor?.delegate === policy.sponsorDelegate &&
+                    (!previous ? ['fund', 'token', 'eth'].includes(entry.intent.step)
                     : previous.state === 'confirmed' && ((previous.step === 'fund' && entry.intent.step === 'token') ||
+                        (index === 1 && previous.step === 'fund' && entry.intent.step === 'fund' &&
+                            entry.intent.allowTopUp && entry.intent.funded !== '0') ||
                         (previous.step === 'token' && entry.intent.step === 'refund'))));
             }
             const checked = await leg.refresh();
@@ -395,11 +407,16 @@ export class AutoEngine {
             }
             if (chain === 'evm') {
                 return drivers.evm.execute(wallet, empty, prior ? { kind: 'evmNext', id: prior, nodeUrl } :
-                    { kind: 'evmPlan', ...base, ref: receipt, maxCost, maxFunding });
+                    { kind: 'evmPlan', ...base, ref: receipt, maxCost, maxFunding,
+                        ...(policy.sponsorDelegate ? { sponsorDelegate: policy.sponsorDelegate } : {}),
+                        ...(policy.allowTopUp !== undefined ? { allowTopUp: policy.allowTopUp } : {}) });
             }
             return drivers.tron.execute(wallet, empty, prior ?
                 { kind: previous?.next === 'cleanup' ? 'tronCleanup' : 'tronNext', id: prior, nodeUrl } :
-                { kind: 'tronPlan', ...base, ref: receipt, maxCost, maxFunding, maxDelegate });
+                { kind: 'tronPlan', ...base, ref: receipt, maxCost, maxFunding, maxDelegate,
+                    ...(policy.maxBandwidth !== undefined ? { maxBandwidth: policy.maxBandwidth } : {}),
+                    ...(policy.allowCreate !== undefined ? { allowCreate: policy.allowCreate } : {}),
+                    ...(policy.waitForResources !== undefined ? { waitForResources: policy.waitForResources } : {}) });
         });
         valid(result.kind === 'sweepPreview' || result.kind === 'evmPreview' || result.kind === 'tronPreview');
         const plan = result.plan;

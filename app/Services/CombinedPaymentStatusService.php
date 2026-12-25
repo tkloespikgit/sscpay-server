@@ -33,7 +33,7 @@ class CombinedPaymentStatusService
                 'paid_amount' => $paid, 'paid_converted_amount' => $converted,
                 'remaining_amount' => bccomp($remaining, '0', 2) < 0 ? '0.00' : $remaining,
                 'remaining_converted_amount' => bccomp($remainingConverted, '0', 2) < 0 ? '0.00' : $remainingConverted,
-                'status' => $review ? 'review' : ($complete ? 'paid' : ($parent->expires_at->isPast() ? 'expired' : 'partially_paid')),
+                'status' => $review ? 'review' : ($complete ? 'paid' : ($parent->isPaymentLinkExpired() ? 'expired' : 'partially_paid')),
                 'current_quote' => null, 'first_paid_at' => $parent->first_paid_at ?? $order->paid_at,
                 'paid_at' => $complete ? ($parent->paid_at ?? $order->paid_at) : $parent->paid_at,
                 'version' => $parent->version + 1, 'last_error_code' => $review ? 'COMBINE_REVIEW_REQUIRED' : null,

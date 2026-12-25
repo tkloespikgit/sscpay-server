@@ -19,6 +19,11 @@ export interface AutoSettings {
     maxFunding: string;
     dailyFunding: string;
     maxDelegate: string;
+    maxBandwidth?: string;
+    allowCreate?: boolean;
+    waitForResources?: boolean;
+    allowTopUp?: boolean;
+    sponsorDelegate?: string;
     nativePrice: string;
     maxFeeBps: number;
     maxRate: number;
@@ -60,6 +65,7 @@ export interface AutoQuote extends Assignment {
     cost: string;
 }
 export interface AutoReport {
+    phase?: 'idle' | 'checking' | 'confirming' | 'resources' | 'limit' | 'waiting' | 'stopped';
     scope: Scope;
     settings: AutoSettings | null;
     enabled: boolean;

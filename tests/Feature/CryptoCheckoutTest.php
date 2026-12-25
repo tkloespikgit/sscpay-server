@@ -509,6 +509,47 @@ class CryptoCheckoutTest extends TestCase
         return ['V1' => [1], 'V2' => [2]];
     }
 
+    public function test_zero_expiry_reopens_an_old_crypto_link_without_extending_the_quote(): void
+    {
+        [, $monitor, $rpc] = $this->checkoutFixture(requestOverrides: [
+            'created_at' => CarbonImmutable::parse('2026-11-11 11:44:00'),
+            'expires_at' => CarbonImmutable::parse('2026-11-11 11:59:00'),
+        ]);
+        $order = $monitor->paymentRequest->order;
+        $order->forceFill(['created_at' => now()->subYear()])->save();
+        $this->fakeCheckoutProvider($rpc);
+        $endpoint = $this->endpoint($order);
+        $service = app(CryptoCheckoutService::class);
+
+        SystemConfig::set('payment_link.expire_days', '15');
+        $this->getJson($endpoint)->assertNotFound();
+
+        SystemConfig::set('payment_link.expire_days', '0');
+        $this->get('/payment/'.$order->payment_link_token)->assertOk()->assertViewIs('payment.crypto');
+        $this->getJson(str_replace('localhost', 'wrong.example', $endpoint))->assertNotFound();
+        $this->postJson($endpoint, ['action' => 'open', 'request_id' => $monitor->crypto_payment_request_id])->assertAccepted();
+        $service->process($order->merchant_id, $order->id);
+
+        $this->getJson($endpoint)->assertOk()->assertJsonPath('state', 'expired')
+            ->assertJsonPath('can_requote', true)->assertJsonPath('address', null);
+        $this->assertDatabaseCount('crypto_payment_requests', 1);
+
+        $this->postJson($endpoint, ['action' => 'requote', 'request_id' => $monitor->crypto_payment_request_id])->assertAccepted();
+        $service->process($order->merchant_id, $order->id);
+        $next = CryptoPaymentRequest::query()->where('replaces_request_id', $monitor->crypto_payment_request_id)->sole();
+        $this->assertSame(900, $next->expires_at->getTimestamp() - $next->created_at->getTimestamp());
+    }
+
+    public function test_zero_expiry_returns_404_for_a_deleted_crypto_order(): void
+    {
+        [, $monitor] = $this->checkoutFixture();
+        SystemConfig::set('payment_link.expire_days', '0');
+        $order = $monitor->paymentRequest->order;
+        $order->delete();
+
+        $this->getJson($this->endpoint($order))->assertNotFound();
+    }
+
     public function test_expired_quote_requires_explicit_action_and_uses_new_address_with_frozen_service_fee(): void
     {
         [$checkout, $monitor, $rpc] = $this->checkoutFixture(requestOverrides: ['expires_at' => CarbonImmutable::parse('2026-11-11 11:59:00')]);

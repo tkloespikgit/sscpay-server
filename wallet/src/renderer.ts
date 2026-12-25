@@ -1,7 +1,10 @@
+import { Workspace } from './workspace.js';
 import type { Action, AddressPage, Desktop, Result, Scope, Setup, Summary, SweepPreview, SweepRecord, SweepView, SyncAction } from './contracts.js';
 import type { EvmPreview, EvmRecord, EvmView } from './contracts.js';
 import type { TronPreview, TronView } from './contracts.js';
-import type { AutoResult, AutoSettings, AutoTrial } from './core/auto-types.js';
+import type { StakePreview, StakeResources } from './core/tron-stake.js';
+import { networkPreset } from './core/network-presets.js';
+import { tronMaxCost, tronMaxDelegate } from './core/tron-defaults.js';
 import type { MainnetStatus, MigrationInfo, UpdateCommand, UpdateStatus } from './contracts.js';
 import type { MainnetPermissions } from './core/mainnet.js';
 import type { Assignment } from './core/sync-protocol.js';
@@ -12,17 +15,21 @@ declare global {
 
 const node = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const view = node('view');
-const testnetOnly = document.documentElement.dataset.channel === 'dev';
+const channel = document.documentElement.dataset.channel;
+const testnetOnly = channel === 'dev';
+const mainnetOnly = channel === 'main';
+const connections = new Map<string, string>();
+let currentEnvironment: Summary['environment'] | undefined;
 const banner = node('notice');
 const lockButton = node<HTMLButtonElement>('lock');
 const value = (id: string) => node<HTMLInputElement>(id).value;
 let epoch = 0;
 let busy = false;
 let hidePhrase: (() => void) | undefined;
+let sensitiveSession: symbol | undefined;
 let notification: ReturnType<typeof setTimeout> | undefined;
 let statusTimer: ReturnType<typeof setTimeout> | undefined;
-let activeSources = 0;
-let unattendedActive = false;
+let desk: Workspace | undefined;
 // Display state only. Every authorization, signature and publication is guarded outside the renderer.
 const mainnetAccess = new Map<string, MainnetPermissions & { expires: number | null }>();
 
@@ -47,15 +54,16 @@ function scopeTiming(scope: Scope): string {
 function mainnetLabel(): void {
     for (const [id, p] of mainnetAccess) if (p.expires !== null && p.expires <= Date.now()) mainnetAccess.delete(id);
     const state = node('mainnetState');
-    state.textContent = testnetOnly ? '测试发布版 · 仅测试网' :
+    state.textContent = currentEnvironment === 'testnet' ? '测试网 · 仅限测试币' : testnetOnly ? '仅限测试币' :
+        !mainnetOnly && !currentEnvironment ? '本地开发' :
         mainnetAccess.size ? '主网已授权 · ' + mainnetAccess.size + ' 个来源' : '主网只读';
     state.classList.toggle('live', mainnetAccess.size > 0);
 }
 
 function mayContinue(scope: Scope): boolean {
     const grant = mainnetAccess.get(scope.id);
-    return !activeSources && (scope.binding.environment === 'testnet' ||
-        Boolean(grant && (grant.expires === null || grant.expires > Date.now())));
+    return scope.binding.environment === 'testnet' ||
+        Boolean(grant && (grant.expires === null || grant.expires > Date.now()));
 }
 
 const icons = {
@@ -80,7 +88,7 @@ function notify(message: string, success = false): void {
     banner.textContent = message;
     banner.classList.toggle('success', success);
     banner.hidden = false;
-    notification = setTimeout(() => { banner.hidden = true; }, 7500);
+    notification = setTimeout(() => { banner.hidden = true; }, success ? 3000 : 7500);
 }
 
 // Only static templates are inserted as markup. Wallet data, including words, is rendered as text.
@@ -95,17 +103,22 @@ function page(markup: string, state: 'home' | 'form' | 'open' = 'form'): void {
     banner.textContent = '';
     node('networks').hidden = true;
     mainnetLabel();
-    lockButton.hidden = state === 'home';
-    lockButton.innerHTML = glyph('lock') + (activeSources ? '停止自动归集并锁定' : state === 'open' ? '锁定钱包' : '退出并清除');
-    document.body.classList.toggle('automated', activeSources > 0);
+    if (desk) desk.header();
+    else {
+        node('commands').replaceChildren();
+        node('identity').textContent = state === 'home' ? '本地钱包' : '钱包';
+    }
+    lockButton.hidden = state === 'home' || !!desk;
+    lockButton.innerHTML = glyph('lock') + '退出并清除';
     view.className = state;
-    view.innerHTML = markup;
+    if (desk) desk.mount(view, markup);
+    else view.innerHTML = markup;
     view.querySelector('h1')?.focus({ preventScroll: true });
     window.scrollTo(0, 0);
 }
 
 async function send(action: Action): Promise<Result | undefined> {
-    if (busy && action.kind !== 'lock') return;
+    if (busy && action.kind !== 'lock' && action.kind !== 'lockView') return;
     const request = epoch;
     busy = true;
     view.setAttribute('inert', '');
@@ -116,7 +129,7 @@ async function send(action: Action): Promise<Result | undefined> {
         if (request !== epoch) return;
         if (result.kind === 'error') notify(result.message);
         else if (result.kind === 'locked') reset('钱包会话已清除，请重新打开。');
-        else if (result.kind === 'guarded') guarded(result.unattended, result.recovering);
+        else if (result.kind === 'guarded') guarded(result.unattended, result.recovering, result.cleanupOnly, result.running, result.needsBackup);
         else if (result.kind !== 'cancelled') return result;
     } catch {
         if (request === epoch) notify('本地钱包服务未响应，请重新打开应用。');
@@ -133,33 +146,29 @@ function clearBusy(): void {
 
 function reset(message?: string): void {
     epoch++;
+    desk?.destroy();
+    desk = undefined;
+    connections.clear();
+    currentEnvironment = undefined;
     mainnetAccess.clear();
-    activeSources = 0;
-    unattendedActive = false;
     clearBusy();
     home();
     if (message) notify(message, true);
 }
 
 async function lock(): Promise<void> {
-    const stopping = activeSources > 0 || !!node('stopAndLock');
-    if (!stopping) {
-        reset();
-        await window.wallet.request({ kind: 'lock' });
-        return;
-    }
-    if (!node('stopAndLock')) guarded(unattendedActive);
+    hidePhrase?.();
     const generation = epoch;
-    node<HTMLButtonElement>('stopAndLock').disabled = true;
+    const stop = node<HTMLButtonElement>('stopAndLock');
+    if (stop) stop.disabled = true;
     try {
         const result = await window.wallet.request({ kind: 'lock' });
         if (generation !== epoch) return;
-        if (result.kind === 'locked') return reset(unattendedActive
-            ? '已停止自动归集并清除本机自动恢复授权。' : '已停止自动归集并锁定钱包。');
-    } catch { /* An unavailable main process cannot confirm the stop. */ }
+        if (result.kind === 'locked') return reset('已关闭当前钱包。');
+    } catch { /* The main process must confirm that signing has stopped. */ }
     if (generation === epoch) {
-        node<HTMLButtonElement>('stopAndLock').disabled = false;
-        notify('尚未确认自动归集已停止，请重试或在后台紧急暂停归集。');
+        if (stop) stop.disabled = false;
+        notify('尚未确认钱包已关闭，请重试。');
     }
 }
 
@@ -178,7 +187,22 @@ function form(handler: () => Promise<void>): void {
     };
 }
 
+// Leave window protection enabled until Chromium has painted the replacement page.
+function finishSensitive(): void {
+    const session = sensitiveSession;
+    if (!session) return;
+    requestAnimationFrame(() => requestAnimationFrame(async () => {
+        if (session !== sensitiveSession) return;
+        try {
+            const result = await window.wallet.request({ kind: 'finishSensitive' });
+            if (result.kind === 'protectionRestored' && session === sensitiveSession) sensitiveSession = undefined;
+        } catch { /* Keep protection enabled if the main process is unavailable. */ }
+    }));
+}
+
 function home(): void {
+    connections.clear();
+    currentEnvironment = undefined;
     page(`<section class="welcome">
         <div class="feature">
             <div class="wallet-art" aria-hidden="true">
@@ -186,17 +210,17 @@ function home(): void {
                 <div class="leather"><img src="/logo.png" alt=""><div class="clasp"></div></div>
             </div>
             <div class="feature-copy">
-                <strong>五种资产，一个钱包</strong>
+                <strong>${testnetOnly ? '五种测试资产，一个钱包' : '五种资产，一个钱包'}</strong>
                 <p>在这台设备上创建与恢复收款地址。<br>助记词和备份密码只在本地处理。</p>
                 <div class="chips"><span>BTC</span><span>LTC</span><span>ETH</span><span>USDT · ERC20</span><span>USDT · TRC20</span></div>
             </div>
         </div>
         <div class="actions">
             <h1 tabindex="-1">本地钱包</h1>
-            <p>${testnetOnly ? '仅供测试，请勿使用正式钱包的助记词或备份。' : '首次使用请创建钱包，已有钱包可从备份恢复。'}</p>
+            <p>${testnetOnly ? '仅使用测试币和测试钱包。' : '首次使用请创建钱包，已有钱包可从备份恢复。'}</p>
             <button id="new" class="choice main-choice"><i>` + glyph('plus') + `</i><span>创建新钱包<small>生成 24 个英文助记词并加密备份</small></span>` + glyph('next') + `</button>
             <button id="open" class="choice"><i>` + glyph('folder') + `</i><span>打开加密备份<small>从本地 .backup 文件恢复</small></span>` + glyph('next') + `</button>
-            <button id="recover" class="choice"><i>` + glyph('key') + `</i><span>用助记词恢复<small>使用本工具的 24 词和原派生方案</small></span>` + glyph('next') + `</button>
+            <button id="recover" class="choice"><i>` + glyph('key') + `</i><span>用助记词恢复<small>用本钱包生成的 24 个英文单词恢复</small></span>` + glyph('next') + `</button>
             <button id="moveIn" class="choice"><i>` + glyph('download') + `</i><span>恢复迁移备份<small>从旧电脑恢复钱包、归集设置和交易记录</small></span>` + glyph('next') + `</button>
             <div class="safety">` + glyph('shield') + `请在可信设备上操作，避免录屏与远程共享。</div>
         </div>
@@ -207,28 +231,29 @@ function home(): void {
     node('open').onclick = openBackup;
     node('recover').onclick = () => setup(true);
     node('moveIn').onclick = () => migrationForm();
+    finishSensitive();
 }
 
 function networkStatus(): void {
     page(`<section class="network-sheet">
         <div class="sheet-top"><button type="button" class="link" id="home">` + glyph('prev') + `钱包首页</button>
             <small>验收候选版</small></div>
-        <h1 tabindex="-1">网络与验收状态</h1>
-        <p>${testnetOnly ? '测试发布版只支持以下测试网络。请勿使用正式资金或正式钱包。' :
-            '主网交易默认关闭。验收包仅供联调，请勿使用正式资金。正式包需平台放行和本机逐来源授权。'}</p>
+        <h1 tabindex="-1">${mainnetOnly ? '主网支持的币种' : '支持的测试币'}</h1>
+        <p>${mainnetOnly ? '主网涉及真实资金。默认只读，转出前需在本机授权。' : '仅使用测试币。测试币没有实际价值。'}</p>
         <table>
-            <thead><tr><th>资产</th><th>可测试网络</th><th>归集与费用</th><th>主网默认</th></tr></thead>
+            <thead><tr><th>币种</th><th>网络</th><th>手续费从哪里扣</th></tr></thead>
             <tbody>
-                <tr><th>BTC</th><td>Bitcoin Testnet3</td><td>P2WPKH · 输入扣除矿工费</td><td>未开放</td></tr>
-                <tr><th>LTC</th><td>Litecoin Testnet</td><td>透明 P2PKH · 输入扣费</td><td>未开放</td></tr>
-                <tr><th>ETH</th><td>Sepolia</td><td>收款地址预留 Gas</td><td>未开放</td></tr>
-                <tr><th>USDT · ERC20</th><td>Sepolia 测试代币</td><td>专用 ETH 账户补 Gas</td><td>未开放</td></tr>
-                <tr><th>USDT · TRC20</th><td>Shasta 测试代币</td><td>专用 TRX 账户补费或委托能量</td><td>未开放</td></tr>
+                <tr><th>BTC</th><td>${mainnetOnly ? '比特币主网' : 'Bitcoin Testnet3'}</td><td>从收款中扣除</td></tr>
+                <tr><th>LTC</th><td>${mainnetOnly ? '莱特币主网' : 'Litecoin Testnet'}</td><td>从收款中扣除</td></tr>
+                <tr><th>ETH</th><td>${mainnetOnly ? '以太坊主网' : 'Sepolia'}</td><td>从收到的 ETH 中扣除</td></tr>
+                <tr><th>USDT · ERC20</th><td>${mainnetOnly ? '以太坊主网' : 'Sepolia'}</td>
+                    <td>${mainnetOnly ? '收款地址支付 ETH，可授权专户补足' : '可由专户直接支付测试 ETH'}</td></tr>
+                <tr><th>USDT · TRC20</th><td>${mainnetOnly ? '波场主网' : 'Shasta'}</td><td>专户负责激活地址和提供转账资源</td></tr>
             </tbody>
         </table>
-        <div class="network-help">` + glyph('shield') + `<div><h3>由原保管方操作</h3>
-            每个保管方使用独立钱包。创建后即可扫描收款地址，后台配对可选。先手动试转并查链确认，再按需开启自动归集。
-            需要停签时，点击「停止自动归集并锁定」。已提交的交易请按原哈希查链，切勿重复补费。</div>
+        <div class="network-help">${glyph('shield')}<div><h3>打开钱包后，先选择币种</h3>
+            在币种名称下方选择节点。请先小额试转，确认总钱包实际到账。
+            需要停签时，在操作菜单点击「紧急停止签名」。已提交的交易请先查记录，避免重复转账。</div>
         </div>
     </section>`, 'home');
     node('home').onclick = () => { home(); node('networks').focus(); };
@@ -254,7 +279,7 @@ function passphrase(confirm: boolean): string {
 function migrationForm(summary?: Summary): void {
     const exporting = !!summary;
     const title = exporting ? '导出加密迁移包' : '恢复迁移备份';
-    const intro = exporting ? '请先停止自动归集。导出包包含原加密备份、收款地址、总钱包设置、归集和补费记录。导出成功后本机会锁定。'
+    const intro = exporting ? '导出包包含原加密备份、收款地址、总钱包设置、归集和补费记录。导出成功后本机会锁定。'
         : '用旧机导出的 .sscmove 文件恢复到新电脑。仅支持未保存该钱包记录的本机账户，旧设备的配对和签名权限不会迁入。';
     sheet(title, intro,
         `<div class="move-note" id="moveNote"></div>
@@ -291,8 +316,10 @@ function migrationDetails(info: MigrationInfo, phase: 'saved' | 'preview' | 'res
     const review = phase === 'preview';
     const saved = phase === 'saved';
     if (!review) {
-        activeSources = 0;
-        unattendedActive = false;
+        desk?.destroy();
+        desk = undefined;
+        currentEnvironment = undefined;
+        connections.clear();
         mainnetAccess.clear();
     }
     page(`<section class="sheet migration">
@@ -311,10 +338,10 @@ function migrationDetails(info: MigrationInfo, phase: 'saved' | 'preview' | 'res
     node('moveTitle').textContent = review ? '核对迁移内容' : saved ? '迁移包已导出，旧机已锁定' : '已恢复钱包和记录';
     node('moveStatus').textContent = review ? '请与旧机逐项比对。确认后会另存原加密钱包备份并导入记录。'
         : saved ? '保存好下方摘要，供新机比对。导出不会撤销后台授权，请勿再次在旧机签名。'
-        : '请用原密码打开刚保存的 .backup 文件。归集仍然关闭，需重新扫描或配对后授权。';
+        : '请用原密码打开刚保存的 .backup 文件。重新扫描或配对后再核对归集权限。';
     node('moveIdentity').append(textElement('strong', (info.environment === 'mainnet' ? '正式网络' : '测试网络') + ' · ' + info.walletId),
         textElement('small', '导出时间 ' + info.createdAt), textElement('small', '文件 SHA-256'), textElement('code', info.digest));
-    for (const [name, count] of [['来源', info.sources], ['收款地址', info.addresses], ['归集记录', info.transactions], ['自动策略', info.policies]]) {
+    for (const [name, count] of [['来源', info.sources], ['收款地址', info.addresses], ['归集记录', info.transactions], ['归集目标', info.targets.length]]) {
         const stat = document.createElement('div');
         stat.append(textElement('strong', String(count)), textElement('small', String(name)));
         node('moveStats').append(stat);
@@ -330,7 +357,7 @@ function migrationDetails(info: MigrationInfo, phase: 'saved' | 'preview' | 'res
     for (const item of info.targets) {
         const card = document.createElement('div');
         card.className = 'scope';
-        card.append(textElement('strong', item.asset + ' · ' + item.network + (item.automatic ? ' · 自动策略' : ' · 历史目标')),
+        card.append(textElement('strong', item.asset + ' · ' + item.network + (item.automatic ? ' · 历史设置' : ' · 历史交易')),
             textElement('span', item.origin + ' · ' + item.owner + ' · 渠道 #' + item.methodId
                 + (item.merchantId === 'channel' ? ' · 所有已分配商户' : ' · 商户 #' + item.merchantId)),
             textElement('code', item.target));
@@ -339,7 +366,7 @@ function migrationDetails(info: MigrationInfo, phase: 'saved' | 'preview' | 'res
     const replacement = info.pairedMethods.length ? '由归属人逐个渠道选择「钱包管理 → 更换设备」。' : '';
     node('moveNext').textContent = replacement + (saved
         ? '新电脑选择「恢复迁移备份」，随后重新配对。确认恢复完成前保留旧机及备份。'
-        : '在新机重新扫描或配对并同步。先核对历史和在途交易，再在本机小额试转，最后按需授权自动归集。');
+        : '在新机重新扫描或配对并同步。先核对历史和在途交易，再在本机小额试转。');
     node('moveCheck').hidden = !review;
     node<HTMLInputElement>('confirmed').disabled = !review;
     node('moveFinish').textContent = review ? '确认并另存钱包备份' : saved ? '返回首页' : '打开已恢复的备份';
@@ -350,16 +377,29 @@ function migrationDetails(info: MigrationInfo, phase: 'saved' | 'preview' | 'res
     });
 }
 
-function setup(recover: boolean): void {
+async function setup(recover: boolean): Promise<void> {
+    if (busy) return;
+    const session = sensitiveSession = Symbol();
+    const result = await send({ kind: 'protectSensitive' });
+    if (session !== sensitiveSession || result?.kind !== 'protected') {
+        if (session === sensitiveSession && node('new')) {
+            notify('未能开启窗口保护，请重试。');
+            finishSensitive();
+        }
+        return;
+    }
     sheet(recover ? '用助记词恢复' : '创建新钱包',
-        testnetOnly ? '仅限测试网络，严禁输入正式钱包的助记词或附加口令。'
+        testnetOnly ? '只使用测试钱包的助记词和附加口令。'
+            : mainnetOnly ? '本钱包只用于主网。请为每个保管方使用独立的助记词。'
             : recover ? '仅适用于 SSCPay Wallet 的英文 24 词钱包。必须选择原来的网络，并填写原附加口令（如有）。'
-            : '一次生成五个接收分支。测试钱包和正式钱包应使用不同的助记词。',
+            : '请为每个网络使用独立的助记词。',
         `<label>钱包名称<input id="name" required maxlength="48" placeholder="例如　工作室收款" autocomplete="off"></label>
-        <fieldset><legend>钱包网络</legend>
-        <div class="radio"><label><input type="radio" name="env" value="testnet" checked>测试网络</label>
-        <label><input type="radio" name="env" value="mainnet"${testnetOnly ? ' disabled' : ''}>正式网络</label></div>
-        <p id="envHint">测试地址仅用于联调，不能接收正式资产。</p></fieldset>` +
+        ` + (testnetOnly || mainnetOnly
+            ? `<p class="move-note">${testnetOnly ? '测试网络 · 仅限测试币' : '主网 · 使用真实资金'}</p>`
+            : `<fieldset><legend>钱包网络</legend>
+            <div class="radio"><label><input type="radio" name="env" value="testnet" checked>测试网络</label>
+            <label><input type="radio" name="env" value="mainnet">正式网络</label></div>
+            <p id="envHint">测试地址仅用于测试币。</p></fieldset>`) +
         (recover ? `<label>助记词<textarea id="phrase" class="masked" rows="3" maxlength="1024" required placeholder="按原顺序输入，用空格分隔"></textarea></label>
         <button type="button" id="showPhrase" class="link">显示助记词</button>
         <label>原钱包 ID（建议填写）<input id="expected" maxlength="64" placeholder="输入后自动核对网络与附加口令"></label>` : '')
@@ -381,8 +421,8 @@ function setup(recover: boolean): void {
             timeout = setTimeout(hide, 30000);
         };
     }
-    const mainnet = () => document.querySelector<HTMLInputElement>('input[value="mainnet"]')!.checked;
-    node('form').onchange = () => {
+    const mainnet = () => mainnetOnly || (!testnetOnly && document.querySelector<HTMLInputElement>('input[value="mainnet"]')!.checked);
+    if (node('envHint')) node('form').onchange = () => {
         node('envHint').textContent = mainnet() ? '请为每个主网保管方创建独立钱包。严禁复用测试助记词或其他保管方的助记词。' : '测试地址仅用于联调，不能接收正式资产。';
     };
     form(async () => {
@@ -474,21 +514,19 @@ function save(summary: Summary, recovered: boolean): void {
         if (value('password') !== value('confirm')) return notify('两次输入的备份密码不一致。');
         const result = await send({ kind: 'save', password: value('password') });
         if (result?.kind === 'opened') {
-            wallet(result.summary);
-            notify('已加密保存，文件回读验证通过。请另在可信设备完成恢复演练。', true);
+            if (await showOpened(result.summary)) notify('已加密保存，文件回读验证通过。请另在可信设备完成恢复演练。', true);
         }
     });
 }
 
 function openBackup(): void {
-    sheet('打开加密备份', testnetOnly ? '只可打开测试网络的 .backup 文件。请勿输入正式钱包密码。' :
+    sheet('打开加密备份', testnetOnly ? '选择测试钱包的 .backup 文件，输入保存时的备份密码。' :
         '输入保存文件时设置的备份密码，再选择本地 .backup 文件。若原钱包启用了附加口令，也请在下方填写。',
         passwordField('password', '备份密码') + passphrase(false), '选择备份并打开');
     form(async () => {
         const result = await send({ kind: 'open', password: value('password'), passphrase: value('passphrase') });
         if (result?.kind === 'opened') {
-            wallet(result.summary);
-            notify('备份已解密，五个接收分支均已重新核对。', true);
+            if (await showOpened(result.summary)) notify('已打开钱包，收款地址核对通过。', true);
         }
     });
 }
@@ -515,7 +553,7 @@ function exportConfig(summary: Summary): void {
                 <input id="sepolia" maxlength="128" placeholder="0x 开头的 42 位地址" autocapitalize="off"></label>
             <label>USDT-TRC20 · Shasta 测试合约（可选）
                 <input id="shasta" maxlength="128" placeholder="T 开头的 34 位地址" autocapitalize="off"></label>
-            <p class="note">请勿填写主网合约、密码或私钥。钱包离线检查地址格式，后台会核对测试合约白名单。</p>
+            <p class="note">只填写测试合约，切勿输入密码或私钥。钱包离线检查地址格式，后台会核对测试合约白名单。</p>
             <button type="submit" class="primary" id="submit"></button>
         </form>
         <p class="note">JSON 含可关联收款地址的扩展公钥，仅交给可信后台。请另行妥善保管加密备份。</p>
@@ -574,7 +612,7 @@ function scopeInfo(scope: Scope, item?: Assignment): HTMLElement {
     card.className = 'scope';
     if (scope.origin === 'local') {
         card.append(textElement('strong', label(b.network, b.asset) + ' · ' + b.network),
-            textElement('span', '独立钱包　·　收款索引 ' + b.method_id));
+            textElement('span', '独立钱包　·　收款地址编号 ' + b.method_id));
         return card;
     }
     card.append(textElement('strong', label(b.network, b.asset) + ' · ' + b.network + ' · ' + scope.origin),
@@ -590,29 +628,213 @@ async function sync(summary: Summary): Promise<void> {
     if (result?.kind === 'sources') sources(summary, result.sources);
 }
 
-function scanForm(summary: Summary, scope?: Scope, initial = 0): void {
+async function showOpened(summary: Summary): Promise<boolean> {
+    const generation = epoch;
+    const result = await send({ kind: 'networkSettings' });
+    if (generation !== epoch) return false;
+    currentEnvironment = summary.environment;
+    connections.clear();
+    if (result?.kind === 'networkSettings') {
+        for (const { network } of summary.branches) {
+            const url = result.nodes[network];
+            if (url) connections.set(network, url);
+        }
+    }
+    desk = new Workspace(summary, {
+        page, send, current: () => generation === epoch, busy: () => busy, notify,
+        manual: i => manualSweep(summary, i),
+        history: i => {
+            const network = summary.branches[i]!.network;
+            if (network.startsWith('tron-')) void tronHistory(summary);
+            else if (network.startsWith('ethereum-')) void evmHistory(summary);
+            else void sweepHistory(summary);
+        },
+        scan: i => scanForm(summary, undefined, i), network: i => networkSettings(summary, i),
+        connection: network => connections.get(network), connectionName, sync: () => sync(summary),
+        permissions: () => mainnetSettings(summary), tron: () => openTron(summary),
+        export: () => exportConfig(summary), backup: async () => {
+            const copied = await send({ kind: 'copyBackup' });
+            if (copied?.kind === 'copied') notify('已校验加密副本，副本与原备份密码一致。', true);
+        },
+        migrate: () => migrationForm(summary),
+        lock: () => void send({ kind: 'lockView' }), stop: lock, label, amount, decimal: decimalAmount, localTime,
+    });
+    await desk.initialize();
+    if (generation !== epoch) return false;
+    wallet(summary);
+    finishSensitive();
+    return true;
+}
+
+function connectionName(network: string, url?: string): string {
+    if (!url) return '未设置连接';
+    const preset = networkPreset(network);
+    if (preset?.url === url) return preset.provider + ' · 公共节点';
+    if (preset?.tatumUrl === url) return connections.get(network) === url ? 'Tatum · 密钥已加密保存' : 'Tatum · 请先配置密钥';
+    try { return '自定义 · ' + new URL(url).host; }
+    catch { return '请检查连接网址'; }
+}
+
+async function saveConnection(network: string, nodeUrl: string, apiKey?: string): Promise<boolean> {
+    const result = await send({ kind: 'saveNetwork', network, nodeUrl, ...(apiKey ? { apiKey } : {}) });
+    if (result?.kind !== 'networkSettings' || (result.nodes[network] ?? '') !== nodeUrl) return false;
+    if (nodeUrl) connections.set(network, nodeUrl);
+    else connections.delete(network);
+    desk?.connectionChanged(network);
+    notify(apiKey ? '网络匹配，Tatum 密钥已加密保存到本机。' :
+        nodeUrl ? '已保存，下次使用这个网络时会自动带入。' : '已清除本机设置。', true);
+    return true;
+}
+
+function networkSettings(summary: Summary, selected: number): void {
+    const network = summary.branches[selected]!.network;
+    const preset = networkPreset(network);
+    if (!preset) return notify('此网络暂不支持设置节点。');
+    const body = node('sheetBody');
+    body.innerHTML = `<section class="network-settings">
+        <input id="connectionNetwork" type="hidden">
+        <div class="connection-line"><h2>节点设置</h2><span id="currentNode" role="status"></span>
+            <button type="button" class="link" id="testNetwork">测试连接</button>
+            <button type="button" class="link danger" id="clearNetwork">清除设置</button></div>
+        <div class="node-choices" role="group" aria-label="选择节点">
+            <button id="publicChoice">公共节点</button><button id="tatumChoice">Tatum</button>
+            <button id="customChoice">自定义节点</button></div>
+        <div id="publicNetwork">
+            <strong id="provider"></strong><code id="publicUrl"></code>
+            <small>服务商能看到所查询的地址和交易。公共节点可能限流，钱包不会自动切换服务商。</small>
+        </div>
+        <form id="tatumForm" autocomplete="off" spellcheck="false" hidden>
+            <label>Tatum ${summary.environment === 'mainnet' ? '主网' : '测试网'} API Key
+                <input id="tatumKey" type="password" autocomplete="off" maxlength="512"
+                    aria-describedby="tatumInfo tatumStorage" required></label>
+            <small id="tatumInfo"></small>
+            <small id="tatumStorage">仅填写 Tatum API Key，请勿输入助记词、私钥或钱包密码。密钥由系统密钥库加密保存在本机，仅发送至 Tatum。换机后需重新填写。</small>
+        </form>
+        <form id="form" autocomplete="off" spellcheck="false" hidden>
+            <label>节点网址<input id="connectionUrl" type="url" placeholder="https://" maxlength="2048" required></label>
+            <small id="protocolHint"></small>
+            <small>使用 HTTPS 或本机 HTTP，不要填入密码、密钥或助记词。</small>
+        </form>
+        <p class="note" id="connectionFeedback" role="status"></p>
+        <p class="note" id="tatumRemoval" hidden>切换服务商或清除设置会删除本机保存的 Tatum 密钥。</p>
+    </section>`;
+    node('assetActions').insertAdjacentHTML('beforeend', `
+        <button class="primary" id="usePublicNode">使用公共节点</button>
+        <button class="primary" id="saveTatum" form="tatumForm">测试并保存</button>
+        <button class="primary" id="saveNetwork" form="form">保存自定义节点</button>`);
+    node<HTMLInputElement>('connectionNetwork').value = network;
+    node('provider').textContent = preset.provider;
+    node('publicUrl').textContent = preset.url;
+    node('tatumChoice').hidden = !preset.tatumUrl;
+    if (network.startsWith('bitcoin-') || network.startsWith('litecoin-')) {
+        const chain = network === 'bitcoin-testnet' ? 'BTC 测试网仅支持 Testnet3，不支持 Testnet4。' : preset.title + '。';
+        node('tatumInfo').textContent = chain + '保存前会核对 Tatum 的 RPC 网络和数据接口权限。扫描时会向 Tatum 发送收款地址并消耗额度。';
+    } else {
+        node('tatumInfo').textContent = network.startsWith('tron-') ? '代币历史索引和节点请求均由 Tatum 提供。' :
+            'ETH 和 USDT-ERC20 共用连接。' + (summary.environment === 'mainnet' ? '' : '待撤销委托确认前仅可替换密钥。');
+    }
+    node('protocolHint').textContent = network.startsWith('ethereum-') ? '需要支持历史查询的 Ethereum JSON-RPC。'
+        : network.startsWith('tron-') ? '需要支持 TronGrid 的交易记录与确认查询。' : '需要兼容 Esplora 的地址查询服务。';
+    const custom = node<HTMLInputElement>('connectionUrl');
+    const key = node<HTMLInputElement>('tatumKey');
+    const choices = [
+        ['publicChoice', 'publicNetwork', 'usePublicNode'],
+        ['tatumChoice', 'tatumForm', 'saveTatum'],
+        ['customChoice', 'form', 'saveNetwork'],
+    ] as const;
+    const select = (id: string) => {
+        key.value = '';
+        for (const [choice, panel, action] of choices) {
+            node(choice).setAttribute('aria-pressed', String(id === choice));
+            node(panel).hidden = node(action).hidden = id !== choice;
+        }
+    };
+    for (const [id] of choices) node(id).onclick = () => select(id);
+    const refresh = () => {
+        const saved = connections.get(network);
+        const use = node<HTMLButtonElement>('usePublicNode');
+        use.disabled = saved === preset.url;
+        use.textContent = use.disabled ? '已选用' : '使用公共节点';
+        node('currentNode').textContent = connectionName(network, saved);
+        node('clearNetwork').hidden = node('testNetwork').hidden = !saved;
+        node('connectionFeedback').textContent = saved ? '测试连接不发送钱包地址。' : '节点设置仅保存在本机。';
+        const tatum = !!preset.tatumUrl && saved === preset.tatumUrl;
+        node('tatumRemoval').hidden = !tatum;
+        node('saveTatum').textContent = tatum ? '测试并替换' : '测试并保存';
+        key.placeholder = tatum ? '请粘贴新的 API Key' : '请粘贴自己的 API Key';
+        custom.value = saved && saved !== preset.url && !tatum ? saved : '';
+        select(tatum ? 'tatumChoice' : custom.value ? 'customChoice' : 'publicChoice');
+    };
+    refresh();
+    const change = async (url: string) => {
+        if (await saveConnection(network, url) && body.isConnected) refresh();
+    };
+    node('usePublicNode').onclick = () => change(preset.url);
+    node('clearNetwork').onclick = () => change('');
+    node('tatumForm').onsubmit = async event => {
+        event.preventDefault();
+        const apiKey = key.value.trim();
+        key.value = '';
+        if (!preset.tatumUrl || !apiKey) return notify('请填写当前网络的 Tatum API Key。');
+        node('connectionFeedback').textContent = '正在核对节点和密钥…';
+        const saved = await saveConnection(network, preset.tatumUrl, apiKey);
+        if (!body.isConnected) return;
+        if (saved) {
+            refresh();
+            node('tatumChoice').focus();
+        } else {
+            node('connectionFeedback').textContent = '没有保存，原设置已保留。';
+            key.focus();
+        }
+    };
+    node('testNetwork').onclick = async () => {
+        const url = connections.get(network);
+        if (!url) return;
+        const feedback = node('connectionFeedback');
+        feedback.textContent = '正在核对网络…';
+        const start = performance.now();
+        const result = await send({ kind: 'testNetwork', network, nodeUrl: url });
+        if (!feedback.isConnected) return;
+        if (result?.kind === 'networkChecked') {
+            feedback.textContent = '网络匹配 · ' + Math.round(performance.now() - start) + ' ms · ' + localTime(Date.now()) + '。余额和交易将在操作时另行核对。';
+            notify('连接成功，网络匹配。', true);
+        } else feedback.textContent = '未能核对网络。请稍后再试，或使用自己的节点。';
+    };
+    form(async () => {
+        if (custom.value.trim()) await change(custom.value.trim());
+    });
+}
+
+// A one-off endpoint stays in the current operation. Only the asset page can save a node.
+function connectionField(network: string, id = 'nodeUrl', preferred = ''): void {
+    const input = node<HTMLInputElement>(id);
+    input.value = connections.get(network) || preferred;
+    input.closest('label')!.hidden = !!connections.get(network);
+}
+
+function scanForm(summary: Summary, scope?: Scope, initial = 0, back: () => void = () => wallet(summary, initial)): void {
     page(`<section class="sheet sync">
-        <div class="sheet-top"><button id="back" class="link">返回地址与余额</button><small id="walletRef"></small></div>
+        <div class="sheet-top"><button id="back" class="link">返回</button><small id="walletRef"></small></div>
         <h1 tabindex="-1">扫描收款地址</h1>
-        <p>钱包在本机派生地址，再向你指定的节点查询到账情况。无需配对后台。节点可以关联本次查询的地址，请仅使用可信节点。</p>
+        <p>选好币种，直接点「开始扫描」查询所选地址的收款。无需连接后台。</p>
         <form id="form" autocomplete="off" spellcheck="false">
             <label>币种与网络<select id="scanAsset"></select></label>
             <div class="fee-fields">
-                <label>起始索引<input type="number" id="first" required min="2" max="2147483647"></label>
-                <label>结束索引（含）<input type="number" id="last" required min="2" max="2147483647"></label>
+                <label>起始编号<input type="number" id="first" required min="2" max="2147483647"></label>
+                <label>结束编号（含）<input type="number" id="last" required min="2" max="2147483647"></label>
             </div>
-            <p class="note">收款从索引 2 开始。每个范围最多 1000 个地址。建议先扫描 20 个，之后可在地址列表中重新扫描或添加其他范围。自动归集只检查授权范围。</p>
+            <p class="note">默认检查前 20 个收款地址，编号从 2 开始。每次最多检查 1000 个。</p>
             <label id="scanToken">USDT 测试合约地址<input id="contract" maxlength="128"></label>
             <label><span id="nodeType"></span><input id="endpoint" type="url" required maxlength="2048" placeholder="https://node.example.com"></label>
             <p id="requirements" class="note"></p>
             <button class="primary" id="startScan">开始扫描</button>
         </form>
     </section>`, 'open');
-    node('back').onclick = () => sync(summary);
-    node('walletRef').textContent = summary.environment + ' · ' + summary.id;
+    node('back').onclick = back;
+    node('walletRef').textContent = (summary.environment === 'mainnet' ? '主网' : '测试网') + ' · ' + summary.id;
     const asset = node<HTMLSelectElement>('scanAsset');
-    for (const b of summary.branches) asset.add(new Option(label(b.network, b.asset) + ' · ' + b.network, b.fingerprint));
-    asset.value = scope?.binding.source_fingerprint ?? summary.branches[initial]!.fingerprint;
+    for (const b of summary.branches) asset.add(new Option(label(b.network, b.asset) + ' · ' + networkNames[b.network], b.fingerprint));
+    asset.value = scope?.binding.source_fingerprint ?? summary.branches[Math.max(0, initial)]!.fingerprint;
     asset.disabled = !!scope;
     const limits = scope?.binding.method_id.split('-');
     for (const [i, id] of ['first', 'last'].entries()) {
@@ -623,26 +845,59 @@ function scanForm(summary: Summary, scope?: Scope, initial = 0): void {
     const token = node<HTMLInputElement>('contract');
     const configure = () => {
         const b = summary.branches[asset.selectedIndex]!;
-        const evm = b.network.startsWith('ethereum-');
-        const tron = b.network.startsWith('tron-');
         token.required = b.asset === 'USDT' && summary.environment === 'testnet';
         node('scanToken').hidden = !token.required;
         token.readOnly = !!scope;
         token.value = token.required ? scope?.binding.contract_address ?? '' : '';
-        node('nodeType').textContent = evm ? 'Ethereum JSON-RPC 节点' : tron ? 'TRON 节点' : 'Esplora 地址索引节点';
-        node('requirements').textContent = evm ? '需支持历史状态和最终确认区块。ETH 仅支持普通转账。'
-            : tron ? '同一节点需支持 TronGrid TRC20 交易索引和固化区块查询。'
-                : '需支持查询未花费输出、原始交易及 Merkle 证明。';
+        node('nodeType').textContent = '本次操作的节点网址（不保存）';
+        connectionField(b.network, 'endpoint');
+        node('requirements').textContent = b.asset === 'ETH' ? '仅查询普通 ETH 转账。' : '扫描只查询到账情况，不会转账。';
     };
-    asset.onchange = () => { node<HTMLInputElement>('endpoint').value = ''; configure(); };
+    asset.onchange = configure;
     configure();
     form(async () => {
         node('startScan').textContent = '正在查链…';
         const result = await send({ kind: 'scanLocal', fingerprint: asset.value, first: Number(value('first')),
             last: Number(value('last')), nodeUrl: value('endpoint').trim(), contractAddress: token.value.trim() });
-        if (result?.kind === 'addresses') addressPage(summary, result.data);
+        if (result?.kind === 'addresses') addressPage(summary, result.data, back);
         else if (node('startScan')) node('startScan').textContent = '重新扫描';
     });
+}
+
+function openSource(summary: Summary, scope: Scope, back: () => void): HTMLElement {
+    const open = textElement('button', scope.origin === 'local' ? '查看扫描结果' : scope.offline ? '查看清单' : '继续同步');
+    open.className = 'secondary';
+    open.onclick = () => showPage(summary, {
+        kind: 'syncPage', id: scope.id, page: 0, refresh: !scope.offline && scope.origin !== 'local',
+    }, back);
+    return open;
+}
+
+async function manualSweep(summary: Summary, selected: number): Promise<void> {
+    const branch = summary.branches[selected];
+    if (selected !== -1 && !branch) return;
+    const result = await send({ kind: 'sources' });
+    if (result?.kind !== 'sources') return;
+    const scopes = result.sources.filter(scope => !scope.offline && paired(scope) && !readOnlyMainnet(scope) &&
+        (!branch || scope.binding.source_fingerprint === branch.fingerprint));
+    page(`<section class="sheet sync" id="manualSweep">
+        <div class="sheet-top"><button id="back" class="link">返回钱包</button><small id="walletRef"></small></div>
+        <h1 tabindex="-1">手动归集</h1>
+        <p id="manualHint"></p><div id="sources"></div>
+        <button class="secondary" id="localScan">扫描收款地址</button>
+    </section>`, 'open');
+    node('walletRef').textContent = branch ? label(branch.network, branch.asset) + ' · ' + networkNames[branch.network] :
+        summary.environment === 'mainnet' ? '主网' : '测试网';
+    node('manualHint').textContent = scopes.length ? '选择收款来源，核对已确认的来款后再归集。' :
+        '暂无可用于归集的收款来源。请先扫描收款地址，或在「钱包设置 → 地址与配对」中完成配对并同步。';
+    node('back').onclick = () => wallet(summary, selected);
+    const back = () => manualSweep(summary, selected);
+    node('localScan').onclick = () => scanForm(summary, undefined, selected, back);
+    for (const scope of scopes) {
+        const card = scopeInfo(scope);
+        card.append(textElement('small', scopeTiming(scope)), openSource(summary, scope, back));
+        node('sources').append(card);
+    }
 }
 
 function sources(summary: Summary, scopes: Scope[]): void {
@@ -650,12 +905,12 @@ function sources(summary: Summary, scopes: Scope[]): void {
     page(`<section class="sheet sync">
         <div class="sheet-top"><button id="back" class="link">` + glyph('prev') + `返回钱包</button>
         <small id="walletRef"></small></div>
-        <div class="sheet-top"><h1 tabindex="-1">地址与余额</h1><div class="sync-actions">
+        <div class="sheet-top"><h1 tabindex="-1">地址与配对</h1><div class="sync-actions">
             <button class="secondary" id="journal">BTC / LTC 记录</button>
             <button class="secondary" id="evmLog">Sepolia 记录</button>
             <button class="secondary" id="tronLog">Shasta 记录</button></div></div>
         <button class="secondary" id="localScan">扫描收款地址</button>
-        <p>选择本机扫描范围即可独立归集。已签名交易和在途交易请在各网络记录中核对。</p>
+        <p>点击「扫描收款地址」查询到账，或从下方选择已有的收款记录。</p>
         <div id="sources"></div>
         <h3>绑定后台或导入离线清单（可选）</h3>
         <p>完成配对并同步地址后，钱包会向该站点补传匹配订单的已确认归集记录。归集不会更改订单状态或商户余额。</p>
@@ -666,10 +921,11 @@ function sources(summary: Summary, scopes: Scope[]): void {
                 <button class="secondary" id="manifest" type="button">导入离线清单</button></div>
         </form><p class="note">离线清单仅反映导出时的线索，不能验证当前授权或实时入账。移除本地记录后，仍需在后台撤销设备。</p>
     </section>`, 'open');
-    node('walletRef').textContent = summary.environment + ' · ' + summary.id;
+    node('walletRef').textContent = (summary.environment === 'mainnet' ? '主网' : '测试网') + ' · ' + summary.id;
     node('back').onclick = () => wallet(summary);
     node('journal').onclick = () => sweepHistory(summary);
-    node('localScan').onclick = () => scanForm(summary);
+    const back = () => sync(summary);
+    node('localScan').onclick = () => scanForm(summary, undefined, 0, back);
     node('evmLog').textContent = accountNetwork(summary, false) + ' 记录';
     node('evmLog').onclick = () => evmHistory(summary);
     node('tronLog').textContent = accountNetwork(summary, true) + ' 记录';
@@ -680,9 +936,6 @@ function sources(summary: Summary, scopes: Scope[]): void {
         card.append(textElement('small', scopeTiming(scope)));
         const buttons = document.createElement('div');
         buttons.className = 'sync-actions';
-        const open = textElement('button', scope.origin === 'local' ? '查看扫描结果' : scope.offline ? '查看清单' : '继续同步');
-        open.className = 'secondary';
-        open.onclick = () => showPage(summary, { kind: 'syncPage', id: scope.id, page: 0, refresh: !scope.offline && scope.origin !== 'local' });
         const forget = textElement('button', '移除本地记录');
         forget.className = 'link';
         forget.onclick = async () => {
@@ -697,11 +950,11 @@ function sources(summary: Summary, scopes: Scope[]): void {
             pair.onclick = () => node('origin').focus();
             buttons.append(pair);
         } else {
-            buttons.append(open);
+            buttons.append(openSource(summary, scope, back));
             if (scope.origin === 'local') {
                 const rescan = textElement('button', '重新扫描');
                 rescan.className = 'link';
-                rescan.onclick = () => scanForm(summary, scope);
+                rescan.onclick = () => scanForm(summary, scope, 0, back);
                 buttons.append(rescan);
             } else if (!scope.offline && scope.binding.environment === 'mainnet') {
                 const check = textElement('button', '查看本机设备指纹');
@@ -767,15 +1020,15 @@ function sources(summary: Summary, scopes: Scope[]): void {
     node('manifest').onclick = () => preview(true);
 }
 
-async function showPage(summary: Summary, action: SyncAction): Promise<void> {
+async function showPage(summary: Summary, action: SyncAction, back: () => void): Promise<void> {
     // Never leave old rows visible after a failed authorization or a switch of scope.
     page(`<section class="sheet"><button class="link" id="back">返回来源列表</button><h1 tabindex="-1">核对来源与地址</h1></section>`, 'open');
-    node('back').onclick = () => sync(summary);
+    node('back').onclick = back;
     const response = await send(action);
-    if (response?.kind === 'addresses') addressPage(summary, response.data);
+    if (response?.kind === 'addresses') addressPage(summary, response.data, back);
 }
 
-function addressPage(summary: Summary, data: AddressPage): void {
+function addressPage(summary: Summary, data: AddressPage, back: () => void): void {
     const { scope, page: position } = data;
     const local = scope.origin === 'local';
     const { id, binding: b } = scope;
@@ -785,14 +1038,13 @@ function addressPage(summary: Summary, data: AddressPage): void {
         <p id="subtotal"></p>
         <div class="sync-actions"><button id="refresh" class="secondary"></button>
             <small id="coverage"></small></div>
-        <details id="history"><summary>从独立节点补查余额</summary>
+        <details id="history"><summary>查询链上余额</summary>
             <p id="guide"></p><form id="form" autocomplete="off" spellcheck="false">
-            <label>可信节点网址<input id="endpoint" type="url" required maxlength="2048" placeholder="https://node.example.com"></label>
-            <label id="genesisLabel">创世块哈希<input id="genesis" maxlength="64" placeholder="64 位十六进制，不含 0x"></label>
-            <label id="tokenLabel">独立核对的合约地址<input id="token" maxlength="128"></label>
+            <label>本次操作的节点网址（不保存）<input id="endpoint" type="url" required maxlength="2048" placeholder="https://node.example.com"></label>
+            <label id="tokenLabel">核对 USDT 测试合约地址<input id="token" maxlength="128"></label>
             <button id="check" class="secondary">检查下一批地址</button></form>
         </details>
-        <p id="balanceNote" class="note">平台线索来自收款记录，余额来自独立节点。数量差异仅提示复核。余额超过 15 分钟标为过期。</p>
+        <p id="balanceNote" class="note">这里同时显示后台收款记录和链上余额。余额超过 15 分钟后请重新查询。</p>
         <div id="selection" hidden>
             <div><strong>手动归集</strong><small id="selectionHint">在下方选择本页已确认收款的地址，每批最多 5 个地址、20 个输入。</small></div>
             <button class="secondary" id="prepare" disabled>准备归集</button>
@@ -801,13 +1053,13 @@ function addressPage(summary: Summary, data: AddressPage): void {
         <div class="sync-actions"><button class="secondary" id="prev">上一页</button>
             <small id="position"></small><button class="secondary" id="next">下一页</button></div>
     </section>`, 'open');
-    node('walletRef').textContent = summary.environment + ' · ' + summary.id;
-    node('back').onclick = () => sync(summary);
+    node('walletRef').textContent = (summary.environment === 'mainnet' ? '主网' : '测试网') + ' · ' + summary.id;
+    node('back').onclick = back;
     const card = scopeInfo(scope);
     card.append(textElement('small', scopeTiming(scope)));
     if (b.contract_address) card.append(textElement('code', '合约 ' + b.contract_address));
     node('scopeInfo').append(card);
-    const load = (page: number, refresh = false) => showPage(summary, { kind: 'syncPage', id, page, refresh });
+    const load = (page: number, refresh = false) => showPage(summary, { kind: 'syncPage', id, page, refresh }, back);
     node('refresh').hidden = scope.offline;
     node('refresh').textContent = data.next ? '继续同步下一批' : '同步最新变更';
     node('refresh').onclick = () => load(position, true);
@@ -818,8 +1070,7 @@ function addressPage(summary: Summary, data: AddressPage): void {
         (data.oldest ? ' · 最早检查 ' + data.oldest : '');
     if (local) {
         node('refresh').textContent = '重新扫描';
-        node('refresh').onclick = () => scanForm(summary, scope);
-        node('refresh').hidden = !!activeSources;
+        node('refresh').onclick = () => scanForm(summary, scope, 0, back);
         node('history').hidden = true;
         const available = data.rows.filter(r => r.eligible && !r.reserved);
         const sum = available.flatMap(r => r.item.evidence).reduce((n, e) => n + BigInt(e.units), 0n);
@@ -827,7 +1078,7 @@ function addressPage(summary: Summary, data: AddressPage): void {
         node('coverage').textContent = '本范围共 ' + data.total + ' 个地址';
         node('balanceNote').textContent = '这里显示上次完整扫描的结果。上一笔归集确认后，新到账的补款可再次归集。后台暂停或撤销配对无法停止本机独立归集。';
     }
-    if (!scope.offline && summary.environment === 'mainnet' && !mainnetAccess.has(id) && !activeSources) {
+    if (!scope.offline && summary.environment === 'mainnet' && !mainnetAccess.has(id)) {
         const settings = textElement('button', '前往主网授权');
         settings.className = 'secondary';
         settings.onclick = () => mainnetSettings(summary);
@@ -838,16 +1089,14 @@ function addressPage(summary: Summary, data: AddressPage): void {
     node<HTMLButtonElement>('next').disabled = (position + 1) * 20 >= data.total;
     node('prev').onclick = () => load(position - 1);
     node('next').onclick = () => load(position + 1);
-    const evm = b.network.startsWith('ethereum-');
-    node('genesisLabel').hidden = evm;
-    node('tokenLabel').hidden = !b.contract_address;
-    node('guide').textContent = (evm ? '使用 Ethereum JSON-RPC。' : b.network.startsWith('tron-')
-        ? '使用 TRON 固化节点。' : '使用兼容 Esplora 的地址索引器。') +
-        '每次将最多 5 个地址及对应的交易哈希发送给所填节点，优先核对新线索并轮查历史地址。请独立确认网络参数，勿填钱包密钥。';
+    connectionField(b.network, 'endpoint');
+    node('tokenLabel').hidden = !b.contract_address || summary.environment === 'mainnet';
+    node('guide').textContent = '钱包会自动核对网络。每次最多向服务商查询 5 个地址和对应交易。';
     form(async () => showPage(summary, { kind: 'checkBalances', id, page: position,
-        nodeUrl: value('endpoint'), genesisHash: value('genesis'), contractAddress: value('token') }));
+        nodeUrl: value('endpoint').trim(),
+        contractAddress: summary.environment === 'mainnet' ? b.contract_address ?? '' : value('token').trim() }, back));
     const mainnet = summary.environment === 'mainnet';
-    const authorized = !activeSources && !scope.offline && !data.next && summary.environment === b.environment &&
+    const authorized = !scope.offline && !data.next && summary.environment === b.environment &&
         (!mainnet || mainnetAccess.has(scope.id)) && paired(scope);
     const enabled = authorized && (mainnet ? ['bitcoin-mainnet', 'litecoin-mainnet'] : ['bitcoin-testnet', 'litecoin-testnet']).includes(b.network);
     const ethereum = authorized && b.network === (mainnet ? 'ethereum-mainnet' : 'ethereum-sepolia');
@@ -856,7 +1105,7 @@ function addressPage(summary: Summary, data: AddressPage): void {
     const prepare = node<HTMLButtonElement>('prepare');
     node('selection').hidden = !enabled;
     if (b.merchant_id === 'channel') node('selectionHint').textContent = '同一批仅可选择同一商户、同一次分配的地址，最多 5 个地址、20 个输入。';
-    prepare.onclick = () => sweepSetup(summary, data, [...selected]);
+    prepare.onclick = () => sweepSetup(summary, data, [...selected], back);
     for (const { item, balance, stale, reserved, eligible, repeat } of data.rows) {
         const row = document.createElement('article');
         if (repeat && !reserved) row.append(textElement('strong', '新增来款 · 本次仅归集尚未转出的金额'));
@@ -880,7 +1129,7 @@ function addressPage(summary: Summary, data: AddressPage): void {
         } else if ((ethereum || tron) && eligible) {
             const collect = textElement('button', tron ? '归集 USDT-TRC20' : b.asset === 'ETH' ? '归集 ETH' : '归集 USDT-ERC20');
             collect.className = 'secondary';
-            collect.onclick = () => tron ? tronSetup(summary, data, item) : evmSetup(summary, data, item);
+            collect.onclick = () => tron ? tronSetup(summary, data, item, back) : evmSetup(summary, data, item, back);
             row.append(collect);
         } else if (enabled && eligible) {
             const choice = document.createElement('label');
@@ -917,7 +1166,7 @@ function addressPage(summary: Summary, data: AddressPage): void {
         if (!scope.offline && !local) {
             const update = textElement('button', '刷新单个地址');
             update.className = 'link';
-            update.onclick = () => showPage(summary, { kind: 'syncItem', id, page: position, ref: item.ref });
+            update.onclick = () => showPage(summary, { kind: 'syncItem', id, page: position, ref: item.ref }, back);
             evidence.append(update);
         }
         row.append(evidence);
@@ -943,28 +1192,17 @@ function renderMainnet(summary: Summary, status: MainnetStatus): void {
     }
     page(`<section class="sheet sync mainnet">
         <div class="sheet-top"><button id="back" class="link">返回钱包</button><span class="tag">正式网络</span></div>
-        <h1 tabindex="-1">主网授权与手续费账户</h1>
+        <h1 tabindex="-1">主网授权</h1>
         <p id="mainnetHint" class="risk"></p>
-        <p>本机钱包 <code id="walletRef"></code>。独立扫描无需配对。每个保管方使用独立助记词。锁定钱包即清除本次授权。</p>
-        <h3>专用手续费账户</h3>
-        <div id="mainnetFees"></div>
-        <p class="note">专户由备份恢复，不随支付配置导出。请勿用作收款或总钱包。ETH 归集由收款地址支付 Gas，BTC 和 LTC 从输入中扣除矿工费。</p>
-        <div class="sheet-top"><h3>本次解锁的交易权限</h3><button id="pairSource" class="link">管理扫描与配对</button></div>
-        <p>请核对收款索引或后台授权范围。手动交易需另行确认。自动归集需先成功手动转出、查链确认，再单独设置额度和期限。</p>
+        <p>本机钱包 <code id="walletRef"></code>。独立扫描无需配对。每个保管方使用独立助记词。界面锁定后清除手动权限。</p>
+        <h3>本次解锁的交易权限</h3>
+        <p>请核对收款索引或后台授权范围。每笔交易均需另行确认。</p>
         <div id="mainnetRows"></div>
     </section>`, 'open');
     node('walletRef').textContent = summary.id;
     node('back').onclick = () => wallet(summary);
-    node('pairSource').onclick = () => sync(summary);
-    node('mainnetHint').textContent = !status.available ? '本次启动仅供核对。主网签名、广播、补费和自动归集均关闭。请勿充值。'
-        : activeSources ? '正在运行自动归集。新增权限前请先停止自动归集。' : '主网使用真实资金。请通过独立设备核对地址和合约，切勿复用测试助记词。';
-    for (const { asset, address, path } of status.fees) {
-        const card = document.createElement('div');
-        card.className = 'scope';
-        card.append(textElement('strong', asset === 'ETH' ? 'Ethereum 主网 · ETH 用于 USDT-ERC20 补费' :
-            'TRON 主网 · TRX 用于 USDT-TRC20 激活、补费与能量委托'), textElement('code', address), textElement('small', path));
-        node('mainnetFees').append(card);
-    }
+    node('mainnetHint').textContent = !status.available ? '本次启动仅供核对。主网签名、广播和补费均关闭。请勿充值。'
+        : '主网使用真实资金。请通过独立设备核对地址和合约。';
     if (!status.rows.length) node('mainnetRows').append(textElement('p', '请先扫描本机地址，或配对后台并同步地址。离线清单只能用于核对。'));
     for (const { scope, permissions } of status.rows) {
         const card = scopeInfo(scope);
@@ -976,31 +1214,28 @@ function renderMainnet(summary: Summary, status: MainnetStatus): void {
         const allowed = !readOnlyMainnet(scope) && status.available && paired(scope);
         const options = document.createElement('div');
         options.className = 'sync-actions';
-        const values = { auto: false, fund: false, delegate: false };
-        const option = (key: keyof MainnetPermissions, name: string) => {
+        const values: MainnetPermissions = { auto: false, fund: false, delegate: false };
+        const option = (key: keyof MainnetPermissions, name: string, together: (keyof MainnetPermissions)[] = []) => {
             const label = document.createElement('label');
             label.className = 'agree';
             const input = document.createElement('input');
             input.type = 'checkbox';
-            input.checked = permissions?.[key] ?? false;
-            input.disabled = !allowed || !!permissions || !!activeSources;
-            input.onchange = () => { values[key] = input.checked; };
+            input.checked = !!permissions?.[key] && together.every(k => permissions[k]);
+            input.disabled = !allowed || !!permissions;
+            input.onchange = () => { for (const k of [key, ...together]) values[k] = input.checked; };
             label.append(input, name);
             options.append(label);
         };
-        if (b.asset === 'USDT') option('fund', b.network === 'tron-mainnet' ? '允许激活和补 TRX' : '允许补 ETH');
-        if (b.network === 'tron-mainnet') option('delegate', '允许委托能量');
-        option('auto', '允许申请自动归集');
-        const button = autoSwitch(permissions ? '已授权 · 点击关闭' : '授权此来源', !!permissions, '主网交易 ' + b.network + ' ' + b.asset);
-        button.disabled = !permissions && (!allowed || !!activeSources);
+        if (b.asset === 'USDT' && b.network !== 'tron-mainnet') option('fund', '允许补 ETH');
+        if (b.network === 'tron-mainnet') {
+            option('fund', '允许专户激活地址、委托和收回资源', ['delegate', 'bandwidth']);
+            option('stake', '允许手动管理专户质押');
+        }
+        const button = permissionSwitch(permissions ? '已授权 · 点击关闭' : '授权此来源', !!permissions, '主网交易 ' + b.network + ' ' + b.asset);
+        button.disabled = !permissions && !allowed;
         button.onclick = async () => {
             const result = await send(permissions ? { kind: 'mainnetDisable', id } : { kind: 'mainnetAuthorize', id, permissions: values });
             if (result?.kind !== 'mainnetStatus') return;
-            if (activeSources) {
-                const report = await send({ kind: 'autoStatus' });
-                if (report?.kind !== 'autoStatus') return;
-                updateAutoState(report.rows);
-            }
             renderMainnet(summary, result);
         };
         card.append(options, button);
@@ -1008,96 +1243,8 @@ function renderMainnet(summary: Summary, status: MainnetStatus): void {
     }
 }
 
-function wallet(summary: Summary): void {
-    page(`<div class="overview"><div><div id="env" class="tag"></div><h1 tabindex="-1" id="title"></h1>
-        <div class="identifier">钱包 ID　<code id="id"></code></div></div>
-        <div class="wallet-actions"><button class="secondary" id="sync">地址与余额</button><button class="secondary" id="copy">保存加密副本</button>
-        <button class="secondary" id="exportConfig">` + glyph('download') + `导出支付配置</button></div></div>
-        <div class="panel"><div id="branches"></div>
-        <section id="details"><h2 id="asset"></h2>
-        <div class="meta"><small>网络</small><code id="network"></code><small>接收分支</small><code id="path"></code>
-        <small>来源指纹</small><code id="fingerprint"></code></div>
-        <h3>核对地址</h3><div id="addresses"></div>
-        <form class="lookup" id="form" autocomplete="off">
-        <input type="number" id="index" min="0" max="2147483647" value="2" required aria-label="派生索引">
-        <button class="secondary">核对指定索引</button></form>
-        <code id="result" aria-live="polite"></code></section></div>
-        <div class="sync-actions"><button class="secondary" id="scanWallet">扫描收款地址</button>
-        <button class="secondary" id="mainnetSettings">主网授权与手续费账户</button>
-        <button class="secondary" id="sweepStart">手动归集</button>
-        <button class="secondary" id="autoCenter">自动归集</button>
-        <button class="link" id="sweepLog">BTC / LTC 记录</button>
-        <button class="link" id="evmLog">Sepolia 记录与手续费账户</button>
-        <button class="link" id="tronLog">Shasta 记录与手续费账户</button>
-        <button class="link" id="moveOut">换机 · 导出迁移备份</button><small id="sweepHint"></small></div>
-        <p class="note">索引 0 和 1 用于恢复核对。订单从索引 2 开始。此处仅供比对，不会分配订单地址。</p>
-        <p class="note" id="exportHint"></p>`, 'open');
-    node('title').textContent = summary.name;
-    const mainnet = summary.environment === 'mainnet';
-    const readonly = mainnet && !mainnetAccess.size;
-    node('env').textContent = (mainnet ? (readonly ? '正式网络 · 仅供核对' : '正式网络 · 真实资金') : '测试网络')
-        + (summary.usesPassphrase ? '　已启用附加口令' : '');
-    node('id').textContent = summary.id;
-    node('exportHint').textContent = (summary.environment === 'mainnet' ? '导出包含全部五项主网配置。' : '导出测试配置时可选填 USDT 测试合约。')
-        + '配置文件含扩展公钥，可关联收款地址，请仅交给可信后台。';
-    node('exportConfig').onclick = () => exportConfig(summary);
-    node('sync').onclick = () => sync(summary);
-    node('moveOut').onclick = () => activeSources ? notify('请先停止自动归集并重新打开钱包。') : migrationForm(summary);
-    node('mainnetSettings').hidden = !mainnet;
-    node('mainnetSettings').onclick = () => mainnetSettings(summary);
-    node('sweepStart').hidden = readonly;
-    node('autoCenter').hidden = mainnet && ![...mainnetAccess.values()].some(p => p.auto);
-    if (activeSources) node('autoCenter').textContent = '管理自动归集';
-    node('autoCenter').onclick = () => autoCenter(summary);
-    node('sweepHint').textContent = activeSources ? '手动转出或更换在线配对前，请先关闭全部自动归集。' : readonly
-        ? '先扫描本机收款地址，再为需要归集的范围开启主网授权。后台绑定可选。' : '扫描收款地址后，可手动归集已确认的资金，或完成首笔试转后开启自动归集。';
-    node('evmLog').textContent = accountNetwork(summary, false) + ' 记录与手续费账户';
-    node('evmLog').onclick = () => evmHistory(summary);
-    node('tronLog').textContent = accountNetwork(summary, true) + ' 记录与手续费账户';
-    node('tronLog').onclick = () => tronHistory(summary);
-    node('sweepStart').onclick = () => sync(summary);
-    node('sweepLog').onclick = () => sweepHistory(summary);
-    node('copy').onclick = async () => {
-        const result = await send({ kind: 'copyBackup' });
-        if (result?.kind === 'copied') notify('已校验加密副本，副本与原备份密码一致。', true);
-    };
-    const menu = node('branches');
-    let current = 0;
-    node('scanWallet').hidden = !!activeSources;
-    node('scanWallet').onclick = () => scanForm(summary, undefined, current);
-    for (const [index, branch] of summary.branches.entries()) {
-        const button = document.createElement('button');
-        const title = label(branch.network, branch.asset);
-        const symbol = document.createElement('i');
-        symbol.className = 'coin ' + branch.asset;
-        symbol.textContent = ({ BTC: '₿', ETH: '♦', LTC: 'Ł', USDT: '₮' })[branch.asset];
-        button.append(symbol, title);
-        menu.append(button);
-        button.onclick = () => {
-            current = index;
-            menu.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(button === b)));
-            node('asset').textContent = title;
-            node('network').textContent = branch.network;
-            node('path').textContent = branch.path + ' · ' + branch.script;
-            node('fingerprint').textContent = branch.fingerprint;
-            node('addresses').replaceChildren();
-            for (const [i, address] of branch.addresses.entries()) {
-                const row = document.createElement('div');
-                const key = document.createElement('small');
-                key.textContent = '/' + i;
-                row.append(key, address);
-                node('addresses').append(row);
-            }
-            node('result').textContent = '';
-        };
-        if (!index) button.click();
-    }
-    node('index').oninput = () => { node('result').textContent = ''; };
-    form(async () => {
-        const index = Number(value('index'));
-        const result = await send({ kind: 'address', branch: current, index });
-        if (result?.kind === 'address') node('result').textContent = '/' + index + '　' + result.address;
-    });
+function wallet(summary: Summary, selected?: number): void {
+    if (currentEnvironment === summary.environment) desk?.show(selected);
 }
 
 function renderUpdate(status: UpdateStatus): void {
@@ -1114,7 +1261,7 @@ function renderUpdate(status: UpdateStatus): void {
         downloading: ['正在下载 v' + version + ' · ' + percent + '%', '下载完成后将自动核对发布签名和文件摘要。'],
         ready: ['新版 v' + version + ' 已通过验签', reason === 'busy' ? '请先完成当前操作并保存钱包，再安装更新。' :
             reason === 'pending' ? '仍有待确认交易。此次更新已取消，请查链核清后再安装。' :
-            '确认安装后将重启钱包。原设备配对保留，无人值守任务复核后恢复。'],
+            '确认安装后将重启钱包。原设备配对和本机记录保留。'],
         confirming: ['等待安装确认', '请在系统弹窗核对版本和安装包信息。'],
         waiting: ['等待在途交易核清', '已暂停新归集。请核查未确认交易，等待超过 15 分钟将取消本次更新。'],
         preparing: ['正在复核 v' + version + ' 安装包', '暂时停止签名。请保持钱包开启。'],
@@ -1152,6 +1299,10 @@ node('cancelUpdate').onclick = () => { void updateCommand('cancel'); };
 window.wallet.onLock(() => reset('会话已锁定，未保存的内容已清除。'));
 window.wallet.onGuarded?.(guarded);
 lockButton.onclick = lock;
+document.addEventListener('pointerdown', event => {
+    const menu = node<HTMLDetailsElement>('actionsMenu');
+    if (menu && !menu.contains(event.target as Node)) menu.open = false;
+});
 window.addEventListener('blur', () => hidePhrase?.());
 document.addEventListener('copy', event => {
     if (!view.classList.contains('open')) event.preventDefault();
@@ -1161,7 +1312,7 @@ document.addEventListener('dragstart', event => event.preventDefault());
 document.addEventListener('drop', event => event.preventDefault());
 home();
 
-function sweepSetup(summary: Summary, data: AddressPage, refs: string[]): void {
+function sweepSetup(summary: Summary, data: AddressPage, refs: string[], back: () => void): void {
     const { scope } = data;
     const btc = scope.binding.asset === 'BTC';
     const unit = btc ? 'sat' : 'litoshi';
@@ -1171,7 +1322,7 @@ function sweepSetup(summary: Summary, data: AddressPage, refs: string[]): void {
         <p id="quantity"></p>
         <form id="form" autocomplete="off" spellcheck="false">
             <label>独立总钱包地址<input id="target" required maxlength="90"></label>
-            <label>可信 Esplora 节点<input id="nodeUrl" type="url" required maxlength="2048" placeholder="https://node.example.com/api"></label>
+            <label>本次操作的节点网址（不保存）<input id="nodeUrl" type="url" required maxlength="2048" placeholder="https://node.example.com/api"></label>
             <div class="fee-fields">
                 <label>最高费率<input id="rate" inputmode="numeric" required maxlength="6" pattern="[1-9][0-9]*"><small id="rateHelp"></small></label>
                 <label>矿工费上限<input id="fee" inputmode="numeric" required maxlength="9" pattern="[1-9][0-9]*"><small id="feeHelp"></small></label>
@@ -1180,16 +1331,18 @@ function sweepSetup(summary: Summary, data: AddressPage, refs: string[]): void {
             <button class="primary" id="preview">查询手续费并预览</button>
         </form></section>`, 'open');
     node('scopeInfo').append(scopeInfo(scope, data.rows.find(r => r.item.ref === refs[0])?.item));
+    connectionField(scope.binding.network);
+    node<HTMLInputElement>('target').value = desk?.target(scope) ?? '';
     node('quantity').textContent = '本批选择 ' + refs.length + ' 个地址，全额归集到一个目标，不产生找零。';
     node<HTMLInputElement>('target').placeholder = summary.environment === 'mainnet'
         ? (btc ? 'Bitcoin 主网 · bc1q…' : 'Litecoin 主网 · L…') : (btc ? 'Bitcoin Testnet3 · tb1q…' : 'Litecoin Testnet · m… 或 n…');
     node('rateHelp').textContent = unit + '/vB · 按签名后体积复核';
     node('feeHelp').textContent = unit + ' · 1 枚币等于 100,000,000 ' + unit;
-    node('back').onclick = () => addressPage(summary, data);
+    node('back').onclick = () => addressPage(summary, data, back);
     form(async () => {
         const result = await send({ kind: 'planSweep', id: scope.id, refs, target: value('target'), nodeUrl: value('nodeUrl'),
             maxRate: value('rate'), maxFee: value('fee') });
-        if (result?.kind === 'sweepPreview') sweepConfirm(summary, result.plan);
+        if (result?.kind === 'sweepPreview') sweepConfirm(summary, result.plan, undefined, back);
     });
 }
 
@@ -1217,7 +1370,7 @@ function sweepDetails(plan: SweepView): HTMLElement {
     return card;
 }
 
-function sweepConfirm(summary: Summary, plan: SweepPreview | SweepRecord, endpoint?: string): void {
+function sweepConfirm(summary: Summary, plan: SweepPreview | SweepRecord, endpoint?: string, back?: () => void): void {
     const retry = 'txid' in plan;
     page(`<section class="sheet sync">
         <div class="sheet-top"><button id="back" class="link">取消并返回</button><span class="tag">${summary.environment === 'mainnet' ? '主网' : '测试网'} · 2 / 2</span></div>
@@ -1242,7 +1395,7 @@ function sweepConfirm(summary: Summary, plan: SweepPreview | SweepRecord, endpoi
     node('back').onclick = async () => {
         const generation = epoch;
         await send({ kind: 'cancelSweep' });
-        if (generation === epoch) await (retry ? sweepHistory(summary) : sync(summary));
+        if (generation === epoch) await (back ? back() : sweepHistory(summary));
     };
     form(async () => {
         const credentials = { target: value('target'), password: value('backupKey'), passphrase: value('extraKey') };
@@ -1263,14 +1416,28 @@ async function sweepHistory(summary: Summary): Promise<void> {
     if (response?.kind === 'sweepRecords') renderHistory(summary, response);
 }
 
-function renderHistory(summary: Summary, result: Extract<Result, { kind: 'sweepRecords' }>): void {
+function renderHistory(summary: Summary, result: Extract<Result, { kind: 'sweepRecords' }>, previous = new Map<string, string>()): void {
     page(`<section class="sheet sync">
         <div class="sheet-top"><button id="back" class="link">返回钱包</button><small>仅本机记录</small></div>
         <h1 tabindex="-1">归集记录</h1>
         <p>按原交易 ID 核对到账。${summary.environment === 'mainnet' ? '主网 BTC 至少 6 个确认，LTC 至少 12 个确认。' : '测试网至少 3 个确认。'}结果未知时保留输入占用。冲突或重组请人工复核。</p>
-        <label>复查使用的可信 Esplora 节点<input id="nodeUrl" maxlength="2048" type="url" autocomplete="off" placeholder="https://node.example.com/api"></label>
+        <div id="historyNetworks"></div>
         <div id="records"></div></section>`, 'open');
     node('back').onclick = () => wallet(summary);
+    const fields = new Map<string, string>();
+    for (const network of new Set(result.records.map(record => record.scope.binding.network))) {
+        const field = textElement('label', networkNames[network] + ' · 本次操作的节点网址（不保存）');
+        const input = document.createElement('input');
+        input.id = fields.size === 0 ? 'nodeUrl' : 'ltcNodeUrl';
+        input.type = 'url';
+        input.maxLength = 2048;
+        input.autocomplete = 'off';
+        input.placeholder = 'https://';
+        field.append(input);
+        node('historyNetworks').append(field);
+        fields.set(network, input.id);
+        connectionField(network, input.id, previous.get(network));
+    }
     const labels = { unknown: '结果未知', pending: '等待确认', confirmed: '已确认', conflict: '冲突 · 待复核' };
     for (const record of result.records) {
         const row = document.createElement('article');
@@ -1278,14 +1445,16 @@ function renderHistory(summary: Summary, result: Extract<Result, { kind: 'sweepR
             textElement('small', '创建 ' + record.created + '　更新 ' + record.updated),
             textElement('code', '交易 ID　' + record.txid), sweepDetails(record));
         if (record.blockHash) row.append(textElement('code', '区块 ' + record.height + ' · ' + record.blockHash));
+        const endpoint = fields.get(record.scope.binding.network)!;
         const check = textElement('button', '重新查链');
         check.className = 'secondary';
         check.onclick = async () => {
-            const nodeUrl = value('nodeUrl');
+            const nodeUrl = value(endpoint).trim();
+            if (!nodeUrl) return notify('请先选择当前币种的节点。');
             const update = await send({ kind: 'checkSweep', id: record.id, nodeUrl });
             if (update?.kind === 'sweepRecords') {
-                renderHistory(summary, update);
-                node<HTMLInputElement>('nodeUrl').value = nodeUrl;
+                for (const [network, id] of fields) previous.set(network, value(id).trim());
+                renderHistory(summary, update, previous);
             }
         };
         row.append(check);
@@ -1293,8 +1462,8 @@ function renderHistory(summary: Summary, result: Extract<Result, { kind: 'sweepR
             const retry = textElement('button', '核对并重播原交易');
             retry.className = 'link';
             retry.onclick = () => {
-                if (!value('nodeUrl')) return notify('请先填写对应网络的可信节点。');
-                sweepConfirm(summary, record, value('nodeUrl'));
+                if (!value(endpoint).trim()) return notify('请先选择当前币种的节点。');
+                sweepConfirm(summary, record, value(endpoint).trim());
             };
             row.append(retry);
         }
@@ -1311,7 +1480,35 @@ function ethInput(text: string, cap: bigint): string | undefined {
     if (digits <= cap) return digits.toString();
 }
 
-async function evmSetup(summary: Summary, data: AddressPage, item: AddressPage['rows'][number]['item']): Promise<void> {
+const sponsorNotice = '专户直接支付手续费，订单地址不收 ETH。转账指令有效 15 分钟。归集最终确认后自动撤销 EIP-7702 委托，同组满 10 个地址或首笔等待 10 分钟即发起。转账失败也会检查残留委托。每单预留 46,000 Gas，已计入全程预算。锁定钱包界面后继续撤销。系统锁屏、休眠或退出后，下次打开原备份时恢复。';
+
+function sponsorFields(scope: Scope): string {
+    if (scope.binding.environment !== 'testnet' || scope.binding.network !== 'ethereum-sepolia' || scope.binding.asset !== 'USDT') return '';
+    return `<label class="agree"><input type="checkbox" id="directGas" checked>用专户直接支付手续费</label>
+        <div id="sponsorFields">
+            <label>受限归集合约地址<input id="sponsorDelegate" required minlength="42" maxlength="42" placeholder="粘贴完整的 0x 地址，保留大小写">
+            <small>仅接受已部署且代码与钱包内置版本一致的合约。请与 USDT 合约地址区分。</small></label>
+            <p class="note risk-note">${sponsorNotice}</p>
+        </div>`;
+}
+
+function setupSponsor(changed: (enabled: boolean) => void): () => boolean {
+    const toggle = document.querySelector<HTMLInputElement>('#directGas');
+    if (!toggle) {
+        changed(false);
+        return () => false;
+    }
+    const input = node<HTMLInputElement>('sponsorDelegate');
+    const update = () => {
+        node('sponsorFields').hidden = input.disabled = !toggle.checked;
+        changed(toggle.checked);
+    };
+    toggle.onchange = update;
+    update();
+    return () => toggle.checked;
+}
+
+async function evmSetup(summary: Summary, data: AddressPage, item: AddressPage['rows'][number]['item'], back: () => void): Promise<void> {
     const fee = await send({ kind: 'evmFeeAddress' });
     if (fee?.kind !== 'evmFeeAddress') return;
     const { scope } = data;
@@ -1320,35 +1517,46 @@ async function evmSetup(summary: Summary, data: AddressPage, item: AddressPage['
         <div class="sheet-top"><button id="back" class="link">返回地址核对</button><span class="tag">${accountNetwork(summary, false)}</span></div>
         <h1 id="evmTitle" tabindex="-1"></h1><div id="scopeInfo"></div>
         <form id="form" autocomplete="off" spellcheck="false">
-            <label>独立总钱包地址<input id="target" required minlength="42" maxlength="42" placeholder="0x…  使用 EIP-55 校验大小写"></label>
-            <label>可信 Ethereum JSON-RPC 节点<input id="nodeUrl" type="url" required maxlength="2048" placeholder="https://node.example.com"></label>
+            <label>独立总钱包地址<input id="target" required minlength="42" maxlength="42" placeholder="粘贴完整的 0x 地址，保留大小写"></label>
+            <label>本次操作的节点网址（不保存）<input id="nodeUrl" type="url" required maxlength="2048" placeholder="https://node.example.com"></label>
+            ${sponsorFields(scope)}
             <div class="fee-fields">
-              <label>全程 Gas 上限（ETH）<input id="gasBudget" required inputmode="decimal" maxlength="20" placeholder="最多 0.1"></label>
-              <label id="fundField">单次补费上限（ETH）<input id="fundBudget" required inputmode="decimal" maxlength="20" value="0">
+              <label>全程手续费上限（ETH）<input id="gasBudget" required inputmode="decimal" maxlength="20" placeholder="最多 0.1"></label>
+              <label id="fundField">累计补费上限（ETH）<input id="fundBudget" required inputmode="decimal" maxlength="20" value="0">
                   <small>最多 0.05，填 0 禁止补费</small></label>
             </div>
+            <label class="agree" id="topUpField"><input id="allowTopUp" type="checkbox">首次补费确认满 60 分钟后，允许在累计限额内再补一次差额</label>
             <p class="note" id="gasHelp"></p>
-            <p class="note">节点将收到相关地址和交易哈希，平台收到目标地址摘要。只使用独立核对过的节点。</p>
-            <button class="primary" id="preview">核实来款并估算 Gas</button>
+            <p class="note">查询会向服务商发送相关地址和交易编号。</p>
+            <button class="primary" id="preview">预览转账和手续费</button>
         </form></section>`, 'open');
+    connectionField(scope.binding.network);
+    node<HTMLInputElement>('target').value = desk?.target(scope) ?? '';
     node('evmTitle').textContent = token ? '归集 USDT-ERC20' : '归集 ETH';
-    node<HTMLInputElement>('fundBudget').disabled = summary.environment === 'mainnet' && !mainnetAccess.get(scope.id)?.fund;
+    const canFund = token && (summary.environment === 'testnet' || !!mainnetAccess.get(scope.id)?.fund);
     const info = scopeInfo(scope, item);
     info.append(textElement('small', '订单收款地址　/' + item.index), textElement('code', item.address));
     if (token) info.append(textElement('small', '本钱包专用 ETH 手续费账户'), textElement('code', fee.address),
         textElement('small', '登记代币合约'), textElement('code', scope.binding.contract_address!));
     node('scopeInfo').append(info);
-    node('fundField').hidden = !token;
+    const direct = setupSponsor(enabled => {
+        node('fundField').hidden = !token || enabled;
+        node('topUpField').hidden = node<HTMLInputElement>('fundBudget').disabled = !canFund || enabled;
+        node('gasHelp').hidden = enabled;
+    });
     node('gasHelp').textContent = token
-        ? '模拟通过后仅补一次缺口。补费、代币转出和可选余费回收逐笔确认，三步共用本次 Gas 预算。'
-        : '预留最高 Gas 费用后转出 ETH，手续费不超过来款的 5%。不为 ETH 订单补费。';
-    node('back').onclick = () => addressPage(summary, data);
+        ? '补费确认后重新模拟，在原费率上限和可用余额内转出。费用过高时等待回落。补费、转出及余款回收共用全程预算，每笔分别确认。'
+        : '手续费从收到的 ETH 中扣除，最多占本次收款的 5%。';
+    node('back').onclick = () => addressPage(summary, data, back);
     form(async () => {
         const maxCost = ethInput(value('gasBudget'), 100000000000000000n);
-        const maxFunding = token ? ethInput(value('fundBudget'), 50000000000000000n) : '0';
+        const maxFunding = canFund && !direct() ? ethInput(value('fundBudget'), 50000000000000000n) : '0';
         if (!maxCost || maxCost === '0' || !maxFunding) return notify('请按 ETH 输入有效额度，最多 18 位小数。');
+        const extra = canFund && !direct() && node<HTMLInputElement>('allowTopUp').checked;
+        if (extra && maxFunding === '0') return notify('允许二次补差时需设置累计补费上限。');
         const result = await send({ kind: 'evmPlan', id: scope.id, ref: item.ref, target: value('target'),
-            nodeUrl: value('nodeUrl'), maxCost, maxFunding });
+            nodeUrl: value('nodeUrl'), maxCost, maxFunding, ...(direct() ? { sponsorDelegate: value('sponsorDelegate') } : {}),
+            ...(extra ? { allowTopUp: true } : {}) });
         if (result?.kind === 'evmPreview') accountConfirm(summary, result.plan);
     });
 }
@@ -1368,21 +1576,33 @@ function evmDetails(plan: EvmView): HTMLElement {
     const card = scopeInfo(plan.scope, plan);
     const receiver = plan.step === 'fund' ? plan.source : plan.step === 'refund' ? plan.feeAddress : plan.target;
     const maximum = String(BigInt(plan.maxFeePerGas) * BigInt(plan.gasLimit));
-    card.append(textElement('small', '本笔发送地址　·　nonce ' + plan.nonce), textElement('code', plan.from),
+    if (plan.sponsor) {
+        card.append(textElement('strong', sponsorNotice), textElement('small', '订单地址'), textElement('code', plan.source),
+            textElement('small', '受限归集合约'), textElement('code', plan.sponsor.delegate),
+            textElement('small', '转账指令截止 ' + localTime(plan.sponsor.deadline * 1000)),
+            textElement('small', '手续费专户余额 ' + amount(plan.feeWei, 'ETH')));
+        if (plan.revokeReserve) card.append(textElement('small', '撤销预留 ' + amount(plan.revokeReserve, 'ETH')));
+    }
+    card.append(textElement('small', (plan.sponsor ? '手续费专户' : '本笔发送地址') + '　·　交易序号 ' + plan.nonce), textElement('code', plan.from),
         textElement('small', '本笔接收地址'), textElement('code', receiver));
     if (receiver !== plan.target) card.append(textElement('small', '原定总钱包'), textElement('code', plan.target));
     if (plan.contract) card.append(textElement('small', '登记代币合约'), textElement('code', plan.contract));
     const totals = sweepTotals([
         ['本笔转出', amount(plan.units, plan.step === 'token' ? 'USDT' : 'ETH')],
-        ['本笔 Gas 上限', amount(maximum, 'ETH')], ['全程 Gas 上限', amount(plan.maxCost, 'ETH')],
+        ['本笔手续费上限', amount(maximum, 'ETH')], ['全程手续费上限', amount(plan.maxCost, 'ETH')],
     ]);
-    card.append(totals, textElement('small', 'Gas 限额 ' + plan.gasLimit + '　·　最高单价 ' + plan.maxFeePerGas +
-        ' wei　·　优先费 ' + plan.maxPriorityFeePerGas + ' wei'),
-        textElement('small', '此前已用 Gas ' + amount(plan.spent, 'ETH') + '　·　收款地址 ETH 余额 ' + amount(plan.sourceWei, 'ETH')));
-    if (plan.scope.binding.asset === 'USDT') {
+    const pricing = document.createElement('details');
+    pricing.append(textElement('summary', '查看手续费计算方式'), textElement('small', 'Gas 限额 ' + plan.gasLimit +
+        '　·　最高单价 ' + plan.maxFeePerGas + ' wei　·　优先费 ' + plan.maxPriorityFeePerGas + ' wei'));
+    card.append(totals, textElement('small', '此前已付手续费 ' + amount(plan.spent, 'ETH') + '　·　收款地址 ETH 余额 ' +
+        amount(plan.sourceWei, 'ETH')), pricing);
+    if (plan.scope.binding.asset === 'USDT' && !plan.sponsor) {
         card.append(textElement('small', '本轮代币金额 ' + amount(plan.tokenUnits, 'USDT') + '　·　已补 ' + amount(plan.funded, 'ETH')
             + '　·　补费上限 ' + amount(plan.maxFunding, 'ETH')));
         if (plan.step === 'fund') card.append(textElement('small', '手续费账户余额 ' + amount(plan.feeWei, 'ETH')));
+        if (plan.allowTopUp) card.append(textElement('strong', plan.step === 'fund' && plan.funded !== '0'
+            ? '最后一次补差，补后累计 ' + amount(String(BigInt(plan.funded) + BigInt(plan.units)), 'ETH')
+            : '首次补费确认满 60 分钟后允许在原累计上限内再补一次。'));
     }
     return card;
 }
@@ -1400,7 +1620,7 @@ function accountConfirm(summary: Summary, plan: EvmPreview | TronPreview): void 
         </form></section>`, 'open');
     node('networkTag').textContent = accountNetwork(summary, tron);
     node('confirmationTitle').textContent = (plan.replay ? '重播原交易 · ' : '确认 · ') +
-        (tron ? tronSteps[plan.step] : evmSteps[plan.step]);
+        (tron ? tronSteps[plan.step] : plan.sponsor ? '专户代付转出 USDT' : evmSteps[plan.step]);
     node('preview').append(tron ? tronDetails(plan) : evmDetails(plan));
     if (plan.replay) node('preview').append(textElement('code', '原交易 ' + plan.replay));
     if (tron && plan.replaces) node('preview').append(textElement('code', '已过期交易 ' + plan.replaces));
@@ -1439,29 +1659,37 @@ function renderEvm(summary: Summary, data: Extract<Result, {kind:'evmRecords'}>,
     page(`<section class="sheet sync">
         <div class="sheet-top"><button id="back" class="link">返回钱包</button><span class="tag">${accountNetwork(summary, false)}</span></div>
         <h1 tabindex="-1">${accountNetwork(summary, false)} 归集记录</h1>
-        <button class="secondary" id="feeAddress">查看专用 ETH 手续费账户</button><div id="feeInfo"></div>
-        <p class="note">请先查链。确认后可继续下一步，交易失败仍可能消耗 Gas。冲突请保留记录并人工复核。</p>
-        <label>可信 Ethereum JSON-RPC 节点<input type="url" id="nodeUrl" maxlength="2048" autocomplete="off"></label>
+        <p class="note">请先查链。确认后可继续下一步，交易失败仍可能收取手续费。冲突请保留记录并人工复核。</p>
+        <label>本次操作的节点网址（不保存）<input type="url" id="nodeUrl" maxlength="2048" autocomplete="off"></label>
         <div id="records"></div></section>`, 'open');
     node('back').onclick = () => wallet(summary);
-    node<HTMLInputElement>('nodeUrl').value = nodeUrl;
-    node('feeAddress').onclick = async () => {
-        const address = await send({ kind: 'evmFeeAddress' });
-        if (address?.kind !== 'evmFeeAddress') return;
-        node('feeInfo').replaceChildren(textElement('code', address.address),
-            textElement('small', summary.environment === 'mainnet' ? 'Ethereum 主网专户，仅限本保管方补费。' :
-                "m/44'/60'/4'/0/0　·　仅向此地址存入本保管方少量 Sepolia 测试 ETH，勿用作收款或总钱包。"));
-        node('feeInfo').className = 'scope';
-    };
+    connectionField(summary.environment === 'mainnet' ? 'ethereum-mainnet' : 'ethereum-sepolia', 'nodeUrl', nodeUrl);
     const labels = { unknown: '结果未知', pending: '等待最终确认', confirmed: '已确认', failed: '执行失败', conflict: '冲突 · 待复核' };
+    const cleanupLabels = { watching: '等待归集最终确认', waiting: '等待批量撤销', pending: '撤销中，等待链上核实',
+        cleared: '已撤销，后续到账可重新委托', conflict: '撤销状态异常，请复核' };
+    if (data.records.some(record => record.revocation)) {
+        const refresh = textElement('button', '刷新委托状态');
+        refresh.className = 'secondary';
+        refresh.onclick = () => evmHistory(summary, value('nodeUrl'));
+        node('records').before(refresh);
+    }
     for (const record of data.records) {
         const row = document.createElement('article');
-        row.append(textElement('strong', evmSteps[record.step] + '　·　' + labels[record.state]),
+        row.append(textElement('strong', (record.sponsor ? '专户代付转出 USDT' : evmSteps[record.step]) + '　·　' + labels[record.state]),
             textElement('small', record.created + '　·　' + (record.confirmations ?? 0) + ' 个确认' +
-                (record.fee ? '　·　实际 Gas ' + amount(record.fee, 'ETH') : '')), textElement('code', record.txid));
+                (record.fee ? '　·　实际手续费 ' + amount(record.fee, 'ETH') : '')), textElement('code', record.txid));
         if (record.blockHash) row.append(textElement('code', '区块 ' + record.height + '　' + record.blockHash));
+        const cleanup = record.revocation;
+        if (cleanup) {
+            row.append(textElement('strong', 'EIP-7702 委托 · ' + cleanupLabels[cleanup.state]));
+            if (cleanup.state === 'waiting' && cleanup.readyAt) {
+                row.append(textElement('small', '自 ' + localTime(cleanup.readyAt) + ' 起等待，同组满 10 个或首笔等待 10 分钟自动发起。'));
+            }
+            if (cleanup.txid) row.append(textElement('code', '撤销交易 ' + cleanup.txid));
+            if (cleanup.fee) row.append(textElement('small', '整批撤销费用 ' + amount(cleanup.fee, 'ETH')));
+        }
         const details = document.createElement('details');
-        details.append(textElement('summary', '查看来源、目标和 Gas 预算'), evmDetails(record));
+        details.append(textElement('summary', '查看地址和手续费'), evmDetails(record));
         row.append(textElement('span', merchantLabel(record.scope, record) + (record.scope.origin === 'local' ? '　·　索引 ' : '　·　渠道 #') +
             record.scope.binding.method_id + '　·　' + amount(record.units, record.step === 'token' ? 'USDT' : 'ETH')), details);
         const controls = document.createElement('div');
@@ -1472,7 +1700,7 @@ function renderEvm(summary: Summary, data: Extract<Result, {kind:'evmRecords'}>,
             action.className = 'secondary';
             action.onclick = async () => {
                 const url = value('nodeUrl');
-                if (!url) return notify('请先填入可信 Ethereum 节点。');
+                if (!url) return notify('请先选择以太坊节点。');
                 const result = await send({ kind, id: record.id, nodeUrl: url });
                 if (result?.kind === 'evmPreview') accountConfirm(summary, result.plan);
                 if (result?.kind === 'evmRecords') renderEvm(summary, result, url);
@@ -1480,7 +1708,11 @@ function renderEvm(summary: Summary, data: Extract<Result, {kind:'evmRecords'}>,
             controls.append(action);
         };
         button('evmCheck', '重新查链');
-        if (record.state === 'unknown') button('evmRetry', '核对并重播原交易');
+        if (record.state === 'unknown') {
+            if (record.sponsor && record.sponsor.deadline * 1000 <= Date.now()) {
+                row.append(textElement('strong', '转账指令已过期。请按原哈希查链，禁止重播。'));
+            } else button('evmRetry', '核对并重播原交易');
+        }
         if (record.next) button('evmNext', record.next === 'token' ? '继续转出代币' : '核对可回收余费');
         row.append(controls);
         node('records').append(row);
@@ -1490,6 +1722,7 @@ function renderEvm(summary: Summary, data: Extract<Result, {kind:'evmRecords'}>,
 }
 
 const tronSteps = {
+    create: '专户激活收款地址', delegateBandwidth: '委托带宽', reclaimBandwidth: '收回带宽委托',
     activate: '激活收款地址', fund: '补充 TRX', delegate: '委托能量', token: '转出 USDT-TRC20',
     reclaim: '收回能量委托', refund: '回收剩余 TRX',
 };
@@ -1501,7 +1734,226 @@ function trxInput(text: string, cap: bigint, whole = false): string | undefined 
     if (sun <= cap * 1000000n) return sun.toString();
 }
 
-async function tronSetup(summary: Summary, data: AddressPage, item: AddressPage['rows'][number]['item']): Promise<void> {
+function stakeLabel(action: Pick<StakePreview, 'step' | 'resource'>): string {
+    if (action.step === 'withdraw') return '提取全部到期款';
+    return (action.step === 'stake' ? '质押' : '解除质押') + ' · ' + (action.resource === 'energy' ? '能量' : '带宽');
+}
+
+function resourcePolicy(scope: Scope) {
+    const grant = mainnetAccess.get(scope.id);
+    const test = scope.binding.environment === 'testnet';
+    return { allowCreate: test || !!grant?.fund, waitForResources: true, maxFunding: '0',
+        maxDelegate: test || grant?.delegate ? tronMaxDelegate : '0',
+        maxBandwidth: test || grant?.bandwidth ? tronMaxDelegate : '0' };
+}
+
+async function openTron(summary: Summary, id?: string, url?: string, snapshot?: StakeResources): Promise<void> {
+    const result = await send({ kind: 'sources' });
+    if (result?.kind !== 'sources') return;
+    const scopes = result.sources.filter(s => !s.offline && s.binding.network.startsWith('tron-') &&
+        s.binding.asset === 'USDT' && s.timestamp !== new Date(0).toISOString());
+    const scope = id ? scopes.find(s => s.id === id) : scopes[0];
+    if (!scope) return notify('请先扫描 TRC20 收款地址，或在「钱包设置 → 地址与配对」中完成配对。');
+    resourceAccount(summary, scope, scopes, connections.get(scope.binding.network) ?? url ?? '', snapshot);
+}
+
+function resourceAccount(summary: Summary, scope: Scope, scopes: Scope[], url: string, data?: StakeResources): void {
+    page(`<section class="sheet sync" id="tronDashboard">
+        <div class="sheet-top"><button class="link" id="back">返回钱包</button><span class="tag">${accountNetwork(summary, true)}</span></div>
+        <div class="sheet-top"><h1 tabindex="-1">质押与资源管理</h1><button class="secondary" id="reloadTron">刷新</button></div>
+        <div id="tronScope"></div>
+        <div class="resource-summary" role="status">
+            <div><small>专户可用余额</small><strong id="trxBalance">—</strong></div>
+            <div><small>预计还能归集</small><strong id="trxCapacity">—</strong></div>
+        </div>
+        <p class="note" id="trxEstimate"></p>
+        <div class="sync-actions"><button id="tronAccess" class="link" hidden>主网授权</button>
+            <button class="link" id="tronOrders">查看收款地址</button><button class="link" id="tronRecords">归集记录</button></div>
+        <details id="connection"><summary>核对来源与查询专户</summary>
+        <div id="scopeInfo"></div>
+        <form id="form" autocomplete="off" spellcheck="false">
+            <label>本次操作的节点网址（不保存）<input id="nodeUrl" required type="url" maxlength="2048" placeholder="https://node.example.com"></label>
+            <p class="note">查询会向节点发送专户地址和最近的交易 ID。专户由同一保管方的 TRC20 来源共用。</p>
+            <button class="secondary" id="refreshResources">查询专户余额</button>
+        </form></details>
+        <div id="resourceStatus" role="status"></div>
+        <details id="resourceAdmin" hidden><summary>质押管理与资源明细</summary>
+        <div id="resourceDetail"></div>
+        <form id="stakeForm" autocomplete="off" hidden>
+            <div class="fee-fields">
+                <label>专户操作<select id="operation"><option value="stake">质押</option><option value="unstake">解除质押</option><option value="withdraw">提取全部到期款</option></select></label>
+                <label id="resourceField">资源<select id="resource"><option value="energy">能量</option><option value="bandwidth">带宽</option></select></label>
+                <label id="stakeField">数量（整数 TRX）<input id="stakeUnits" required inputmode="numeric" maxlength="15"></label>
+                <label>交易费用上限（TRX）<input id="stakeCost" required inputmode="decimal" maxlength="15" placeholder="最多 200"></label>
+            </div>
+            <p class="note" id="stakeNote"></p>
+            <button class="primary" id="stakePreview">核对专户操作</button>
+        </form></details>
+    </section>`, 'open');
+    const root = node('tronDashboard');
+    const name = (s: Scope) => (s.origin === 'local' ? '收款索引 ' : '渠道 #') + s.binding.method_id + ' · ' +
+        merchantLabel(s) + (s.origin === 'local' ? '' : ' · ' + s.origin);
+    if (scopes.length === 1) node('tronScope').textContent = name(scope);
+    else {
+        const select = document.createElement('select');
+        select.setAttribute('aria-label', '归集来源');
+        for (const source of scopes) select.add(new Option(name(source), source.id));
+        select.value = scope.id;
+        select.onchange = () => openTron(summary, select.value);
+        node('tronScope').append(select);
+    }
+    node('back').onclick = () => wallet(summary);
+    node('tronOrders').onclick = () => showPage(summary, { kind: 'syncPage', id: scope.id, page: 0, refresh: scope.origin !== 'local' },
+        () => openTron(summary, scope.id, url));
+    node('tronRecords').onclick = () => tronHistory(summary, url);
+    node('tronAccess').hidden = summary.environment !== 'mainnet';
+    node('tronAccess').onclick = () => mainnetSettings(summary);
+    node('scopeInfo').append(scopeInfo(scope));
+    const endpoint = node<HTMLInputElement>('nodeUrl');
+    connectionField(scope.binding.network, 'nodeUrl', url);
+    const connection = node<HTMLDetailsElement>('connection');
+    connection.open = !url;
+    const admin = node<HTMLDetailsElement>('resourceAdmin');
+    const status = node('resourceStatus');
+    const editor = node<HTMLFormElement>('stakeForm');
+    const estimate = node('trxEstimate');
+    endpoint.oninput = () => {
+        admin.hidden = editor.hidden = true;
+        node('trxCapacity').textContent = node('trxBalance').textContent = '—';
+        estimate.textContent = '请刷新专户余额。';
+        status.replaceChildren();
+    };
+    const query = async () => {
+        if (!endpoint.reportValidity()) return;
+        const nodeUrl = endpoint.value.trim();
+        estimate.textContent = '正在核实链上余额和可用资源…';
+        const result = await send({ kind: 'tronResources', id: scope.id, nodeUrl });
+        if (!root.isConnected) return;
+        if (result?.kind === 'tronResources') {
+            resourceAccount(summary, scope, scopes, nodeUrl, result.resources);
+        } else {
+            node('trxCapacity').textContent = node('trxBalance').textContent = '—';
+            estimate.textContent = '未获取到最新余额和可用笔数，请稍后刷新。';
+            connection.open = true;
+            admin.hidden = true;
+        }
+    };
+    form(query);
+    node('reloadTron').onclick = () => url && !connection.open ? openTron(summary, scope.id, url) : query();
+    if (url && (data?.latest?.state === 'pending' || data?.latest?.state === 'unknown')) {
+        const poll = async () => {
+            if (!root.isConnected) return;
+            if (!busy && !document.hidden && !connection.open && !admin.open && endpoint.value === url) await query();
+            if (root.isConnected) statusTimer = setTimeout(poll, 60000);
+        };
+        statusTimer = setTimeout(poll, 60000);
+    }
+    if (url && !data) void query();
+    if (!data) return;
+    const trx = (value: string) => amount(value, 'TRX');
+    const { latest, capacity } = data;
+    node('trxBalance').textContent = trx(data.sun);
+    node('trxCapacity').textContent = capacity?.count == null ? '暂不可估' : capacity.count + ' 笔';
+    estimate.textContent = capacity ? capacity.reason : '暂时无法估算，请刷新链上状态。';
+    status.append(textElement('small', 'TRX 专户地址'), textElement('code', data.feeAddress));
+    if (latest) {
+        const states = { pending: '等待固化', unknown: '结果未知', conflict: '冲突，需人工核对', expired: '已过期',
+            confirmed: '已确认', failed: '执行失败' };
+        status.append(textElement('p', stakeLabel(latest) + ' · ' + trx(latest.units) + ' · ' + states[latest.state]),
+            textElement('code', latest.txid));
+        if (['pending', 'unknown', 'conflict'].includes(latest.state)) {
+            node('trxCapacity').textContent = '待确认';
+            estimate.textContent = '专户交易待核实，暂不估算。';
+            status.append(textElement('p', '请稍后重新查链。交易核实前不重复提交，余额可能尚未更新。'));
+            return;
+        }
+    }
+    if (!data.active) {
+        status.append(textElement('p', '专户尚未激活，请先独立核实专户地址和网络。'));
+        return;
+    }
+    admin.hidden = false;
+    const detail = node('resourceDetail');
+    if (capacity) detail.append(textElement('p', '按每个新地址 ' + capacity.energyPerOrder.toLocaleString('zh-CN') +
+        ' 能量估算，含激活、委托及收回预留。多来源共用专户，未计入在途交易与资源恢复，执行前逐笔复核。'));
+    detail.append(sweepTotals([['可用余额', trx(data.sun)], ['可用能量', String(data.energy)],
+        ['质押或委托带宽 / 免费带宽', data.bandwidth + ' / ' + data.freeBandwidth]]));
+    const table = document.createElement('dl');
+    table.className = 'tron-resources';
+    for (const [name, units] of [['能量未委托质押', data.energyStaked], ['带宽未委托质押', data.bandwidthStaked],
+        ['可委托能量对应质押额', data.energyAvailable], ['可委托带宽对应质押额', data.bandwidthAvailable],
+        ['解质押等待中', data.withdrawing], ['已到期可提取', data.withdrawable]] as const) {
+        const row = document.createElement('div');
+        row.append(textElement('dt', name), textElement('dd', trx(units)));
+        table.append(row);
+    }
+    detail.append(table);
+    if (!mayContinue(scope) || (summary.environment === 'mainnet' && !mainnetAccess.get(scope.id)?.stake)) {
+        detail.append(textElement('p', '仅供查看。请先在主网授权中允许手动管理专户质押。'));
+        return;
+    }
+    const operation = node<HTMLSelectElement>('operation');
+    const resource = node<HTMLSelectElement>('resource');
+    const units = node<HTMLInputElement>('stakeUnits');
+    operation.onchange = () => {
+        const withdraw = operation.value === 'withdraw';
+        node('resourceField').hidden = node('stakeField').hidden = units.disabled = resource.disabled = withdraw;
+        node('stakeNote').textContent = withdraw ? '到期款将全部提回此专户，不能指定其他接收地址。'
+            : '解除质押后需等待 ' + data.delayDays + ' 天才可提取，可能影响投票。解质押时会同时提取已到期款。';
+    };
+    operation.dispatchEvent(new Event('change'));
+    editor.hidden = false;
+    editor.onsubmit = async event => {
+        event.preventDefault();
+        if (editor.hidden || endpoint.value !== url) return;
+        const step = operation.value;
+        if (step !== 'stake' && step !== 'unstake' && step !== 'withdraw') return;
+        if (step !== 'withdraw' && !/^[1-9]\d{0,14}$/.test(units.value)) return notify('数量请填写正整数 TRX。');
+        const maxCost = trxInput(value('stakeCost'), 200n);
+        if (!maxCost || maxCost === '0') return notify('费用上限须大于 0 且不超过 200 TRX。');
+        const result = await send({ kind: 'tronStakePlan', id: scope.id, nodeUrl: url, step, maxCost,
+            resource: step !== 'withdraw' && resource.value === 'bandwidth' ? 'bandwidth' : 'energy',
+            units: step === 'withdraw' ? '0' : String(BigInt(units.value) * 1000000n) });
+        if (result?.kind === 'tronStakePreview') confirmStake(summary, result.plan);
+    };
+}
+
+function confirmStake(summary: Summary, plan: StakePreview): void {
+    page(`<section class="sheet sync">
+        <div class="sheet-top"><button id="back" class="link">取消并返回专户</button><span class="tag">${accountNetwork(summary, true)}</span></div>
+        <h1 tabindex="-1" id="stakeTitle"></h1><div id="stakeDetails"></div>
+        <form id="form" autocomplete="off" spellcheck="false">
+            <label>再次输入完整 TRX 专户地址<input id="payer" required maxlength="34"></label>
+            <label>备份密码<input type="password" id="backupKey" required maxlength="512"></label>
+            <label id="phraseLabel">BIP39 附加口令<input type="password" id="extraKey" maxlength="512"></label>
+            <button class="primary" id="confirm">复查并确认签名</button>
+        </form>
+    </section>`, 'open');
+    node('stakeTitle').textContent = stakeLabel(plan);
+    node('stakeDetails').append(scopeInfo(plan.scope), textElement('code', plan.feeAddress),
+        sweepTotals([['数量', amount(plan.units, 'TRX')], ['预留带宽费', amount(plan.cost, 'TRX')], ['费用上限', amount(plan.maxCost, 'TRX')]]),
+        textElement('p', '可信节点 ' + plan.nodeUrl + ' · 有效至 ' + new Date(plan.expires).toLocaleTimeString()));
+    if (plan.step !== 'withdraw') node('stakeDetails').append(textElement('p',
+        '解质押将影响可用资源和投票，到期款会一并提取。新解质押款需等待 ' + plan.delayDays + ' 天。'));
+    node('phraseLabel').hidden = !summary.usesPassphrase;
+    node<HTMLInputElement>('extraKey').required = summary.usesPassphrase;
+    node('back').onclick = async () => {
+        const current = epoch;
+        await send({ kind: 'tronStakeCancel' });
+        if (current === epoch) await openTron(summary, plan.scope.id, plan.nodeUrl);
+    };
+    form(async () => {
+        const password = value('backupKey');
+        const passphrase = value('extraKey');
+        node<HTMLInputElement>('backupKey').value = node<HTMLInputElement>('extraKey').value = '';
+        if (value('payer') !== plan.feeAddress) return notify('专户地址不一致，请重新核对。');
+        node<HTMLButtonElement>('confirm').disabled = true;
+        const result = await send({ kind: 'tronStakeConfirm', id: plan.id, feeAddress: plan.feeAddress, password, passphrase });
+        if (result?.kind === 'tronResources') await openTron(summary, plan.scope.id, plan.nodeUrl, result.resources);
+    });
+}
+
+async function tronSetup(summary: Summary, data: AddressPage, item: AddressPage['rows'][number]['item'], back: () => void): Promise<void> {
     const fee = await send({ kind: 'tronFeeAddress' });
     if (fee?.kind !== 'tronFeeAddress') return;
     const { scope } = data;
@@ -1510,16 +1962,9 @@ async function tronSetup(summary: Summary, data: AddressPage, item: AddressPage[
         <h1 tabindex="-1">归集 USDT-TRC20</h1><div id="scopeInfo"></div>
         <form id="form" autocomplete="off" spellcheck="false">
             <label>独立总钱包地址<input id="target" required maxlength="64" placeholder="T 开头的 TRON 地址"></label>
-            <label>可信 TRON 节点<input id="nodeUrl" type="url" required maxlength="2048" placeholder="https://node.example.com"></label>
-            <div class="fee-fields tron-budgets">
-                <label>全程手续费上限（TRX）<input id="costBudget" required inputmode="decimal" maxlength="24" placeholder="最多 200">
-                    <small>含激活、带宽和能量消耗</small></label>
-                <label>补款上限（TRX）<input id="fundBudget" required inputmode="decimal" maxlength="24" value="0">
-                    <small>最多 100，含激活转账</small></label>
-                <label>能量委托上限（TRX）<input id="delegateBudget" required inputmode="numeric" maxlength="24" value="0">
-                    <small>按质押额计算，整数至多 10000</small></label>
-            </div>
-            <p class="note">补款和委托填 0 即禁用。核实来款后按需激活，优先使用可用能量及已有质押，再补一次 TRX 缺口。每笔需单独确认，不会新增质押。</p>
+            <label>本次操作的节点网址（不保存）<input id="nodeUrl" type="url" required maxlength="2048" placeholder="https://node.example.com"></label>
+            <label>全程手续费上限（TRX）<input id="costBudget" required inputmode="decimal" maxlength="24" placeholder="最多 200"></label>
+            <p class="note">专户按需激活地址、委托和收回资源。资源不足时等待，不向订单地址补 TRX。手动试转每步确认。</p>
             <p class="note">节点会收到地址与交易哈希，平台收到目标地址摘要。仅使用本保管方在当前网络的手续费账户。</p>
             <button class="primary" id="preview">核实来款并估算资源</button>
         </form></section>`, 'open');
@@ -1528,20 +1973,17 @@ async function tronSetup(summary: Summary, data: AddressPage, item: AddressPage[
         textElement('small', '本钱包专用 TRX 手续费及能量账户'), textElement('code', fee.address),
         textElement('small', '登记代币合约'), textElement('code', scope.binding.contract_address!));
     node('scopeInfo').append(info);
-    node<HTMLInputElement>('fundBudget').disabled = summary.environment === 'mainnet' && !mainnetAccess.get(scope.id)?.fund;
-    node<HTMLInputElement>('delegateBudget').disabled = summary.environment === 'mainnet' && !mainnetAccess.get(scope.id)?.delegate;
-    node('back').onclick = () => addressPage(summary, data);
+    node<HTMLInputElement>('target').value = desk?.target(scope) ?? '';
+    connectionField(scope.binding.network);
+    node<HTMLInputElement>('costBudget').value = decimalAmount(tronMaxCost, 6);
+    node('back').onclick = () => addressPage(summary, data, back);
     form(async () => {
         const target = value('target');
         if (!/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(target)) return notify('请填写完整的 TRON 总钱包地址。');
         const maxCost = trxInput(value('costBudget'), 200n);
-        const maxFunding = trxInput(value('fundBudget'), 100n);
-        const maxDelegate = trxInput(value('delegateBudget'), 10000n, true);
         if (!maxCost || maxCost === '0') return notify('手续费上限须大于 0 且不超过 200 TRX，最多 6 位小数。');
-        if (!maxFunding) return notify('补款上限为 0 至 100 TRX，最多 6 位小数。');
-        if (!maxDelegate) return notify('委托上限须为 0 至 10000 的整数 TRX。');
-        const result = await send({ kind: 'tronPlan', id: scope.id, ref: item.ref, target,
-            nodeUrl: value('nodeUrl'), maxCost, maxFunding, maxDelegate });
+        const nodeUrl = value('nodeUrl').trim();
+        const result = await send({ kind: 'tronPlan', id: scope.id, ref: item.ref, target, nodeUrl, maxCost, ...resourcePolicy(scope) });
         if (result?.kind === 'tronPreview') accountConfirm(summary, result.plan);
     });
 }
@@ -1550,6 +1992,10 @@ function tronCaution(plan: TronPreview): string {
     if (plan.replay) return '只重播原签名交易，不再签名。请核对交易 ID 和有效期。';
     if (plan.replaces) return '原交易已核实过期，本次会使用新引用区块重新签名。请重新核对金额、地址和预算。';
     switch (plan.step) {
+        case 'create': return '专户支付网络激活费，不向收款地址转入 TRX。' + (plan.waitForResources && !plan.energyRequired
+            ? '节点不支持未激活地址模拟，本步按保守估值预核，激活后必须通过实际模拟。' : '固化后从记录继续。');
+        case 'delegateBandwidth': return '使用专户已有质押委托带宽。固化后继续归集，结束时收回委托。';
+        case 'reclaimBandwidth': return '仅收回本任务的带宽委托。请继续核对剩余资源。';
         case 'activate': return '本笔仅转入 1 sun 激活地址，激活费用另计。固化后从记录继续。';
         case 'fund': return '只补本次预计的 TRX 缺口。交易固化后从记录继续转出代币。';
         case 'delegate': return '仅委托已有质押产生的能量。交易固化后继续归集，结束时请从记录收回委托。';
@@ -1561,9 +2007,9 @@ function tronCaution(plan: TronPreview): string {
 
 function tronDetails(plan: TronView): HTMLElement {
     const card = scopeInfo(plan.scope, plan);
-    const resource = plan.step === 'delegate' || plan.step === 'reclaim';
+    const resource = ['delegate', 'reclaim', 'delegateBandwidth', 'reclaimBandwidth'].includes(plan.step);
     card.append(textElement('small', resource ? '资源账户' : '本笔发送地址'), textElement('code', plan.from),
-        textElement('small', resource ? '能量使用地址' : '本笔接收地址'), textElement('code', plan.to));
+        textElement('small', resource ? '资源使用地址' : '本笔接收地址'), textElement('code', plan.to));
     if (plan.target !== plan.to) card.append(textElement('small', '原定总钱包'), textElement('code', plan.target));
     if (plan.step === 'token') card.append(textElement('small', '专用 TRX 手续费账户'), textElement('code', plan.feeAddress));
     card.append(textElement('small', '登记代币合约'), textElement('code', plan.contract), sweepTotals([
@@ -1581,14 +2027,18 @@ function tronDetails(plan: TronView): HTMLElement {
     metric('手续费账户余额', amount(plan.payerSun, 'TRX'));
     metric('此前已用费用', amount(plan.spent, 'TRX'));
     metric('已补款 / 上限', amount(plan.funded, 'TRX') + ' / ' + amount(plan.maxFunding, 'TRX'));
-    metric('已委托质押额 / 上限', amount(plan.delegated, 'TRX') + ' / ' + amount(plan.maxDelegate, 'TRX'));
+    metric('能量委托 / 上限', amount(plan.delegated, 'TRX') + ' / ' + amount(plan.maxDelegate, 'TRX'));
+    metric('带宽委托 / 上限', amount(plan.delegatedBandwidth ?? '0', 'TRX') + ' / ' + amount(plan.maxBandwidth ?? '0', 'TRX'));
+    metric('转币资源不足时', plan.waitForResources ? '等待恢复' : '按授权使用 TRX');
     metric('收款地址可用能量', String(plan.energy));
     if (plan.energyBudget) metric('转币预计能量 / 预留', plan.energyRequired + ' / ' + plan.energyBudget);
     if (plan.step === 'token') metric('合约 fee_limit', amount(plan.feeLimit, 'TRX'));
     metric('收款地址质押 / 免费带宽', plan.bandwidth + ' / ' + plan.freeBandwidth);
     metric('本笔预计带宽', String(plan.bandwidthRequired));
-    card.append(resources, textElement('small', '能量单价 ' + plan.energyPrice + ' sun　·　带宽单价 ' + plan.bandwidthPrice +
+    const details = document.createElement('details');
+    details.append(textElement('summary', '查看资源估算和委托明细'), resources, textElement('small', '能量单价 ' + plan.energyPrice + ' sun　·　带宽单价 ' + plan.bandwidthPrice +
         ' sun　·　引用区块 #' + plan.heightRef + '　·　交易有效至 ' + new Date(plan.expiration).toLocaleString()));
+    card.append(details);
     return card;
 }
 
@@ -1601,20 +2051,11 @@ function renderTron(summary: Summary, data: Extract<Result, { kind: 'tronRecords
     page(`<section class="sheet sync">
         <div class="sheet-top"><button id="back" class="link">返回钱包</button><span class="tag">${accountNetwork(summary, true)}</span></div>
         <h1 tabindex="-1">${accountNetwork(summary, true)} 归集记录</h1>
-        <button class="secondary" id="feeAddress">查看专用 TRX 手续费及能量账户</button><div id="feeInfo"></div>
         <p class="note">请先查链。等待固化后再继续，结果未知时只重播仍有效的原交易。停止后请依次核对能量委托和剩余补款，冲突需人工复核。</p>
-        <label>可信 TRON 节点<input type="url" id="nodeUrl" maxlength="2048" autocomplete="off" spellcheck="false"></label>
+        <label>本次操作的节点网址（不保存）<input type="url" id="nodeUrl" maxlength="2048" autocomplete="off" spellcheck="false"></label>
         <div id="records"></div></section>`, 'open');
     node('back').onclick = () => wallet(summary);
-    node<HTMLInputElement>('nodeUrl').value = nodeUrl;
-    node('feeAddress').onclick = async () => {
-        const address = await send({ kind: 'tronFeeAddress' });
-        if (address?.kind !== 'tronFeeAddress') return;
-        node('feeInfo').replaceChildren(textElement('code', address.address),
-            textElement('small', summary.environment === 'mainnet' ? 'TRON 主网专户，仅限本保管方补费与委托能量。' :
-                "m/44'/195'/2'/0/0　·　仅用于本保管方的 Shasta 测试 TRX 和质押资源。勿用作收款或总钱包。"));
-        node('feeInfo').className = 'scope';
-    };
+    connectionField(summary.environment === 'mainnet' ? 'tron-mainnet' : 'tron-shasta', 'nodeUrl', nodeUrl);
     const labels = { unknown: '结果未知', pending: '等待固化', confirmed: '已确认', failed: '执行失败',
         conflict: '冲突 · 待复核', expired: '已核实过期' };
     for (const record of data.records) {
@@ -1637,7 +2078,7 @@ function renderTron(summary: Summary, data: Extract<Result, { kind: 'tronRecords
             action.className = 'secondary';
             action.onclick = async () => {
                 const url = value('nodeUrl');
-                if (!url) return notify('请先填入可信 TRON 节点。');
+                if (!url) return notify('请先选择波场节点。');
                 const result = await send({ kind, id: record.id, nodeUrl: url });
                 if (result?.kind === 'tronPreview') accountConfirm(summary, result.plan);
                 if (result?.kind === 'tronRecords') renderTron(summary, result, url);
@@ -1655,59 +2096,51 @@ function renderTron(summary: Summary, data: Extract<Result, { kind: 'tronRecords
     else if (!data.records.length) node('records').append(textElement('p', '当前钱包还没有 ' + accountNetwork(summary, true) + ' 归集记录。'));
 }
 
-type AutoStatus = Extract<AutoResult, { kind: 'autoStatus' }>;
-
-function guarded(unattended = false, recovering = false): void {
+function guarded(_unattended = false, recovering = false, cleanupOnly = false, running = false, needsBackup = false): void {
     epoch++;
-    activeSources = 0;
-    unattendedActive = unattended || recovering;
+    desk?.destroy();
+    desk = undefined;
+    connections.clear();
+    mainnetAccess.clear();
     clearBusy();
-    const tag = recovering ? '主网 · 等待恢复' : unattended ? '主网 · 无人值守已开启' :
-        (mainnetAccess.size ? '主网' : '测试网') + ' · 自动归集运行中';
-    const message = recovering ? '正在等待原用户登录本机并解锁系统密钥库。设备和归集授权复核通过后，才会恢复自动归集。' :
-        unattended ? '已授权的无人值守归集在锁屏、关闭窗口后仍可运行。唤醒或登录原系统账户后，复核通过即自动恢复。' :
-        '本机仍在执行已授权的策略。授权结束、锁屏、休眠或退出时停止。';
-    page(`<section class="sheet">
-        <span class="tag">${tag}</span>
-        <h1 tabindex="-1">${recovering ? '等待恢复无人值守归集' : '钱包界面已锁定'}</h1>
-        <p>${message}已广播交易仍可能在链上确认。</p>
-        <button class="primary" id="stopAndLock">${unattendedActive ? '停止全部归集并清除自动恢复授权' : '停止自动归集并返回首页'}</button>
+    const tag = cleanupOnly ? '正在处理自动撤销' : '已保护';
+    const message = recovering ? '正在复核本机授权，请稍候。' :
+        needsBackup ? '请选择原钱包备份，输入备份密码和原附加口令。' :
+        '使用钱包备份密码解锁。同次运行无需重新选择文件。';
+    page(`<section class="sheet locked">
+        <div class="keyhole">${glyph('lock')}</div>
+        <h1 tabindex="-1">钱包界面已锁定</h1>
+        <span class="tag">${tag}</span><p>${message}</p>
+        ${recovering ? '' : '<form id="form" autocomplete="off">' + passwordField('unlockPassword', '钱包密码') +
+            (needsBackup ? passphrase(false) : '') + '<button class="primary" id="unlockView">解锁钱包</button></form>'}
+        <button class="link danger" id="stopAndLock">${running ? '紧急停止签名并返回首页' : '关闭当前钱包'}</button>
     </section>`, 'home');
-    if (unattendedActive) {
-        const state = node('mainnetState');
-        state.textContent = recovering ? '主网 · 复核前暂停归集' : '主网 · 自动归集已授权';
-        state.classList.add('live');
+    if (!recovering) {
+        node('unlockPassword').focus();
+        form(async () => {
+            const password = value('unlockPassword');
+            const extra = needsBackup ? value('passphrase') : '';
+            for (const input of view.querySelectorAll<HTMLInputElement>('input[type=password]')) input.value = '';
+            const result = await send({ kind: 'unlockView', password, ...(needsBackup ? { passphrase: extra } : {}) });
+            if (result?.kind === 'opened') await showOpened(result.summary);
+            else node('unlockPassword')?.focus();
+        });
     }
     node('stopAndLock').onclick = lock;
+    finishSensitive();
 }
 
-function feeAsset(scope: Scope): string {
-    const { network, asset } = scope.binding;
-    return network.startsWith('tron-') ? 'TRX' : network.startsWith('ethereum-') ? 'ETH' : asset;
-}
-
-function autoEligible(scope: Scope): boolean {
-    return !scope.offline && (scope.binding.environment === 'testnet' || mainnetAccess.get(scope.id)?.auto === true)
-        && Object.hasOwn(autoNetworks, scope.binding.network);
-}
-
-const autoNetworks: Record<string, string> = {
+const networkNames: Record<string, string> = {
     'bitcoin-mainnet': 'Bitcoin 主网', 'litecoin-mainnet': 'Litecoin 主网',
     'ethereum-mainnet': 'Ethereum 主网', 'tron-mainnet': 'TRON 主网',
     'bitcoin-testnet': 'Bitcoin Testnet3', 'litecoin-testnet': 'Litecoin Testnet',
     'ethereum-sepolia': 'Ethereum Sepolia', 'tron-shasta': 'TRON Shasta',
 };
 
-async function autoCenter(summary: Summary): Promise<void> {
-    if (summary.environment === 'mainnet' && ![...mainnetAccess.values()].some(p => p.auto)) return;
-    const data = await send({ kind: 'autoStatus' });
-    if (data?.kind === 'autoStatus') renderAuto(summary, data);
-}
-
-function autoSwitch(text: string, checked: boolean, name: string): HTMLButtonElement {
+function permissionSwitch(text: string, checked: boolean, name: string): HTMLButtonElement {
     const control = document.createElement('button');
     control.type = 'button';
-    control.className = 'auto-switch';
+    control.className = 'secondary';
     control.setAttribute('role', 'switch');
     control.setAttribute('aria-label', name);
     control.setAttribute('aria-checked', String(checked));
@@ -1717,395 +2150,4 @@ function autoSwitch(text: string, checked: boolean, name: string): HTMLButtonEle
 
 function localTime(time: number): string {
     return time > 0 ? new Date(time).toLocaleString('zh-CN', { hour12: false }) : '—';
-}
-
-function autoDetails(scope: Scope, settings: AutoSettings): HTMLElement {
-    const { asset, contract_address } = scope.binding;
-    const fee = feeAsset(scope);
-    const details = document.createElement('dl');
-    details.className = 'tron-resources';
-    const show = (label: string, value: string, full = false) => {
-        const cell = document.createElement('div');
-        if (full) cell.className = 'full';
-        cell.append(textElement('dt', label), textElement('dd', value));
-        details.append(cell);
-    };
-    show('授权总钱包', settings.target, true);
-    show('可信节点', settings.nodeUrl, true);
-    if (contract_address) show('登记合约', contract_address, true);
-    show('最低归集额', amount(settings.minimum, asset));
-    show('单笔 / 每日限额', amount(settings.maxAmount, asset) + ' / ' + amount(settings.dailyAmount, asset));
-    show('单笔 / 每日费用', amount(settings.maxCost, fee) + ' / ' + amount(settings.dailyCost, fee));
-    show('费用占比上限', decimalAmount(String(settings.maxFeeBps), 2) + '%（' + settings.maxFeeBps + ' 基点）');
-    if (asset === 'USDT') {
-        show('单次 / 每日补款', amount(settings.maxFunding, fee) + ' / ' + amount(settings.dailyFunding, fee));
-        show('每 ' + fee + ' 费用折算价', amount(settings.nativePrice, 'USDT'));
-        if (fee === 'TRX') show('可委托质押额', amount(settings.maxDelegate, fee));
-    }
-    if (settings.maxRate) show('最高费率', settings.maxRate + (asset === 'BTC' ? ' sat/vB' : ' litoshi/vB'));
-    show('确认数下限', String(settings.confirmations));
-    const mode = settings.durationMinutes === 'unattended' ? '无人值守' :
-        settings.durationMinutes === 'continuous' ? '持续运行' : '限时 ' + settings.durationMinutes + ' 分钟';
-    show('检查间隔 / 运行模式', settings.intervalMinutes + ' 分钟 / ' + mode);
-    return details;
-}
-
-function updateAutoState(rows: AutoStatus['rows']): void {
-    activeSources = rows.filter(row => row.enabled).length;
-    unattendedActive = rows.some(row => row.enabled && row.settings?.durationMinutes === 'unattended');
-}
-
-function renderAuto(summary: Summary, data: AutoStatus): void {
-    const rows = data.rows.filter(row => autoEligible(row.scope));
-    updateAutoState(rows);
-    page(`<section class="sheet sync auto" id="autoDashboard">
-        <div class="sheet-top"><button id="back" class="link">返回钱包</button><span class="tag">${summary.environment === 'mainnet' ? '主网真实资金' : '仅测试网'}</span></div>
-        <div class="sheet-top"><h1 tabindex="-1">自动归集</h1><button class="secondary stop" id="stopAll">全部关闭</button></div>
-        <strong id="autoSummary" role="status"></strong>
-        <p>每个来源默认关闭。独立钱包只扫描授权范围，后台无法停止独立归集。代理与商户的主网钱包长期配对后，还需在后台允许自动归集。先向同一总钱包成功手动归集，再试运行并授权。手动转出或更换配对前请全部关闭，已广播的交易无法撤回。</p>
-        <div class="sync-actions"><button id="refreshAuto" class="secondary">刷新状态</button>
-            <button id="autoSources" class="link">管理地址来源</button><button id="exportAuto" class="link">导出脱敏异常清单</button>
-        </div>
-        <div id="autoAlerts" role="status"></div>
-        <div id="autoRows"></div>
-    </section>`, 'open');
-    node('back').onclick = () => wallet(summary);
-    node('autoSources').onclick = () => sync(summary);
-    node('refreshAuto').onclick = () => autoCenter(summary);
-    node('exportAuto').onclick = async () => {
-        const result = await send({ kind: 'autoExport' });
-        if (result?.kind === 'autoExported') notify('已导出 ' + result.count + ' 条脱敏记录。', true);
-    };
-    async function stop(level: 'scope' | 'network' | 'all', id: string) {
-        const generation = epoch;
-        const result = await send({ kind: 'autoStop', level, id });
-        if (generation !== epoch) return;
-        if (result?.kind === 'autoStatus') renderAuto(summary, result);
-        else await autoCenter(summary);
-    }
-    const stopAll = node<HTMLButtonElement>('stopAll');
-    stopAll.disabled = !activeSources;
-    stopAll.onclick = () => stop('all', '');
-    node('autoSummary').textContent = activeSources ? activeSources + ' 个来源已开启 · 每日额度按 UTC 统计' : '自动归集已关闭';
-    if (unattendedActive) {
-        node('autoAlerts').append(textElement('p', '无人值守归集在锁屏和关闭窗口后继续运行。关闭对应来源会同时清除该来源的自动恢复授权。'));
-    }
-    if (data.warnings.length) {
-        const alerts = document.createElement('details');
-        alerts.id = 'warningList';
-        alerts.append(textElement('summary', '最近运行提醒 · ' + data.warnings.length + ' 条'));
-        const entries = document.createElement('ul');
-        for (const message of data.warnings) entries.append(textElement('li', message));
-        alerts.append(entries);
-        node('autoAlerts').append(alerts);
-    }
-    const list = node('autoRows');
-    if (!rows.length) list.append(textElement('p', '请先扫描本机地址或同步后台地址，再为来源设置自动归集。'));
-    const networks = new Set(rows.map(row => row.scope.binding.network));
-    for (const network of networks) {
-        const scopes = rows.filter(row => row.scope.binding.network === network);
-        const header = document.createElement('div');
-        header.className = 'sheet-top group';
-        header.append(textElement('h2', autoNetworks[network]!));
-        if (scopes.some(row => row.enabled)) {
-            const disable = textElement('button', '关闭此网络');
-            disable.className = 'link stop';
-            disable.setAttribute('aria-label', '关闭 ' + network + ' 网络的自动归集');
-            disable.onclick = () => stop('network', network);
-            header.append(disable);
-        }
-        list.append(header);
-        for (const row of scopes) {
-            const { scope, enabled, settings } = row;
-            const { asset, method_id } = scope.binding;
-            const fee = feeAsset(scope);
-            const card = scopeInfo(scope);
-            card.append(textElement('small', '告警引用 #' + scope.id.slice(0, 10)));
-            const title = label(network, asset) + (scope.origin === 'local' ? ' 索引 ' : ' 渠道 #') + method_id + ' ' + merchantLabel(scope) + ' 自动归集';
-            const toggle = autoSwitch(enabled ? '已开启' : '已关闭', enabled, title);
-            toggle.disabled = !enabled && readOnlyMainnet(scope);
-            toggle.onclick = () => enabled ? stop('scope', scope.id) : autoSetup(summary, scope, settings);
-            const status = document.createElement('div');
-            status.className = 'sheet-top';
-            const runtime = settings?.durationMinutes === 'unattended' ? '无人值守已开启 · 登录后自动恢复' :
-                row.expires === null ? '持续运行中 · 每日额度按 UTC 统计' : '授权至 ' + localTime(row.expires);
-            status.append(textElement('strong', enabled ? runtime : '设置策略并试运行后开启'), toggle);
-            card.append(status);
-            if (row.message && row.message !== '自动归集已关闭。') card.append(textElement('span', row.message));
-            if (settings) {
-                card.append(textElement('small', '总钱包'), textElement('code', settings.target),
-                    sweepTotals([['待处理 · ' + row.pending + ' 笔', amount(row.pendingUnits, asset)],
-                        ['今日预占', amount(row.usedAmount, asset)], ['今日预占费用', amount(row.usedCost, fee)]]));
-                if (asset === 'USDT') {
-                    card.append(textElement('span', '今日预占补款 ' + amount(row.usedFunding, fee) + ' · 已补费待转出 ' + row.funded + ' 笔'));
-                }
-                const details = document.createElement('details');
-                details.id = 'policy-' + scope.id;
-                details.append(textElement('summary', '查看策略与检查记录'), autoDetails(scope, settings),
-                    textElement('small', '上次同步 ' + localTime(row.checked) + '　下次检查 ' + localTime(row.next)),
-                    textElement('small', '在途任务开始 ' + localTime(row.oldest) + '　上次转出确认 ' + localTime(row.lastConfirmed) +
-                        '　连续失败 ' + row.failures + ' 次'));
-                card.append(details);
-            }
-            list.append(card);
-        }
-    }
-    if (activeSources) {
-        const current = node('autoDashboard');
-        async function refresh() {
-            if (!current.isConnected) return;
-            if (!busy && !document.hidden) {
-                try {
-                    const result = await window.wallet.request({ kind: 'autoStatus' });
-                    if (!current.isConnected) return;
-                    if (busy) {
-                        statusTimer = setTimeout(refresh, 15000);
-                        return;
-                    }
-                    if (result.kind === 'guarded') return guarded(result.unattended, result.recovering);
-                    if (result.kind === 'locked') return reset();
-                    if (result.kind === 'autoStatus' && JSON.stringify(data) !== JSON.stringify(result)) {
-                        const open = [...current.querySelectorAll('details[open]')].map(item => item.id);
-                        const focused = document.activeElement;
-                        const buttons = [...current.querySelectorAll('button')];
-                        const index = buttons.findIndex(button => button === focused);
-                        const top = window.scrollY;
-                        renderAuto(summary, result);
-                        for (const id of open) node(id)?.setAttribute('open', '');
-                        const replacement = view.querySelectorAll('button')[index];
-                        if (replacement && replacement.getAttribute('aria-label') === focused?.getAttribute('aria-label')) {
-                            replacement.focus({ preventScroll: true });
-                        }
-                        window.scrollTo(0, top);
-                        return;
-                    }
-                } catch {
-                    if (current.isConnected) notify('无法刷新运行状态。需要立即停止时，请锁定钱包。');
-                }
-            }
-            if (current.isConnected) statusTimer = setTimeout(refresh, 15000);
-        }
-        statusTimer = setTimeout(refresh, 15000);
-    }
-}
-
-function autoSetup(summary: Summary, scope: Scope, saved: AutoSettings | null): void {
-    if (!autoEligible(scope)) return;
-    const { asset, contract_address } = scope.binding;
-    const token = asset === 'USDT';
-    const fee = feeAsset(scope);
-    const utxo = asset === 'BTC' || asset === 'LTC';
-    const feeUnit = utxo ? (asset === 'BTC' ? 'sat' : 'litoshi') : fee;
-    const feePrecision = utxo ? 0 : precisionFor(fee);
-    page(`<section class="sheet sync auto">
-        <div class="sheet-top"><button id="back" class="link">返回自动归集</button><span class="tag">设置策略 · 1 / 2</span></div>
-        <h1 tabindex="-1">设置自动归集策略</h1>
-        <div id="scopeInfo"></div>
-        <form id="form" autocomplete="off" spellcheck="false">
-            <label>独立总钱包地址<input id="target" required maxlength="90" placeholder="请输入此来源已完成手动归集的总钱包"></label>
-            <label><span id="nodeLabel"></span><input id="nodeUrl" type="url" required maxlength="2048" placeholder="https://node.example.com"></label>
-            <fieldset><legend>归集金额</legend><div id="limits" class="fee-fields"></div></fieldset>
-            <fieldset><legend>费用限制</legend><div id="costs" class="fee-fields"></div>
-                <p class="note" id="costHint"></p></fieldset>
-            <fieldset id="funding"><legend>手续费账户授权</legend><div id="funds" class="fee-fields"></div>
-                <p class="note" id="fundHint"></p></fieldset>
-            <fieldset id="runModes" hidden>
-                <legend>运行模式</legend>
-                <div class="radio">
-                    <label><input type="radio" name="mode" id="timed" aria-describedby="modeHint" checked>限时运行</label>
-                    <label><input type="radio" name="mode" id="continuous" aria-describedby="modeHint">持续运行</label>
-                    <label><input type="radio" name="mode" id="unattended" aria-describedby="modeHint">无人值守</label>
-                </div>
-                <p id="modeHint" class="note" role="status"></p>
-            </fieldset>
-            <fieldset><legend>检查与授权</legend><div id="timing" class="fee-fields"></div></fieldset>
-            <p class="note">每日限额按 UTC 预占。试运行会发送核查请求，不签名、不广播、不占用额度。</p>
-            <button class="primary" id="trial">仅试运行</button>
-        </form>
-    </section>`, 'open');
-    node('back').onclick = () => autoCenter(summary);
-    const info = scopeInfo(scope);
-    if (permanentPairing(scope)) info.append(textElement('small', scopeTiming(scope)));
-    if (scope.binding.merchant_id === 'channel') info.append(textElement('strong', '全渠道共用一个总钱包和每日额度。授权期内新增商户自动纳入。'));
-    if (contract_address) info.append(textElement('small', '登记代币合约'), textElement('code', contract_address));
-    node('scopeInfo').append(info);
-    node('nodeLabel').textContent = utxo ? '可信 Esplora 节点' : fee === 'TRX' ? '可信 TRON 节点' : '可信 Ethereum JSON-RPC 节点';
-    node<HTMLInputElement>('target').value = saved?.target ?? '';
-    node<HTMLInputElement>('nodeUrl').value = saved?.nodeUrl ?? '';
-    const inputs = new Map<keyof AutoSettings, { title: string; precision: number; min: bigint; max?: bigint }>();
-    const field = (group: string, key: keyof AutoSettings, title: string, precision: number,
-        fallback = '', min = 1n, max?: bigint) => {
-        const label = document.createElement('label');
-        const input = document.createElement('input');
-        input.id = key;
-        input.required = true;
-        input.inputMode = precision ? 'decimal' : 'numeric';
-        input.maxLength = 80;
-        if (max && fallback === '') input.placeholder = '最多 ' + decimalAmount(String(max), precision);
-        input.value = saved && (key !== 'durationMinutes' || typeof saved.durationMinutes === 'number')
-            ? decimalAmount(String(saved[key]), precision) : fallback;
-        if (summary.environment === 'mainnet' && (key === 'maxDelegate' ? !mainnetAccess.get(scope.id)?.delegate :
-            ['maxFunding', 'dailyFunding'].includes(key) && !mainnetAccess.get(scope.id)?.fund)) {
-            input.disabled = true;
-            input.value = '0';
-        }
-        label.append(title, input);
-        node(group).append(label);
-        inputs.set(key, { title, precision, min, ...(max ? { max } : {}) });
-    };
-    field('limits', 'minimum', '最低归集额（' + asset + '）', precisionFor(asset));
-    field('limits', 'maxAmount', '单笔上限（' + asset + '）', precisionFor(asset));
-    field('limits', 'dailyAmount', '每日上限（' + asset + '）', precisionFor(asset));
-    field('costs', 'maxCost', '单笔费用上限（' + feeUnit + '）', feePrecision, '', 1n,
-        utxo ? 100000000n : fee === 'ETH' ? 100000000000000000n : 200000000n);
-    field('costs', 'dailyCost', '每日费用上限（' + feeUnit + '）', feePrecision);
-    field('costs', 'maxFeeBps', '费用占比上限（%）', 2, '1', 1n, 500n);
-    if (utxo) field('costs', 'maxRate', '最高费率（' + feeUnit + '/vB）', 0, '', 1n, 100000n);
-    if (token) field('costs', 'nativePrice', '每 ' + fee + ' 折算价（USDT）', 6);
-    node('costHint').textContent = '按单笔费用上限计算占比，范围 0.01% 至 5%。' +
-        (token ? '费用按填写的单价折算，价格变动时请关闭并重设。' : '从来款中扣除网络费。');
-    node('funding').hidden = !token;
-    if (token) {
-        field('funds', 'maxFunding', '单次补款上限（' + fee + '）', feePrecision, '0', 0n,
-            fee === 'ETH' ? 50000000000000000n : 100000000n);
-        field('funds', 'dailyFunding', '每日补款上限（' + fee + '）', feePrecision, '0', 0n);
-        if (fee === 'TRX') field('funds', 'maxDelegate', '委托质押额上限（TRX）', 6, '0', 0n, 10000000000n);
-        node('fundHint').textContent = '每个地址最多补一次缺口，填 0 禁用。' + (fee === 'TRX'
-            ? '补款包含激活转账。委托按已有质押的整数 TRX 计算，最高 10,000，填 0 不委托。' : '');
-    }
-    const depth = summary.environment === 'testnet' ? 1 : asset === 'BTC' ? 6 : fee === 'TRX' ? 20 : 12;
-    field('timing', 'confirmations', '最少确认数', 0, String(Math.max(depth, utxo ? 3 : 20)), BigInt(depth), 100000n);
-    field('timing', 'intervalMinutes', '检查间隔（1 至 60 分钟）', 0, '5', 1n, 60n);
-    field('timing', 'durationMinutes', '授权时长（5 至 1440 分钟）', 0, '60', 5n, 1440n);
-    const modes = node<HTMLFieldSetElement>('runModes');
-    const continuous = node<HTMLInputElement>('continuous');
-    const unattended = node<HTMLInputElement>('unattended');
-    const duration = node<HTMLInputElement>('durationMinutes');
-    const eligible = permanentPairing(scope) || (scope.origin === 'local' && summary.environment === 'mainnet');
-    unattended.parentElement!.hidden = unattended.disabled = !permanentPairing(scope);
-    modes.hidden = modes.disabled = !eligible;
-    if (eligible && saved?.durationMinutes === 'continuous') continuous.checked = true;
-    if (permanentPairing(scope) && saved?.durationMinutes === 'unattended') unattended.checked = true;
-    function updateDuration(): void {
-        duration.disabled = eligible && (continuous.checked || unattended.checked);
-        duration.parentElement!.hidden = duration.disabled;
-        const hint = node('modeHint');
-        hint.classList.toggle('risk-note', unattended.checked);
-        hint.textContent = unattended.checked
-            ? '仅建议在专用电脑开启。锁屏或关闭窗口后继续归集。登录原系统账户后自动启动，复核通过即恢复，无需再输入钱包密码。'
-            : (continuous.checked ? '不设 24 小时上限。' : '在下方设置时长，到期自动停止。') +
-                '最小化时继续运行。系统锁屏、休眠或退出后需手动重新开启。';
-    }
-    modes.onchange = updateDuration;
-    updateDuration();
-
-    form(async () => {
-        const values = new Map<keyof AutoSettings, string>();
-        const reject = (id: string, message: string) => {
-            node(id).focus();
-            notify(message);
-        };
-        const mode = !eligible ? null : unattended.checked ? 'unattended' : continuous.checked ? 'continuous' : null;
-        for (const [key, { title, precision, min, max }] of inputs) {
-            if (mode && key === 'durationMinutes') continue;
-            const text = value(key);
-            const [whole, part = ''] = text.split('.');
-            if (!/^(0|[1-9]\d*)(?:\.\d+)?$/.test(text) || part.length > precision) {
-                return reject(key, title + (precision ? '最多可填 ' + precision + ' 位小数。' : '需填写整数。'));
-            }
-            const units = BigInt(whole! + part.padEnd(precision, '0'));
-            if (units < min || (max && units > max)) return reject(key, title + '应' + (max
-                ? '在 ' + decimalAmount(String(min), precision) + ' 至 ' + decimalAmount(String(max), precision) + ' 之间。'
-                : '大于零。'));
-            if (key === 'maxDelegate' && units % 1000000n !== 0n) return reject(key, '委托质押额需填写整数 TRX。');
-            values.set(key, String(units));
-        }
-        const units = (key: keyof AutoSettings) => values.get(key) ?? '0';
-        for (const [low, high] of [['minimum', 'maxAmount'], ['maxAmount', 'dailyAmount'],
-            ['maxCost', 'dailyCost'], ['maxFunding', 'dailyFunding']] as const) {
-            if (BigInt(units(low)) > BigInt(units(high))) {
-                return reject(high, inputs.get(high)!.title + '不能低于' + inputs.get(low)!.title + '。');
-            }
-        }
-        const settings: AutoSettings = {
-            target: value('target'), nodeUrl: value('nodeUrl'), minimum: units('minimum'), maxAmount: units('maxAmount'),
-            dailyAmount: units('dailyAmount'), maxCost: units('maxCost'), dailyCost: units('dailyCost'),
-            maxFunding: units('maxFunding'), dailyFunding: units('dailyFunding'), maxDelegate: units('maxDelegate'),
-            nativePrice: units('nativePrice'), maxFeeBps: Number(units('maxFeeBps')), maxRate: Number(units('maxRate')),
-            confirmations: Number(units('confirmations')), intervalMinutes: Number(units('intervalMinutes')),
-            durationMinutes: mode ?? Number(units('durationMinutes')),
-        };
-        const result = await send({ kind: 'autoTrial', id: scope.id, settings });
-        if (result?.kind === 'autoTrial' && result.trial.policy.scope.id === scope.id) autoConfirm(summary, result.trial);
-    });
-}
-
-function autoConfirm(summary: Summary, trial: AutoTrial): void {
-    const { policy, example } = trial;
-    const { scope } = policy;
-    const unattended = policy.durationMinutes === 'unattended';
-    const fee = feeAsset(scope);
-    const steps: Record<string, string> = { ...tronSteps, token: '转出', fund: '补充', refund: '回收' };
-    page(`<section class="sheet sync auto">
-        <div class="sheet-top"><button id="back" class="link">修改策略</button><span class="tag">试运行 · 2 / 2</span></div>
-        <h1 tabindex="-1">核对自动归集授权</h1>
-        <p>仅试运行，尚未开启。请核对来源、唯一总钱包、费用和授权期限。</p>
-        <div id="preview"></div>
-        <p id="trialMessage" role="status"></p>
-        <button id="cancelAuto" class="link">取消并返回自动归集</button>
-        <form id="form" autocomplete="off" spellcheck="false" hidden>
-            <label>再次输入完整总钱包地址<input id="target" required maxlength="90"></label>
-            <label>备份密码<input type="password" id="backupKey" required maxlength="512"></label>
-            <label id="phraseLabel">BIP39 附加口令<input type="password" id="extraKey" maxlength="512"></label>
-            ${unattended ? `<p class="note risk-note" id="storageRisk">系统密钥库将保护本机保存的归集签名密钥。设备或系统账户被入侵可能导致资金损失，请使用专用电脑。手动停止将清除自动恢复授权。</p>
-            <label class="agree"><input type="checkbox" id="allowRecovery" aria-describedby="storageRisk" required>允许锁屏后继续归集，并在登录原系统账户后免钱包密码恢复归集。</label>` :
-            '<p class="note">开启后无需逐笔确认。最小化或界面闲置锁定时仍会执行。手动锁定钱包、系统锁屏、休眠、退出或到期即停止，重启后需重新授权。</p>'}
-        </form>
-    </section>`, 'open');
-    node('back').onclick = () => autoSetup(summary, scope, policy);
-    node('cancelAuto').onclick = () => autoCenter(summary);
-    const card = scopeInfo(scope);
-    card.append(textElement('small', '来源指纹 ' + scope.binding.source_fingerprint.slice(0, 16) + '　策略版本 ' + policy.version.slice(0, 12)));
-    if (trial.feeAddress) card.append(textElement('small', fee + ' 手续费账户'), textElement('code', trial.feeAddress));
-    card.append(autoDetails(scope, policy), textElement('strong', unattended ?
-        '无人值守 · 后台常驻，锁屏后继续归集，登录系统后自动复核并恢复' :
-        policy.expires === null ? '持续运行 · 不设到期时间，锁定或退出后需重新开启' : '授权最晚至 ' + localTime(policy.expires)),
-        sweepTotals([['待归集', trial.count + ' 笔'], ['合计', amount(trial.units, scope.binding.asset)],
-            ['手动归集核验', trial.verified ? '通过' : '未通过']]));
-    if (example) {
-        if (example.merchant_id) card.append(textElement('span', merchantLabel(scope, example)));
-        const unit = ['fund', 'activate', 'delegate', 'reclaim', 'refund'].includes(example.step) ? fee : scope.binding.asset;
-        card.append(textElement('span', '样例首步 · ' + (steps[example.step] ?? '归集') + ' ' +
-            amount(example.units, unit) + '　费用 ' + amount(example.cost, fee)));
-    }
-    node('preview').append(card);
-    node('trialMessage').textContent = trial.message || (trial.verified ? '' : '请先完成本来源到同一总钱包的手动归集并查链确认。');
-    if (!trial.verified) return;
-    const fields = node<HTMLFormElement>('form');
-    fields.hidden = false;
-    fields.onsubmit = event => event.preventDefault();
-    node('phraseLabel').hidden = !summary.usesPassphrase;
-    node<HTMLInputElement>('extraKey').required = summary.usesPassphrase;
-    const action = unattended ? '授权并开启无人值守归集' : '开启自动归集';
-    const enable = autoSwitch(action, false, action);
-    enable.id = 'enableAuto';
-    const previewExpiry = policy.issuedAt + 180000;
-    const deadline = policy.expires === null ? previewExpiry : Math.min(policy.expires, previewExpiry);
-    fields.append(textElement('small', '本次试运行可在 ' + localTime(deadline) + ' 前授权。'), enable);
-    enable.onclick = async () => {
-        if (!fields.reportValidity()) return;
-        const target = value('target');
-        const password = value('backupKey');
-        const passphrase = value('extraKey');
-        node<HTMLInputElement>('backupKey').value = node<HTMLInputElement>('extraKey').value = '';
-        node<HTMLInputElement>('target').value = '';
-        if (target !== policy.target) return notify('总钱包地址与本次试运行不一致。');
-        if (Date.now() >= deadline) return notify('授权窗口已过期，请返回策略重新试运行。');
-        const result = await send({ kind: 'autoEnable', id: trial.id, target, password, passphrase });
-        if (result?.kind === 'autoStatus') renderAuto(summary, result);
-        else if (fields.isConnected) {
-            fields.hidden = true;
-            node('trialMessage').textContent = '未收到开启确认，请先返回查看运行状态。再次授权前需重新试运行。';
-        }
-    };
 }

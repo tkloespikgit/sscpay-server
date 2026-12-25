@@ -2,9 +2,14 @@ import type { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import type { AutoPolicy, AutoSettings } from './auto-types.js';
 import { settingsOf } from './auto-policy.js';
+import { unattendedGrantFormat } from './collection-mode.js';
 import { hash, ref, valid } from './sync-protocol.js';
 import type { SecretStorage } from './sync.js';
 import { InputError } from './wallet.js';
+
+// Ignore legacy vault records before any OS key request. The same version is
+// authenticated inside the envelope, independently of this lookup prefix.
+const grantPrefix = Buffer.from(unattendedGrantFormat + '\0');
 
 export interface AutoWork {
     ref: string;
@@ -24,6 +29,7 @@ export interface AutoAccount {
     settings: AutoSettings;
     usage: Usage;
     work: AutoWork | null;
+    waiting?: AutoWork[];
     checked: number;
     lastConfirmed: number;
     count: number;
@@ -57,8 +63,9 @@ export function usageOf(account?: AutoAccount): Usage {
 }
 
 export function accountFor(policy: AutoPolicy, previous?: AutoAccount): AutoAccount {
-    if (previous?.work && previous.version !== policy.version) throw new InputError('请先用原策略核对未完成的自动任务。');
+    if ((previous?.work || previous?.waiting?.length) && previous.version !== policy.version) throw new InputError('请先用原策略核对未完成的自动任务。');
     return { version: policy.version, settings: settingsOf(policy), usage: usageOf(previous), work: previous?.work ?? null,
+        ...(previous?.waiting?.length ? { waiting: previous.waiting } : {}),
         checked: previous?.checked ?? 0, lastConfirmed: previous?.lastConfirmed ?? 0, count: previous?.count ?? 0,
         units: previous?.units ?? '0', failures: 0, message: '已开启，等待下一轮核对' };
 }
@@ -77,7 +84,7 @@ export function allocation(policy: AutoPolicy, account: AutoAccount | undefined,
 
 export class DailyLimit extends InputError {}
 export class JournalError extends InputError {
-    constructor() { super('自动归集档案损坏、时间异常或被其他实例修改，已停签。请保留原设备并核查。'); }
+    constructor() { super('归集档案损坏、时间异常或被其他实例修改，已停签。请保留原设备并核查。'); }
 }
 
 // The sealed snapshot is a crash checkpoint, never an unlock token. A second writer must lose the revision race.
@@ -112,11 +119,13 @@ export class AutoJournal {
 
     // Device-local only. No grant is ever part of an AutoBook, exported record or migration.
     unattended(): string[] {
-        return this.db.prepare('SELECT scope FROM unattended_grants').all().map(row => String(row.scope));
+        return this.db.prepare('SELECT scope FROM unattended_grants WHERE substr(sealed,1,?)=?')
+            .all(grantPrefix.length, grantPrefix).map(row => String(row.scope));
     }
 
     credential(scope: string): Buffer {
-        const data = this.db.prepare('SELECT sealed FROM unattended_grants WHERE scope=?').get(scope)?.sealed;
+        const data = this.db.prepare('SELECT substr(sealed,?) AS sealed FROM unattended_grants WHERE scope=? AND substr(sealed,1,?)=?')
+            .get(grantPrefix.length + 1, scope, grantPrefix.length, grantPrefix)?.sealed;
         if (!(data instanceof Uint8Array) || !data.length || data.length > 131072) throw new JournalError();
         return Buffer.from(data);
     }
@@ -150,6 +159,10 @@ export class AutoJournal {
             hash(Buffer.from(row.sealed).toString('base64')) !== last.digest) throw new JournalError();
         this.highWater.set(wallet, { revision: Number(row.revision), digest: String(last.digest) });
         return { revision: Number(row.revision), sealed: Buffer.from(row.sealed) };
+    }
+
+    hasHistory(wallet: string): boolean {
+        return !!this.latest(wallet);
     }
 
     async read(wallet: string, secrets: SecretStorage): Promise<AutoBook> {
@@ -192,7 +205,8 @@ export class AutoJournal {
                 if (event === 'enabled' || event === 'paused') this.forget(id);
                 if (credential) {
                     valid(event === 'enabled' && book.accounts[id]?.settings.durationMinutes === 'unattended');
-                    this.db.prepare('INSERT INTO unattended_grants(scope,sealed) VALUES(?,?)').run(id, credential);
+                    this.db.prepare('INSERT INTO unattended_grants(scope,sealed) VALUES(?,?)')
+                        .run(id, Buffer.concat([grantPrefix, credential]));
                 }
                 if (event === 'reserved') {
                     const attempt = book.accounts[id]?.work?.pending;

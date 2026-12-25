@@ -1,29 +1,44 @@
 import { basename } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { BackupFileExistsError, decryptBackup, encryptBackup, readBackupFile, writeBackupFile } from './backup.js';
-import { derivePublicAddress, feePath } from './hd.js';
+import { BackupFileExistsError, decryptBackup, encryptBackup, readBackupFile, verifyBackupPassword, writeBackupFile } from './backup.js';
+import { isAutomaticCollection } from './collection-mode.js';
+import { derivePublicAddress, feePath, type Environment } from './hd.js';
 import { activateMainnet, clearMainnet, mainnetGrant, type MainnetPermissions } from './mainnet.js';
 import { fields, ref, valid } from './sync-protocol.js';
 import { LocalFileExistsError, LocalFilePublishedError, writeNewLocalFile } from './local-file.js';
 import { createPaymentConfig } from './payment-config.js';
+import { profileRequest } from './profile.js';
 import type { WalletSync } from './sync.js';
 import type { ManualSweeps } from './manual-sweeps.js';
+import type { EvmRevocations } from './evm-revocations.js';
 import type { EvmSweeps } from './evm-sweeps.js';
 import type { TronSweeps } from './tron-sweeps.js';
+import type { TronStake } from './tron-stake.js';
 import type { AutoRunner } from './auto-runner.js';
 import { feeAccounts, InputError, newDraft, restoreBackup, verifyWords, type Draft, type PublicWallet } from './wallet.js';
-import type { Action, MainnetStatus, MigrationInfo, Result, Scope } from '../contracts.js';
+import type { Action, Guarded, MainnetStatus, MigrationInfo, Result, Scope } from '../contracts.js';
 import type { WalletMigration } from './migration.js';
 
 export interface FilePicker {
     readonly testnetOnly?: boolean;
+    readonly mainnetOnly?: boolean;
     open(): Promise<string | undefined>;
     save(id: string): Promise<string | undefined>;
     saveConfig(): Promise<string | undefined>;
+    warnFee?(asset: 'ETH' | 'TRX'): void;
     saveMigration?(walletId: string): Promise<string | undefined>;
     openMigration?(): Promise<string | undefined>;
     confirmMigration?(info: MigrationInfo): Promise<boolean>;
     approveMainnet?(scope: Scope, permissions: MainnetPermissions, walletId: string, payer: string | null): Promise<boolean>;
+}
+
+export function assertWalletEnvironment(picker: FilePicker, environment: Environment): void {
+    if (picker.testnetOnly && environment !== 'testnet') {
+        throw new InputError('测试发布版仅支持测试网络，请勿使用正式钱包。');
+    }
+    if (picker.mainnetOnly && environment !== 'mainnet') {
+        throw new InputError('正式发布版仅支持正式网络，请使用测试版打开测试钱包。');
+    }
 }
 
 export class WalletSession {
@@ -37,13 +52,18 @@ export class WalletSession {
     private busy = false;
     private background = false;
     private guarded = false;
+    private unlocking = false;
+    private failures = 0;
+    private retryAt = 0;
 
     constructor(private readonly picker: FilePicker, private readonly sync?: WalletSync, private readonly sweeps?: ManualSweeps,
         private readonly evm?: EvmSweeps, private readonly tron?: TronSweeps, private readonly auto?: AutoRunner,
-        private readonly migration?: WalletMigration) {}
+        private readonly migration?: WalletMigration, private readonly stake?: TronStake,
+        private readonly cleanup?: EvmRevocations) {}
 
     lock(): void {
         clearMainnet();
+        this.cleanup?.lock();
         this.auto?.lock();
         this.guarded = false;
         this.clearManual();
@@ -53,6 +73,7 @@ export class WalletSession {
     // A power transition must not be interpreted as the owner revoking automatic signing.
     suspend(): void {
         clearMainnet();
+        this.cleanup?.lock();
         this.auto?.suspend();
         this.guarded = false;
         this.clearManual();
@@ -61,7 +82,17 @@ export class WalletSession {
 
     get unattended(): boolean { return this.auto?.unattended === true; }
 
-    get needsScreenLock(): boolean { return !this.guarded || this.auto?.sessionOnly === true; }
+    get hasWallet(): boolean { return !!this.opened; }
+    get hasDraft(): boolean { return !!this.draft; }
+    get viewLocked(): boolean { return this.guarded; }
+    get running(): boolean { return !!this.auto?.active || !!this.cleanup?.active; }
+    get needsScreenLock(): boolean { return !this.guarded || !!this.encrypted || this.auto?.sessionOnly === true || !!this.cleanup?.active; }
+    get cleanupOnly(): boolean { return !!this.cleanup?.active && !this.auto?.active; }
+
+    guardStatus(): Guarded {
+        return { kind: 'guarded', unattended: this.unattended, cleanupOnly: this.cleanupOnly,
+            running: this.running, needsBackup: !this.encrypted };
+    }
 
     screenLock(): boolean {
         if (!this.opened || !this.unattended) {
@@ -75,7 +106,7 @@ export class WalletSession {
     }
 
     async resume(): Promise<boolean> {
-        if (this.busy || this.background || this.unlocked || !this.auto || !this.picker.approveMainnet) return false;
+        if (this.busy || this.background || this.unlocked || !this.auto || !this.picker.approveMainnet || this.picker.testnetOnly) return false;
         const generation = this.generation;
         this.busy = true;
         try {
@@ -100,44 +131,113 @@ export class WalletSession {
         ] };
     }
 
-    private clearManual(): void {
-        this.migration?.clear();
+    private clearSweepPreviews(): void {
         this.tron?.lock();
         this.evm?.lock();
         this.sweeps?.lock();
+    }
+
+    private clearManual(keepBackup = false): void {
+        this.stake?.lock();
+        this.migration?.clear();
+        this.clearSweepPreviews();
         this.sync?.lock();
         this.generation++;
         this.draft = undefined;
-        this.encrypted?.fill(0);
-        this.encrypted = undefined;
+        if (!keepBackup) {
+            this.encrypted?.fill(0);
+            this.encrypted = undefined;
+            this.failures = this.retryAt = 0;
+        }
         this.verified = false;
         this.revealed = false;
         this.attempts = 0;
     }
 
     hide(): boolean {
-        if (!this.auto?.active || this.busy || !this.opened) return false;
+        if (!this.opened) return false;
         this.guarded = true;
-        this.clearManual();
+        if (this.auto) this.auto.lockView();
+        else clearMainnet();
+        this.clearManual(true);
         return true;
+    }
+
+    // Only the main process can invoke this after the native tray confirmation.
+    // Invalidate an in-flight unlock or login recovery, but keep the separate revoke grant.
+    pauseAutomation(): void {
+        this.guarded = !!this.opened;
+        this.clearManual(this.guarded);
+        clearMainnet();
+        try {
+            this.auto?.stop({ kind: 'autoStop', level: 'all', id: '' });
+        } catch (error) {
+            // Even if deleting a saved grant fails, discard every live signing key.
+            this.auto?.suspend();
+            throw error;
+        }
+    }
+
+    private async unlockView(action: Extract<Action, { kind: 'unlockView' }>): Promise<Result> {
+        const wallet = this.opened;
+        if (!this.guarded || !wallet) return { kind: 'error', message: '请先打开钱包。' };
+        if (this.busy || this.unlocking) return { kind: 'error', message: '上一项操作尚未完成。' };
+        const remaining = this.retryAt - performance.now();
+        if (remaining > 0) return { kind: 'error', message: '请在 ' + Math.ceil(remaining / 1000) + ' 秒后重试。' };
+        const generation = this.generation;
+        this.unlocking = true;
+        let bytes: Buffer | undefined;
+        try {
+            fields(action, ['kind', 'password', ...(Object.hasOwn(action, 'passphrase') ? ['passphrase'] : [])]);
+            valid(typeof action.password === 'string' && (action.passphrase === undefined || typeof action.passphrase === 'string'));
+            if (this.encrypted) {
+                await verifyBackupPassword(this.encrypted, action.password);
+            } else {
+                // Unattended recovery only restores a restricted grant. Require the matching original wallet.
+                const path = await this.picker.open();
+                if (!path || generation !== this.generation) return { kind: 'cancelled' };
+                bytes = await readBackupFile(path);
+                if (generation !== this.generation) return { kind: 'cancelled' };
+                const original = await restoreBackup(bytes, action.password, action.passphrase ?? '');
+                assertWalletEnvironment(this.picker, original.summary.environment);
+                valid(original.summary.id === wallet.summary.id && isDeepStrictEqual(original.branches, wallet.branches)
+                    && isDeepStrictEqual(feeAccounts(original), feeAccounts(wallet)));
+            }
+            if (generation !== this.generation) return { kind: 'cancelled' };
+            if (bytes) this.encrypted = bytes;
+            this.failures = this.retryAt = 0;
+            this.guarded = false;
+            return { kind: 'opened', summary: wallet.summary };
+        } catch {
+            if (generation !== this.generation) return { kind: 'cancelled' };
+            if (++this.failures >= 5) this.retryAt = performance.now() + 30_000;
+            return { kind: 'error', message: this.encrypted ? '钱包密码不正确，请重试。' : '请核对原钱包备份、密码及附加口令。' };
+        } finally {
+            if (bytes && bytes !== this.encrypted) bytes.fill(0);
+            this.unlocking = false;
+        }
     }
 
     get unlocked(): boolean { return Boolean(this.draft || this.opened || this.busy || this.migration?.reviewing); }
 
-    get finished(): boolean { return this.guarded && !this.auto?.active; }
+    get finished(): boolean { return this.guarded && !this.auto?.active && !this.cleanup?.active; }
 
     // Do not stack an install prompt on top of another operation or lose a pending backup.
     // An existing automatic task can finish reconciliation in the separate waiting phase.
-    get canPrepareUpdate(): boolean { return !this.busy && !this.draft && !this.migration?.reviewing; }
+    get canPrepareUpdate(): boolean { return !this.busy && !this.guarded && !this.draft && !this.migration?.reviewing; }
 
     get working(): boolean { return this.busy || this.background; }
 
     async tick(): Promise<void> {
         this.auto?.expire();
         if (this.opened && !this.busy && !this.background) this.sync?.report?.(this.opened);
-        if (this.busy || this.background || !this.opened || !this.auto?.active) return;
+        if (this.busy || this.background || !this.opened || (!this.auto?.active && !this.cleanup?.active)) return;
         this.background = true;
-        try { await this.auto.tick(this.opened); } finally { this.background = false; }
+        const wallet = this.opened;
+        try {
+            if (this.cleanup?.active) await this.cleanup.tick(wallet);
+            if (this.opened === wallet && this.auto?.active) await this.auto.tick(wallet);
+        } finally { this.background = false; }
     }
 
     async request(action: Action): Promise<Result> {
@@ -145,20 +245,29 @@ export class WalletSession {
             this.lock();
             return { kind: 'locked' };
         }
-        if (this.guarded) return this.unattended ? { kind: 'guarded', unattended: true } : { kind: 'guarded' };
+        if (action?.kind === 'lockView') {
+            if (this.hide()) return this.guardStatus();
+            this.lock();
+            return { kind: 'locked' };
+        }
+        if (action?.kind === 'unlockView') return this.unlockView(action);
+        if (this.guarded) return this.guardStatus();
+        // Production injects no runner when collection policies are disabled.
+        if (!this.auto && isAutomaticCollection(action?.kind)) return { kind: 'error', message: '此操作不可用。' };
         if (action?.kind === 'autoStop' && this.opened && this.auto) {
             try { this.auto.stop(action); } catch { return { kind: 'error', message: '关闭范围不正确。' }; }
             return this.request({ kind: 'autoStatus' });
         }
-        if (this.background && !['autoStatus', 'autoExport', 'sources'].includes(action?.kind)) {
-            return { kind: 'error', message: '正在核查自动任务，请稍后重试。紧急停止仍可用。' };
+        if (this.background && !['autoStatus', 'autoExport', 'sources', 'networkSettings', 'dashboard',
+            'walletProfile', 'feeSnapshot', 'saveProfile'].includes(action?.kind)) {
+            return { kind: 'error', message: '正在核查后台任务，请稍后重试。紧急停签仍可用。' };
         }
         if (this.busy) return { kind: 'error', message: '上一项操作尚未完成。' };
         this.busy = true;
         const generation = this.generation;
         try {
             const result = await this.execute(action, generation);
-            if (generation !== this.generation) return { kind: 'locked' };
+            if (generation !== this.generation) return this.guarded ? this.guardStatus() : { kind: 'locked' };
             if (this.opened && ['checkSweep', 'evmCheck', 'tronCheck', 'confirmScope', 'syncPage'].includes(action.kind)
                 && result.kind !== 'error') {
                 this.sync?.report?.(this.opened, ['checkSweep', 'evmCheck', 'tronCheck', 'confirmScope'].includes(action.kind)
@@ -167,7 +276,7 @@ export class WalletSession {
             if (result.kind === 'migrationSaved' || result.kind === 'migrationRestored' || result.kind === 'locked') this.lock();
             return result;
         } catch (error) {
-            if (generation !== this.generation) return { kind: 'locked' };
+            if (generation !== this.generation) return this.guarded ? this.guardStatus() : { kind: 'locked' };
             if (error instanceof InputError || error instanceof BackupFileExistsError) {
                 return { kind: 'error', message: error.message };
             }
@@ -188,11 +297,29 @@ export class WalletSession {
             throw new InputError('请先完成本次换机确认或退出并清除。');
         }
         if (this.auto?.active && !['mainnetStatus', 'mainnetDisable', 'sources', 'deviceFingerprint', 'syncPage', 'syncItem', 'checkBalances', 'sweepHistory',
-            'evmHistory', 'tronHistory', 'checkSweep', 'evmCheck', 'tronCheck', 'evmFeeAddress', 'tronFeeAddress', 'address',
-            'autoStatus', 'autoExport', 'autoTrial', 'autoEnable'].includes(action.kind)) {
+            'evmHistory', 'tronHistory', 'checkSweep', 'evmCheck', 'tronCheck', 'evmFeeAddress', 'tronFeeAddress', 'tronResources', 'address',
+            'networkSettings', 'autoStatus', 'autoExport', 'autoTrial', 'autoEnable', 'walletProfile', 'feeSnapshot',
+            'saveProfile', 'dashboard'].includes(action.kind)) {
             throw new InputError('请先关闭自动归集，再执行手动操作或变更配对。');
         }
         switch (action.kind) {
+            case 'walletProfile':
+            case 'saveProfile':
+            case 'saveTarget':
+            case 'feeSnapshot': {
+                if (!opened || !this.sync) break;
+                const result = await profileRequest(opened, this.encrypted, action, this.sync.profile, active, this.picker.warnFee);
+                if (action.kind === 'saveTarget' && result.kind === 'walletProfile' && active()) {
+                    this.clearSweepPreviews();
+                    // No policy may be running here. Discard the dry run for the previous destination.
+                    this.auto?.stop({ kind: 'autoStop', level: 'scope', id: action.scope });
+                }
+                return result;
+            }
+            case 'dashboard': {
+                if (!opened || !this.sync) break;
+                return this.sync.execute(opened, this.auto?.active || this.background ? { ...action, refresh: false } : action);
+            }
             case 'migrationExport':
             case 'migrationPreview':
             case 'migrationRestore': {
@@ -215,9 +342,8 @@ export class WalletSession {
                     return this.mainnetStatus(opened);
                 }
                 ref(action.id);
-                this.sweeps?.lock();
-                this.evm?.lock();
-                this.tron?.lock();
+                this.stake?.lock();
+                this.clearSweepPreviews();
                 if (action.kind === 'mainnetDisable') {
                     fields(action, ['kind', 'id']);
                     this.auto?.stop({ kind: 'autoStop', level: 'scope', id: action.id });
@@ -227,13 +353,14 @@ export class WalletSession {
                 if (!this.sync || !this.picker.approveMainnet) throw new InputError('本次启动未开放主网交易。');
                 fields(action, ['kind', 'id', 'permissions']);
                 const permissions = structuredClone(action.permissions);
-                fields(permissions, ['auto', 'fund', 'delegate']);
+                fields(permissions, ['auto', 'fund', 'delegate', ...['bandwidth', 'stake'].filter(key => Object.hasOwn(permissions, key))]);
                 valid(Object.values(permissions).every(value => typeof value === 'boolean'));
+                valid(!permissions.auto || !!this.auto);
                 const scope = await this.sync.approvalScope(opened, action.id);
                 if (!active()) return { kind: 'locked' };
                 const token = scope.binding.asset === 'USDT';
                 const tron = scope.binding.network === 'tron-mainnet';
-                valid((!permissions.fund || token) && (!permissions.delegate || tron));
+                valid((!permissions.fund || token) && (tron || !(permissions.delegate || permissions.bandwidth || permissions.stake)));
                 const fees = feeAccounts(opened);
                 const payer = token ? (tron ? fees.tronFeeAddress : fees.feeAddress) : null;
                 if (!await this.picker.approveMainnet(structuredClone(scope), structuredClone(permissions), opened.summary.id, payer)) {
@@ -248,14 +375,21 @@ export class WalletSession {
             case 'autoTrial':
             case 'autoEnable': {
                 if (!opened || !this.encrypted) break;
-                if (!this.auto) throw new InputError('本机自动归集存储不可用。');
+                if (!this.auto) throw new InputError('此操作不可用。');
                 // A prior manual preview cannot outlive a change of signing mode.
                 if (action.kind === 'autoEnable') {
-                    this.sweeps?.lock();
-                    this.evm?.lock();
-                    this.tron?.lock();
+                    this.stake?.lock();
+                    this.clearSweepPreviews();
                 }
                 return this.auto.execute(opened, this.encrypted, action);
+            }
+            case 'tronResources':
+            case 'tronStakePlan':
+            case 'tronStakeConfirm':
+            case 'tronStakeCancel': {
+                if (!opened || !this.encrypted || !this.stake) break;
+                this.tron?.lock();
+                return this.stake.execute(opened, this.encrypted, action);
             }
             case 'tronPlan':
             case 'tronNext':
@@ -268,6 +402,7 @@ export class WalletSession {
             case 'tronFeeAddress': {
                 if (!opened || !this.encrypted) break;
                 if (!this.tron) throw new InputError('本地交易存储不可用，已暂停 TRON 操作。');
+                this.stake?.lock();
                 return this.tron.execute(opened, this.encrypted, action);
             }
             case 'evmPlan':
@@ -292,6 +427,9 @@ export class WalletSession {
                 if (!this.sweeps) throw new InputError('归集存储不可用，已暂停交易操作。');
                 return this.sweeps.execute(opened, this.encrypted, action);
             }
+            case 'networkSettings':
+            case 'saveNetwork':
+            case 'testNetwork':
             case 'sources':
             case 'deviceFingerprint':
             case 'scanLocal':
@@ -309,9 +447,7 @@ export class WalletSession {
             case 'create':
             case 'recover': {
                 if (draft || opened) break;
-                if (this.picker.testnetOnly && action.setup.environment !== 'testnet') {
-                    throw new InputError('测试发布版仅支持测试网络，请勿使用正式钱包助记词。');
-                }
+                assertWalletEnvironment(this.picker, action.setup.environment);
                 const recovery = action.kind === 'recover'
                     ? { phrase: action.phrase, expectedId: action.expectedId } : undefined;
                 this.draft = newDraft(action.setup, recovery);
@@ -367,16 +503,19 @@ export class WalletSession {
                 const path = await this.picker.open();
                 if (!path || !active()) return { kind: 'cancelled' };
                 const bytes = await readBackupFile(path);
-                if (!active()) return { kind: 'locked' };
-                const recovered = await restoreBackup(bytes, action.password, action.passphrase);
-                if (!active()) return { kind: 'locked' };
-                if (this.picker.testnetOnly && recovered.summary.environment !== 'testnet') {
-                    bytes.fill(0);
-                    throw new InputError('测试发布版仅支持测试网络，无法打开正式钱包。');
+                try {
+                    if (!active()) return { kind: 'locked' };
+                    const recovered = await restoreBackup(bytes, action.password, action.passphrase);
+                    if (!active()) return { kind: 'locked' };
+                    assertWalletEnvironment(this.picker, recovered.summary.environment);
+                    await this.cleanup?.resume(recovered, bytes, action.password, action.passphrase);
+                    if (!active()) return { kind: 'locked' };
+                    this.encrypted = bytes;
+                    this.opened = recovered;
+                    return { kind: 'opened', summary: recovered.summary };
+                } finally {
+                    if (this.encrypted !== bytes) bytes.fill(0);
                 }
-                this.encrypted = bytes;
-                this.opened = recovered;
-                return { kind: 'opened', summary: recovered.summary };
             }
             case 'copyBackup': {
                 if (!opened || !this.encrypted) break;

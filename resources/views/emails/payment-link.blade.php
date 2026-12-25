@@ -7,7 +7,10 @@
 {{ __('admin.mail.payment_link.cta') }}
 @endcomponent
 
+@if ($expireDate !== null)
 {{ __('admin.mail.payment_link.expires', ['expire_date' => $expireDate]) }}
+
+@endif
 
 {{ __('admin.mail.payment_link.help', ['merchant' => $order->merchant->name]) }}
 @endcomponent

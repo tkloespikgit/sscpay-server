@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { Scope } from '../contracts.js';
 import { accountHistory, accountTables, assertJournalOwner, custodian, deposits, freshDeposits, type ReceiptHistory } from './sweep-journal.js';
 import { fields, hash, ref, valid } from './sync-protocol.js';
+import { checkStakeIdle } from './tron-stake-journal.js';
 import type { TronIntent, TronSigned, TronStatus } from './tron.js';
 import { InputError } from './wallet.js';
 
@@ -95,13 +96,17 @@ export class TronJournal {
             OR (scope=:scope AND receipt=:receipt AND source<>:source)
             LIMIT 1`).get({ ':source': source, ':payer': payer, ':target': target, ':owner': owner, ':wallet': wallet,
                 ':scope': scope.id, ':receipt': item.ref });
-        if (reused) throw new InputError('钱包归属或地址用途冲突，请分开保管收款、手续费与总钱包。');
+        if (reused || this.db.prepare('SELECT 1 FROM tron_stakes WHERE payer IN (?,?) OR (payer=? AND wallet<>?) LIMIT 1')
+            .get(source, target, payer, wallet)) {
+            throw new InputError('钱包归属或地址用途冲突，请分开保管收款、手续费与总钱包。');
+        }
         return { source, payer, target, owner };
     }
 
     check(wallet: string, intent: TronIntent, parent: string | null): void {
         const { scope, tx, item } = intent;
         const { source, payer, target, owner } = this.checkRoles(wallet, intent);
+        checkStakeIdle(this.db, intent.feeAddress);
         const job = this.db.prepare('SELECT * FROM tron_jobs WHERE source=? ORDER BY rowid DESC LIMIT 1').get(source);
         if (!parent && !job) valid(!intent.previousSweep);
         if (!parent && job && !freshDeposits(this.history(wallet, scope, item.address), intent)) {

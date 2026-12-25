@@ -5,7 +5,10 @@ import { derivePublicAddress } from './hd.js';
 import { scanLocal, type LocalBoundary, type LocalReceipt } from './local-scan.js';
 import { checkRange, localSource } from './local-source.js';
 import { reportSweeps } from './sweep-reports.js';
-import { observeBalances } from './balances.js';
+import { observeBalances, verifyNodeUrl } from './balances.js';
+import { networkPreset } from './network-presets.js';
+import { checkApiKey, openNode, walletCredentials } from './node-credentials.js';
+import { checkConnection } from './probe-connection.js';
 import { readLocalFile } from './local-file.js';
 import {
     assertMainnetPairing, assertSingleAssignment, deviceFingerprint, deviceKey, fields, fileLimit, hash, httpsTransport, pairingCurrent, parseJson, ref,
@@ -13,7 +16,7 @@ import {
 } from './sync-protocol.js';
 import { scopeId, SyncStore } from './sync-store.js';
 import { feeAccounts, InputError, type PublicWallet } from './wallet.js';
-import { assertScopeAllowed, mainnetDepth, tronMainnetGenesis } from './mainnet.js';
+import { assertScopeAllowed, mainnetDepth, networkGenesis, tronMainnetGenesis } from './mainnet.js';
 import { contracts } from './payment-config.js';
 import { custodian } from './sweep-journal.js';
 import type { FundingProof } from './utxo.js';
@@ -44,10 +47,12 @@ interface Pending {
 }
 
 const inputKeys: Record<SyncAction['kind'], string[]> = {
+    dashboard: ['fingerprint', 'refresh'],
+    networkSettings: [], saveNetwork: ['network', 'nodeUrl'], testNetwork: ['network', 'nodeUrl'],
     scanLocal: ['fingerprint', 'first', 'last', 'nodeUrl', 'contractAddress'],
     sources: [], deviceFingerprint: ['id'], pairPreview: ['origin', 'package'], manifestPreview: ['origin'],
     confirmScope: ['id'], forgetScope: ['id'], syncPage: ['id', 'page', 'refresh'],
-    syncItem: ['id', 'page', 'ref'], checkBalances: ['id', 'page', 'nodeUrl', 'genesisHash', 'contractAddress'],
+    syncItem: ['id', 'page', 'ref'], checkBalances: ['id', 'page', 'nodeUrl', 'contractAddress'],
 };
 
 async function checkedItems(wallet: PublicWallet, scope: Scope, values: unknown, signal: AbortSignal): Promise<Item[]> {
@@ -62,6 +67,10 @@ async function checkedItems(wallet: PublicWallet, scope: Scope, values: unknown,
 }
 
 export class WalletSync {
+    get profile() {
+        return { store: this.store, secrets: this.secrets, signal: this.controller.signal };
+    }
+
     private nextReport = 0;
     private pending: Pending | undefined;
     private controller = new AbortController();
@@ -108,7 +117,8 @@ export class WalletSync {
                     if (previous) boundaries.set(i, previous);
                 }
             }
-            const rows = await this.scan(wallet, scope, nodeUrl, start, end, signal, boundaries);
+            const rows = await this.scan(wallet, scope, nodeUrl, start, end, signal, boundaries,
+                walletCredentials(this.store, this.secrets, wallet.summary.id));
             signal.throwIfAborted();
             valid(rows.length === end - start + 1 && rows.every(({ item }, i) => item.index === start + i));
             receipts.push(...rows);
@@ -123,6 +133,7 @@ export class WalletSync {
     }
 
     lock(): void {
+        this.store.dashboard.clear();
         this.nextReport = 0;
         this.pending = undefined;
         this.controller.abort();
@@ -133,6 +144,72 @@ export class WalletSync {
         const available = await this.secrets.available();
         signal.throwIfAborted();
         if (!available) throw new InputError('系统安全存储不可用。请启用系统密钥库，或使用离线清单。');
+    }
+
+    private async networkSettings(wallet: PublicWallet,
+        action: Extract<SyncAction, { kind: 'networkSettings' | 'saveNetwork' | 'testNetwork' }>,
+        signal: AbortSignal): Promise<Result> {
+        valid(!this.automatic);
+        const id = wallet.summary.id;
+        const networks = new Set(wallet.branches.map(branch => branch.network));
+        let change: { network: string; nodeUrl: string; apiKey?: string } | undefined;
+        if (action.kind !== 'networkSettings') {
+            const { kind, network, nodeUrl } = action;
+            valid(networks.has(network) && typeof nodeUrl === 'string');
+            if (kind === 'testNetwork' || nodeUrl) await verifyNodeUrl(network, nodeUrl);
+            signal.throwIfAborted();
+            const tatum = nodeUrl === networkPreset(network)?.tatumUrl;
+            const supplied = Object.hasOwn(action, 'apiKey');
+            if (supplied) valid(tatum);
+            const apiKey = supplied ? action.apiKey : undefined;
+            if (supplied || (tatum && kind === 'saveNetwork')) checkApiKey(apiKey);
+            if (kind === 'testNetwork' || tatum) {
+                await checkConnection(network, nodeUrl, signal,
+                    apiKey ? async () => apiKey : walletCredentials(this.store, this.secrets, id));
+                signal.throwIfAborted();
+                if (kind === 'testNetwork') return { kind: 'networkChecked' };
+            }
+            change = apiKey ? { network, nodeUrl, apiKey } : { network, nodeUrl };
+        }
+
+        const nodes: Record<string, string> = {};
+        const rows = this.store.networkNodes(id).filter(row => networks.has(row.network) && row.network !== change?.network);
+        let available = false;
+        if (rows.length || change?.nodeUrl) {
+            try { available = await this.secrets.available(); } catch { /* Manual entry remains available. */ }
+            signal.throwIfAborted();
+        }
+        if (available) {
+            for (const { network, sealed } of rows) {
+                try {
+                    const entry = await openNode(this.secrets, id, network, sealed);
+                    await verifyNodeUrl(network, entry.nodeUrl);
+                    nodes[network] = entry.nodeUrl;
+                } catch { /* Ignore this entry without losing the other networks. */ }
+                signal.throwIfAborted();
+            }
+        }
+        if (change) {
+            let sealed: Buffer | null = null;
+            if (change.nodeUrl) {
+                try {
+                    valid(available);
+                    const payload = JSON.stringify({ wallet: id, ...change });
+                    sealed = await this.secrets.seal(payload);
+                    valid(Buffer.isBuffer(sealed) && sealed.length > 0 && await this.secrets.unseal(sealed) === payload);
+                } catch {
+                    throw new InputError('无法安全保存节点，请检查系统密钥库。仍可手动填写节点。');
+                }
+                nodes[change.network] = change.nodeUrl;
+            }
+            signal.throwIfAborted();
+            const tatumUrl = networkPreset(change.network)?.tatumUrl;
+            if (tatumUrl && change.nodeUrl !== tatumUrl && this.store.evm.revocations.hasPending(id, tatumUrl)) {
+                throw new InputError('本钱包还有依赖此 Tatum 节点的待撤销委托。可替换 API Key，撤销确认后再清除或切换节点。');
+            }
+            this.store.saveNetwork(id, change.network, sealed);
+        }
+        return { kind: 'networkSettings', nodes };
     }
 
     private async preview(wallet: PublicWallet, action: Extract<SyncAction, { kind: 'pairPreview' | 'manifestPreview' }>,
@@ -458,9 +535,10 @@ export class WalletSync {
 
     private async balances(wallet: PublicWallet, scope: Scope, action: Extract<SyncAction, { kind: 'checkBalances' }>,
         signal: AbortSignal): Promise<Result> {
-        const { nodeUrl, genesisHash, contractAddress } = action;
+        const { nodeUrl, contractAddress } = action;
         const { network, asset, contract_address: expected } = scope.binding;
-        valid(typeof nodeUrl === 'string' && typeof genesisHash === 'string' && typeof contractAddress === 'string');
+        valid(typeof nodeUrl === 'string' && typeof contractAddress === 'string');
+        const genesisHash = Object.hasOwn(networkGenesis, network) ? networkGenesis[network as keyof typeof networkGenesis] : '';
         if (network.startsWith('ethereum-') ? (expected ?? '').toLowerCase() !== contractAddress.toLowerCase()
             : (expected ?? '') !== contractAddress) throw new InputError('独立核对的合约地址与当前渠道不一致。');
         const items = this.store.candidates(wallet, scope);
@@ -468,7 +546,8 @@ export class WalletSync {
         const addresses = items.map(item => item.address);
         try {
             const evidence = Object.fromEntries(items.map(item => [item.address, item.evidence]));
-            const observations = await this.observe({ network, asset, nodeUrl, genesisHash, contractAddress, evidence }, addresses, signal);
+            const observations = await this.observe({ network, asset, nodeUrl, genesisHash, contractAddress, evidence },
+                addresses, signal, walletCredentials(this.store, this.secrets, wallet.summary.id));
             signal.throwIfAborted();
             valid(observations.length === addresses.length && addresses.every(a => observations.some(b => b.address === a)));
             this.store.observe(scope, items, observations);
@@ -503,12 +582,59 @@ export class WalletSync {
         return reset;
     }
 
+    private async dashboard(wallet: PublicWallet, action: Extract<SyncAction, { kind: 'dashboard' }>, signal: AbortSignal): Promise<Result> {
+        const branch = wallet.branches.find(b => b.fingerprint === action.fingerprint);
+        valid(branch && !this.automatic && typeof action.refresh === 'boolean');
+        const failed = new Map<string, string>();
+        if (action.refresh) {
+            let endpoint: string | undefined | null = null;
+            for (const scope of this.store.sources(wallet)) {
+                if (scope.binding.source_fingerprint !== branch.fingerprint || !pairingCurrent(scope)) continue;
+                signal.throwIfAborted();
+                try {
+                    if (scope.origin === 'local') {
+                        if (endpoint === null) {
+                            const settings = await this.networkSettings(wallet, { kind: 'networkSettings' }, signal);
+                            valid(settings.kind === 'networkSettings');
+                            endpoint = settings.nodes[branch.network];
+                        }
+                        if (!endpoint) {
+                            failed.set(scope.id, '未读取到已保存的节点，未发送本机地址。请在节点设置中选择并保存连接后刷新。');
+                            continue;
+                        }
+                        await this.refreshLocal(wallet, scope, endpoint, signal);
+                    } else {
+                        const { sealed } = this.store.load(wallet, scope.id);
+                        valid(sealed);
+                        const get = await this.authorize(wallet, scope, sealed, signal);
+                        for (let page = 0; page < 5; page++) {
+                            const { cursor } = this.store.load(wallet, scope.id);
+                            await this.syncAddresses(wallet, scope, sealed, cursor, get, signal);
+                            if (!this.store.load(wallet, scope.id).more) break;
+                        }
+                    }
+                } catch {
+                    signal.throwIfAborted();
+                    failed.set(scope.id, '部分来源刷新失败，请检查节点、网络或配对授权。');
+                }
+            }
+        }
+        const data = await this.store.dashboard.read(this.store, wallet, branch, this.secrets, signal, action.refresh ? failed : undefined);
+        signal.throwIfAborted();
+        return { kind: 'dashboard', data };
+    }
+
     async execute(wallet: PublicWallet, action: SyncAction): Promise<Result> {
         const signal = this.controller.signal;
         const pending = this.pending;
-        this.pending = undefined;
+        if (action.kind !== 'networkSettings' && action.kind !== 'dashboard') this.pending = undefined;
         try {
-            fields(action, ['kind', ...inputKeys[action.kind]]);
+            const keyed = (action.kind === 'saveNetwork' || action.kind === 'testNetwork') && Object.hasOwn(action, 'apiKey');
+            fields(action, ['kind', ...inputKeys[action.kind], ...(keyed ? ['apiKey'] : [])]);
+            if (action.kind === 'dashboard') return await this.dashboard(wallet, action, signal);
+            if (action.kind === 'networkSettings' || action.kind === 'saveNetwork' || action.kind === 'testNetwork') {
+                return await this.networkSettings(wallet, action, signal);
+            }
             if (action.kind === 'scanLocal') {
                 const scope = localSource(wallet, action);
                 checkRange(scope, this.store.sources(wallet));

@@ -7,6 +7,7 @@ import type { TronBudget, TronStatus, TronStep } from './core/tron.js';
 import type { AutoAction, AutoResult } from './core/auto-types.js';
 import type { MigrationSummary } from './core/migration-records.js';
 import type { MainnetPermissions } from './core/mainnet.js';
+import type { StakeAction, StakeResult } from './core/tron-stake.js';
 
 export interface TronView extends TronBudget, Assignment {
     id: string;
@@ -35,6 +36,7 @@ export interface TronView extends TronBudget, Assignment {
     spent: string;
     funded: string;
     delegated: string;
+    delegatedBandwidth?: string;
     timestamp: number;
     expiration: number;
     heightRef: number;
@@ -61,6 +63,8 @@ export type TronAction =
     | { kind: 'tronHistory' | 'tronFeeAddress' | 'tronCancel' };
 
 export interface EvmView extends Assignment {
+    sponsor?: { delegate: string; deadline: number };
+    revokeReserve?: string;
     id: string;
     scope: Scope;
     created: string;
@@ -80,6 +84,7 @@ export interface EvmView extends Assignment {
     maxPriorityFeePerGas: string;
     maxCost: string;
     maxFunding: string;
+    allowTopUp?: boolean;
     funded: string;
     spent: string;
 }
@@ -92,12 +97,18 @@ export interface EvmPreview extends EvmView {
 }
 
 export interface EvmRecord extends EvmView, EvmStatus {
+    revocation?: {
+        state: 'watching' | 'waiting' | 'pending' | 'cleared' | 'conflict';
+        readyAt?: number;
+        txid?: string;
+        fee?: string;
+    };
     txid: string;
     next: 'token' | 'refund' | null;
 }
 
 export type EvmAction =
-    | { kind: 'evmPlan'; id: string; ref: string; nodeUrl: string; target: string; maxCost: string; maxFunding: string }
+    | { kind: 'evmPlan'; id: string; ref: string; nodeUrl: string; target: string; maxCost: string; maxFunding: string; allowTopUp?: boolean; sponsorDelegate?: string }
     | { kind: 'evmNext' | 'evmRetry' | 'evmCheck'; id: string; nodeUrl: string }
     | { kind: 'evmConfirm'; id: string; target: string; password: string; passphrase: string }
     | { kind: 'evmCancel' | 'evmHistory' | 'evmFeeAddress' };
@@ -154,7 +165,48 @@ export interface AddressPage {
     warning?: string;
 }
 
+export interface DashboardRow {
+    scope: string;
+    index: number;
+    inputCount?: number;
+    address: string;
+    contract: string | null;
+    units: string | null;
+    state: 'pending' | 'inFlight' | 'review' | 'unconfirmed';
+    reason: string;
+    updated: number;
+    reference: string;
+    merchant: string | null;
+}
+
+export interface Dashboard {
+    pendingUnits: string | null;
+    pendingCount: number;
+    inFlightUnits: string | null;
+    inFlightCount: number;
+    reviewCount: number;
+    unconfirmedCount: number;
+    total: number;
+    checked: number;
+    updated: number;
+    complete: boolean;
+    scopes: { id: string; label: string; total: number; updated: number; complete: boolean }[];
+    rows: DashboardRow[];
+    revocations: NonNullable<EvmRecord['revocation']>[];
+    last: { at: number; indices: number[]; units: string; fee: string; automatic: boolean; txid: string; target: string } | null;
+    recent: { at: number; indices: number[]; units: string }[];
+    reports: Record<'today' | 'day' | 'week' | 'month' | 'all', {
+        units: string; fee: string; success: number; failed: number;
+    }>;
+    historyComplete: boolean;
+    warning: string;
+}
+
 export type SyncAction =
+    | { kind: 'dashboard'; fingerprint: string; refresh: boolean }
+    | { kind: 'networkSettings' }
+    | { kind: 'saveNetwork'; network: string; nodeUrl: string; apiKey?: string }
+    | { kind: 'testNetwork'; network: string; nodeUrl: string; apiKey?: string }
     | { kind: 'sources' }
     | { kind: 'scanLocal'; fingerprint: string; first: number; last: number; nodeUrl: string; contractAddress: string }
     | { kind: 'deviceFingerprint'; id: string }
@@ -164,7 +216,7 @@ export type SyncAction =
     | { kind: 'forgetScope'; id: string }
     | { kind: 'syncPage'; id: string; page: number; refresh: boolean }
     | { kind: 'syncItem'; id: string; page: number; ref: string }
-    | { kind: 'checkBalances'; id: string; page: number; nodeUrl: string; genesisHash: string; contractAddress: string };
+    | { kind: 'checkBalances'; id: string; page: number; nodeUrl: string; contractAddress: string };
 
 export interface Setup {
     name: string;
@@ -206,7 +258,67 @@ export interface MigrationCredentials {
     migrationPassword: string;
 }
 
+export interface DesktopPreferences {
+    idleMinutes: number;
+    lockOnMinimize: boolean;
+    closeToTray: boolean;
+    allowRemoteDisplay: boolean;
+    notifications: boolean;
+    startup: boolean;
+    startHidden: boolean;
+}
+
+export interface PreferenceStatus extends DesktopPreferences {
+    kind: 'preferences';
+    notificationsAvailable: boolean;
+    startupAvailable: boolean;
+    startupRequired: boolean;
+}
+
+export interface Guarded {
+    kind: 'guarded';
+    cleanupOnly?: boolean;
+    unattended?: boolean;
+    recovering?: boolean;
+    running?: boolean;
+    needsBackup?: boolean;
+}
+
+export interface WalletProfile {
+    name: string;
+    lowEth: string;
+    lowTrx: string;
+    lowCapacity: number;
+    scanMinutes: number;
+    targets: { fingerprint: string; scope: string; address: string; note: string }[];
+}
+
+export type ProfileAction =
+    | { kind: 'walletProfile' }
+    | ({ kind: 'saveProfile' } & Omit<WalletProfile, 'targets'>)
+    | { kind: 'saveTarget'; fingerprint: string; scope: string; address: string; note: string;
+        confirm: string; password: string; passphrase: string }
+    | { kind: 'feeSnapshot'; network: string; nodeUrl: string };
+
+export interface FeeSnapshot {
+    balance?: string;
+    rate?: string;
+    capacity?: number | null;
+    energy?: number;
+    bandwidth?: number;
+    staked?: string;
+    reason?: string;
+}
+
 export type Action =
+    | ProfileAction
+    | { kind: 'protectSensitive' | 'finishSensitive' }
+    | { kind: 'preferences' }
+    | ({ kind: 'savePreferences' } & DesktopPreferences)
+    | { kind: 'lockView' }
+    | { kind: 'unlockView'; password: string; passphrase?: string }
+    | { kind: 'quit' }
+    | StakeAction
     | AutoAction
     | TronAction
     | EvmAction
@@ -230,9 +342,14 @@ export type Action =
     | { kind: 'lock' };
 
 export type Result =
+    | { kind: 'protected' | 'protectionRestored' }
+    | { kind: 'walletProfile'; profile: WalletProfile }
+    | { kind: 'feeSnapshot'; data: FeeSnapshot }
+    | StakeResult
     | AutoResult
     | MainnetStatus
-    | { kind: 'guarded'; unattended?: boolean; recovering?: boolean }
+    | Guarded
+    | PreferenceStatus
     | { kind: 'tronFeeAddress'; address: string }
     | { kind: 'tronPreview'; plan: TronPreview }
     | { kind: 'tronRecords'; records: TronRecord[]; warning: string }
@@ -241,10 +358,13 @@ export type Result =
     | { kind: 'evmRecords'; records: EvmRecord[]; warning: string }
     | { kind: 'sweepPreview'; plan: SweepPreview }
     | { kind: 'sweepRecords'; records: SweepRecord[]; warning?: string }
+    | { kind: 'networkSettings'; nodes: Record<string, string> }
+    | { kind: 'networkChecked' }
     | { kind: 'sources'; sources: Scope[] }
     | { kind: 'deviceFingerprint'; fingerprint: string }
     | { kind: 'scopePreview'; scope: Scope; count: number }
     | { kind: 'addresses'; data: AddressPage }
+    | { kind: 'dashboard'; data: Dashboard }
     | { kind: 'draft'; summary: Summary; positions: number[] }
     | { kind: 'words'; words: string[] }
     | { kind: 'verified' }
@@ -273,5 +393,6 @@ export interface Desktop {
     onUpdate(callback: (status: UpdateStatus) => void): void;
     request(action: Action): Promise<Result>;
     onLock(callback: () => void): void;
-    onGuarded(callback: (unattended?: boolean, recovering?: boolean) => void): void;
+    onGuarded(callback: (unattended?: boolean, recovering?: boolean, cleanupOnly?: boolean,
+        running?: boolean, needsBackup?: boolean) => void): void;
 }

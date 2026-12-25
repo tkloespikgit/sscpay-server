@@ -348,7 +348,7 @@
 | order_event | `order_event.sync_interval` | `10` | 同步间隔（分钟），命令每分钟调度但内部按此间隔跳过 |
 | order_event | `order_event.active_window_days` | `3` | 活跃窗口（天），窗口内订单每轮重拉日志 |
 | payment | `payment.product_match_modes` | `["MATCH","CREATE","VIRTUAL"]` | 商品匹配模式枚举 |
-| payment | `payment_link.expire_days` | `7` | 付款链接有效期（天） |
+| payment | `payment_link.expire_days` | `7` | 付款链接有效期（天），0 表示永不过期。虚拟币报价期限单独设置 |
 | security | `mfa.force_for_admins` | `false` | 是否强制管理员开启 MFA |
 | notify | `notify.max_attempts` | `5` | 交易结果通知最大尝试次数（含首次） |
 | notify | `notify.retry_intervals_seconds` | `[30,300,1800,3600]` | 第 2~5 次尝试前的等待秒数 |
