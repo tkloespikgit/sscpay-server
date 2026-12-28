@@ -1386,3 +1386,17 @@ GitHub 制品下载已由 [D-128](#d-128-钱包本机打包签名与后台上传
 
 - [主进程](../wallet/src/main.ts)只把已核对的站点源交给 Electron 解析代理。[每次请求](../wallet/src/core/site-proxy.ts)只采用首条直连、HTTP 或 HTTPS 代理规则。解析失败、代理不支持或拒绝连接时停止，不自动重试签名请求，不回退直连。
 - [设备请求](../wallet/src/core/sync-protocol.ts)和[安装包下载](../wallet/src/core/update-download.ts)使用 Node HTTPS，保留证书验证、禁跳转、无 Cookie 和下载验签。代理只能从 CONNECT 请求看到目标主机与端口。钱包不保存代理凭证，错误提示不回显代理地址或响应。回归见[系统代理测试](../wallet/test/site-proxy.test.ts)。
+
+## D-146 多币种一次确认与逐渠道配对
+
+2026-12-28 在 1.2.0 工作区实现，未提交、未发布。为减少同一钱包在多个渠道反复填写站点和验证码的操作，同时让用户能在发送前识别币种，后台提供合并复制，钱包一次确认。保留 [D-132](#d-132-钱包后台授权和商户长期配对) 的渠道权限和 [D-142](#d-142-钱包暂停自动归集与远程显示) 的本机限制。
+
+- [授权服务](../app/Services/CryptoWalletAccessService.php)在事务中按渠道 ID 锁定和复核同一归属、环境和授权范围。只读批次须为同一订单商户。每个币种只选一个渠道，USDT 按网络区分。全部符合条件才验证一次动态码并分别签发 5 分钟的一次性码。换机和恢复暂停的归集设备仍逐渠道处理。
+- 后台保存各分支的公钥指纹，无法仅靠归属确认同一钱包。[钱包主进程](../wallet/src/core/sync.ts)按本机备份复核整批分支、路径、站点、合约与保管方，确认前不发送配对请求。批量的[签名请求](../wallet/src/core/sync-protocol.ts)把预览绑定引用和授权模式一并交给[设备服务](../app/Services/CryptoWalletDeviceService.php)核对，错配时不消费该码。旧单项格式继续有效，不能用于兑换批量码。
+- 逐项兑换并独立保存令牌和同步进度。单项失败不撤销同批已成功的渠道，也不自动重试一次性码。[桌面界面](../wallet/src/pairing.ts)只为本次成功的来源轮流拉取地址，按站点限流节奏续传。恢复操作见[配对指南](../doc/blockchain-local-sweep-guide.md#接入后台收款和配对)。
+
+## D-147 全额退款后核对网关凭证
+
+2026-12-28 工作区实现，未提交、未发布。先人工退款再收到网关凭证时，旧核对入口无法处理已经报过「全额退款并完成扣款」的凭证。保留原有出款检查，在[订单详情](../app/Filament/Resources/OrderResource/Pages/ViewOrder.php)复用核对操作。全退时仅允许有该商户订单查看及退款权限的平台管理员经 TOTP 关联已有退款，禁止另行扣账。
+
+[GatewayRefundService](../app/Services/GatewayRefundService.php)锁定商户、订单和凭证，重新核对原交易、渠道、金额、币种、冲突和关联状态。[BalanceService](../app/Services/BalanceService.php)按 [D-78](#d-78-逐笔退款按实际入账封顶) 核对净入账和实际本金，兼容旧退款按折美元金额扣款的流水。成功后仅更新该凭证的关联、处理状态和审核人。多个同额候选由操作人明确选择，其他待办和争议冻结保持原状。

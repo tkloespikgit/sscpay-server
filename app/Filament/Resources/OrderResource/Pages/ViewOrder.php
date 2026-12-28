@@ -61,6 +61,7 @@ use Filament\Resources\Pages\ViewRecord;
 use Filament\Schemas\Components\Grid;
 use Filament\Schemas\Components\Section;
 use Filament\Schemas\Components\Utilities\Get;
+use Filament\Schemas\Components\Utilities\Set;
 use Filament\Schemas\Components\View;
 use Filament\Schemas\Schema;
 use Filament\Support\Colors\Color;
@@ -310,8 +311,10 @@ class ViewOrder extends ViewRecord
                 ])->columnSpanFull(),
 
             Section::make(__('admin.finance.refund.outstanding'))
+                ->key('outstandingGatewayRefunds')
                 ->collapsible()
                 ->visible(fn (Order $record): bool => $record->gatewayRefunds()->where('merchant_id', $record->merchant_id)->unsettled()->exists())
+                ->headerActions([$this->gatewayRefundReviewAction()])
                 ->schema([
                     RepeatableEntry::make('unsettled_gateway_refunds')->hiddenLabel()
                         ->state(fn (Order $record): Collection => $record->gatewayRefunds()->where('merchant_id', $record->merchant_id)->unsettled()->orderBy('id')->get())
@@ -323,6 +326,9 @@ class ViewOrder extends ViewRecord
                                 ->formatStateUsing(fn (string $state): string => __("admin.finance.refund.receipt_status.{$state}")),
                             TextEntry::make('last_error')->label(__('admin.finance.refund.reason'))
                                 ->formatStateUsing(function (string $state): string {
+                                    if ($state === BalanceService::ALREADY_REFUNDED_MESSAGE) {
+                                        return __('admin.finance.refund.receipt_reason.fully_refunded');
+                                    }
                                     $key = "admin.finance.refund.receipt_reason.{$state}";
 
                                     return trans()->has($key) ? __($key) : $state;
@@ -1104,7 +1110,6 @@ class ViewOrder extends ViewRecord
             $this->openDisputeAction(),
             $this->viewActiveDisputeEventAction(),
             $this->refundAction(),
-            $this->resolveGatewayRefundAction(),
             $this->chargebackAction(),
             $this->manualStatusChangeAction(),
         ];
@@ -1491,43 +1496,68 @@ class ViewOrder extends ViewRecord
             });
     }
 
-    private function resolveGatewayRefundAction(): Action
+    private function gatewayRefundReviewAction(): Action
     {
-        $receipts = fn (Order $order) => GatewayRefund::forMerchant($order->merchant_id)->where('order_id', $order->id)
-            ->where('status', 'review')->where('last_error', 'unlinked_refunds');
-
         return Action::make('resolveGatewayRefund')
-            ->label(__('admin.finance.refund.reconcile'))
+            ->label(fn (Order $record): string => $record->isFullyRefunded()
+                ? __('admin.finance.refund.confirm_existing') : __('admin.finance.refund.reconcile'))
             ->icon('heroicon-o-document-magnifying-glass')
-            ->authorize(fn (Order $record): bool => $record->payment_type !== 'crypto' && $this->canPerformOrderAction($record, Permissions::ORDERS_REFUND))
-            ->visible(fn (Order $record): bool => $this->canPerformOrderAction($record, Permissions::ORDERS_REFUND) && $receipts($record)->exists())
-            ->modalDescription(__('admin.finance.refund.unlinked'))
-            ->schema(fn (Order $record): array => [
-                Select::make('receipt_id')->label(__('admin.finance.refund.gateway_id'))->required()
-                    ->options(fn (): array => $receipts($record)->get()->mapWithKeys(fn (GatewayRefund $receipt): array => [
-                        $receipt->id => "{$receipt->refund_id} · {$receipt->amount} {$receipt->currency} · {$receipt->refunded_at}",
-                    ])->all()),
-                Select::make('resolution')->label(__('admin.finance.refund.decision'))->required()
-                    ->options(fn (): array => ['new' => __('admin.finance.refund.independent')] + $record->refunds()
-                        ->where('merchant_id', $record->merchant_id)->whereDoesntHave('gatewayRefund')
-                        ->orderBy('id')->get()->mapWithKeys(fn (OrderRefund $refund): array => [
-                            $refund->id => "#{$refund->id} · {$refund->amount} {$refund->currency} · {$refund->created_at} · {$refund->reason}",
-                        ])->all()),
-                FinanceSecurity::codeField(),
-            ])
-            ->action(function (array $data): void {
+            ->button()
+            ->authorize(fn (Order $record): bool => $record->payment_type === 'fiat'
+                && $this->canPerformOrderAction($record, Permissions::ORDERS_REFUND)
+                && (! $record->isFullyRefunded() || auth()->user()->isPlatformStaff()))
+            ->visible(fn (Order $record, GatewayRefundService $service): bool => $service->reviewOptions($record)->isNotEmpty())
+            ->modalDescription(fn (Order $record): string => $record->isFullyRefunded()
+                ? __('admin.finance.refund.confirm_description') : __('admin.finance.refund.unlinked'))
+            ->schema(function (Order $record, GatewayRefundService $service): array {
+                $options = $service->reviewOptions($record);
+                $receipts = $options->map(function (array $option): string {
+                    $receipt = $option['receipt'];
+
+                    return "{$receipt->refund_id} · {$receipt->amount} {$receipt->currency} · {$receipt->refunded_at}";
+                });
+                $resolutions = $options->map(function (array $option): array {
+                    $matches = $option['refunds']->mapWithKeys(fn (OrderRefund $refund): array => [
+                        $refund->id => "#{$refund->id} · {$refund->amount} {$refund->currency} · {$refund->created_at} · {$refund->reason}",
+                    ])->all();
+                    if ($option['independent']) {
+                        $matches['new'] = __('admin.finance.refund.independent');
+                    }
+
+                    return $matches;
+                });
+                $receiptId = $receipts->count() === 1 ? $receipts->keys()->first() : null;
+                $defaultRefund = static function (?int $id) use ($record, $resolutions): ?int {
+                    $matches = $resolutions->get($id, []);
+
+                    return $record->isFullyRefunded() && count($matches) === 1 ? array_key_first($matches) : null;
+                };
+
+                return [
+                    Select::make('receipt_id')->label(__('admin.finance.refund.gateway_id'))->required()
+                        ->options($receipts->all())->default($receiptId)->selectablePlaceholder($receiptId === null)->live()
+                        ->afterStateUpdated(fn (Set $set, mixed $state) => $set('resolution', $defaultRefund((int) $state))),
+                    Select::make('resolution')->required()
+                        ->label($record->isFullyRefunded() ? __('admin.finance.refund.existing') : __('admin.finance.refund.decision'))
+                        ->options(fn (Get $get): array => $resolutions->get($get('receipt_id'), []))
+                        ->default($defaultRefund($receiptId)),
+                    FinanceSecurity::codeField(),
+                ];
+            })
+            ->action(function (array $data, GatewayRefundService $service): void {
                 $user = $this->authorizeOrderAction(Permissions::ORDERS_REFUND);
                 try {
                     FinanceSecurity::assertVerified($user, $data['mfa_code'] ?? null);
-                    app(GatewayRefundService::class)->resolveUnlinked($this->record, (int) $data['receipt_id'],
+                    $service->resolveUnlinked($this->record, (int) $data['receipt_id'],
                         $data['resolution'] === 'new' ? null : (int) $data['resolution'], $user);
                 } catch (BalanceOperationException $exception) {
                     Notification::make()->title($exception->getMessage())->danger()->send();
 
                     return;
                 }
-                Notification::make()->title(__('admin.finance.refund.reconciled'))->success()->send();
                 $this->record->refresh();
+                Notification::make()->title($data['resolution'] === 'new'
+                    ? __('admin.finance.refund.reconciled') : __('admin.finance.refund.linked'))->success()->send();
             });
     }
 

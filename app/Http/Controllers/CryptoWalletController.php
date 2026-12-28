@@ -25,12 +25,19 @@ final class CryptoWalletController extends Controller
                 $fields = json_decode($body, true, 3);
                 abort_unless($request->isJson() && $request->getRealMethod() === 'POST'
                     && $uri === '/wallet/v1/pair' && ! $request->hasHeader('Authorization')
-                    && is_array($fields) && array_keys($fields) === ['code', 'public_key']
+                    && is_array($fields) && in_array(array_keys($fields), [
+                        ['code', 'public_key'], ['code', 'public_key', 'binding', 'mode'],
+                    ], true)
                     && is_string($fields['code']) && is_string($fields['public_key'])
                     && preg_match('/^[a-f0-9]{64}$/D', $fields['code'])
                     && json_encode($fields, JSON_UNESCAPED_SLASHES) === $body, 400);
                 $token = $fields['code'];
                 $key = $fields['public_key'];
+                if (array_key_exists('binding', $fields)) {
+                    abort_unless(is_string($fields['binding']) && preg_match('/^[a-f0-9]{64}$/D', $fields['binding'])
+                        && in_array($fields['mode'], ['readonly', 'manual', 'automatic'], true), 400);
+                    $params = ['binding' => $fields['binding'], 'mode' => $fields['mode']];
+                }
             } else {
                 if ($operation !== 'sweeps') {
                     abort_unless($request->getRealMethod() === 'GET' && $body === '', 400);

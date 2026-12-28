@@ -11,8 +11,10 @@ use App\Models\Order;
 use App\Models\OrderDisputeEvent;
 use App\Models\OrderRefund;
 use App\Models\User;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
@@ -124,12 +126,7 @@ class GatewayRefundService
                     return false;
                 }
 
-                $method = $order->paymentMethodConfig();
-                $mode = strtolower(trim((string) ($method?->config['mode'] ?? $method?->config['env'] ?? '')));
-                if ($order->gatewayOrderReference() !== $fresh->gateway_reference || $order->currency !== $fresh->currency
-                    || ! $method || ! $order->payment_method_id || $method->id !== $fresh->payment_method_id || $method->id !== $order->payment_method_id
-                    || $this->family((string) $method->configMap?->payment_config_tag) !== $fresh->payment_method
-                    || ($mode !== '' && ($mode === 'live') !== $fresh->livemode)) {
+                if (! $this->matchesOrderChannel($order, $fresh)) {
                     return $this->review($fresh, 'order_channel_or_currency_mismatch');
                 }
                 if ($order->paid_at === null || empty($order->transaction_id)) {
@@ -153,9 +150,7 @@ class GatewayRefundService
 
                     return false;
                 }
-                if (! $fresh->reviewed_by && $order->refunds()->withoutGlobalScopes()->where('merchant_id', $order->merchant_id)
-                    ->whereNotIn('id', GatewayRefund::forMerchant($order->merchant_id)->where('order_id', $order->id)
-                        ->whereNotNull('order_refund_id')->select('order_refund_id'))->exists()) {
+                if (! $fresh->reviewed_by && $this->unlinkedRefunds($order)->exists()) {
                     return $this->review($fresh, 'unlinked_refunds');
                 }
 
@@ -168,7 +163,7 @@ class GatewayRefundService
 
                 $fresh->update(['order_refund_id' => $refund->id, 'status' => 'booked', 'last_error' => null, 'next_attempt_at' => null]);
                 $order->refresh();
-                if (bccomp($order->refunded_amount, $order->amount, 2) === 0 && $order->gateway_status !== 'chargeback') {
+                if ($order->isFullyRefunded() && $order->gateway_status !== 'chargeback') {
                     $order->update(['gateway_status' => 'refunded', 'gateway_status_version' => $order->gateway_status_version + 1]);
                     $dispute = $order->activeDisputeEvent()->withoutGlobalScopes()->where('merchant_id', $order->merchant_id)->first();
                     if ($dispute) {
@@ -186,21 +181,96 @@ class GatewayRefundService
         }
     }
 
+    private function matchesOrderChannel(Order $order, GatewayRefund $receipt): bool
+    {
+        $method = $order->paymentMethodConfig();
+        $mode = strtolower(trim((string) ($method?->config['mode'] ?? $method?->config['env'] ?? '')));
+
+        return $order->gatewayOrderReference() === $receipt->gateway_reference && $order->currency === $receipt->currency
+            && $method && $order->payment_method_id && $method->id === $receipt->payment_method_id && $method->id === $order->payment_method_id
+            && $this->family((string) $method->configMap?->payment_config_tag) === $receipt->payment_method
+            && ($mode === '' || ($mode === 'live') === $receipt->livemode);
+    }
+
+    /** @return Builder<OrderRefund> */
+    private function unlinkedRefunds(Order $order): Builder
+    {
+        return OrderRefund::forMerchant($order->merchant_id)->where('order_id', $order->id)
+            ->whereNotIn('id', GatewayRefund::forMerchant($order->merchant_id)->where('order_id', $order->id)
+                ->whereNotNull('order_refund_id')->select('order_refund_id'));
+    }
+
+    /** @return Builder<GatewayRefund> */
+    private function reviewQueue(Order $order): Builder
+    {
+        $reasons = ['unlinked_refunds'];
+        if ($order->isFullyRefunded()) {
+            $reasons[] = BalanceService::ALREADY_REFUNDED_MESSAGE;
+        }
+
+        return GatewayRefund::forMerchant($order->merchant_id)->where('order_id', $order->id)
+            ->where('status', 'review')->whereNull('order_refund_id')->whereIn('last_error', $reasons)
+            ->whereNotExists(DB::table('gateway_refund_conflicts')
+                ->whereColumn('gateway_refund_conflicts.gateway_refund_id', 'gateway_refunds.id'));
+    }
+
+    private function matchesPayment(Order $order, GatewayRefund $receipt): bool
+    {
+        return $order->payment_type === 'fiat' && ! $order->trashed() && ! $order->isCombinedReceipt()
+            && $order->paid_at !== null && filled($order->transaction_id)
+            && bccomp($order->refundableAmount(), '0', 2) >= 0 && bccomp($receipt->amount, '0', 2) > 0
+            && (string) $order->transaction_id === $receipt->payment_reference
+            && $this->matchesOrderChannel($order, $receipt);
+    }
+
+    /**
+     * 同一笔凭证只列出金额与币种匹配的退款，有剩余可退金额才允许独立扣账。
+     *
+     * @return Collection<int, array{receipt: GatewayRefund, refunds: Collection<int, OrderRefund>, independent: bool}>
+     */
+    public function reviewOptions(Order $order): Collection
+    {
+        $receipts = $this->reviewQueue($order)->orderBy('id')->get()
+            ->filter(fn (GatewayRefund $receipt): bool => $this->matchesPayment($order, $receipt));
+        if ($receipts->isEmpty()) {
+            return collect();
+        }
+
+        $refunds = $this->unlinkedRefunds($order)->where('currency', $order->currency)
+            ->orderBy('id')->get()->groupBy('amount');
+        $remaining = $order->refundableAmount();
+        $canBook = bccomp($remaining, '0', 2) > 0 && ! BalanceService::hasChargebackLedger($order);
+        $options = collect();
+        foreach ($receipts as $receipt) {
+            $matches = $refunds->get($receipt->amount, collect());
+            $independent = $canBook && bccomp($receipt->amount, $remaining, 2) <= 0;
+            if ($matches->isNotEmpty() || $independent) {
+                $options->put($receipt->id, ['receipt' => $receipt, 'refunds' => $matches, 'independent' => $independent]);
+            }
+        }
+
+        return $options;
+    }
+
     /** 经财务核验旧流水，关联既有退款或确认这是另一笔独立退款。 */
     public function resolveUnlinked(Order $order, int $receiptId, ?int $existingRefundId, User $operator): void
     {
         DB::transaction(function () use ($order, $receiptId, $existingRefundId, $operator): void {
             $locked = $this->lockOrder($order->merchant_id, $order->id);
-            $receipt = GatewayRefund::forMerchant($locked->merchant_id)->where('order_id', $locked->id)
-                ->lockForUpdate()->findOrFail($receiptId);
-            if ($receipt->status !== 'review' || $receipt->last_error !== 'unlinked_refunds') {
-                throw new BalanceOperationException('该退款凭证不在待核销状态。');
+            $receipt = $this->reviewQueue($locked)->lockForUpdate()->find($receiptId);
+            if (! $receipt || ! $this->matchesPayment($locked, $receipt)) {
+                throw new BalanceOperationException(__('admin.finance.refund.review_unavailable'));
+            }
+            if ($locked->isFullyRefunded()) {
+                if (! $operator->isPlatformStaff() || $existingRefundId === null) {
+                    throw new BalanceOperationException(__('admin.finance.refund.review_unavailable'));
+                }
+                $this->balances->assertFullRefundAccounting($locked);
             }
             if ($existingRefundId !== null) {
-                $refund = OrderRefund::forMerchant($locked->merchant_id)->where('order_id', $locked->id)->lockForUpdate()->findOrFail($existingRefundId);
-                if ($refund->amount !== $receipt->amount || $refund->currency !== $receipt->currency
-                    || GatewayRefund::forMerchant($locked->merchant_id)->where('order_refund_id', $refund->id)->exists()) {
-                    throw new BalanceOperationException('所选退款的金额、币种或核销状态不匹配。');
+                $refund = $this->unlinkedRefunds($locked)->lockForUpdate()->find($existingRefundId);
+                if (! $refund || $refund->amount !== $receipt->amount || $refund->currency !== $receipt->currency) {
+                    throw new BalanceOperationException(__('admin.finance.refund.review_unavailable'));
                 }
                 $entries = $locked->balanceTransactions()->withoutGlobalScopes()->where('merchant_id', $locked->merchant_id)
                     ->where('order_refund_id', $refund->id)->get();
@@ -210,12 +280,22 @@ class GatewayRefundService
                 if ($principal->count() !== 1 || $principal->first()->amount !== $expectedPrincipal
                     || $fees->count() !== (int) (bccomp($refund->fee, '0', 2) > 0)
                     || ($fees->isNotEmpty() && $fees->first()->amount !== bcsub('0', $refund->fee, 2))) {
-                    throw new BalanceOperationException('所选退款单与实际本金或手续费流水不符，请核对原账。');
+                    throw new BalanceOperationException(__('admin.finance.chargeback.refund_accounting_mismatch'));
                 }
-                $receipt->update(['order_refund_id' => $refund->id, 'status' => 'booked', 'last_error' => null, 'reviewed_by' => $operator->id]);
-            } else {
-                $receipt->update(['status' => 'pending', 'last_error' => null, 'reviewed_by' => $operator->id]);
-                $this->process($receipt);
+                $receipt->update([
+                    'order_refund_id' => $refund->id, 'status' => 'booked', 'last_error' => null,
+                    'next_attempt_at' => null, 'reviewed_by' => $operator->id,
+                ]);
+
+                return;
+            }
+
+            if (bccomp($receipt->amount, $locked->refundableAmount(), 2) > 0) {
+                throw new BalanceOperationException(__('admin.finance.refund.review_unavailable'));
+            }
+            $receipt->update(['status' => 'pending', 'last_error' => null, 'reviewed_by' => $operator->id]);
+            if (! $this->process($receipt)) {
+                throw new BalanceOperationException(__('admin.finance.refund.review_unavailable'));
             }
         }, 3);
     }

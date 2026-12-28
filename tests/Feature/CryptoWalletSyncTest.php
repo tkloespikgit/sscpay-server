@@ -205,6 +205,212 @@ class CryptoWalletSyncTest extends TestCase
         $this->assertDatabaseCount('crypto_wallet_devices', 0);
     }
 
+    public function test_batch_readers_use_one_totp_for_five_assets_and_can_be_revoked_independently(): void
+    {
+        $methods = [];
+        foreach (['bitcoin-mainnet:BTC', 'litecoin-mainnet:LTC', 'ethereum-mainnet:ETH', 'ethereum-mainnet:USDT', 'tron-mainnet:USDT'] as $asset) {
+            $this->useMainnetMethod(...explode(':', $asset));
+            $methods[] = $this->method->id;
+        }
+        $merchantId = $this->merchant->id;
+        $this->assertSame([], $this->access->pairingCandidates($this->owner, $this->method, false));
+        $candidates = $this->access->pairingCandidates($this->owner, $this->method, false, $merchantId);
+        $this->assertSame(array_slice($methods, 0, 4), array_keys($candidates));
+        $additional = array_map('strval', array_keys($candidates));
+        $code = $this->code();
+
+        $json = $this->access->pair($this->owner, $this->method, $merchantId, $code, $additional);
+        $package = json_decode($json, true, flags: JSON_THROW_ON_ERROR);
+
+        $this->assertSame(['origin', 'mode', 'pairings'], array_keys($package));
+        $this->assertSame(self::ORIGIN, $package['origin']);
+        $this->assertSame('readonly', $package['mode']);
+        $this->assertSame([(string) $this->method->id, ...$additional], array_column(array_column($package['pairings'], 'binding'), 'method_id'));
+        $this->assertSame(5, count(array_unique(array_column($package['pairings'], 'code'))));
+        try {
+            $this->access->pair($this->owner, $this->method, $merchantId, $code, $additional);
+            $this->fail('A batch cannot reuse an accepted authenticator code.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('mfa_code', $exception->errors());
+        }
+        $this->assertDatabaseCount('crypto_wallet_devices', 5);
+        $this->assertDatabaseCount('crypto_wallet_access_logs', 5);
+        $tokens = [];
+        foreach ($package['pairings'] as $entry) {
+            $this->assertSame(['code', 'binding'], array_keys($entry));
+            $this->assertSame((string) $merchantId, $entry['binding']['merchant_id']);
+            $response = $this->exchange($entry['code'], ['binding' => $entry['binding']['ref'], 'mode' => $package['mode']])
+                ->assertOk()->assertJsonPath('binding', $entry['binding']);
+            $this->assertNotNull($response->json('expires_at'));
+            $tokens[] = $response->json('token');
+        }
+        $this->assertSame(1, $this->access->revoke($this->owner, $this->method, $this->code(), $merchantId));
+        $this->getSigned('/wallet/v1/bindings', $tokens[0])->assertUnauthorized();
+        $this->getSigned('/wallet/v1/bindings', $tokens[1])->assertOk();
+    }
+
+    #[TestWith([false, false])]
+    #[TestWith([true, true])]
+    public function test_batch_channel_pairing_preserves_the_custodian_and_mode_on_every_device(bool $merchantOwned, bool $automatic): void
+    {
+        if ($merchantOwned) {
+            $this->useMerchantOwner();
+        }
+        $this->useMainnetMethod('ethereum-mainnet', 'USDT');
+        $erc20 = $this->method;
+        $this->useMainnetMethod('tron-mainnet', 'USDT');
+        $this->assertSame([$erc20->id], array_keys($this->access->pairingCandidates($this->owner, $this->method, true)));
+
+        $json = $this->access->pairChannel($this->owner, $this->method, $this->code(), true, $automatic,
+            deviceName: 'Finance', additionalMethodIds: [$erc20->id]);
+        $package = json_decode($json, true, flags: JSON_THROW_ON_ERROR);
+
+        $this->assertSame($automatic ? 'automatic' : 'manual', $package['mode']);
+        $this->assertCount(2, $package['pairings']);
+        foreach ($package['pairings'] as $entry) {
+            $this->assertDatabaseHas('crypto_wallet_devices', ['payment_method_id' => $entry['binding']['method_id'],
+                'device_name' => 'Finance', 'sweep_mode' => $package['mode']]);
+            $this->exchange($entry['code'], ['binding' => $entry['binding']['ref'], 'mode' => $package['mode']])
+                ->assertOk()->assertJsonPath('expires_at', null)
+                ->assertJsonPath('binding.merchant_id', $merchantOwned ? (string) $this->merchant->id : 'channel')
+                ->assertJsonPath('binding.owner', $merchantOwned ? 'merchant:'.$this->merchant->id : 'user:'.$this->owner->id);
+        }
+    }
+
+    public function test_batch_exchange_requires_the_signed_binding_and_mode_before_consuming_the_code_or_replacing_a_device(): void
+    {
+        $this->useMainnetMethod('bitcoin-mainnet', 'BTC');
+        $bitcoin = $this->method;
+        $this->useMainnetMethod();
+        $active = $this->pairChannel(allowAutomatic: false);
+        $payload = $this->access->pairChannel($this->owner, $this->method, $this->code(), true, additionalMethodIds: [$bitcoin->id]);
+        [$first, $second] = json_decode($payload, true, flags: JSON_THROW_ON_ERROR)['pairings'];
+        $code = $first['code'];
+        $expected = ['binding' => $first['binding']['ref'], 'mode' => 'manual'];
+
+        $this->exchange($code)->assertUnauthorized();
+        $this->exchange($code, ['binding' => $expected['binding']])->assertBadRequest();
+        $this->exchange($code, ['binding' => null, 'mode' => 'manual'])->assertBadRequest();
+        $this->exchange($code, ['mode' => 'manual', 'binding' => $expected['binding']])->assertBadRequest();
+        $this->exchange($code, ['binding' => $expected['binding'], 'mode' => 'unknown'])->assertBadRequest();
+        $this->exchange($code, ['binding' => $second['binding']['ref']] + $expected)->assertForbidden();
+        $this->exchange($code, ['binding' => $expected['binding'], 'mode' => 'automatic'])->assertForbidden();
+        $this->getSigned('/wallet/v1/bindings', $active['token'])->assertOk();
+        $this->exchange($code, $expected)->assertOk()->assertJsonPath('binding', $first['binding']);
+        $this->getSigned('/wallet/v1/bindings', $active['token'])->assertUnauthorized();
+        $this->exchange($code, $expected)->assertUnauthorized();
+    }
+
+    public function test_batch_readers_recheck_the_merchant_assignment_before_invalidating_existing_codes(): void
+    {
+        $this->useMainnetMethod();
+        $base = $this->method;
+        $pending = $this->issue($this->merchant);
+        $this->useMainnetMethod('bitcoin-mainnet', 'BTC');
+        $this->method->assignedMerchants()->detach($this->merchant);
+        $this->assertSame([], $this->access->pairingCandidates($this->owner, $base, false, $this->merchant->id));
+
+        try {
+            $this->access->pair($this->owner, $base, $this->merchant->id, $this->code(), [$this->method->id]);
+            $this->fail('A detached merchant without history cannot join the batch.');
+        } catch (ValidationException $exception) {
+            $this->assertSame(['merchant_id' => [__('wallet_access.invalid')]], $exception->errors());
+        }
+        $this->assertDatabaseCount('crypto_wallet_devices', 1);
+        $this->exchange($pending['code'])->assertOk();
+    }
+
+    public function test_batch_pairing_rejects_mixed_environments_duplicate_or_invalid_ids_and_excess_channels(): void
+    {
+        $this->useSepoliaMethod('ETH');
+        $other = $this->method->id;
+        $this->useMainnetMethod('bitcoin-mainnet', 'BTC');
+        $this->assertSame([], $this->access->pairingCandidates($this->owner, $this->method, false, $this->merchant->id));
+
+        foreach ([[$other], [$this->method->id], [$other, (string) $other], [true], ['1x'], [1, 2, 3, 4, 5]] as $ids) {
+            try {
+                $this->access->pair($this->owner, $this->method, $this->merchant->id, $this->code(), $ids);
+                $this->fail('An invalid batch must fail as a whole.');
+            } catch (ValidationException $exception) {
+                $this->assertSame(['additional_method_ids' => [__('wallet_access.batch_invalid')]], $exception->errors());
+            }
+        }
+        $this->assertDatabaseCount('crypto_wallet_devices', 0);
+    }
+
+    #[TestWith(['ETH'])]
+    #[TestWith(['USDT'])]
+    public function test_batch_pairing_excludes_another_channel_for_the_same_asset_or_receiving_branch(string $asset): void
+    {
+        $this->useSepoliaMethod('ETH');
+        $base = $this->method;
+        $this->useSepoliaMethod($asset, swapBranches: true);
+        $this->assertSame([], $this->access->pairingCandidates($this->owner, $base, false, $this->merchant->id));
+
+        try {
+            $this->access->pair($this->owner, $base, $this->merchant->id, $this->code(), [$this->method->id]);
+            $this->fail('Each asset and receiving branch must be unique in a batch.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('additional_method_ids', $exception->errors());
+        }
+        $this->assertDatabaseCount('crypto_wallet_devices', 0);
+    }
+
+    public function test_batch_readers_cannot_include_a_shared_channel_assigned_to_the_merchant_but_owned_by_the_platform(): void
+    {
+        $this->useUtxoMethod('bitcoin-testnet', self::TESTNET_3);
+        $shared = $this->method;
+        $this->useMerchantOwner();
+        $this->useSepoliaMethod('ETH');
+        $this->assertSame([], $this->access->pairingCandidates($this->owner, $this->method, false, $this->merchant->id));
+
+        try {
+            $this->access->pair($this->owner, $this->method, $this->merchant->id, $this->code(), [$shared->id]);
+            $this->fail('An assignment does not grant pairing rights over a platform wallet.');
+        } catch (AuthorizationException) {
+            $this->assertDatabaseCount('crypto_wallet_devices', 0);
+        }
+    }
+
+    public function test_batch_channel_pairing_rechecks_each_network_permission_before_downgrading_an_existing_device(): void
+    {
+        $this->useMerchantOwner();
+        $this->useMainnetMethod();
+        $base = $this->method;
+        $device = $this->pairChannel();
+        $this->useMainnetMethod('bitcoin-mainnet', 'BTC');
+        $this->owner->revokePermissionTo(Permissions::CRYPTO_WALLET_SWEEP_CHECK);
+        $this->assertSame([], $this->access->pairingCandidates($this->owner, $base, true));
+
+        try {
+            $this->access->pairChannel($this->owner, $base, $this->code(), true, additionalMethodIds: [$this->method->id]);
+            $this->fail('A permission for Ethereum does not cover Bitcoin.');
+        } catch (AuthorizationException) {
+            $this->assertDatabaseCount('crypto_wallet_devices', 1);
+            $this->getSigned('/wallet/v1/bindings', $device['token'])->assertOk();
+        }
+    }
+
+    public function test_batch_channel_pairing_cannot_resume_a_paused_channel_or_replace_devices(): void
+    {
+        $this->useMainnetMethod();
+        $base = $this->method;
+        $this->useMainnetMethod('tron-mainnet', 'USDT');
+        $this->access->pauseChannel($this->owner, $this->method, $this->code());
+        $this->assertSame([], $this->access->pairingCandidates($this->owner, $base, true));
+
+        foreach ([false, true] as $replace) {
+            try {
+                $this->access->pairChannel($this->owner, $base, $this->code(), true, replaceDevice: $replace, additionalMethodIds: [$this->method->id]);
+                $this->fail('Paused channels and device replacement require separate confirmation.');
+            } catch (ValidationException $exception) {
+                $this->assertArrayHasKey('additional_method_ids', $exception->errors());
+            }
+        }
+        $this->assertNotNull(DB::table('crypto_wallet_bindings')->where('payment_method_id', $this->method->id)->value('sweep_paused_at'));
+        $this->assertDatabaseCount('crypto_wallet_devices', 0);
+    }
+
     public function test_a_code_is_single_use_and_tokens_are_bound_to_origin_device_time_query_and_nonce(): void
     {
         $this->useMainnetMethod();
@@ -2058,8 +2264,39 @@ class CryptoWalletSyncTest extends TestCase
         Http::assertNothingSent();
     }
 
+    #[Group('wallet-interop')]
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function test_compiled_wallet_pairs_and_syncs_five_mainnet_assets_after_one_confirmation(bool $channel): void
+    {
+        if (! $channel) {
+            $this->useMerchantOwner();
+        }
+        $this->mockPlatformWalletRelease();
+        $ids = [];
+        foreach (['bitcoin-mainnet:BTC' => 'vout:0', 'litecoin-mainnet:LTC' => 'vout:1', 'ethereum-mainnet:ETH' => 'native:0',
+            'ethereum-mainnet:USDT' => 'log:1', 'tron-mainnet:USDT' => 'log:0'] as $asset => $position) {
+            $this->useMainnetMethod(...explode(':', $asset));
+            $this->credit($this->prepare($this->merchant, mockRelease: false), $position);
+            $ids[] = $this->method->id;
+        }
+        $additional = array_slice($ids, 0, 4);
+        $batch = $channel
+            ? $this->access->pairChannel($this->owner, $this->method, $this->code(), true, additionalMethodIds: $additional)
+            : $this->access->pair($this->owner, $this->method, $this->merchant->id, $this->code(), $additional);
+
+        $this->runWalletClient(null, $this->owner, Permissions::CRYPTO_WALLET_PAIR, $batch);
+
+        $devices = CryptoWalletAccessService::activeDevices()->whereNotNull('paired_at')->get();
+        $this->assertCount(5, $devices);
+        $this->assertCount(1, $devices->pluck('public_key')->unique());
+        $this->assertSame([$channel ? 'manual' : null], $devices->pluck('sweep_mode')->unique()->all());
+        $this->assertDatabaseCount('crypto_wallet_sweeps', 0);
+        Http::assertNothingSent();
+    }
+
     /** Replace only HTTPS with a bounded local pipe. The compiled client creates and signs its own requests. */
-    private function runWalletClient(?Merchant $other, User $super, string $permission): void
+    private function runWalletClient(?Merchant $other, User $super, string $permission, #[\SensitiveParameter] ?string $batch = null): void
     {
         $this->assertFileExists(base_path('wallet/dist/src/core/sync.js'), 'Run npm run build in wallet/ first.');
         $environment = str_ends_with($this->method->config['network'], '-mainnet') ? 'mainnet' : 'testnet';
@@ -2080,6 +2317,10 @@ class CryptoWalletSyncTest extends TestCase
                 $reply = [];
                 switch ($message['op']) {
                     case 'issue':
+                        if ($batch !== null) {
+                            $reply = ['batch' => $batch];
+                            break;
+                        }
                         if ($environment === 'mainnet') {
                             $reply = [
                                 'primary' => $this->access->pairChannel($this->owner, $this->method, $this->code(), true, allowAutomatic: true),
@@ -2404,11 +2645,12 @@ class CryptoWalletSyncTest extends TestCase
             ->assertJsonPath('expires_at', null)->json();
     }
 
-    private function exchange(string $code): TestResponse
+    /** @param array<string,mixed> $extra */
+    private function exchange(string $code, array $extra = []): TestResponse
     {
         return $this->getSigned('/wallet/v1/pair', '', body: json_encode([
             'code' => $code, 'public_key' => base64_encode(sodium_crypto_sign_publickey($this->key)),
-        ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
+        ] + $extra, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
     }
 
     private function getSigned(string $uri, string $token, ?string $nonce = null, ?int $time = null, ?string $signAs = null,

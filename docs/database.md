@@ -500,6 +500,8 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 
 [签发](../app/Services/CryptoWalletAccessService.php)使同一账号、渠道、商户的旧待用码失效，新码有效 5 分钟。[兑换](../app/Services/CryptoWalletDeviceService.php)在锁内清空 `code_hash`、写入设备公钥和 `token_hash`，归集授权替换该绑定的旧归集设备，对账授权仅替换同账号、同商户、同绑定的旧对账设备。主网只读和测试网设备的 `expires_at` 设为兑换后 30 天。两个凭证摘要列均可空且各自唯一。撤销时清空两个摘要并写入 `revoked_at`。判断有效性还须检查到期时间和当前授权范围。
 
+1.2.0 的[批量配对](decisions.md#d-146-多币种一次确认与逐渠道配对)仍按渠道写入独立设备和审计。批量码的 `code_hash` 在计算摘要前加入固定的 `wallet-batch-v1` 前缀和换行，单项保持原格式。批量码无法通过省略渠道和授权方式的旧请求兑换。无新增表或字段。
+
 [平台主网渠道迁移](../database/migrations/2026_12_22_113958_enable_channel_pairing_for_crypto_wallet_devices.php)保留设备外键，增加 `crypto_wallet_bindings.sweep_paused_at`。暂停写入暂停时间，作废待用归集码，保留有效设备。原归属人验证动态码和原设备后清除暂停时间并记 `resume-channel`。撤销清除设备的令牌和待用码。单商户对账设备独立。已有渠道设备、暂停状态或渠道版本时迁移拒绝回滚，避免删除审计历史或使旧配置重新生效。
 
 [永久配对迁移](../database/migrations/2026_12_22_122254_allow_non_expiring_channel_devices_on_crypto_wallet_devices_table.php)允许 `crypto_wallet_devices.expires_at` 为空，增加选填的单行 `device_name`（最多 64 字符，仅供识别）。仅已兑换且具备明确手动或自动权限的在线主网归集设备（包括商户自有）使用空到期时间。配对码仍限 5 分钟，迁移撤销已有临时渠道授权和待用码。存在永久设备记录或设备名称时拒绝回滚。桌面侧用 `scope.timestamp = null` 表示永久配对，迁移恢复的未配对状态仍为 Unix 纪元起点。仅显式选择 `durationMinutes = "continuous"` 且满足永久配对条件时，运行中的本机策略才允许 `expires = null`。停签和退出会清除会话权限。

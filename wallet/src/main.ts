@@ -46,6 +46,7 @@ const assets = new Map<string, [URL, string]>([
     [home + 'renderer.js', [new URL('./renderer.js', import.meta.url), 'text/javascript']],
     [home + 'qr.js', [new URL('../../ui/qr.js', import.meta.url), 'text/javascript']],
     [home + 'workspace.js', [new URL('./workspace.js', import.meta.url), 'text/javascript']],
+    [home + 'pairing.js', [new URL('./pairing.js', import.meta.url), 'text/javascript']],
     [home + 'icons.js', [new URL('./icons.js', import.meta.url), 'text/javascript']],
     [home + 'core/tron-defaults.js', [new URL('./core/tron-defaults.js', import.meta.url), 'text/javascript']],
     [home + 'core/network-presets.js', [new URL('./core/network-presets.js', import.meta.url), 'text/javascript']],
@@ -936,7 +937,10 @@ function createWindow(): void {
             if (result.kind === 'guarded' || result.kind === 'locked') clearTimeout(timeout);
             if (result.kind === 'guarded' || result.kind === 'opened' || result.kind === 'locked' ||
                 result.kind === 'migrationSaved' || result.kind === 'migrationRestored' || action.kind === 'autoEnable' || stopping) trayMenu();
-            if (action?.kind === 'confirmScope' && result.kind === 'sources' && !quitting) void updates?.command('check');
+            if (!quitting && action?.kind === 'confirmScope' &&
+                (result.kind === 'sources' || (result.kind === 'batchPaired' && result.pairedIds.length))) {
+                void updates?.command('check');
+            }
             return result;
         });
     });

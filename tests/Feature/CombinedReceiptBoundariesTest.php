@@ -74,7 +74,7 @@ class CombinedReceiptBoundariesTest extends TestCase
             ->assertActionHidden('queryOrderStatus')
             ->assertActionHidden('syncOrderEvents')
             ->assertActionHidden('refund')
-            ->assertActionHidden('resolveGatewayRefund')
+            ->assertActionDoesNotExist(TestAction::make('resolveGatewayRefund')->schemaComponent('outstandingGatewayRefunds', 'infolist'))
             ->assertActionHidden('chargeback')
             ->assertActionHidden('openDisputeEvent');
 

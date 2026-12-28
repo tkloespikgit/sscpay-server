@@ -182,6 +182,79 @@ class CryptoWalletAccessActionTest extends TestCase
         $this->assertNotNull(DB::table('crypto_wallet_devices')->sole()->revoked_at);
     }
 
+    public function test_read_only_pairing_filters_assets_by_merchant_and_clears_old_choices(): void
+    {
+        $this->app->setLocale('en');
+        $tron = $this->importWallet($this->super, 'system');
+        $erc = $this->importWallet($this->super, 'system', 'crypto_ethereum_usdt');
+        $other = Merchant::create(['name' => 'Other merchant', 'status' => true]);
+        $tron->assignedMerchants()->attach([$this->merchant->id, $other->id]);
+        $erc->assignedMerchants()->attach($this->merchant);
+        $additional = [(string) $erc->id];
+        $page = Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')
+            ->mountAction(TestAction::make('pairWallet')->table($tron))
+            ->assertMountedActionModalSee(['USDT-TRC20 · TRON mainnet', 'Owner account #'.$this->super->id])
+            ->assertMountedActionModalDontSee('USDT-ERC20')
+            ->setActionData(['merchant_id' => $this->merchant->id])
+            ->assertMountedActionModalSee('USDT-ERC20 · Ethereum mainnet')
+            ->setActionData(['additional_method_ids' => $additional])
+            ->setActionData(['merchant_id' => $other->id])
+            ->assertActionDataSet(['additional_method_ids' => []])
+            ->assertMountedActionModalDontSee('USDT-ERC20');
+
+        $page->setActionData(['merchant_id' => $this->merchant->id])
+            ->setActionData(['additional_method_ids' => $additional, 'mfa_code' => $this->code($this->super)])
+            ->callMountedAction()->assertHasNoActionErrors()
+            ->assertDispatched('wallet-pairing-issued', function (string $event, array $params): bool {
+                $package = json_decode($params['payload'], true, flags: JSON_THROW_ON_ERROR);
+
+                return $package['mode'] === 'readonly' && count($package['pairings']) === 2
+                    && $params['grant'] === 'Read-only for merchant #'.$this->merchant->id;
+            });
+        $this->assertDatabaseCount('crypto_wallet_devices', 2);
+        $this->assertDatabaseMissing('crypto_wallet_devices', ['merchant_id' => $other->id]);
+    }
+
+    public function test_channel_pairing_shows_all_five_assets_and_keeps_codes_out_of_the_page_and_form(): void
+    {
+        $this->app->setLocale('zh_CN');
+        $tron = $this->importWallet($this->super, 'system');
+        $tron->update(['is_active' => true]);
+        $ids = [];
+        foreach (['crypto_bitcoin_btc', 'crypto_litecoin_ltc', 'crypto_ethereum_eth', 'crypto_ethereum_usdt'] as $tag) {
+            $method = $this->importWallet($this->super, 'system', $tag);
+            $method->update(['is_active' => true]);
+            $ids[] = (string) $method->id;
+        }
+        $assets = ['USDT-TRC20 · TRON 主网', 'BTC · Bitcoin 主网', 'LTC · Litecoin 主网', 'ETH · Ethereum 主网', 'USDT-ERC20 · Ethereum 主网'];
+        $page = Livewire::test(ListPaymentMethods::class)->set('activeTab', 'crypto')
+            ->mountAction(TestAction::make('pairWalletChannel')->table($tron))
+            ->assertMountedActionModalSee($assets)
+            ->setActionData(['additional_method_ids' => $ids, 'include_future_merchants' => true, 'mfa_code' => $this->code($this->super)])
+            ->callMountedAction()->assertHasNoActionErrors()
+            ->assertMountedActionModalSee(['复制全部配对内容', '剩余时间'])
+            ->assertDispatched('wallet-pairing-issued', function (string $event, array $params) use (&$codes, $assets, $tron, $ids): bool {
+                $package = json_decode($params['payload'], true, flags: JSON_THROW_ON_ERROR);
+                $codes = array_column($package['pairings'], 'code');
+
+                return $params['grant'] === '渠道手动归集' && $package['mode'] === 'manual'
+                    && $params['expiresAt'] === now()->timestamp + 300
+                    && $params['channels'] === array_map(fn (string $asset, string $id): string => $asset.' · #'.$id, $assets, [(string) $tron->id, ...$ids]);
+            });
+
+        $this->assertCount(5, $codes);
+        $this->assertDatabaseCount('crypto_wallet_devices', 5);
+        $form = json_encode($page->instance()->mountedActions, JSON_THROW_ON_ERROR);
+        foreach ($codes as $code) {
+            $this->assertStringNotContainsString($code, $page->html());
+            $this->assertStringNotContainsString($code, $form);
+        }
+        $page->call('unmountAction')->mountAction(TestAction::make('walletDevices')->table($tron))
+            ->assertMountedActionModalSee(['USDT-TRC20 · TRON 主网', '渠道手动归集', '待配对'])
+            ->call('unmountAction')->mountAction(TestAction::make('replaceWalletDevice')->table($tron))
+            ->assertMountedActionModalDontSee(__('wallet_access_ui.additional'));
+    }
+
     public function test_merchant_can_authorize_only_its_own_mainnet_wallet_with_explicit_consent(): void
     {
         $method = $this->importWallet($this->super, $this->merchant->id);
@@ -683,12 +756,12 @@ class CryptoWalletAccessActionTest extends TestCase
         return app(AppAuthentication::class)->getCurrentCode($actor, $actor->getAppAuthenticationSecret());
     }
 
-    private function importWallet(User $actor, int|string $merchantId): PaymentMethod
+    private function importWallet(User $actor, int|string $merchantId, string $tag = 'crypto_tron_usdt'): PaymentMethod
     {
         $imports = app(CryptoWalletImportService::class);
         $preview = $imports->preview($actor, file_get_contents(base_path('wallet/test/fixtures/mainnet.json')));
         $result = $imports->import($actor, $preview, [
-            'merchant_id' => $merchantId, 'selected' => ['crypto_tron_usdt'], 'mfa_code' => $this->code($actor), 'prefix' => 'Wallet',
+            'merchant_id' => $merchantId, 'selected' => [$tag], 'mfa_code' => $this->code($actor), 'prefix' => 'Wallet',
         ]);
 
         return PaymentMethod::query()->findOrFail($result[0]['payment_method_id']);

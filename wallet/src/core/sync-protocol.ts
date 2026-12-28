@@ -1,7 +1,7 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { request } from 'node:https';
-import type { Scope } from '../contracts.js';
+import type { PairingMode, Scope } from '../contracts.js';
 import type { Environment } from './hd.js';
 import { derivePublicAddress } from './hd.js';
 import { contracts } from './payment-config.js';
@@ -328,13 +328,19 @@ function reportBody(report: SweepReport): string {
 
 export async function signedRequest(
     transport: Transport, signal: AbortSignal, origin: string, key: string, path: string,
-    auth: { code: string } | { token: string } | { token: string; report: SweepReport },
+    auth: { code: string } | { code: string; binding: string; mode: PairingMode } |
+        { token: string } | { token: string; report: SweepReport },
 ) {
     signal.throwIfAborted();
     valid(trustedOrigin(origin) === origin);
     if ('code' in auth) {
+        fields(auth, 'binding' in auth ? ['code', 'binding', 'mode'] : ['code']);
         ref(auth.code);
         valid(path === '/wallet/v1/pair');
+        if ('binding' in auth) {
+            ref(auth.binding);
+            valid(auth.mode === 'readonly' || auth.mode === 'manual' || auth.mode === 'automatic');
+        }
     } else if ('report' in auth) {
         ref(auth.token);
         valid(path === '/wallet/v1/sweeps');
@@ -352,6 +358,7 @@ export async function signedRequest(
     const token = 'token' in auth ? auth.token : '';
     const body = 'code' in auth ? JSON.stringify({
         code: auth.code, public_key: devicePublicKey(device).toString('base64'),
+        ...('binding' in auth ? { binding: auth.binding, mode: auth.mode } : {}),
     }) : 'report' in auth ? reportBody(auth.report) : '';
     const time = String(Math.floor(Date.now() / 1000));
     const nonce = randomBytes(16).toString('hex');

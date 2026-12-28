@@ -28,7 +28,9 @@ final readonly class CryptoWalletDeviceService
     {
         $pairing = $operation === 'pair';
         $column = $pairing ? 'code_hash' : 'token_hash';
-        $digest = hash('sha256', $signed['token']);
+        $digest = $pairing
+            ? CryptoWalletAccessService::pairingCodeHash($signed['token'], isset($params['binding']))
+            : hash('sha256', $signed['token']);
         $device = CryptoWalletAccessService::activeDevices()->where($column, $digest)->first();
         abort_unless($device && ($device->paired_at === null) === $pairing
             && ($pairing || is_string($device->public_key)) && $signed['origin'] === $this->access->origin(), 401);
@@ -58,6 +60,11 @@ final readonly class CryptoWalletDeviceService
                 $this->access->revokeDevice($locked);
 
                 return 403;
+            }
+
+            if ($operation === 'pair' && isset($params['binding'])) {
+                abort_unless(hash_equals($scope['binding']['ref'], $params['binding'])
+                    && ($locked->sweep_mode ?? 'readonly') === $params['mode'], 403);
             }
 
             $nonce = hash('sha256', $locked->id.':'.$signed['nonce']);

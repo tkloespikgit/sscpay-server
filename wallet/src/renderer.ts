@@ -1,4 +1,6 @@
 import { Workspace } from './workspace.js';
+import { label, networkNames } from './icons.js';
+import { pairingGroups, pairingReview, syncPaired, type PairingResult } from './pairing.js';
 import type { Action, AddressPage, Desktop, Result, Scope, Setup, Summary, SweepPreview, SweepRecord, SweepView, SyncAction } from './contracts.js';
 import type { EvmPreview, EvmRecord, EvmView } from './contracts.js';
 import type { TronPreview, TronView } from './contracts.js';
@@ -531,10 +533,6 @@ function openBackup(): void {
     });
 }
 
-function label(network: string, asset: string): string {
-    return asset === 'USDT' ? (network.startsWith('tron-') ? 'USDT-TRC20' : 'USDT-ERC20') : asset;
-}
-
 function exportConfig(summary: Summary): void {
     const success = (count: number) => notify('已导出 ' + count + ' 项只读支付配置。请仅导入可信的 SSCPay 后台。', true);
     if (summary.environment === 'mainnet') {
@@ -900,26 +898,30 @@ async function manualSweep(summary: Summary, selected: number): Promise<void> {
     }
 }
 
-function sources(summary: Summary, scopes: Scope[]): void {
+function sources(summary: Summary, scopes: Scope[], results: PairingResult[] = []): void {
     for (const id of mainnetAccess.keys()) if (!scopes.some(s => s.id === id && !s.offline)) mainnetAccess.delete(id);
     page(`<section class="sheet sync">
         <div class="sheet-top"><button id="back" class="link">` + glyph('prev') + `返回钱包</button>
         <small id="walletRef"></small></div>
-        <div class="sheet-top"><h1 tabindex="-1">地址与配对</h1><div class="sync-actions">
-            <button class="secondary" id="journal">BTC / LTC 记录</button>
+        <div class="sheet-top"><h1 tabindex="-1">地址与配对</h1>
+            <button class="secondary" id="localScan">扫描收款地址</button></div>
+        <details id="pairForm" open>
+            <summary>添加后台配对</summary>
+            <small>在后台「钱包管理」中选择同一钱包的渠道。一次可配对 1 至 5 个币种，配对内容 5 分钟内有效。</small>
+            <form id="form" autocomplete="off" spellcheck="false">
+                <label>可信站点<input id="origin" required type="url" maxlength="255" placeholder="请核对后台显示的 HTTPS 站点"></label>
+                <label>一次性配对内容<textarea class="masked" id="pairData" maxlength="8192" required rows="2"
+                    placeholder="粘贴后自动在本机核对。请勿填写助记词、私钥或密码。"></textarea></label>
+                <div class="sync-actions"><button class="primary" id="pair">核对在线配对</button>
+                    <button class="link" id="manifest" type="button">导入离线清单</button></div>
+            </form>
+        </details>
+        <h2 class="section-label">币种与地址来源</h2>
+        <div id="sources" class="pair-groups"></div>
+        <p class="note">配对状态以本机记录为准，展开可核对渠道和有效期。离线清单仅供查账。移除本地记录后，仍需在后台撤销设备。</p>
+        <div class="sync-actions"><button class="secondary" id="journal">BTC / LTC 记录</button>
             <button class="secondary" id="evmLog">Sepolia 记录</button>
-            <button class="secondary" id="tronLog">Shasta 记录</button></div></div>
-        <button class="secondary" id="localScan">扫描收款地址</button>
-        <p>点击「扫描收款地址」查询到账，或从下方选择已有的收款记录。</p>
-        <div id="sources"></div>
-        <h3>绑定后台或导入离线清单（可选）</h3>
-        <p>完成配对并同步地址后，钱包会向该站点补传匹配订单的已确认归集记录。归集不会更改订单状态或商户余额。</p>
-        <form id="form" autocomplete="off" spellcheck="false">
-            <label>手动输入可信站点<input id="origin" required type="url" maxlength="255" placeholder="https://pay.example.com"></label>
-            <label>后台的一次性配对内容<textarea class="masked" id="pairData" maxlength="4096" placeholder="仅在线配对需要。不要填写助记词、私钥或备份密码。"></textarea></label>
-            <div class="sync-actions"><button class="secondary" id="pair">核对在线配对</button>
-                <button class="secondary" id="manifest" type="button">导入离线清单</button></div>
-        </form><p class="note">离线清单仅反映导出时的线索，不能验证当前授权或实时入账。移除本地记录后，仍需在后台撤销设备。</p>
+            <button class="secondary" id="tronLog">Shasta 记录</button></div>
     </section>`, 'open');
     node('walletRef').textContent = (summary.environment === 'mainnet' ? '主网' : '测试网') + ' · ' + summary.id;
     node('back').onclick = () => wallet(summary);
@@ -930,6 +932,7 @@ function sources(summary: Summary, scopes: Scope[]): void {
     node('evmLog').onclick = () => evmHistory(summary);
     node('tronLog').textContent = accountNetwork(summary, true) + ' 记录';
     node('tronLog').onclick = () => tronHistory(summary);
+    const groups = pairingGroups(node('sources'), summary, scopes, paired, results);
     for (const scope of scopes) {
         const card = scopeInfo(scope);
         const migrated = !scope.offline && scope.timestamp === new Date(0).toISOString();
@@ -947,7 +950,10 @@ function sources(summary: Summary, scopes: Scope[]): void {
         if (migrated) {
             const pair = textElement('button', '重新配对');
             pair.className = 'secondary';
-            pair.onclick = () => node('origin').focus();
+            pair.onclick = () => {
+                node<HTMLDetailsElement>('pairForm').open = true;
+                node('origin').focus();
+            };
             buttons.append(pair);
         } else {
             buttons.append(openSource(summary, scope, back));
@@ -971,52 +977,72 @@ function sources(summary: Summary, scopes: Scope[]): void {
         }
         buttons.append(forget);
         card.append(buttons);
-        node('sources').append(card);
+        groups.get(scope.binding.source_fingerprint)!.append(card);
     }
+    const data = node<HTMLTextAreaElement>('pairData');
+    const site = node<HTMLInputElement>('origin');
     async function preview(offline: boolean) {
-        const origin = value('origin');
+        const origin = site.value.trim();
         const action: SyncAction = offline ? { kind: 'manifestPreview', origin } :
-            { kind: 'pairPreview', origin, package: value('pairData') };
-        node<HTMLTextAreaElement>('pairData').value = '';
+            { kind: 'pairPreview', origin, package: data.value.trim() };
+        data.value = '';
         const result = await send(action);
-        if (result?.kind !== 'scopePreview') return;
-        const { scope } = result;
-        page(`<section class="sheet"><button class="link" id="back">取消并返回</button>
+        if (result?.kind !== 'scopePreview' && result?.kind !== 'batchPreview') return;
+        page(`<section class="sheet" id="reviewPair">
+            <div class="sheet-top"><button class="link" id="back">取消并返回</button><span class="tag">本机核对</span></div>
             <h1 tabindex="-1">核对授权范围</h1>
             <p id="scopeText"></p><div id="scopeInfo"></div>
-            <button class="primary" id="confirmScope"></button></section>`, 'open');
-        node('back').onclick = () => sync(summary);
-        node('scopeText').textContent = offline
-            ? '已在本地核对 ' + result.count + ' 个地址。请核对清单来源、范围和导出时间 ' + scope.timestamp + '。'
-            : '核对下列站点及归属。确认后会向该站点发送一次性配对码和独立设备公钥，并在系统密钥库的保护下保存设备凭证。';
-        const card = scopeInfo(scope);
-        const b = scope.binding;
-        if (b.merchant_id === 'channel') card.append(textElement('strong',
-            '本渠道设备配对永久有效，新配对将替换原归集设备。新增商户的地址自动纳入同步。归集须另行在本机确认。'));
-        if (!offline && b.environment === 'mainnet' && b.owner.startsWith('merchant:')) card.append(textElement('strong',
-            '仅配对此商户的自有渠道。归集设备配对长期有效，重新配对将替换原设备。临时配对只供核对。归集须另行在本机确认。'));
-        if (!offline && b.environment === 'mainnet') card.append(textElement('small',
-            '本机首次主网配对将固定站点和保管方。移除来源后仍保留设备身份。其他保管方请创建独立钱包。'));
-        card.append(textElement('code', '接收分支 ' + b.path + ' · ' + b.script),
-            textElement('code', '公钥指纹 ' + b.source_fingerprint));
-        if (b.contract_address) card.append(textElement('code', '请独立核对合约 ' + b.contract_address));
-        node('scopeInfo').append(card);
-        node('confirmScope').textContent = offline ? '已核对，保存离线清单' :
-            b.merchant_id === 'channel' ? '已核对，配对整个渠道' : '已核对，确认配对';
-        node('confirmScope').onclick = async () => {
-            const response = await send({ kind: 'confirmScope', id: scope.id });
-            mainnetAccess.delete(scope.id);
-            if (response?.kind === 'sources') {
-                sources(summary, response.sources);
-                const saved = response.sources.find(source => source.id === scope.id);
-                notify(offline ? '已保存离线清单。' : b.merchant_id === 'channel'
-                    ? '已配对整个渠道。请先同步地址，主网签名还需在本机单独授权。'
-                    : saved && permanentPairing(saved) ? '已长期配对商户自有钱包。请先同步地址，再在本机授权主网交易。'
-                    : '只读设备已配对。', true);
+            <button class="primary" id="confirmScope"></button><p role="status" id="pairProgress" class="note"></p>
+        </section>`, 'open');
+        const { scopes: selected, id } = pairingReview(summary, result, scopes);
+        node('back').onclick = back;
+        node('scopeText').textContent = result.kind === 'scopePreview' && result.scope.offline
+            ? '已在本地核对 ' + result.count + ' 个地址。请核对来源和导出时间 ' + result.scope.timestamp + '。'
+            : '请核对站点、币种和公钥指纹。确认后向该站点发送配对码与设备公钥，凭证由系统密钥库保护。同步后会补传匹配订单的已确认归集记录。';
+        const confirm = node<HTMLButtonElement>('confirmScope');
+        const progress = node('pairProgress');
+        confirm.onclick = async () => {
+            confirm.disabled = true;
+            progress.textContent = offline ? '正在保存清单…' : '正在配对 ' + selected.length + ' 个币种…';
+            progress.scrollIntoView({ block: 'nearest' });
+            const response = await send({ kind: 'confirmScope', id });
+            if (!progress.isConnected) return;
+            if (response?.kind !== 'sources' && response?.kind !== 'batchPaired') {
+                progress.textContent = offline ? '请返回并重新导入。' : '请核对后台设备状态，返回后重新粘贴有效配对内容。';
+                return;
             }
+            if (offline) {
+                sources(summary, response.sources);
+                notify('已保存离线清单。', true);
+                return;
+            }
+            node('back').textContent = '暂停同步并返回';
+            const registered = response.kind === 'batchPaired' ? response.pairedIds : [id];
+            for (const key of registered) mainnetAccess.delete(key);
+            const completed = await syncPaired(selected, response, progress, send);
+            if (!completed || !progress.isConnected) return;
+            // The server may revoke a device during its first address fetch.
+            const latest = completed.some(r => r.warning) ? await send({ kind: 'sources' }) : response;
+            if (!progress.isConnected) return;
+            if (latest?.kind === 'sources' || latest?.kind === 'batchPaired') {
+                for (const result of completed) {
+                    if (registered.includes(result.id) && !latest.sources.some(s => s.id === result.id)) {
+                        result.message = '授权已失效或范围已变更，请重新核对并配对该渠道。';
+                    }
+                }
+                sources(summary, latest.sources, completed);
+            } else progress.textContent = '无法读取本地来源，请返回并检查配对状态。';
         };
     }
     form(() => preview(false));
+    data.oninput = event => {
+        if ((event as InputEvent).inputType !== 'insertFromPaste') return;
+        if (site.value && site.validity.valid) node<HTMLFormElement>('form').requestSubmit();
+        else {
+            site.focus();
+            notify('请独立填写后台的可信 HTTPS 站点，再点「核对在线配对」。');
+        }
+    };
     node('manifest').onclick = () => preview(true);
 }
 
@@ -2129,13 +2155,6 @@ function guarded(_unattended = false, recovering = false, cleanupOnly = false, r
     node('stopAndLock').onclick = lock;
     finishSensitive();
 }
-
-const networkNames: Record<string, string> = {
-    'bitcoin-mainnet': 'Bitcoin 主网', 'litecoin-mainnet': 'Litecoin 主网',
-    'ethereum-mainnet': 'Ethereum 主网', 'tron-mainnet': 'TRON 主网',
-    'bitcoin-testnet': 'Bitcoin Testnet3', 'litecoin-testnet': 'Litecoin Testnet',
-    'ethereum-sepolia': 'Ethereum Sepolia', 'tron-shasta': 'TRON Shasta',
-};
 
 function permissionSwitch(text: string, checked: boolean, name: string): HTMLButtonElement {
     const control = document.createElement('button');

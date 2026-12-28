@@ -20,6 +20,8 @@ use SensitiveParameter;
 
 final readonly class CryptoWalletAccessService
 {
+    public const PAIRING_LIFETIME_SECONDS = 300;
+
     public function __construct(private CryptoWalletSyncService $sync) {}
 
     public function canAccess(User $actor, PaymentMethod $method, string $permission): bool
@@ -166,19 +168,75 @@ final readonly class CryptoWalletAccessService
         return $options;
     }
 
-    public function pair(User $actor, PaymentMethod $method, int $merchantId, #[SensitiveParameter] string $code): string
+    /** @return array<int,PaymentMethod> */
+    public function pairingCandidates(User $actor, PaymentMethod $method, bool $channel, ?int $merchantId = null): array
     {
-        return DB::transaction(function () use ($actor, $method, $merchantId, $code): string {
-            $scope = $this->scope($actor->id, $method->id, $merchantId, Permissions::CRYPTO_WALLET_PAIR, $code);
+        $allowed = $channel
+            ? $this->canAuthorizeChannel($actor, $method)
+            : $merchantId && $this->canAccess($actor, $method, Permissions::CRYPTO_WALLET_PAIR);
+        if (! $allowed) {
+            return [];
+        }
 
-            return $this->issue($scope, $actor->id, $method->id, $merchantId);
-        });
+        $environment = str_ends_with($method->config['network'], '-mainnet') ? 'mainnet' : 'testnet';
+        $query = PaymentMethod::query()
+            ->join('crypto_wallet_bindings as b', 'b.payment_method_id', '=', 'payment_methods.id')
+            ->select(['payment_methods.*', 'b.id as wallet_binding_id', 'b.source_fingerprint as wallet_source'])
+            ->where('payment_methods.payment_type', 'crypto')
+            ->where('payment_methods.merchant_id', $method->merchant_id)
+            ->where('b.ownership_scope', $this->owner($actor, $method))
+            ->where('b.environment', $environment)->where('b.binding_version', 1)
+            ->whereColumn('b.config_map_id', 'payment_methods.config_map_id');
+        if ($method->isSystemLevel()) {
+            $query->where('payment_methods.owner_id', $actor->id);
+        }
+        if ($channel) {
+            $query->whereNull('b.sweep_paused_at')
+                ->join('payment_method_config_maps as t', 't.id', '=', 'b.config_map_id')
+                ->where('t.payment_type', 'crypto')->where('t.is_active', true)
+                ->whereColumn('t.payment_config_tag', 'b.template_tag');
+        } else {
+            $merchant = Merchant::query()->where('status', true)->find($merchantId);
+            if (! $merchant || (! $method->isSystemLevel() && $merchant->id !== $method->merchant_id)) {
+                return [];
+            }
+            if ($method->isSystemLevel()) {
+                $assigned = DB::table('merchant_payment_methods')->where('merchant_id', $merchantId)->select('payment_method_id');
+                $history = DB::table('crypto_addresses')->where('merchant_id', $merchantId)->select('payment_method_id');
+                $query->whereIn('payment_methods.id', $method->canAssignToMerchant($merchant)
+                    ? $assigned->union($history) : $history->whereNotIn('payment_method_id', $assigned));
+            }
+        }
+
+        $methods = $query->orderBy('payment_methods.id')->get()->keyBy('id');
+        $base = $methods->get($method->id);
+        if (! $base) {
+            return [];
+        }
+
+        return $methods->filter(function (PaymentMethod $candidate) use ($actor, $base, $channel): bool {
+            if ($candidate->wallet_source === $base->wallet_source
+                || ($candidate->config['network'] === $base->config['network'] && $candidate->config['asset'] === $base->config['asset'])) {
+                return false;
+            }
+
+            return $channel
+                ? $this->canAuthorizeChannel($actor, $candidate)
+                : $this->canAccess($actor, $candidate, Permissions::CRYPTO_WALLET_PAIR);
+        })->all();
     }
 
+    /** @param list<int|string> $additionalMethodIds */
+    public function pair(User $actor, PaymentMethod $method, int $merchantId, #[SensitiveParameter] string $code, array $additionalMethodIds = []): string
+    {
+        return $this->issuePairings($actor, $method, $code, $additionalMethodIds, $merchantId);
+    }
+
+    /** @param list<int|string> $additionalMethodIds */
     public function pairChannel(
         User $actor, PaymentMethod $method, #[SensitiveParameter] string $code,
         bool $confirmed, bool $allowAutomatic = false, bool $replaceDevice = false,
-        ?string $deviceName = null,
+        ?string $deviceName = null, array $additionalMethodIds = [],
     ): string {
         if (! $confirmed) {
             throw ValidationException::withMessages($method->isSystemLevel()
@@ -191,30 +249,85 @@ final readonly class CryptoWalletAccessService
         }
         $deviceName = filled($deviceName) ? trim($deviceName) : null;
 
-        return DB::transaction(function () use ($actor, $method, $code, $allowAutomatic, $replaceDevice, $deviceName): string {
-            $scope = $this->resolveChannel($actor->id, $method->id, $code);
-            $merchantId = $scope['binding']['merchant_id'] === 'channel' ? null : (int) $scope['binding']['merchant_id'];
+        return $this->issuePairings($actor, $method, $code, $additionalMethodIds, null, $allowAutomatic ? 'automatic' : 'manual', $replaceDevice, $deviceName);
+    }
 
-            if ($scope['paused'] && ! $replaceDevice && self::activeDevices()->where('binding_id', $scope['id'])
-                ->whereNotNull('sweep_mode')->whereNotNull('paired_at')->lockForUpdate()->exists()) {
-                throw ValidationException::withMessages(['mfa_code' => __('wallet_access.resume_invalid')]);
+    /** @param list<int|string> $additionalMethodIds */
+    private function issuePairings(
+        User $actor, PaymentMethod $method, #[SensitiveParameter] string $code, array $additionalMethodIds,
+        ?int $merchantId, ?string $mode = null, bool $replaceDevice = false, ?string $deviceName = null,
+    ): string {
+        if (! array_is_list($additionalMethodIds) || count($additionalMethodIds) > 4 || ($replaceDevice && $additionalMethodIds)) {
+            throw ValidationException::withMessages(['additional_method_ids' => __('wallet_access.batch_invalid')]);
+        }
+        $ids = [$method->id];
+        foreach ($additionalMethodIds as $id) {
+            if ((! is_int($id) && ! is_string($id)) || (int) $id < 1 || (string) (int) $id !== (string) $id || in_array((int) $id, $ids, true)) {
+                throw ValidationException::withMessages(['additional_method_ids' => __('wallet_access.batch_invalid')]);
             }
-            if ($replaceDevice || ! $allowAutomatic) {
-                // Replacement invalidates every device on the channel before the new code leaves the server.
-                // A downgrade to manual also has to take effect before the new code is redeemed.
-                $count = self::activeDevices()->where('binding_id', $scope['id'])
-                    ->when(! $replaceDevice, fn (Builder $q) => $q->where('sweep_mode', 'automatic'))
-                    ->update(['revoked_at' => now(), 'code_hash' => null, 'token_hash' => null]);
-                if ($replaceDevice || $count > 0) {
-                    $this->audit($replaceDevice ? 'replace-device' : 'disable-automatic', $actor->id, $method->id, $merchantId, count: $count);
+            $ids[] = (int) $id;
+        }
+
+        return DB::transaction(function () use ($actor, $ids, $merchantId, $code, $mode, $replaceDevice, $deviceName): string {
+            $lockOrder = $ids;
+            sort($lockOrder, SORT_NUMERIC);
+            $scopes = $assets = $sources = [];
+            $range = null;
+            foreach ($lockOrder as $id) {
+                $scope = $merchantId === null
+                    ? $this->channelScope($actor->id, $id)
+                    : $this->scope($actor->id, $id, $merchantId, Permissions::CRYPTO_WALLET_PAIR);
+                $binding = $scope['binding'];
+                $asset = $binding['network'].':'.$binding['asset'];
+                $current = [$binding['owner'], $binding['environment'], $binding['merchant_id']];
+                $range ??= $current;
+                if ($range !== $current || isset($assets[$asset]) || isset($sources[$binding['source_fingerprint']])
+                    || (count($ids) > 1 && $scope['paused'])) {
+                    throw ValidationException::withMessages(['additional_method_ids' => __('wallet_access.batch_invalid')]);
                 }
-            }
-            if ($scope['paused']) {
-                $this->clearPause($scope['id'], $actor->id, $method->id, $merchantId);
+                $assets[$asset] = true;
+                $sources[$binding['source_fingerprint']] = true;
+                $scopes[$id] = $scope;
             }
 
-            return $this->issue($scope, $actor->id, $method->id, $merchantId, $allowAutomatic ? 'automatic' : 'manual', $deviceName);
+            $scopeId = $scopes[$ids[0]]['binding']['merchant_id'];
+            $target = $scopeId === 'channel' ? null : (int) $scopeId;
+            $origin = $this->origin($mode === null ? 'merchant_id' : ($target === null ? 'include_future_merchants' : 'confirm_merchant'));
+            $this->verify(User::query()->lockForUpdate()->findOrFail($actor->id), $code);
+            $pairings = [];
+            foreach ($ids as $id) {
+                $scope = $scopes[$id];
+                if ($mode !== null) {
+                    $this->prepareChannel($scope, $actor->id, $id, $target, $mode, $replaceDevice);
+                }
+                $pairings[] = $this->issue($scope, $actor->id, $id, $target, $mode, $deviceName, count($ids) > 1);
+            }
+
+            $payload = count($pairings) === 1 ? $pairings[0] : ['mode' => $mode ?? 'readonly', 'pairings' => $pairings];
+
+            return json_encode(['origin' => $origin] + $payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
         }, 3);
+    }
+
+    /** @param array{id:int,paused:bool} $scope */
+    private function prepareChannel(array $scope, int $actorId, int $methodId, ?int $merchantId, string $mode, bool $replaceDevice): void
+    {
+        if ($scope['paused'] && ! $replaceDevice && self::activeDevices()->where('binding_id', $scope['id'])
+            ->whereNotNull('sweep_mode')->whereNotNull('paired_at')->lockForUpdate()->exists()) {
+            throw ValidationException::withMessages(['mfa_code' => __('wallet_access.resume_invalid')]);
+        }
+        if ($replaceDevice || $mode === 'manual') {
+            // A replacement or downgrade must take effect before the new code leaves the server.
+            $count = self::activeDevices()->where('binding_id', $scope['id'])
+                ->when(! $replaceDevice, fn (Builder $q) => $q->where('sweep_mode', 'automatic'))
+                ->update(['revoked_at' => now(), 'code_hash' => null, 'token_hash' => null]);
+            if ($replaceDevice || $count > 0) {
+                $this->audit($replaceDevice ? 'replace-device' : 'disable-automatic', $actorId, $methodId, $merchantId, count: $count);
+            }
+        }
+        if ($scope['paused']) {
+            $this->clearPause($scope['id'], $actorId, $methodId, $merchantId);
+        }
     }
 
     public function resumeChannel(User $actor, PaymentMethod $method, #[SensitiveParameter] string $code): void
@@ -243,10 +356,18 @@ final readonly class CryptoWalletAccessService
         $this->audit('resume-channel', $actorId, $methodId, $merchantId, $deviceId);
     }
 
-    /** @param array{id:int,assignment_id:?int,binding:array<string,mixed>} $scope */
-    private function issue(array $scope, int $actorId, int $methodId, ?int $merchantId, ?string $mode = null, ?string $deviceName = null): string
+    /** A batch code must never be redeemable by dropping the signed binding and mode. */
+    public static function pairingCodeHash(#[SensitiveParameter] string $code, bool $batch): string
     {
-        $origin = $this->origin($mode === null ? 'merchant_id' : ($merchantId === null ? 'include_future_merchants' : 'confirm_merchant'));
+        return hash('sha256', $batch ? "wallet-batch-v1\n".$code : $code);
+    }
+
+    /**
+     * @param  array{id:int,assignment_id:?int,binding:array<string,mixed>}  $scope
+     * @return array{code:string,binding:array<string,mixed>}
+     */
+    private function issue(array $scope, int $actorId, int $methodId, ?int $merchantId, ?string $mode, ?string $deviceName, bool $batch): array
+    {
         $secret = bin2hex(random_bytes(32));
         $identity = ['actor_id' => $actorId, 'merchant_id' => $merchantId, 'payment_method_id' => $methodId];
         DB::table('crypto_wallet_devices')->where($identity)->whereNull('revoked_at')->whereNull('paired_at')
@@ -254,14 +375,14 @@ final readonly class CryptoWalletAccessService
             ->update(['revoked_at' => now(), 'code_hash' => null]);
         $device = $identity + [
             'binding_id' => $scope['id'], 'assignment_id' => $scope['assignment_id'],
-            'sweep_mode' => $mode, 'device_name' => $deviceName, 'code_hash' => hash('sha256', $secret),
-            'created_at' => now(), 'expires_at' => now()->addMinutes(5)->toDateTimeString(),
+            'sweep_mode' => $mode, 'device_name' => $deviceName, 'code_hash' => self::pairingCodeHash($secret, $batch),
+            'created_at' => now(), 'expires_at' => now()->addSeconds(self::PAIRING_LIFETIME_SECONDS)->toDateTimeString(),
         ];
         $device['binding_hash'] = $this->deviceHash($scope['binding'], (object) $device);
         $id = DB::table('crypto_wallet_devices')->insertGetId($device);
         $this->audit($mode !== null ? 'issue-channel' : 'issue', $actorId, $methodId, $merchantId, $id);
 
-        return json_encode(['origin' => $origin, 'code' => $secret, 'binding' => $scope['binding']], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+        return ['code' => $secret, 'binding' => $scope['binding']];
     }
 
     public function export(User $actor, PaymentMethod $method, int $merchantId, #[SensitiveParameter] string $code): string

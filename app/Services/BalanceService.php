@@ -35,6 +35,9 @@ use Illuminate\Support\Facades\DB;
  */
 class BalanceService
 {
+    /** 旧网关退款凭证已将此提示作为待核对原因保存。 */
+    public const ALREADY_REFUNDED_MESSAGE = '该订单已全额退款并完成扣款，不能重复退款。';
+
     public function __construct(private readonly OrderLifecycleService $lifecycle) {}
 
     /**
@@ -421,7 +424,20 @@ class BalanceService
         return (string) ($order->refund_fee_snapshot ?? $order->paymentMethodConfig()?->refund_fee ?? '0.00');
     }
 
-    /** @return array{refunded_usd: string, available_principal: string} */
+    /** 关联全额退款凭证前，只读核验原币、折美元总额和净入账本金。 */
+    public function assertFullRefundAccounting(Order $order): void
+    {
+        $this->assertFiatOrder($order);
+        $this->assertOriginalPayment($order);
+        $accounting = $this->refundAccounting($order);
+        if (! $order->isFullyRefunded()
+            || bccomp($accounting['refunded_usd'], (string) $order->converted_amount, 2) !== 0
+            || ! $accounting['principal_settled']) {
+            throw new BalanceOperationException(__('admin.finance.chargeback.refund_accounting_mismatch'));
+        }
+    }
+
+    /** @return array{refunded_usd: string, available_principal: string, principal_settled: bool} */
     private function refundAccounting(Order $order): array
     {
         $ledger = $order->balanceTransactions()->withoutGlobalScopes()->where('merchant_id', $order->merchant_id);
@@ -435,7 +451,7 @@ class BalanceService
             throw new BalanceOperationException(__('admin.finance.chargeback.refund_accounting_mismatch'));
         }
 
-        $refundedOriginal = $refundedUsd = $deductedUsd = '0.00';
+        $refundedOriginal = $refundedUsd = $deductedUsd = $legacyPrincipal = '0.00';
         foreach ($refunds as $refund) {
             $principal = (string) ($refund->principal_deducted_usd ?? $refund->amount_usd);
             $principalEntries = $entries->get($refund->id);
@@ -447,15 +463,25 @@ class BalanceService
             $refundedOriginal = bcadd($refundedOriginal, (string) $refund->amount, 2);
             $refundedUsd = bcadd($refundedUsd, (string) $refund->amount_usd, 2);
             $deductedUsd = bcadd($deductedUsd, $principal, 2);
+            if ($refund->principal_deducted_usd === null) {
+                $legacyPrincipal = bcadd($legacyPrincipal, $principal, 2);
+            }
         }
         if (bccomp($refundedOriginal, (string) $order->refunded_amount, 2) !== 0
             || bccomp($refundedUsd, (string) $order->converted_amount, 2) > 0) {
             throw new BalanceOperationException(__('admin.finance.chargeback.refund_accounting_mismatch'));
         }
 
-        $available = bcsub((string) $income->first()->amount, $deductedUsd, 2);
+        $credited = (string) $income->first()->amount;
+        $available = bcsub($credited, $deductedUsd, 2);
+        // 旧版按退款折美元金额扣款，已扣本金可能超过净入账。新记录不得再超过该上限。
+        $fullPrincipal = bccomp($legacyPrincipal, $credited, 2) > 0 ? $legacyPrincipal : $credited;
 
-        return ['refunded_usd' => $refundedUsd, 'available_principal' => bccomp($available, '0', 2) > 0 ? $available : '0.00'];
+        return [
+            'refunded_usd' => $refundedUsd,
+            'available_principal' => bccomp($available, '0', 2) > 0 ? $available : '0.00',
+            'principal_settled' => bccomp($deductedUsd, $fullPrincipal, 2) === 0,
+        ];
     }
 
     /** Crypto balances must never enter the fiat balance ledger. */
@@ -485,7 +511,7 @@ class BalanceService
 
         if ($order->status === 'refunded'
             && bccomp((string) $order->refunded_amount, (string) $order->amount, 2) >= 0) {
-            throw new BalanceOperationException('该订单已全额退款并完成扣款，不能重复退款。');
+            throw new BalanceOperationException(self::ALREADY_REFUNDED_MESSAGE);
         }
     }
 

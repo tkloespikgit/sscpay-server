@@ -58,6 +58,17 @@ function mark(asset: keyof typeof marks) {
     return '<svg aria-hidden="true" viewBox="0 0 28 28"><circle cx="14" cy="14" r="14" fill="' + color + '"/>' + shape + '</svg>';
 }
 
+export const networkNames: Record<string, string> = {
+    'bitcoin-mainnet': 'Bitcoin 主网', 'litecoin-mainnet': 'Litecoin 主网',
+    'ethereum-mainnet': 'Ethereum 主网', 'tron-mainnet': 'TRON 主网',
+    'bitcoin-testnet': 'Bitcoin Testnet3', 'litecoin-testnet': 'Litecoin Testnet',
+    'ethereum-sepolia': 'Ethereum Sepolia', 'tron-shasta': 'TRON Shasta',
+};
+
+export function label(network: string, asset: string): string {
+    return asset === 'USDT' ? (network.startsWith('tron-') ? 'USDT-TRC20' : 'USDT-ERC20') : asset;
+}
+
 export function coin(branch: Summary['branches'][number]) {
     const symbol = document.createElement('span');
     symbol.className = 'coin';

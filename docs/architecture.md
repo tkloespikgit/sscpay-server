@@ -4,7 +4,7 @@
 
 ## 1. 系统职责与技术栈
 
-[SSCPay Wallet](sscpay-wallet-development-plan.md) 是独立的 Electron 桌面工程，当前[源码版本](../wallet/package.json)为 1.1.3，工作区未提交、未发布。[主进程](../wallet/src/main.ts)限制本地资源和文件选择，[会话](../wallet/src/core/session.ts)负责助记词核对、加密备份、锁定和公开配置导出。钱包离线派生五个分支，平台部署不安装桌面依赖。见 [D-102](decisions.md#d-102-钱包首版离线恢复与地址核对)。
+[SSCPay Wallet](sscpay-wallet-development-plan.md) 是独立的 Electron 桌面工程，当前[源码版本](../wallet/package.json)为 1.2.0，工作区未提交、未发布。[主进程](../wallet/src/main.ts)限制本地资源和文件选择，[会话](../wallet/src/core/session.ts)负责助记词核对、加密备份、锁定和公开配置导出。钱包离线派生五个分支，平台部署不安装桌面依赖。见 [D-102](decisions.md#d-102-钱包首版离线恢复与地址核对)。
 
 **钱包操作界面（1.1.1 工作区）**　[工作区](../wallet/src/workspace.ts)统一使用左侧导航和固定内容区。总览和币种页分别提供「扫描收款地址」与「手动归集」。配对管理仅在「钱包设置 → 地址与配对」。节点设置与归集地址只在币种名称和网络下方展示，只有 USDT-ERC20 和 USDT-TRC20 提供手续费账户。[本机设置](../wallet/src/core/profile.ts)独立保存显示名、目标地址和告警阈值，地址只作预填。
 
@@ -81,7 +81,7 @@
 3. [五资产执行器](../wallet/src/core/auto-engine.ts)复用手动流程的构造、验签、加密归档和节点核对。先查原记录再处理新款，每步检查授权及[本机预算](../wallet/src/core/auto-journal.ts)。自动模式不做重签、替换或冲突解锁。恢复时单独核对手动接管的后继交易。见 [D-109](decisions.md#d-109-限时自动归集由钱包保管方逐来源开启)。
 4. 代币归集遇到暂时的费率或资源不足时，未签名的新订单跳过本轮，已核清前序交易的任务保留原预算，和新订单轮流处理。未决、未知或冲突交易不能通过等待队列放行。见 [D-134](decisions.md#d-134-代币归集的资源委托和补费限额)。
 
-第八阶段提供[验收候选版与测试边界](sscpay-wallet-development-plan.md#第八阶段验收)。后台[中英文归集指南](../resources/views/filament/resources/payment-method-resource/wallet-guide.blade.php)按保管人角色说明权限。管理后台和商户后台「支付方式」顶部的[钱包图文教程](../app/Filament/Resources/PaymentMethodResource/Pages/WalletTutorial.php)沿用该授权和下载入口。[教程页面](../resources/views/filament/resources/payment-method-resource/pages/wallet-tutorial.blade.php)在[演示截图](../public/images/wallet-tutorial)上按原图比例标注操作位置。教程按 1.1.2 界面区分独立扫描、后台收款、设备配对和本机主网授权。切换资产会更新币种页、节点设置和归集地址的截图，以及手动归集的步骤，不会操作真实钱包。TRC20 专户、ERC20 撤销状态、归集报告和远程显示均有快捷入口。见[操作说明](../doc/blockchain-local-sweep-guide.md)。历史配对只保留核对能力，共享渠道仍需当前有效的分配才返回归集凭证。手动转出在节点发送前复核，包含 ERC20 补费账户与原目标。归档后撤权保留原签名及占用。见 [D-110](decisions.md#d-110-钱包候选包与逐链安全验收)。
+第八阶段提供[验收候选版与测试边界](sscpay-wallet-development-plan.md#第八阶段验收)。后台[中英文归集指南](../resources/views/filament/resources/payment-method-resource/wallet-guide.blade.php)按保管人角色说明权限。管理后台和商户后台「支付方式」顶部的[钱包图文教程](../app/Filament/Resources/PaymentMethodResource/Pages/WalletTutorial.php)沿用该授权和下载入口。[教程页面](../resources/views/filament/resources/payment-method-resource/pages/wallet-tutorial.blade.php)在[演示截图](../public/images/wallet-tutorial)上按原图比例标注操作位置。教程使用 1.2.0 五币配对截图，其他示例沿用 1.1.2 界面，区分独立扫描、后台收款、设备配对和本机主网授权。切换资产会更新币种页、节点设置和归集地址的截图，以及手动归集的步骤，不会操作真实钱包。TRC20 专户、ERC20 撤销状态、归集报告和远程显示均有快捷入口。见[操作说明](../doc/blockchain-local-sweep-guide.md)。历史配对只保留核对能力，共享渠道仍需当前有效的分配才返回归集凭证。手动转出在节点发送前复核，包含 ERC20 补费账户与原目标。归档后撤权保留原签名及占用。见 [D-110](decisions.md#d-110-钱包候选包与逐链安全验收)。
 
 - [本机打包](../wallet/scripts/local-release.mjs)在 Apple Silicon Mac 上构建并签署三平台安装包和清单，输出单个 ZIP。`dev` 绑定 `wallet/` Git 目录树，仅支持测试网。`main` 按数字版本递增。两个渠道的[签名材料](../wallet/scripts/signing-material.mjs)各自独立，私钥不进入网站或分发包。Windows 原生安装与升级预检在[独立验收机](../wallet/scripts/test-windows.ps1)执行。见 [D-128](decisions.md#d-128-钱包本机打包签名与后台上传)。
 - 仅启用的超级管理员可在[钱包版本发布](../app/Filament/Pages/WalletRelease.php)上传部署目标对应的 ZIP。[上传入口](../app/Http/Controllers/WalletReleaseUploadController.php)接收分片，[解包服务](../app/Services/WalletArtifactPublisher.php)检查文件清单并写入私有暂存目录。[站点部署](../deploy.sh)恢复访问后执行 [wallet:sync](../app/Console/Commands/SyncWalletRelease.php)，[调度器](../routes/console.php)每十分钟复核本地版本及可选的离线投递。两条发布路径共用渠道锁和验签流程，每个渠道保留最近 4 个完整版本。正式版按数字版本排序，开发版按最近启用顺序保留。见[部署手册](../doc/deployment.md#3211-钱包本机打包与后台发布)。
@@ -150,6 +150,7 @@ flowchart TD
 **钱包只读访问与归集前核查**
 
 - 后台[钱包管理](../app/Filament/Support/WalletAccessAction.php)通过[授权服务](../app/Services/CryptoWalletAccessService.php)校验动态验证码、角色权限和原绑定。商户渠道限本商户账号，系统渠道限原归属管理员。单商户对账或导出每次只选一个订单商户，平台主网归集单独按渠道授权。超级管理员可紧急暂停或撤销其他渠道的归集授权，这项能力不授予读取权限。授权和回收步骤见[部署说明](../doc/deployment.md#325-钱包只读同步与离线清单)。
+- 多币种配对从同一渠道入口加选其他币种。[配对界面](../wallet/src/pairing.ts)按本机分支分组，一次核对和确认最多五个币种。[同步服务](../wallet/src/core/sync.ts)在兑换前验证所有分支，随后分别注册设备并自动分页同步，详见 [D-146](decisions.md#d-146-多币种一次确认与逐渠道配对)。
 - [独立路由](../routes/wallet.php)挂在 `/wallet/v1`，使用 `api` 中间件组及[专用限流](../app/Providers/AppServiceProvider.php)。[控制器](../app/Http/Controllers/CryptoWalletController.php)约束 HTTPS、请求方法、原始 URI 和正文格式。[设备服务](../app/Services/CryptoWalletDeviceService.php)验证 Ed25519 签名、时间和随机值。配对码一次兑换，后续读取同时验证令牌和签名。每次都在事务中重新检查账号、商户、渠道归属、分配记录和来源快照。设备不使用商户 API 密钥或后台登录会话。
 - [钱包回传](../wallet/src/core/sweep-reports.ts)仅从已确认的转出档案生成 `POST /wallet/v1/sweeps`。配对时以设备签名发送。未配对或未匹配时保留本机记录。服务端[验证地址及渠道归属](../app/Services/CryptoWalletSweepService.php)后单独记载。订单[区块链信息](../resources/views/filament/resources/order-resource/crypto-blockchain.blade.php)按报价地址展示，记录不参与支付核验、商户结算或回调。
 - `GET /wallet/v1/bindings?automatic=1` 只核查无人值守任务的设备与渠道状态。原样签名的查询才会在绑定之外返回 `automatic`。永久配对、归属人明确同意自动归集、设备独占、站点发行与相关开关都有效才返回 `ready`。暂停和站点暂不可用返回 `paused`，不具备无人值守权限返回 `denied`，失效凭证或无权读取时继续返回 401 或 403。普通绑定查询格式不变。即使状态正常，签名和广播前仍需逐笔核验。
@@ -378,6 +379,8 @@ API 文档页覆盖创建订单、查询订单、上传物流、商户网站物�
 [订单列表](../app/Filament/Resources/OrderResource.php)的「退款/拒付记账 → 待处理（阻止提现或放款）」通过 [`Order::blockingWithdrawals()`](../app/Models/Order.php) 复用[出款检查](../app/Services/BalanceService.php)的两项条件。商户有未结清的退款或拒付记账任务，或有待处理、待核对的网关退款凭证，都会暂停出款。筛选不依赖订单主状态，仍显示「待发货」的订单也可能出现在结果中。列表只显示当前账号可见且未删除的订单，软删除不会解除账务限制。
 
 商户自助提现、平台代申请和确认放款被拦截时，[提现提示](../app/Filament/Resources/MerchantWithdrawalResource.php)根据[记账异常](../app/Exceptions/UnsettledReversalException.php)携带的商户 ID 生成「查看相关订单」按钮。仅有权查看该商户订单的账号能看到按钮。点击后在当前面板打开上述筛选，平台人员同时选中目标商户，商户账号沿用 `MerchantScope`。
+
+[订单详情](../app/Filament/Resources/OrderResource/Pages/ViewOrder.php)的「待处理网关退款凭证」栏提供一个核对入口。已全额退款且有匹配记录时，有订单查看和退款权限的平台管理员可点「确认已退款并解除拦截」，核对网关退款号和本地退款记录后输入动态码。[退款凭证服务](../app/Services/GatewayRefundService.php)只关联选中的记录，其他凭证及记账任务仍参与出款检查。部分退款继续使用「核对网关退款」。见 [D-147](decisions.md#d-147-全额退款后核对网关凭证)。
 
 正常阶段和售后事实独立保存：已结算后退款/拒付不撤销原结算审计，部分退款可能耗尽本单净待结算额而使结算记录 `cancelled`，不能据此判定全额退款。人工“直接设为完成”被移除，完成必须来自真实结算；仍可对未支付订单人工标失败。新规则替代 [D-18](decisions.md#d-18-主动查询已支付结果优先于本地状态) 中“查询 `paid` 无条件改主状态”的行为，详见 [D-29](decisions.md#d-29-订单主状态由结算与售后事实统一推导)。
 

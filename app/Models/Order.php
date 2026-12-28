@@ -520,6 +520,11 @@ class Order extends Model
         return bcsub((string) $this->amount, (string) $this->refunded_amount, 2);
     }
 
+    public function isFullyRefunded(): bool
+    {
+        return bccomp((string) $this->amount, '0', 2) > 0 && bccomp($this->refundableAmount(), '0', 2) === 0;
+    }
+
     // ------------------------------------------------------------------
     // 查询作用域
     // ------------------------------------------------------------------

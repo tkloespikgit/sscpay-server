@@ -63,7 +63,7 @@ final class CryptoPaymentMethodTable
                 ->wrap()->weight('medium'),
             TextColumn::make('wallet_asset')
                 ->label(__('crypto.methods.asset'))
-                ->state(fn (PaymentMethod $record): string => self::asset($record))
+                ->state(fn (PaymentMethod $record): string => self::asset($record->config ?? []))
                 ->badge()
                 ->color(fn (PaymentMethod $record): string => str_ends_with($record->config['network'] ?? '', '-mainnet') ? 'primary' : 'warning')
                 ->description(fn (PaymentMethod $record): string => __('crypto.finance.networks')[$record->config['network'] ?? ''] ?? '—'),
@@ -167,13 +167,14 @@ final class CryptoPaymentMethodTable
             });
     }
 
-    private static function asset(PaymentMethod $method): string
+    /** @param array{asset?:string,network?:string} $config */
+    public static function asset(array $config, string $separator = ' · '): string
     {
-        $asset = $method->config['asset'] ?? '—';
+        $asset = $config['asset'] ?? '—';
         if ($asset !== 'USDT') {
             return $asset;
         }
 
-        return str_starts_with($method->config['network'] ?? '', 'tron-') ? 'USDT · TRC20' : 'USDT · ERC20';
+        return 'USDT'.$separator.(str_starts_with($config['network'] ?? '', 'tron-') ? 'TRC20' : 'ERC20');
     }
 }

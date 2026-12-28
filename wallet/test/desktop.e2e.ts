@@ -8,6 +8,7 @@ import { _electron, type ElectronApplication } from 'playwright-core';
 import type { Action, AddressPage, EvmRecord, EvmView, Result, Scope, SweepRecord, SweepView } from '../src/contracts.js';
 import type { TronRecord, TronView } from '../src/contracts.js';
 import { derivePublicAddress } from '../src/core/hd.js';
+import { contracts } from '../src/core/payment-config.js';
 import { newDraft, restoreBackup } from '../src/core/wallet.js';
 import { encryptBackup, writeBackupFile } from '../src/core/backup.js';
 
@@ -359,7 +360,9 @@ test('a separate desktop profile opens a Node-created encrypted wallet only with
     await page.getByText(/手动输入的站点与资料不一致/).waitFor();
     await page.locator('#origin').fill(origin);
     await page.locator('#manifest').click();
-    assert.match(await page.locator('#scopeInfo').innerText(), /渠道管理员 #42.*支付渠道 #12.*订单商户 #7/);
+    const offline = await page.locator('#scopeInfo').innerText();
+    assert.match(offline, /渠道管理员 #42.*订单商户 #7/);
+    assert.match(offline, /ETH[\s\S]*Ethereum 主网[\s\S]*支付渠道 #12/);
     await page.locator('#confirmScope').click();
     await page.getByText('查看清单', { exact: true }).click();
     const records = await page.locator('#records').innerText();
@@ -667,6 +670,7 @@ test('Electron UI with stubbed IPC: only eligible independent or paired testnet 
     await click('back');
     await click('preferences');
     await click('pairSettings');
+    await page.locator('summary.pair-row').click();
     await page.getByText('查看清单', { exact: true }).click();
     await readOnly();
     await click('back');
@@ -739,6 +743,7 @@ test('Electron UI with stubbed IPC: only eligible independent or paired testnet 
     await page.locator('#origin').waitFor();
     assert.equal(await page.locator('#evmLog').isVisible(), true);
     assert.equal(await page.locator('#tronLog').isVisible(), true);
+    await page.locator('summary.pair-row').click();
     await page.getByText('继续同步', { exact: true }).click();
     await readOnly();
     assert.match(await page.locator('#scopeInfo').innerText(), /bitcoin-mainnet/);
@@ -748,16 +753,124 @@ test('Electron UI with stubbed IPC: only eligible independent or paired testnet 
     await fill('pairData', 'test-channel-pairing');
     await click('pair');
     const details = await page.locator('#scopeInfo').innerText();
-    assert.match(details, /渠道管理员 #42.*支付渠道 #12.*当前和今后新增的所有已分配商户/);
+    assert.match(details, /渠道管理员 #42.*当前和今后新增的所有已分配商户/);
+    assert.match(details, /BTC[\s\S]*Bitcoin 主网[\s\S]*支付渠道 #12/);
     assert.match(details, /设备配对永久有效，新配对将替换原归集设备/);
     assert.match(details, /归集须另行在本机确认/);
-    await page.getByRole('button', { name: '已核对，配对整个渠道' }).click();
+    await page.getByRole('button', { name: '确认配对 BTC（整个渠道） 并同步' }).click();
+    await page.getByText('已配对并同步 1 个币种').waitFor();
     await page.getByText(/设备配对 · 永久有效/).waitFor();
     await page.getByText('继续同步', { exact: true }).click();
     await readOnly();
     const channelRows = await page.locator('#records').innerText();
     assert.match(channelRows, /订单商户 #7 · 分配 #51/);
     assert.match(channelRows, /订单商户 #8 · 分配 #52/);
+});
+
+test('Electron UI: one paste and confirmation sync all five assets, only retry failed channels separately', { timeout: 60000 }, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'sscpay-five-assets-'));
+    let app: ElectronApplication | undefined;
+    t.after(async () => {
+        try { await app?.close(); }
+        finally { await rm(dir, { recursive: true, force: true }); }
+    });
+    const application = app = await _electron.launch({
+        executablePath: createRequire(import.meta.url)('electron') as string,
+        args: [resolve('.'), '--user-data-dir=' + join(dir, 'profile')],
+        timeout: 20000,
+    });
+    const page = await application.firstWindow();
+    page.setDefaultTimeout(8000);
+    const { summary, data } = sweepFixture('mainnet');
+    const origin = data.scope.origin;
+    const scopes: Scope[] = summary.branches.map((b, i) => ({
+        id: String(i + 1).repeat(64), origin, offline: false, timestamp: null,
+        binding: { ...data.scope.binding, ref: String(i + 1).repeat(64), network: b.network, asset: b.asset,
+            path: b.path, script: b.script, source_fingerprint: b.fingerprint, method_id: String(30 + i), merchant_id: 'channel',
+            contract_address: b.asset === 'USDT' ? contracts('mainnet')[b.network.startsWith('tron-') ? 'tron' : 'ethereum'] : null },
+    }));
+    await application.evaluate(({ ipcMain }, { summary, scopes, origin, data }) => {
+        let confirmations = 0;
+        const calls: string[] = [];
+        ipcMain.removeHandler('wallet:request');
+        ipcMain.handle('wallet:request', (_event, action: Action): Result => {
+            switch (action.kind) {
+                case 'open': return { kind: 'opened', summary };
+                case 'networkSettings': return { kind: 'networkSettings', nodes: {} };
+                case 'walletProfile':
+                case 'preferences':
+                case 'dashboard': return { kind: 'cancelled' };
+                case 'sources': return { kind: 'sources', sources: confirmations ? scopes : [] };
+                case 'pairPreview':
+                    if (action.origin !== origin || action.package !== 'fixture-batch') break;
+                    return { kind: 'batchPreview', id: 'a'.repeat(64), mode: 'manual', scopes };
+                case 'confirmScope':
+                    if (action.id !== 'a'.repeat(64)) break;
+                    calls.length = 0;
+                    confirmations++;
+                    return { kind: 'batchPaired', sources: scopes,
+                        pairedIds: scopes.filter((_, i) => confirmations === 1 || i !== 1).map(s => s.id),
+                        failures: confirmations === 1 ? [] : [{ id: scopes[1]!.id, message: '配对码已过期。' }] };
+                case 'syncPage': {
+                    const scope = scopes.find(s => s.id === action.id);
+                    if (!scope || !action.refresh || action.page !== 0) break;
+                    const id = scope.binding.method_id;
+                    calls.push(id);
+                    if (confirmations === 2 && id === '32') return { kind: 'error', message: '连接中断' };
+                    const next = id === '30' && calls.filter(v => v === id).length === 1;
+                    return { kind: 'addresses', data: { ...data, scope, next, total: id === '30' && !next ? 101 : 1 } };
+                }
+            }
+            return { kind: 'error', message: '非预期请求' };
+        });
+        Object.assign(globalThis, { pairingTestStatus: () => ({ confirmations, calls }) });
+    }, { summary, scopes, origin, data });
+    const status = () => application.evaluate(() => (globalThis as unknown as {
+        pairingTestStatus(): { confirmations: number; calls: string[] };
+    }).pairingTestStatus());
+    const paste = () => page.locator('#pairData').evaluate((el: HTMLTextAreaElement) => {
+        el.value = 'fixture-batch';
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }));
+    });
+    await page.locator('#open').click();
+    await page.locator('#password').fill('unused-test-password');
+    await page.locator('#submit').click();
+    await page.locator('#preferences').click();
+    await page.locator('#pairSettings').click();
+    assert.equal(await page.locator('#origin').inputValue(), '');
+    assert.equal(await page.getByText('未配对', { exact: true }).count(), 5);
+    await page.locator('#origin').fill(origin);
+    await paste();
+    await page.locator('#confirmScope').waitFor();
+    assert.deepEqual(await page.locator('.pair-review .pair-asset strong').allTextContents(),
+        ['BTC', 'LTC', 'ETH', 'USDT-ERC20', 'USDT-TRC20']);
+    assert.equal(await page.locator('#scopeInfo').getByText(/请独立核对合约/).count(), 2);
+    assert.doesNotMatch(await page.locator('body').innerText(), /fixture-batch/);
+    assert.match(await page.locator('#confirmScope').innerText(), /5 个币种/);
+    const firstBranch = page.locator('.pair-review').first();
+    await firstBranch.locator('summary').click();
+    assert.ok((await firstBranch.innerText()).includes(scopes[0]!.binding.source_fingerprint));
+    assert.deepEqual(await status(), { confirmations: 0, calls: [] });
+    await page.locator('#confirmScope').click();
+    await page.getByText('已配对并同步 5 个币种').waitFor();
+    assert.deepEqual(await status(), { confirmations: 1, calls: ['30', '31', '32', '33', '34', '30'] });
+    assert.equal(await page.locator('#sources .tag').count(), 5);
+    assert.match(await page.locator('#pairResults').innerText(), /101 个地址/);
+    assert.equal(await page.locator('#origin').inputValue(), origin);
+    await page.locator('summary.pair-row').first().click();
+    await page.getByText('查看本机设备指纹', { exact: true }).first().waitFor();
+    await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setContentSize(820, 650));
+    assert.equal(await page.locator('#deskContent').evaluate(el => el.scrollWidth <= el.clientWidth), true);
+    await page.locator('#pairForm > summary').click();
+    await paste();
+    await page.locator('#confirmScope').click();
+    await page.getByText('配对结果 · 请检查下列提示').waitFor();
+    assert.deepEqual(await status(), { confirmations: 2, calls: ['30', '32', '33', '34', '30'] });
+    const warnings = await page.locator('#pairResults .attention').allTextContents();
+    assert.equal(warnings.length, 2);
+    assert.match(warnings[0]!, /LTC.*配对码已过期/);
+    assert.match(warnings[1]!, /ETH.*地址同步失败/);
+    assert.match(await page.locator('#pairResults').innerText(), /USDT-TRC20[\s\S]*已同步/);
 });
 
 test('Electron UI: permanent pairing permits manual mainnet authorization without starting automatic collection', async t => {

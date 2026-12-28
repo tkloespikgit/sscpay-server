@@ -2,8 +2,12 @@
 
 namespace Tests\Feature;
 
+use App\Exceptions\BalanceOperationException;
+use App\Exceptions\UnsettledReversalException;
 use App\Models\GatewayRefund;
+use App\Models\Merchant;
 use App\Models\Order;
+use App\Models\OrderRefund;
 use App\Models\User;
 use App\Services\BalanceService;
 use App\Services\GatewayRefundService;
@@ -12,6 +16,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Testing\TestResponse;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Concerns\CreatesTestOrders;
 use Tests\TestCase;
 
@@ -178,6 +183,161 @@ class GatewayRefundReceiptTest extends TestCase
         $this->push($this->payload($order, 're_new', '30.00'))->assertOk();
         $this->assertSame('31.00', $this->merchant->refresh()->balance);
         $this->assertDatabaseCount('order_refunds', 2);
+    }
+
+    public function test_confirmation_rejects_an_equal_refund_from_another_order(): void
+    {
+        [$order, $receipt, , $operator] = $this->fullRefundAwaitingReview();
+        $other = $this->makePaidOrder('other');
+        $otherRefund = app(BalanceService::class)->refund($other, '100.00', $operator);
+
+        $this->assertConfirmationRejected($order, $receipt, $otherRefund, $operator);
+    }
+
+    public function test_confirmation_rejects_a_refund_owned_by_another_merchant_even_for_the_same_order(): void
+    {
+        [$order, $receipt, $refund, $operator] = $this->fullRefundAwaitingReview();
+        $refund->update(['merchant_id' => Merchant::create(['name' => 'Other shop'])->id]);
+
+        $this->assertConfirmationRejected($order, $receipt, $refund, $operator);
+    }
+
+    public function test_confirmation_rechecks_the_original_payment_after_the_receipt_was_received(): void
+    {
+        [$order, $receipt, $refund, $operator] = $this->fullRefundAwaitingReview();
+        Order::query()->whereKey($order->id)->update(['transaction_id' => 'pi_other']);
+
+        $this->assertConfirmationRejected($order, $receipt, $refund, $operator);
+    }
+
+    public function test_conflicting_gateway_amounts_keep_the_receipt_under_review(): void
+    {
+        [$order, $receipt, $refund, $operator] = $this->fullRefundAwaitingReview();
+        app(GatewayRefundService::class)->receive($this->payload($order, $receipt->refund_id, '80.00'));
+        $this->assertSame('conflicting_evidence', $receipt->refresh()->last_error);
+
+        $this->assertConfirmationRejected($order, $receipt, $refund, $operator);
+    }
+
+    #[TestWith(['refund'])]
+    #[TestWith(['refund_fee'])]
+    public function test_confirmation_rejects_inconsistent_refund_ledger_entries(string $type): void
+    {
+        [$order, $receipt, $refund, $operator] = $this->fullRefundAwaitingReview();
+        $order->balanceTransactions()->where('type', $type)->update(['amount' => '-1.00']);
+
+        $this->assertConfirmationRejected($order, $receipt, $refund, $operator);
+    }
+
+    public function test_repeated_confirmation_cannot_replace_the_original_reviewer_or_charge_again(): void
+    {
+        [$order, $receipt, $refund, $operator] = $this->fullRefundAwaitingReview();
+        app(GatewayRefundService::class)->resolveUnlinked($order, $receipt->id, $refund->id, $operator);
+        $this->assertSame('booked', $receipt->refresh()->status);
+        $this->assertSame($operator->id, $receipt->reviewed_by);
+
+        $this->assertConfirmationRejected($order, $receipt, $refund, User::factory()->create(['is_super_admin' => true]));
+        $this->assertSame('-2.00', $this->merchant->refresh()->balance);
+        $this->assertDatabaseCount('merchant_balance_transactions', 3);
+    }
+
+    public function test_a_full_refund_cannot_be_resolved_as_an_independent_charge(): void
+    {
+        [$order, $receipt, , $operator] = $this->fullRefundAwaitingReview();
+
+        $this->assertThrows(
+            fn () => app(GatewayRefundService::class)->resolveUnlinked($order, $receipt->id, null, $operator),
+            BalanceOperationException::class,
+        );
+
+        $this->assertDatabaseHas('gateway_refunds', [
+            'id' => $receipt->id, 'status' => 'review', 'last_error' => 'unlinked_refunds',
+            'order_refund_id' => null, 'reviewed_by' => null,
+        ]);
+        $this->assertSame('-2.00', $this->merchant->refresh()->balance);
+        $this->assertDatabaseCount('order_refunds', 1);
+        $this->assertDatabaseCount('merchant_balance_transactions', 3);
+    }
+
+    public function test_old_full_refund_with_a_gross_principal_deduction_keeps_its_original_ledger(): void
+    {
+        [$order, $receipt, $refund, $operator] = $this->fullRefundAwaitingReview();
+        $refund->update(['principal_deducted_usd' => null]);
+        $order->balanceTransactions()->where('type', 'refund')->update(['amount' => '-100.00']);
+        $this->merchant->update(['balance' => '-7.00']);
+
+        app(GatewayRefundService::class)->resolveUnlinked($order, $receipt->id, $refund->id, $operator);
+
+        $this->assertSame($refund->id, $receipt->refresh()->order_refund_id);
+        $this->assertSame('-7.00', $this->merchant->refresh()->balance);
+        $this->assertSame('-100.00', $order->balanceTransactions()->where('type', 'refund')->sole()->amount);
+        $this->assertDatabaseCount('merchant_balance_transactions', 3);
+    }
+
+    #[TestWith(['94.00'])]
+    #[TestWith(['100.00'])]
+    public function test_a_modern_full_refund_must_match_the_net_credit_even_when_the_debit_agrees(string $deducted): void
+    {
+        [$order, $receipt, $refund, $operator] = $this->fullRefundAwaitingReview();
+        $refund->update(['principal_deducted_usd' => $deducted]);
+        $order->balanceTransactions()->where('type', 'refund')->update(['amount' => '-'.$deducted]);
+
+        $this->assertConfirmationRejected($order, $receipt, $refund, $operator);
+    }
+
+    public function test_withdrawal_and_payout_stay_blocked_until_the_last_receipt_is_linked(): void
+    {
+        $operator = User::factory()->create(['is_super_admin' => true]);
+        $balances = app(BalanceService::class);
+        $service = app(GatewayRefundService::class);
+        $this->merchant->update(['balance' => '300.00']);
+        $withdrawal = $balances->requestWithdrawal($this->merchant, '50.00', $operator);
+        $order = $this->makePaidOrder();
+        $first = $balances->refund($order, '40.00', $operator);
+        $second = $balances->refund($order, '60.00', $operator);
+        $one = $service->receive($this->payload($order, 're_first', '40.00'));
+        $two = $service->receive($this->payload($order, 're_second', '60.00'));
+        $service->resolveUnlinked($order, $one->id, $first->id, $operator);
+
+        $this->assertTrue(Order::query()->whereKey($order)->blockingWithdrawals()->exists());
+        $this->assertThrows(fn () => $balances->requestWithdrawal($this->merchant, '1.00', $operator), UnsettledReversalException::class);
+        $this->assertThrows(fn () => $balances->approveWithdrawal($withdrawal, $operator), UnsettledReversalException::class);
+        $this->assertSame('review', $two->refresh()->status);
+        $service->resolveUnlinked($order, $two->id, $second->id, $operator);
+        $this->assertFalse(Order::query()->whereKey($order)->blockingWithdrawals()->exists());
+        $this->assertSame('296.00', $this->merchant->refresh()->balance);
+        $balances->approveWithdrawal($withdrawal, $operator);
+        $balances->requestWithdrawal($this->merchant, '1.00', $operator);
+        $this->assertSame('246.00', $this->merchant->refresh()->balance);
+        $this->assertDatabaseCount('order_refunds', 2);
+    }
+
+    /** @return array{Order, GatewayRefund, OrderRefund, User} */
+    private function fullRefundAwaitingReview(): array
+    {
+        $operator = User::factory()->create(['is_super_admin' => true]);
+        $order = $this->makePaidOrder();
+        $refund = app(BalanceService::class)->refund($order, '100.00', $operator);
+        $receipt = app(GatewayRefundService::class)->receive($this->payload($order, 're_full', '100.00'));
+        $this->assertSame('unlinked_refunds', $receipt->last_error);
+
+        return [$order->refresh(), $receipt, $refund, $operator];
+    }
+
+    private function assertConfirmationRejected(Order $order, GatewayRefund $receipt, OrderRefund $refund, User $operator): void
+    {
+        $balance = $this->merchant->refresh()->balance;
+        $ledger = $order->balanceTransactions()->orderBy('id')->pluck('amount', 'id')->all();
+
+        $this->assertThrows(
+            fn () => app(GatewayRefundService::class)->resolveUnlinked($order, $receipt->id, $refund->id, $operator),
+            BalanceOperationException::class,
+        );
+
+        $this->assertDatabaseHas('gateway_refunds', $receipt->only(['id', 'status', 'last_error', 'order_refund_id', 'reviewed_by']));
+        $this->assertSame($balance, $this->merchant->refresh()->balance);
+        $this->assertSame($ledger, $order->balanceTransactions()->orderBy('id')->pluck('amount', 'id')->all());
+        $this->assertSame(1, $order->refunds()->count());
     }
 
     private function makePaidOrder(string $no = 'test'): Order

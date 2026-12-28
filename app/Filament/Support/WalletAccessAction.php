@@ -20,6 +20,8 @@ use Filament\Forms\Components\Select;
 use Filament\Forms\Components\TextInput;
 use Filament\Infolists\Components\TextEntry;
 use Filament\Notifications\Notification;
+use Filament\Schemas\Components\Utilities\Get;
+use Filament\Schemas\Components\Utilities\Set;
 use Filament\Schemas\Schema;
 use Illuminate\Contracts\View\View;
 use Illuminate\Validation\ValidationException;
@@ -112,7 +114,8 @@ final class WalletAccessAction
             ->label(__('wallet_access_ui.devices'))->icon('heroicon-o-computer-desktop')
             ->authorize(fn (PaymentMethod $record, CryptoWalletAccessService $service): bool => auth()->user() instanceof User
                 && $service->canViewDevices(auth()->user(), $record))
-            ->modalDescription(__('wallet_access_ui.devices_help'))
+            ->modalHeading(fn (PaymentMethod $record): string => self::assetNetwork($record->config).' · '.__('wallet_access_ui.devices'))
+            ->modalDescription(fn (PaymentMethod $record): string => self::channelOwner($record).' · '.__('wallet_access_ui.devices_help'))
             ->modalSubmitAction(false)
             ->modalCancelActionLabel(__('wallet_access_ui.close'))
             ->schema(function (PaymentMethod $record, CryptoWalletAccessService $service): array {
@@ -151,6 +154,40 @@ final class WalletAccessAction
         return '#'.$device['id'].(filled($device['device_name']) ? ' · '.$device['device_name'] : '');
     }
 
+    /** @param array{asset:string,network:string} $config */
+    private static function assetNetwork(array $config): string
+    {
+        return CryptoPaymentMethodTable::asset($config, '-').' · '.__('crypto.finance.networks.'.$config['network']);
+    }
+
+    private static function channelOwner(PaymentMethod $method): string
+    {
+        $owner = $method->isSystemLevel()
+            ? __('wallet_access_ui.platform_owner', ['id' => $method->owner_id])
+            : __('wallet_access_ui.merchant_owner', ['id' => $method->merchant_id]);
+
+        return $method->method_name.' #'.$method->id.' · '.$owner;
+    }
+
+    private static function additionalChannels(bool $channel): CheckboxList
+    {
+        return CheckboxList::make('additional_method_ids')
+            ->label(__('wallet_access_ui.additional'))
+            ->helperText(__('wallet_access_ui.additional_help'))
+            ->maxItems(4)
+            ->options(function (PaymentMethod $record, Get $get, CryptoWalletAccessService $service) use ($channel): array {
+                $merchantId = $channel ? null : (int) $get('merchant_id');
+                if (! $channel && ! $merchantId) {
+                    return [];
+                }
+
+                return array_map(fn (PaymentMethod $method): string => self::assetNetwork($method->config).' · '.$method->method_name.' #'.$method->id,
+                    $service->pairingCandidates(auth()->user(), $record, $channel, $merchantId));
+            })
+            ->visible(fn (ListPaymentMethods $livewire, CheckboxList $component): bool => ! $livewire->walletPairingIssued
+                && (filled($component->getRawState()) || $component->getOptions() !== []));
+    }
+
     private static function pair(bool $channel = false, bool $replace = false): Action
     {
         $action = $channel
@@ -160,6 +197,7 @@ final class WalletAccessAction
                     && ($replace || $record->wallet_sweep_paused_at === null || ! $service->canResumeChannel(auth()->user(), $record)))
                 ->databaseTransaction(false)
                 ->schema([
+                    ...($replace ? [] : [self::additionalChannels(channel: true)]),
                     TextInput::make('device_name')
                         ->label(__('wallet_access_ui.device_name'))
                         ->helperText(__('wallet_access_ui.device_name_help'))
@@ -183,12 +221,13 @@ final class WalletAccessAction
                 ->icon($replace ? 'heroicon-o-arrow-path' : 'heroicon-o-key')
                 ->color($replace ? 'warning' : 'primary')
                 ->modalDescription(fn (PaymentMethod $record): string => __($replace ? 'wallet_access_ui.replace_help' : 'wallet_access_ui.channel_help',
-                    ['name' => $record->method_name.' #'.$record->id.' · '.$record->config['asset'].' / '.$record->config['network']]))
+                    ['name' => self::channelOwner($record)]))
             : self::readAction('pairWallet', Permissions::CRYPTO_WALLET_PAIR)
                 ->label(__('wallet_access_ui.pair'))->icon('heroicon-o-device-phone-mobile')
-                ->modalDescription(__('wallet_access_ui.pair_help'));
+                ->modalDescription(fn (PaymentMethod $record): string => self::channelOwner($record).' · '.__('wallet_access_ui.pair_help'));
 
         return $action
+            ->modalHeading(fn (Action $action, PaymentMethod $record): string => self::assetNetwork($record->config).' · '.$action->getLabel())
             ->modalSubmitActionLabel(__($replace ? 'wallet_access_ui.replace_issue' : 'wallet_access_ui.issue'))
             ->modalCancelActionLabel(__('wallet_access_ui.close'))
             ->modalSubmitAction(fn (Action $action, ListPaymentMethods $livewire): Action|bool => $livewire->walletPairingIssued ? false : $action)
@@ -203,20 +242,28 @@ final class WalletAccessAction
                 if ($livewire->walletPairingIssued) {
                     $action->cancel();
                 }
+                $expiresAt = now()->timestamp + CryptoWalletAccessService::PAIRING_LIFETIME_SECONDS;
                 try {
                     $payload = $channel
                         ? $service->pairChannel(auth()->user(), $record, $data['mfa_code'],
                             ($data[$record->isSystemLevel() ? 'include_future_merchants' : 'confirm_merchant'] ?? false) === true,
                             allowAutomatic: ($data['allow_automatic'] ?? false) === true, replaceDevice: $replace,
-                            deviceName: $data['device_name'] ?? null)
-                        : $service->pair(auth()->user(), $record, (int) $data['merchant_id'], $data['mfa_code']);
+                            deviceName: $data['device_name'] ?? null, additionalMethodIds: $data['additional_method_ids'] ?? [])
+                        : $service->pair(auth()->user(), $record, (int) $data['merchant_id'], $data['mfa_code'],
+                            additionalMethodIds: $data['additional_method_ids'] ?? []);
                 } catch (ValidationException $exception) {
                     GeneratePurchaseOrderAction::throwSchemaValidationException($exception, $schema);
                 }
 
                 $schema->fill($channel ? [] : ['merchant_id' => $data['merchant_id'], 'mfa_code' => null]);
                 $livewire->walletPairingIssued = true;
-                $livewire->dispatch('wallet-pairing-issued', payload: $payload);
+                $package = json_decode($payload, true, flags: JSON_THROW_ON_ERROR);
+                $channels = array_map(fn (array $pair): string => self::assetNetwork($pair['binding']).' · #'.$pair['binding']['method_id'],
+                    $package['pairings'] ?? [$package]);
+                $grant = $channel
+                    ? __(($data['allow_automatic'] ?? false) === true ? 'wallet_access_ui.device.automatic' : 'wallet_access_ui.device.manual')
+                    : __('wallet_access_ui.device.readonly', ['id' => $data['merchant_id']]);
+                $livewire->dispatch('wallet-pairing-issued', payload: $payload, channels: $channels, grant: $grant, expiresAt: $expiresAt);
                 $action->halt();
             });
     }
@@ -305,7 +352,8 @@ final class WalletAccessAction
 
     private static function readAction(string $name, string $permission): Action
     {
-        $issued = fn (ListPaymentMethods $livewire): bool => $permission === Permissions::CRYPTO_WALLET_PAIR && $livewire->walletPairingIssued;
+        $pair = $permission === Permissions::CRYPTO_WALLET_PAIR;
+        $issued = fn (ListPaymentMethods $livewire): bool => $pair && $livewire->walletPairingIssued;
 
         return Action::make($name)
             ->authorize(fn (PaymentMethod $record, CryptoWalletAccessService $service): bool => $record->payment_type === 'crypto'
@@ -316,8 +364,11 @@ final class WalletAccessAction
                     ->label(__('wallet_access_ui.merchant'))
                     ->options(fn (PaymentMethod $record, CryptoWalletAccessService $service): array => $service->merchants(auth()->user(), $record))
                     ->default(fn (PaymentMethod $record): ?int => $record->merchant_id)
+                    ->live(condition: $pair)
+                    ->afterStateUpdated($pair ? fn (Set $set): mixed => $set('additional_method_ids', []) : null)
                     ->disabled(fn (PaymentMethod $record, ListPaymentMethods $livewire): bool => $record->merchant_id !== null || $issued($livewire))
                     ->dehydrated()->required()->searchable(),
+                ...($pair ? [self::additionalChannels(channel: false)] : []),
                 FinanceSecurity::codeField()->hidden($issued),
             ]);
     }

@@ -2,6 +2,17 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策，本文不反推未核实的历史。
 
+## 2026-12-28 全额退款后关联网关凭证并解除对应拦截（工作区未提交、未发布）
+
+- [订单详情](../app/Filament/Resources/OrderResource/Pages/ViewOrder.php)把原核对操作移至「待处理网关退款凭证」栏。全退时仅可关联已有退款，唯一匹配时预选，同额多笔时明确选择。保留部分退款核对、授权范围和动态码检查。见 [D-147](decisions.md#d-147-全额退款后核对网关凭证)。
+- [凭证服务](../app/Services/GatewayRefundService.php)兼容历史全退报错，并复用[账务服务](../app/Services/BalanceService.php)核对实际扣款。关联不新增扣款，不改变其他出款拦截。独立扣账失败时回滚核对操作。
+- PHP 8.3 下 SQLite 内存库和独立 MySQL 8.0 测试库各通过 252 项回归、2,546 个断言，含[订单详情](../tests/Feature/Filament/OrderLifecycleActionsTest.php)及[退款凭证](../tests/Feature/GatewayRefundReceiptTest.php)。Pint、PHP 语法、商城插件协议及差异检查通过。未操作线上订单。
+
+## 2026-12-28 钱包 1.2.0 五币种批量配对和地址自动同步（工作区未提交、未发布）
+
+- [钱包管理](../app/Filament/Support/WalletAccessAction.php)支持一次动态码签发、整包复制和到期清除。[桌面配对](../wallet/src/pairing.ts)显示五种资产及渠道，粘贴后本机核对，确认一次分别配对并同步地址。保留单项、离线清单和原有归集授权要求。更新[中英文图文教程](../app/Filament/Resources/PaymentMethodResource/Pages/WalletTutorial.php)、[操作手册](../doc/blockchain-local-sweep-guide.md#接入后台收款和配对)和[部署说明](../doc/deployment.md#325-钱包只读同步与离线清单)，见 [D-146](decisions.md#d-146-多币种一次确认与逐渠道配对)。
+- PHP 8.3 隔离 SQLite 内存库的设备同步、后台授权及教程回归共 219 项、9,905 个断言通过，含 32 组[钱包联调](../wallet/test/laravel-interop.mjs)。新增平台主网归集与商户只读两组，均一次确认 BTC、LTC、ETH、USDT-ERC20、USDT-TRC20，核对各自的收款地址和入账记录。钱包 583 项回归、26 项 Electron 桌面测试、Windows x64 候选包构建和解包检查、后台资源构建、Pint 及商城插件检查通过。未在实际 Windows、生产站点或真实资金上操作，未生成主网签名包。
+
 ## 2026-12-28 Windows 钱包 1.1.3 按系统代理连接配对站点（工作区未提交、未发布）
 
 - 浏览器能打开查账接口，Windows 直连测试在 TLS 握手时被重置，旧版钱包仅提示只读同步失败。[钱包站点请求](../wallet/src/core/sync-protocol.ts)和[更新下载](../wallet/src/core/update-download.ts)现按 [D-145](decisions.md#d-145-windows-钱包站点使用系统代理) 解析代理，分别提示代理、连接重置、证书与响应异常。见[代理排查](../doc/deployment.md#325-钱包只读同步与离线清单)。

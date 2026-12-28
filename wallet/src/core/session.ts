@@ -269,7 +269,7 @@ export class WalletSession {
             const result = await this.execute(action, generation);
             if (generation !== this.generation) return this.guarded ? this.guardStatus() : { kind: 'locked' };
             if (this.opened && ['checkSweep', 'evmCheck', 'tronCheck', 'confirmScope', 'syncPage'].includes(action.kind)
-                && result.kind !== 'error') {
+                && result.kind !== 'error' && (result.kind !== 'batchPaired' || result.pairedIds.length > 0)) {
                 this.sync?.report?.(this.opened, ['checkSweep', 'evmCheck', 'tronCheck', 'confirmScope'].includes(action.kind)
                     || (action.kind === 'syncPage' && action.refresh && result.kind === 'addresses' && !result.data.next));
             }

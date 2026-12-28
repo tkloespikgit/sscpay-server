@@ -7,16 +7,18 @@ import { test, type TestContext } from 'node:test';
 import { entropyToMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import type { Scope } from '../src/contracts.js';
+import { syncPaired } from '../src/pairing.js';
 import { derivePublicAddress } from '../src/core/hd.js';
 import { networkGenesis } from '../src/core/mainnet.js';
 import { networkPreset } from '../src/core/network-presets.js';
 import { walletCredentials } from '../src/core/node-credentials.js';
 import { networkReader } from '../src/core/balances.js';
+import { contracts } from '../src/core/payment-config.js';
 import { WalletSession } from '../src/core/session.js';
 import { WalletSync, type SecretStorage } from '../src/core/sync.js';
 import { scopeId, SyncStore } from '../src/core/sync-store.js';
 import {
-    trustedOrigin, verifyBinding, verifyItem, type Binding, type Item, type SyncRequest, type Transport,
+    deviceKey, hash, signedRequest, trustedOrigin, verifyBinding, verifyItem, type Binding, type Item, type SyncRequest, type Transport,
 } from '../src/core/sync-protocol.js';
 import { newDraft, type PublicWallet } from '../src/core/wallet.js';
 
@@ -46,6 +48,21 @@ function item(index = 2, version = 1): Item {
 
 function pairing(b = binding, site = origin) {
     return { kind: 'pairPreview', origin: site, package: JSON.stringify({ code, origin: site, binding: b }) } as const;
+}
+
+function batchEntries(source: PublicWallet, merchant = 'channel', owner = 'user:31') {
+    return source.branches.map(({ fingerprint, network, asset, path, script }, i) => ({
+        code: hash('code' + i),
+        binding: {
+            ...binding, environment: source.summary.environment, owner, merchant_id: merchant,
+            method_id: String(i + 1), ref: hash('binding' + i), source_fingerprint: fingerprint, network, asset, path, script,
+            contract_address: asset === 'USDT' ? contracts('mainnet')[network.startsWith('tron') ? 'tron' : 'ethereum'] : null,
+        },
+    }));
+}
+
+function batch(pairings: unknown[], mode = 'readonly') {
+    return { kind: 'pairPreview', origin, package: JSON.stringify({ origin, mode, pairings }) } as const;
 }
 
 function secureStore(): SecretStorage {
@@ -463,6 +480,207 @@ test('unsafe storage, insecure origins, forged bindings, wrong wallet or scope a
     }
     assert.notEqual(scopeId(wallet, 'https://other.example.test', binding, false), id);
     assert.notEqual(scopeId(wallet, origin, binding, true), id);
+});
+
+test('the pairing transport refuses incomplete or unknown batch scope fields before sending a code', async () => {
+    const key = deviceKey();
+    const requests: SyncRequest[] = [];
+    const transport: Transport = async request => { requests.push(request); return paired(); };
+    for (const auth of [
+        { code, mode: 'readonly' }, { code, binding: binding.ref }, { code, mode: 'unknown', binding: binding.ref },
+        { code, mode: 'manual', binding: 'invalid' }, { code, binding: binding.ref, mode: 'automatic', token },
+    ]) {
+        await assert.rejects(signedRequest(transport, new AbortController().signal, origin, key, '/wallet/v1/pair', auth));
+    }
+    assert.deepEqual(requests, []);
+});
+
+test('initial address sync gives each asset a turn and resumes long histories within site limits', async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+    const sources = batchEntries(wallet, '12').map(({ binding }) => ({
+        id: binding.ref, origin, binding, offline: false, timestamp: expires,
+    }));
+    const response = { kind: 'batchPaired' as const, sources, pairedIds: sources.map(s => s.id), failures: [] };
+    const progress = { isConnected: true, textContent: '' };
+    const first = sources[0]!;
+    const calls: string[] = [];
+    let pages = 0;
+    const done = syncPaired(sources, response, progress, async action => {
+        assert.ok(action.kind === 'syncPage' && action.refresh);
+        const scope = sources.find(s => s.id === action.id)!;
+        calls.push(scope.id);
+        const next = scope === first && ++pages < 21;
+        return { kind: 'addresses', data: { scope, next, page: 0, total: scope === first ? pages * 100 : 1,
+            checked: 0, fresh: 0, subtotal: '0', oldest: null, rows: [] } };
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(calls.slice(0, 5), response.pairedIds);
+    assert.equal(calls.length, 24);
+    assert.match(progress.textContent, /稍后自动继续同步/);
+    t.mock.timers.tick(61000);
+    const report = await done;
+    assert.ok(report?.length === 5 && report.every(r => !r.warning));
+    assert.equal(calls.length, 25);
+    assert.match(report[0]!.message, /2100 个地址/);
+});
+
+test('one mainnet batch previews five verified assets locally and pairs them in order with the same device', async t => {
+    const main = newDraft({ ...setup, environment: 'mainnet' }, { phrase, expectedId: '' });
+    const entries = batchEntries(main);
+    const { store, path } = await database(t);
+    const requests: SyncRequest[] = [];
+    const sync = new WalletSync(store, secureStore(), noFile, async request => {
+        const entry = entries[requests.length]!;
+        requests.push(request);
+        return reply({ binding: entry.binding, expires_at: null, token: hash(entry.code) });
+    });
+    const action = batch(entries, 'manual');
+    const preview = await sync.execute(main, action);
+    assert.ok(preview.kind === 'batchPreview' && preview.mode === 'manual');
+    assert.match(preview.id, /^[a-f0-9]{64}$/);
+    assert.deepEqual(preview.scopes.map(scope => scope.binding), entries.map(entry => entry.binding));
+    assert.deepEqual(store.sources(main), []);
+    assert.equal(requests.length, 0);
+    const ids = preview.scopes.map(scope => scope.id);
+    preview.scopes[0]!.binding = entries[1]!.binding;
+    const confirm = { kind: 'confirmScope', id: preview.id } as const;
+    const result = await sync.execute(main, confirm);
+    assert.ok(result.kind === 'batchPaired');
+    assert.deepEqual(result.pairedIds, ids);
+    assert.deepEqual(result.failures, []);
+    assert.equal(result.sources.length, 5);
+    const device = JSON.parse(requests[0]!.body).public_key;
+    const publicKey = createPublicKey({ format: 'jwk', key: {
+        kty: 'OKP', crv: 'Ed25519', x: Buffer.from(device, 'base64').toString('base64url'),
+    } });
+    const local = await readFile(path);
+    for (const [index, entry] of entries.entries()) {
+        const { method, origin: site, path, headers, body } = requests[index]!;
+        assert.deepEqual([method, site, path], ['POST', origin, '/wallet/v1/pair']);
+        assert.equal(body, JSON.stringify({ code: entry.code, public_key: device, binding: entry.binding.ref, mode: 'manual' }));
+        const message = [method, site, path, headers['X-Wallet-Time'], headers['X-Wallet-Nonce'], hash(body), hash('')].join('\n');
+        assert.ok(verify(null, Buffer.from(message), publicKey, Buffer.from(headers['X-Wallet-Signature']!, 'base64')));
+        const saved = store.load(main, ids[index]!);
+        assert.ok(saved.sealed && saved.scope.timestamp === null);
+        assert.deepEqual(saved.scope.binding, entry.binding);
+        for (const secret of [entry.code, hash(entry.code)]) {
+            assert.ok(!JSON.stringify([preview, result]).includes(secret));
+            assert.ok(!local.includes(secret));
+        }
+    }
+    await assert.rejects(sync.execute(main, confirm));
+    await assert.rejects(sync.execute(main, batch(batchEntries(main, '12', 'merchant:12'), 'automatic')), /保管方/);
+    assert.equal(requests.length, 5);
+});
+
+test('an invalid batch, wrong wallet, partial confirmation or superseded preview cannot send any pairing code', async t => {
+    const { store } = await database(t);
+    const requests: SyncRequest[] = [];
+    const sync = new WalletSync(store, secureStore(), noFile, async request => { requests.push(request); return paired(); });
+    const [first, second] = batchEntries(wallet, '12');
+    assert.ok(first && second);
+    const action = batch([first, second]);
+    const original = await sync.execute(wallet, action);
+    const current = await sync.execute(wallet, action);
+    assert.ok(original.kind === 'batchPreview' && current.kind === 'batchPreview');
+    assert.notEqual(original.id, current.id);
+    await assert.rejects(sync.execute(wallet, { kind: 'confirmScope', id: original.id }));
+    await sync.execute(wallet, action);
+    await assert.rejects(sync.execute(wallet, { kind: 'confirmScope', id: current.scopes[0]!.id }));
+    const other = newDraft({ ...setup, passphrase: 'other' }, { phrase, expectedId: '' });
+    const preview = await sync.execute(wallet, action);
+    assert.ok(preview.kind === 'batchPreview');
+    await assert.rejects(sync.execute(other, { kind: 'confirmScope', id: preview.id }));
+    for (const malformed of [
+        { ...action, origin: 'https://other.example.test' }, { ...action, package: 'x'.repeat(8193) },
+        batch([]), batch([first]), batch(Array(6).fill(first)), batch([first, second], 'manual'), batch([first, second], 'other'),
+    ]) await assert.rejects(sync.execute(wallet, malformed));
+    const changed = (values: Partial<Binding>) => ({ ...second, binding: { ...second.binding, ...values } });
+    for (const invalid of [
+        { ...second, code: first.code }, { ...second, origin }, { ...second, code: 'invalid' },
+        changed({ ref: first.binding.ref }), changed({ method_id: first.binding.method_id }),
+        changed({ owner: 'user:32' }), changed({ merchant_id: '13' }), changed({ environment: 'mainnet' }),
+        changed({ ...first.binding, method_id: '3', ref: hash('duplicate-asset') }),
+        batchEntries(other, '12')[1],
+    ]) await assert.rejects(sync.execute(wallet, batch([first, invalid])), /第 2 项/);
+    assert.deepEqual(requests, []);
+    assert.deepEqual(store.sources(wallet), []);
+});
+
+test('batch failures preserve previous credentials, do not expose raw errors and do not prevent later pairings', async t => {
+    const { store } = await database(t);
+    const entries = batchEntries(wallet, '12').slice(0, 3);
+    const requests: SyncRequest[] = [];
+    const sync = new WalletSync(store, secureStore(), noFile, async request => {
+        const index = requests.length;
+        requests.push(request);
+        if (index === 1) return reply({}, 401);
+        if (index === 2) throw new Error(request.body);
+        return reply({ binding: entries[index === 0 ? 0 : 2]!.binding, token, expires_at: expires });
+    });
+    const previous = await pair(sync, entries[0]!.binding);
+    const credentials = store.load(wallet, previous).sealed;
+    const preview = await sync.execute(wallet, batch(entries));
+    assert.ok(preview.kind === 'batchPreview' && preview.mode === 'readonly');
+    const [a, b, c] = preview.scopes.map(s => s.id);
+    const result = await sync.execute(wallet, { kind: 'confirmScope', id: preview.id });
+    assert.ok(result.kind === 'batchPaired');
+    assert.deepEqual(result.pairedIds, [c]);
+    assert.deepEqual(result.failures.map(f => f.id), [a, b]);
+    assert.match(result.failures[0]!.message, /配对码有效期/);
+    assert.match(result.failures[1]!.message, /站点连接/);
+    assert.deepEqual(result.sources.map(s => s.id), [c, previous]);
+    assert.deepEqual(store.load(wallet, previous).sealed, credentials);
+    assert.ok(!JSON.stringify(result).includes(entries[1]!.code));
+    assert.equal(requests.length, 4);
+    assert.deepEqual(requests.slice(1).map(request => JSON.parse(request.body).mode), ['readonly', 'readonly', 'readonly']);
+});
+
+test('merchant batch rejects both promoted readers and temporary sweep grants, including swapped channel replies', async t => {
+    const main = newDraft({ ...setup, environment: 'mainnet' }, { phrase, expectedId: '' });
+    const entries = batchEntries(main, '12', 'merchant:12').slice(0, 2);
+    const { store } = await database(t);
+    for (const mode of ['readonly', 'automatic']) {
+        let calls = 0;
+        const sync = new WalletSync(store, secureStore(), noFile, async () => {
+            const first = calls++ === 0;
+            const permanent = first ? mode === 'readonly' : mode !== 'readonly';
+            return reply({ binding: entries[0]!.binding, expires_at: permanent ? null : expires, token });
+        });
+        const preview = await sync.execute(main, batch(entries, mode));
+        assert.ok(preview.kind === 'batchPreview');
+        const result = await sync.execute(main, { kind: 'confirmScope', id: preview.id });
+        assert.ok(result.kind === 'batchPaired' && result.failures.length === 2);
+        for (const failure of result.failures) assert.match(failure.message, /渠道或授权/);
+        assert.equal(calls, 2);
+        assert.deepEqual(result.sources, []);
+        assert.deepEqual(result.pairedIds, []);
+    }
+});
+
+test('locking during a batch keeps completed registrations but discards the in-flight response and remaining codes', async t => {
+    const { store } = await database(t);
+    const entries = batchEntries(wallet, '12').slice(0, 3);
+    const start = Promise.withResolvers<SyncRequest>();
+    const finish = Promise.withResolvers<ReturnType<typeof reply>>();
+    let calls = 0;
+    const sync = new WalletSync(store, secureStore(), noFile, async request => {
+        if (++calls === 1) return reply({ binding: entries[0]!.binding, token, expires_at: expires });
+        start.resolve(request);
+        return finish.promise;
+    });
+    const preview = await sync.execute(wallet, batch(entries));
+    assert.ok(preview.kind === 'batchPreview');
+    const confirm = { kind: 'confirmScope', id: preview.id } as const;
+    const response = sync.execute(wallet, confirm);
+    const request = await start.promise;
+    sync.lock();
+    assert.ok(request.signal.aborted);
+    finish.resolve(reply({ binding: entries[1]!.binding, token, expires_at: expires }));
+    await assert.rejects(response);
+    await assert.rejects(sync.execute(wallet, confirm));
+    assert.equal(calls, 2);
+    assert.deepEqual(store.sources(wallet).map(s => s.id), [preview.scopes[0]!.id]);
 });
 
 test('pagination commits valid pages and cursors together, resumes after restart, and rebuilds an expired cursor', async t => {

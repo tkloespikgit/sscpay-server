@@ -22,7 +22,7 @@ return [
     'reset' => 'Start again',
     'scope' => 'Your access',
     'test' => 'Check the network',
-    'notice' => 'Wallet 1.1.2 uses separate builds for testnet and mainnet. Use test coins in the test build. All data is illustrative. Never copy an example address or contract.',
+    'notice' => 'Batch pairing shows Wallet 1.2.0. Some examples show 1.1.2. Use test coins in the test build. All data is illustrative. Never copy an example address or contract.',
     'main' => 'Mainnet example',
     'quick' => 'Quick links',
     'quick_trc20' => 'TRC20 fee account',
@@ -269,8 +269,8 @@ return [
         'web-pair' => [
             'title' => 'Pair a merchant-owned wallet',
             'instructions' => [
-                'Confirm the merchant scope' => 'Review the channel, network and device label. Allow long-term manual sweeps for your merchant only.',
-                'Keep manual access' => 'Leave the second option for older devices unchecked. Grant manual access only for your merchant on this channel.',
+                'Confirm the merchant scope' => 'Check the channel, asset and network. Add up to four more assets from the same wallet. The current channel is already included.',
+                'Keep manual access' => 'Leave automatic sweeps for older devices unchecked. Grant manual access only for your merchant on the selected channels.',
                 'Enter your authenticator code' => 'Use the six digits from your own authenticator.',
                 'Create a one-time pairing code' => 'Copy the full payload and pair in the desktop wallet within five minutes. You can skip the agent example.',
             ],
@@ -280,7 +280,7 @@ return [
         'agent-pair' => [
             'title' => 'Pair a system channel as an agent',
             'instructions' => [
-                'Check channel and network' => 'Agents and administrators can pair system channels originally bound to their own accounts. Merchants pair their own wallets.',
+                'Check channel and network' => 'Select only system channels originally bound to your account. Choose up to five assets from one wallet, one channel per asset.',
                 'Confirm the assignment scope' => 'This includes current and future assignments. Removing an assignment excludes that merchant.',
                 'Choose manual sweeps' => 'Leave the second option for older devices unchecked. Recheck the assignment scope and custodian.',
                 'Verify and generate a code' => 'Enter your authenticator code and pair within five minutes. Review pending transfers before replacing a device.',
@@ -301,28 +301,28 @@ return [
         'pair' => [
             'title' => 'Pair with the panel if needed',
             'instructions' => [
-                'Enter the trusted site' => 'Choose 钱包设置 → 地址与配对. Type the HTTPS site from the panel’s pairing dialog. It may differ from the login domain.',
-                'Paste the one-time pairing value' => 'Copy the complete value from the panel and pair within five minutes. Never paste your recovery words, private key or password here.',
-                'Click 核对在线配对' => 'Review the proposed access. This example uses the mainnet app. Use the test build for a testnet code.',
+                'Enter the trusted site' => 'Open 钱包设置 → 地址与配对. Enter the HTTPS site from the pairing dialog or verify the prefilled site.',
+                'Paste the one-time pairing value' => 'Copy the entire selection from the panel and confirm within five minutes. Never paste your recovery words, private key or password here.',
+                'Review the pairing' => 'Pasting starts a local check. If the review does not appear, click 核对在线配对. Check the selected channels and open wallet if any entry fails.',
             ],
             'tip' => '导入离线清单 opens an offline snapshot of receiving addresses for review only. It cannot sync new orders or sweep funds.',
         ],
         'pair-review' => [
             'title' => 'Review the scope before pairing',
             'instructions' => [
-                'Check the site and owner' => 'Compare the site, asset, network, wallet owner, channel and order merchant with the panel. Merchant #8 owns channel #5 in this example.',
-                'Review the grant' => 'The first mainnet pairing binds the site and custodian. Removing a source retains the device identity. Pairing a new sweep device replaces the previous one.',
-                'Check the receiving key' => 'Match the receiving branch and public key fingerprint to the configuration for this network. Independently verify the token contract for USDT.',
-                'Click 已核对，确认配对' => 'If the button reads 已核对，配对整个渠道, the grant covers all current and future merchants assigned to this channel.',
+                'Check the site and owner' => 'Administrator #42 is pairing five assets. The first mainnet pairing binds this wallet to a site and custodian. Removing a source retains the device identity.',
+                'Review the grant' => 'Whole-channel access includes current and future merchant assignments. A new sweep device replaces the previous one for each selected channel.',
+                'Check each receiving key' => 'Verify the asset, network and channel. Expand each row to compare the receiving branch and fingerprint. Verify the USDT contract on each network separately.',
+                'Confirm pairing and sync' => 'Confirm once to pair and sync each asset. Clear the clipboard. Signing still requires separate local approval.',
             ],
             'tip' => 'Click 取消并返回 if anything differs. The receiving key here and the device key in the next step have separate fingerprints.',
         ],
         'sync' => [
             'title' => 'Verify the device and sync addresses',
             'instructions' => [
-                'Review the paired source' => 'Return to 地址与配对 and check the site and expiry. Mainnet sweep grants have no fixed expiry. Read-only pairings last 30 days.',
-                'Click 查看本机设备指纹' => 'After online mainnet pairing, this reveals the device fingerprint shown here. Compare every character with the public key fingerprint under Authorized devices.',
-                'Click 继续同步' => 'Sync receiving addresses and orders. Click 继续同步下一批 until you have synced all batches.',
+                'Check each result' => 'Check access and address counts. Mainnet sweep grants have no fixed expiry. Read-only access lasts 30 days. Generate fresh codes only for channels that failed to pair.',
+                'Click 查看本机设备指纹' => 'Expand a paired asset and check the channel. For mainnet, compare the device fingerprint with the one under Authorized devices.',
+                'Resume with 继续同步' => 'Addresses sync automatically. If sync stops after pairing, expand the asset and resume without pairing again.',
                 'Remove access if needed' => '移除本地记录 only removes local records. Revoke access in the panel to deactivate the device.',
             ],
             'tip' => 'Confirm the destination and each transaction in the desktop wallet. Mainnet signing also requires a separate grant for the source.',

@@ -7,7 +7,6 @@ use App\Filament\Resources\OrderResource\Pages\ListOrders;
 use App\Filament\Resources\OrderResource\Pages\ViewOrder;
 use App\Models\Application;
 use App\Models\Carrier;
-use App\Models\GatewayRefund;
 use App\Models\Merchant;
 use App\Models\Order;
 use App\Models\OrderSettlement;
@@ -20,6 +19,7 @@ use Filament\Actions\Action;
 use Filament\Actions\Testing\TestAction;
 use Filament\Auth\MultiFactor\App\AppAuthentication;
 use Filament\Facades\Filament;
+use Filament\Forms\Components\Select;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
@@ -326,7 +326,7 @@ class OrderLifecycleActionsTest extends TestCase
         Livewire::test(ViewOrder::class, ['record' => $order->getRouteKey()])
             ->assertSee('re_missing_credit')->assertSee('12.34 USD')
             ->assertSee(__('admin.finance.refund.receipt_reason.missing_income_ledger'))
-            ->assertActionHidden('resolveGatewayRefund');
+            ->assertActionDoesNotExist($this->gatewayRefundReview());
         $this->assertDatabaseCount('order_refunds', 0);
     }
 
@@ -377,25 +377,148 @@ class OrderLifecycleActionsTest extends TestCase
         $this->actingAs($operator);
         Filament::setCurrentPanel('merchant');
         $order = $this->refundedOrder($operator, '10.00');
-        $receipt = GatewayRefund::create([
-            'merchant_id' => $order->merchant_id, 'order_id' => $order->id, 'payment_method_id' => $order->payment_method_id,
-            'identity_hash' => hash('sha256', 'receipt'), 'order_refund_hash' => hash('sha256', 'refund'),
-            'gateway_reference' => $order->order_no, 'payment_method' => 'stripe', 'livemode' => true,
-            'refund_id' => 're_unlinked', 'payment_reference' => 'transaction', 'amount' => '10.00',
-            'currency' => 'USD', 'refunded_at' => now(), 'status' => 'review', 'last_error' => 'unlinked_refunds',
-        ]);
+        $order->update(['transaction_id' => 'txn_1']);
+        $receipt = $this->receiveRefund($order, '10.00', 're_unlinked');
         $data = ['receipt_id' => $receipt->id, 'resolution' => $order->refunds()->sole()->id];
         Livewire::test(ViewOrder::class, ['record' => $order->getRouteKey()])->assertSee('re_unlinked')
             ->assertSee(__('admin.finance.refund.receipt_reason.unlinked_refunds'))
-            ->callAction('resolveGatewayRefund', $data + ['mfa_code' => '123456']);
+            ->assertActionHasLabel($this->gatewayRefundReview(), __('admin.finance.refund.reconcile'))
+            ->callAction($this->gatewayRefundReview(), $data + ['mfa_code' => '123456']);
         $this->assertSame('review', $receipt->refresh()->status);
         $auth = app(AppAuthentication::class);
         $operator->saveAppAuthenticationSecret($auth->generateSecret());
         Livewire::test(ViewOrder::class, ['record' => $order->getRouteKey()])
-            ->callAction('resolveGatewayRefund', $data + ['mfa_code' => $auth->getCurrentCode($operator, $operator->getAppAuthenticationSecret())]);
+            ->callAction($this->gatewayRefundReview(), $data + ['mfa_code' => $auth->getCurrentCode($operator, $operator->getAppAuthenticationSecret())]);
         $this->assertSame('booked', $receipt->refresh()->status);
         $this->assertSame($operator->id, $receipt->reviewed_by);
         $this->assertDatabaseCount('order_refunds', 1);
+    }
+
+    public function test_full_refund_review_links_the_existing_debit_without_charging_again(): void
+    {
+        $operator = auth()->user();
+        $method = $this->makePaymentMethod('receipt-link');
+        $order = $this->makeOrder('REFUND-LINK', 'M-REFUND-LINK', [
+            'status' => 'paid', 'paid_at' => now(), 'transaction_id' => 'txn_1',
+            'payment_method_id' => $method->id, 'payment_method' => $method->method_code,
+            'amount' => '229.84', 'converted_amount' => '229.84', 'settlement_amount' => '199.97',
+            'refund_fee_snapshot' => '0.00',
+        ]);
+        $balances = app(BalanceService::class);
+        $balances->creditForPaidOrder($order);
+        $refund = $balances->refund($order, '229.84', $operator, '客户争议');
+        $this->assertSame('199.97', $refund->principal_deducted_usd);
+        $receipt = $this->receiveRefund($order, '229.84', 're_full');
+        $receipt->update([
+            'last_error' => '该订单已全额退款并完成扣款，不能重复退款。',
+            'reviewed_by' => User::factory()->create()->id,
+        ]);
+        $this->assertTrue(Order::query()->whereKey($order)->blockingWithdrawals()->exists());
+        $balance = $this->merchant->refresh()->balance;
+        $ledger = $order->balanceTransactions()->orderBy('id')->get()->toArray();
+        $action = $this->gatewayRefundReview();
+        Livewire::test(ViewOrder::class, ['record' => $order->getRouteKey()])
+            ->assertActionDoesNotExist('resolveGatewayRefund')
+            ->assertActionHidden('refund')
+            ->assertSee(__('admin.finance.refund.receipt_reason.fully_refunded'))
+            ->assertActionHasLabel($action, __('admin.finance.refund.confirm_existing'))
+            ->mountAction($action)
+            ->assertActionDataSet(['receipt_id' => $receipt->id, 'resolution' => $refund->id])
+            ->assertFormFieldExists('resolution', fn (Select $field): bool => array_keys($field->getOptions()) === [$refund->id])
+            ->fillForm(['mfa_code' => '123456'])->callMountedAction()
+            ->assertNotified(__('admin.finance.security.not_bound'));
+        $this->assertSame('review', $receipt->refresh()->status);
+
+        $auth = app(AppAuthentication::class);
+        $operator->saveAppAuthenticationSecret($auth->generateSecret());
+        Livewire::test(ViewOrder::class, ['record' => $order->getRouteKey()])
+            ->callAction($action, ['mfa_code' => $auth->getCurrentCode($operator, $operator->getAppAuthenticationSecret())])
+            ->assertHasNoActionErrors()->assertNotified(__('admin.finance.refund.linked'))
+            ->assertDontSee(__('admin.finance.refund.outstanding'))->assertSee('re_full');
+
+        $this->assertDatabaseHas('gateway_refunds', [
+            'id' => $receipt->id, 'order_refund_id' => $refund->id, 'status' => 'booked',
+            'reviewed_by' => $operator->id, 'last_error' => null, 'next_attempt_at' => null,
+        ]);
+        $this->assertFalse(Order::query()->whereKey($order)->blockingWithdrawals()->exists());
+        $this->assertSame('booked', $this->receiveRefund($order, '229.84', 're_full')->status);
+        $this->assertSame('229.84', $order->refresh()->refunded_amount);
+        $this->assertSame($balance, $this->merchant->refresh()->balance);
+        $this->assertSame($ledger, $order->balanceTransactions()->orderBy('id')->get()->toArray());
+        $this->assertDatabaseCount('order_refunds', 1);
+    }
+
+    public function test_full_refund_review_requires_an_explicit_choice_between_equal_refunds(): void
+    {
+        $operator = auth()->user();
+        $order = $this->refundedOrder($operator, '40.00');
+        $order->update(['transaction_id' => 'txn_1']);
+        $first = $order->refunds()->sole();
+        $second = app(BalanceService::class)->refund($order, '40.00', $operator);
+        $third = app(BalanceService::class)->refund($order, '20.00', $operator);
+        $receipt = $this->receiveRefund($order, '40.00');
+        $other = $this->receiveRefund($order, '20.00', 're_other');
+        $auth = app(AppAuthentication::class);
+        $operator->saveAppAuthenticationSecret($auth->generateSecret());
+
+        Livewire::test(ViewOrder::class, ['record' => $order->getRouteKey()])
+            ->mountAction($this->gatewayRefundReview())
+            ->assertActionDataSet(['receipt_id' => null, 'resolution' => null])
+            ->fillForm(['receipt_id' => (string) $other->id])
+            ->assertActionDataSet(['resolution' => $third->id])
+            ->fillForm(['receipt_id' => (string) $receipt->id])
+            ->assertActionDataSet(['receipt_id' => $receipt->id, 'resolution' => null])
+            ->assertFormFieldExists('resolution', fn (Select $field): bool => array_keys($field->getOptions()) === [$first->id, $second->id])
+            ->fillForm(['resolution' => 'new', 'mfa_code' => '000000'])
+            ->callMountedAction()->assertHasActionErrors(['resolution'])
+            ->fillForm(['resolution' => $second->id, 'mfa_code' => $auth->getCurrentCode($operator, $operator->getAppAuthenticationSecret())])
+            ->callMountedAction()->assertHasNoActionErrors()
+            ->assertSee(__('admin.finance.refund.outstanding'))->assertSee('re_other');
+
+        $this->assertSame($second->id, $receipt->refresh()->order_refund_id);
+        $this->assertSame('review', $other->refresh()->status);
+        $this->assertDatabaseCount('order_refunds', 3);
+    }
+
+    public function test_a_partial_refund_can_still_be_explicitly_reconciled_as_a_separate_debit(): void
+    {
+        $operator = auth()->user();
+        $order = $this->refundedOrder($operator, '10.00');
+        $order->update(['transaction_id' => 'txn_1']);
+        $receipt = $this->receiveRefund($order, '15.00');
+        $auth = app(AppAuthentication::class);
+        $operator->saveAppAuthenticationSecret($auth->generateSecret());
+
+        Livewire::test(ViewOrder::class, ['record' => $order->getRouteKey()])
+            ->mountAction($this->gatewayRefundReview())
+            ->assertActionDataSet(['receipt_id' => $receipt->id, 'resolution' => null])
+            ->assertFormFieldExists('resolution', fn (Select $field): bool => array_keys($field->getOptions()) === ['new'])
+            ->fillForm(['resolution' => 'new', 'mfa_code' => $auth->getCurrentCode($operator, $operator->getAppAuthenticationSecret())])
+            ->callMountedAction()->assertHasNoActionErrors()->assertNotified(__('admin.finance.refund.reconciled'));
+
+        $this->assertSame('booked', $receipt->refresh()->status);
+        $this->assertSame('25.00', $order->refresh()->refunded_amount);
+        $this->assertDatabaseCount('order_refunds', 2);
+    }
+
+    public function test_a_merchant_with_refund_permission_cannot_release_a_full_refund_hold(): void
+    {
+        $operator = User::factory()->create(['merchant_id' => $this->merchant->id]);
+        $operator->givePermissionTo([Permissions::ORDERS_VIEW, Permissions::ORDERS_REFUND]);
+        $this->actingAs($operator);
+        Filament::setCurrentPanel('merchant');
+        $order = $this->refundedOrder($operator);
+        $order->update(['transaction_id' => 'txn_1']);
+        $this->receiveRefund($order, '100.00');
+
+        Livewire::test(ViewOrder::class, ['record' => $order->getRouteKey()])
+            ->assertSee(__('admin.finance.refund.outstanding'))
+            ->assertActionDoesNotExist($this->gatewayRefundReview());
+    }
+
+    private function gatewayRefundReview(): TestAction
+    {
+        return TestAction::make('resolveGatewayRefund')->schemaComponent('outstandingGatewayRefunds', 'infolist');
     }
 
     private function refundedOrder(User $operator, string $refundAmount = '100.00'): Order

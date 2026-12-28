@@ -705,7 +705,7 @@ export class Workspace {
         const security = option(choices, 'securitySettings', 'lock', '安全与锁定', '闲置锁定、远程显示和系统托盘', () => this.security());
         const alerts = option(choices, 'warningSettings', 'bell', '通知与提醒', '桌面通知、余额和资源预警', () => this.basic(true));
         const connections = get('connections');
-        option(connections, 'pairSettings', 'link', '地址与配对', '管理收款地址来源和配对设备', this.ui.sync);
+        option(connections, 'pairSettings', 'link', '地址与配对', '一次配对多个币种，查看渠道与同步状态', this.ui.sync);
         if (this.summary.environment === 'mainnet') {
             option(connections, 'mainnetSettings', 'shield', '主网授权', '核对本次解锁的交易权限', this.ui.permissions);
         }

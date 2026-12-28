@@ -152,6 +152,8 @@ export interface Scope {
     timestamp: string | null;
 }
 
+export type PairingMode = 'readonly' | 'manual' | 'automatic';
+
 export interface AddressPage {
     scope: Scope;
     next: boolean;
@@ -363,6 +365,8 @@ export type Result =
     | { kind: 'sources'; sources: Scope[] }
     | { kind: 'deviceFingerprint'; fingerprint: string }
     | { kind: 'scopePreview'; scope: Scope; count: number }
+    | { kind: 'batchPreview'; id: string; scopes: Scope[]; mode: PairingMode }
+    | { kind: 'batchPaired'; sources: Scope[]; pairedIds: string[]; failures: { id: string; message: string }[] }
     | { kind: 'addresses'; data: AddressPage }
     | { kind: 'dashboard'; data: Dashboard }
     | { kind: 'draft'; summary: Summary; positions: number[] }

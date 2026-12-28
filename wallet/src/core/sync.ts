@@ -1,6 +1,7 @@
+import { randomBytes } from 'node:crypto';
 import { basename } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type { Result, Scope, SyncAction } from '../contracts.js';
+import type { PairingMode, Result, Scope, SyncAction } from '../contracts.js';
 import { derivePublicAddress } from './hd.js';
 import { scanLocal, type LocalBoundary, type LocalReceipt } from './local-scan.js';
 import { checkRange, localSource } from './local-source.js';
@@ -11,8 +12,9 @@ import { checkApiKey, openNode, walletCredentials } from './node-credentials.js'
 import { checkConnection } from './probe-connection.js';
 import { readLocalFile } from './local-file.js';
 import {
-    assertMainnetPairing, assertSingleAssignment, deviceFingerprint, deviceKey, fields, fileLimit, hash, httpsTransport, pairingCurrent, parseJson, ref,
-    localRange, signedRequest, timestamp, trustedOrigin, valid, verifyBinding, verifyItem, type Item, type Transport,
+    assertMainnetOwner, assertMainnetPairing, assertSingleAssignment, deviceFingerprint, deviceKey, fields, fileLimit, hash,
+    httpsTransport, localRange, pairingCurrent, parseJson, ref, signedRequest, timestamp, trustedOrigin, valid,
+    verifyBinding, verifyItem, type Item, type Transport,
 } from './sync-protocol.js';
 import { scopeId, SyncStore } from './sync-store.js';
 import { feeAccounts, InputError, type PublicWallet } from './wallet.js';
@@ -32,6 +34,7 @@ export interface SecretStorage {
 export class AutomationUnavailable extends InputError {}
 export class PairingLost extends InputError {}
 export class SweepDenied extends InputError {}
+class PairingRejected extends InputError {}
 
 interface Device {
     id: string;
@@ -44,6 +47,12 @@ interface Pending {
     scope: Scope;
     items: Item[];
     code?: string;
+}
+
+interface PendingBatch {
+    id: string;
+    mode: PairingMode;
+    entries: Pending[];
 }
 
 const inputKeys: Record<SyncAction['kind'], string[]> = {
@@ -72,7 +81,7 @@ export class WalletSync {
     }
 
     private nextReport = 0;
-    private pending: Pending | undefined;
+    private pending: Pending | PendingBatch | undefined;
     private controller = new AbortController();
 
     constructor(
@@ -215,39 +224,102 @@ export class WalletSync {
     private async preview(wallet: PublicWallet, action: Extract<SyncAction, { kind: 'pairPreview' | 'manifestPreview' }>,
         signal: AbortSignal): Promise<Result> {
         const origin = trustedOrigin(action.origin);
-        const offline = action.kind === 'manifestPreview';
-        let data: unknown;
-        if (offline) {
-            const path = await this.pickManifest();
-            signal.throwIfAborted();
-            if (!path) return { kind: 'cancelled' };
-            valid(/\.json$/i.test(path) && !/\.backup\./i.test(basename(path)));
-            const bytes = await readLocalFile(path, fileLimit);
-            signal.throwIfAborted();
-            valid(bytes[0] === 0x7b);
-            data = parseJson(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-        } else {
+        if (action.kind === 'pairPreview') {
             await this.requireStorage(signal);
-            valid(typeof action.package === 'string' && action.package.length <= 4096);
-            data = parseJson(action.package);
+            return this.previewPairing(wallet, origin, action.package);
         }
-        fields(data, offline ? ['origin', 'binding', 'items', 'exported_at'] : ['origin', 'code', 'binding']);
+
+        const path = await this.pickManifest();
+        signal.throwIfAborted();
+        if (!path) return { kind: 'cancelled' };
+        valid(/\.json$/i.test(path) && !/\.backup\./i.test(basename(path)));
+        const bytes = await readLocalFile(path, fileLimit);
+        signal.throwIfAborted();
+        valid(bytes[0] === 0x7b);
+        const data = parseJson(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+        fields(data, ['origin', 'binding', 'items', 'exported_at']);
         if (data.origin !== origin) throw new InputError('手动输入的站点与资料不一致，已停止。');
         const binding = verifyBinding(wallet, data.binding);
-        const id = scopeId(wallet, origin, binding, offline);
-        const scope = { id, origin, binding, offline, timestamp: new Date().toISOString() };
-        if (offline) {
-            timestamp(data.exported_at);
-            scope.timestamp = data.exported_at;
-            const items = await checkedItems(wallet, scope, data.items, signal);
-            signal.throwIfAborted();
-            this.pending = { scope, items };
-        } else {
-            ref(data.code);
-            if (binding.environment === 'mainnet') this.store.mainnetDevice(wallet, scope);
-            this.pending = { scope, items: [], code: data.code };
+        timestamp(data.exported_at);
+        const scope = { id: scopeId(wallet, origin, binding, true), origin, binding, offline: true, timestamp: data.exported_at };
+        const items = await checkedItems(wallet, scope, data.items, signal);
+        signal.throwIfAborted();
+        this.pending = { scope, items };
+        return { kind: 'scopePreview', scope: structuredClone(scope), count: items.length };
+    }
+
+    private previewPairing(wallet: PublicWallet, origin: string, payload: string): Result {
+        let data: unknown;
+        try {
+            valid(typeof payload === 'string' && payload.length <= 8192);
+            data = parseJson(payload);
+        } catch {
+            throw new InputError('配对内容格式不正确，请从后台重新复制完整内容。');
         }
-        return { kind: 'scopePreview', scope: structuredClone(scope), count: this.pending.items.length };
+        const batch = data !== null && typeof data === 'object' && Object.hasOwn(data, 'pairings');
+        fields(data, batch ? ['origin', 'mode', 'pairings'] : ['origin', 'code', 'binding']);
+        if (data.origin !== origin) throw new InputError('手动输入的站点与资料不一致，已停止。');
+        if (!batch) {
+            valid(payload.length <= 4096);
+            this.pending = this.onlineEntry(wallet, origin, { code: data.code, binding: data.binding });
+            return { kind: 'scopePreview', scope: structuredClone(this.pending.scope), count: 0 };
+        }
+
+        const { mode, pairings } = data;
+        valid(mode === 'readonly' || mode === 'manual' || mode === 'automatic');
+        if (!Array.isArray(pairings) || pairings.length < 2 || pairings.length > 5) {
+            throw new InputError('批量配对需要 2 至 5 个不同币种的渠道。');
+        }
+        const entries: Pending[] = [];
+        for (const [index, item] of pairings.entries()) {
+            const prefix = '第 ' + (index + 1) + ' 项';
+            const entry = this.onlineEntry(wallet, origin, item, prefix);
+            const b = entry.scope.binding;
+            try {
+                if (mode === 'readonly') valid(b.merchant_id !== 'channel');
+                else {
+                    valid(b.environment === 'mainnet');
+                    assertMainnetOwner(b);
+                }
+            } catch {
+                throw new InputError(prefix + '与本批授权方式不一致，请分别配对。');
+            }
+            const first = entries[0]?.scope.binding;
+            if (first && (b.owner !== first.owner || b.merchant_id !== first.merchant_id)) {
+                throw new InputError(prefix + '与本批钱包归属或订单商户不一致，请分别配对。');
+            }
+            if (entries.some(({ scope: { binding: other }, code }) => code === entry.code || other.ref === b.ref ||
+                other.method_id === b.method_id || other.source_fingerprint === b.source_fingerprint ||
+                (other.asset === b.asset && other.network === b.network))) {
+                throw new InputError(prefix + '的配对码、渠道或币种重复，请重新选择。');
+            }
+            entries.push(entry);
+        }
+        const id = randomBytes(32).toString('hex');
+        this.pending = { id, mode, entries };
+        return { kind: 'batchPreview', id, mode, scopes: entries.map(entry => structuredClone(entry.scope)) };
+    }
+
+    private onlineEntry(wallet: PublicWallet, origin: string, item: unknown, prefix = ''): Pending {
+        let entry: Pending;
+        try {
+            fields(item, ['code', 'binding']);
+            ref(item.code);
+            const binding = verifyBinding(wallet, item.binding);
+            const scope = { id: scopeId(wallet, origin, binding, false), origin, binding, offline: false, timestamp: new Date().toISOString() };
+            entry = { scope, items: [], code: item.code };
+        } catch {
+            throw new InputError(prefix + '配对内容无效或与当前钱包不符，请核对备份、币种、网络和合约。');
+        }
+        if (wallet.summary.environment === 'mainnet') {
+            try {
+                this.store.mainnetDevice(wallet, entry.scope);
+            } catch (error) {
+                if (error instanceof InputError) throw new InputError(prefix + error.message);
+                throw error;
+            }
+        }
+        return entry;
     }
 
     private async pairingKey(wallet: PublicWallet, scope: Scope, create: boolean) {
@@ -284,18 +356,22 @@ export class WalletSync {
         return scope;
     }
 
-    private async pair(wallet: PublicWallet, pending: Pending, signal: AbortSignal) {
+    private async pair(wallet: PublicWallet, pending: Pending, signal: AbortSignal, mode?: PairingMode) {
         const { scope, code } = pending;
         ref(code);
         await this.requireStorage(signal);
         const identity = await this.pairingKey(wallet, scope, true);
         signal.throwIfAborted();
         const { key } = identity;
-        const result = await signedRequest(this.transport, signal, scope.origin, key, '/wallet/v1/pair', { code });
-        if (result.status !== 200) throw new InputError('配对未通过。请核对站点、配对码有效期及本机时间。');
+        const result = await signedRequest(this.transport, signal, scope.origin, key, '/wallet/v1/pair',
+            mode === undefined ? { code } : { code, binding: scope.binding.ref, mode });
+        if (result.status === 429) throw new PairingRejected('配对请求过于频繁，请稍后重试。');
+        if (result.status !== 200) throw new PairingRejected('站点拒绝配对，请核对设备授权、配对码有效期及本机时间。');
         const data = parseJson(result.json);
         fields(data, ['token', 'expires_at', 'binding']);
-        valid(isDeepStrictEqual(scope.binding, data.binding));
+        if (!isDeepStrictEqual(scope.binding, data.binding) || (mode !== undefined && (mode === 'readonly') !== (data.expires_at !== null))) {
+            throw new PairingRejected('站点返回的渠道或授权与配对内容不一致。');
+        }
         ref(data.token);
         if (data.expires_at !== null) {
             valid(scope.binding.merchant_id !== 'channel');
@@ -307,6 +383,31 @@ export class WalletSync {
         const sealed = await this.secrets.seal(JSON.stringify(device));
         valid(Buffer.isBuffer(sealed) && sealed.length > 0);
         return { sealed, device: identity.device };
+    }
+
+    private async confirmBatch(wallet: PublicWallet, batch: PendingBatch, signal: AbortSignal): Promise<Result> {
+        const pairedIds: string[] = [];
+        const failures: { id: string; message: string }[] = [];
+        for (const { scope } of batch.entries) {
+            valid(scopeId(wallet, scope.origin, scope.binding, false) === scope.id);
+        }
+        // Exchange in order so the first successful mainnet registration pins the device for the rest.
+        for (const entry of batch.entries) {
+            const { scope } = entry;
+            this.checkSession?.();
+            signal.throwIfAborted();
+            try {
+                const pairing = await this.pair(wallet, entry, signal, batch.mode);
+                signal.throwIfAborted();
+                this.store.register(wallet, scope, pairing.sealed, [], pairing.device);
+                pairedIds.push(scope.id);
+            } catch (error) {
+                signal.throwIfAborted();
+                failures.push({ id: scope.id, message: error instanceof PairingRejected
+                    ? error.message : '请检查站点连接、系统代理和本机安全存储。' });
+            }
+        }
+        return { kind: 'batchPaired', sources: this.store.sources(wallet), pairedIds, failures };
     }
 
     async automaticStatus(wallet: PublicWallet, scope: Scope, signal: AbortSignal): Promise<'ready' | 'paused' | 'denied'> {
@@ -652,7 +753,12 @@ export class WalletSync {
             if (action.kind === 'syncPage') valid(typeof action.refresh === 'boolean');
             if (action.kind === 'pairPreview' || action.kind === 'manifestPreview') return await this.preview(wallet, action, signal);
             if (action.kind === 'confirmScope') {
-                valid(pending && pending.scope.id === action.id);
+                valid(pending);
+                if ('entries' in pending) {
+                    valid(pending.id === action.id);
+                    return await this.confirmBatch(wallet, pending, signal);
+                }
+                valid(pending.scope.id === action.id);
                 const { scope } = pending;
                 valid(scopeId(wallet, scope.origin, scope.binding, scope.offline) === action.id);
                 const pairing = scope.offline ? null : await this.pair(wallet, pending, signal);

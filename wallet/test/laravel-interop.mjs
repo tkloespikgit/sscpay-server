@@ -12,6 +12,7 @@ import { SyncStore } from '../dist/src/core/sync-store.js';
 import { UpdateDownload } from '../dist/src/core/update-download.js';
 import { signedRequest, hash } from '../dist/src/core/sync-protocol.js';
 import { newDraft } from '../dist/src/core/wallet.js';
+import { syncPaired } from '../dist/src/pairing.js';
 
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 const timeout = setTimeout(() => process.exit(1), 30_000);
@@ -203,8 +204,35 @@ async function verifyMainnet(primary, channel) {
     assert.equal(store.sources(wallet).length, 0);
 }
 
-try {
-    const start = await exchange({ op: 'issue' });
+async function verifyBatch(payload) {
+    const { origin, mode, pairings } = JSON.parse(payload);
+    const preview = await sync.execute(wallet, { kind: 'pairPreview', origin, package: payload });
+    assert.equal(preview.kind, 'batchPreview');
+    assert.equal(preview.mode, mode);
+    assert.equal(preview.scopes.length, 5);
+    assert.deepEqual(preview.scopes.map(scope => scope.binding), pairings.map(entry => entry.binding));
+    assert.equal(total, 0);
+    const result = await sync.execute(wallet, { kind: 'confirmScope', id: preview.id });
+    assert.equal(result.kind, 'batchPaired');
+    assert.deepEqual(result.failures, []);
+    assert.deepEqual(result.pairedIds, preview.scopes.map(scope => scope.id));
+    const report = await syncPaired(preview.scopes, result, { isConnected: true, textContent: '' },
+        action => sync.execute(wallet, action));
+    assert.deepEqual(report.map(r => r.id), result.pairedIds);
+    assert.ok(report.every(r => !r.warning));
+    for (const { id, binding } of preview.scopes) {
+        const scope = result.sources.find(s => s.id === id);
+        assert.deepEqual(scope.binding, binding);
+        assert.equal(scope.timestamp === null, mode === 'manual');
+        const page = store.page(wallet, scope, 0);
+        const branch = wallet.branches.find(b => b.fingerprint === binding.source_fingerprint);
+        assert.equal(page.total, 1);
+        assert.ok(page.rows[0].item.credited);
+        assert.equal(page.rows[0].item.address, branch.addresses[2]);
+    }
+}
+
+async function verifySingle(start) {
     const primary = await pair(start.primary, start.owner, 2);
     if (setup.environment === 'testnet') await verifyUpdate(process.argv[3]);
     await verifyActive(primary);
@@ -226,6 +254,12 @@ try {
     }
     assert.equal((await primary.direct('/wallet/v1/updates/linux-x64')).status, 401);
     assert.equal((await primary.reportSweep(report)).status, 401);
+}
+
+try {
+    const start = await exchange({ op: 'issue' });
+    if (start.batch) await verifyBatch(start.batch);
+    else await verifySingle(start);
     process.stdout.write(JSON.stringify({ op: 'finished', total }) + '\n');
 } catch {
     // Never print the request, credentials, response or an assertion's raw input.
