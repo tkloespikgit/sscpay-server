@@ -1375,3 +1375,14 @@ GitHub 制品下载已由 [D-128](#d-128-钱包本机打包签名与后台上传
 - [V4 地址索引](../wallet/src/core/tatum-index.ts)核对确认余额、待确认收支和全部未花费输出，逐项比对交易哈希、输出序号、金额、脚本和高度。存在待确认交易时暂停使用该地址。[归集前](../wallet/src/core/utxo-node.ts)用 `getrawtransaction`、`gettxoutproof` 和 `gettxout` 核实原始交易、[区块包含证明](../wallet/src/core/tatum-proof.ts)及未花费状态。
 - [Core RPC](../wallet/src/core/tatum-rpc.ts)通过 `estimatesmartfee` 查询 6 个区块的目标费率。[本机签名](../wallet/src/core/utxo-sign.ts)和归档后，每次获准广播只调用一次 `sendrawtransaction`。结果不明时保留原签名和输入占用，先核查原交易。沿用既有主网授权及[暂停自动归集](#d-142-钱包暂停自动归集与远程显示)的规则。
 - 回归见[网络和凭证隔离](../wallet/test/probe-connection.test.ts)、[地址索引](../wallet/test/tatum-index.test.ts)、[包含证明](../wallet/test/tatum-proof.test.ts)及[归集流程](../wallet/test/tatum-utxo.test.ts)。模拟响应不代表真实节点或客户套餐已通过验收。
+
+## D-144 源网站建单提醒仅限指定法币渠道
+
+2026-12-28 按用户要求在工作区实现，未提交。为统一排除所有虚拟币订单，[建单服务](../app/Services/OrderCreationService.php)和 [Telegram 队列监听器](../app/Listeners/SendTelegramNotification.php)共用[订单类型和指定渠道判断](../app/Events/DesignatedOrderCreated.php)，也跳过升级前已排队的虚拟币建单提醒。保留订单的指定渠道标记、首次付款成功提醒和 [D-58](#d-58-telegram-按业务归属统一管理) 的接收人规则。
+
+## D-145 Windows 钱包站点使用系统代理
+
+2026-12-28 在 1.1.3 工作区实现，未提交、未发布。旧版钱包独立直连站点，可能出现 Windows 浏览器可达而配对连接被重置的情况。保留 [D-129](#d-129-钱包独立站点) 的站点绑定和签名协议。
+
+- [主进程](../wallet/src/main.ts)只把已核对的站点源交给 Electron 解析代理。[每次请求](../wallet/src/core/site-proxy.ts)只采用首条直连、HTTP 或 HTTPS 代理规则。解析失败、代理不支持或拒绝连接时停止，不自动重试签名请求，不回退直连。
+- [设备请求](../wallet/src/core/sync-protocol.ts)和[安装包下载](../wallet/src/core/update-download.ts)使用 Node HTTPS，保留证书验证、禁跳转、无 Cookie 和下载验签。代理只能从 CONNECT 请求看到目标主机与端口。钱包不保存代理凭证，错误提示不回显代理地址或响应。回归见[系统代理测试](../wallet/test/site-proxy.test.ts)。

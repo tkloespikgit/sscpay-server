@@ -591,17 +591,28 @@ class Order extends Model
             });
     }
 
-    /** 财务待入账列表，同时覆盖历史反向状态、旧网关待办和新收到的逐笔退款。 */
+    /** 与 BalanceService 的出款检查一致，按同商户未结清的记账任务或网关退款凭证判断。 */
+    public function scopeBlockingWithdrawals(Builder $query): Builder
+    {
+        return $query->where(fn (Builder $orders) => $orders
+            ->whereHas('accountingTasks', fn (Builder $tasks) => $tasks
+                ->whereColumn('order_accounting_tasks.merchant_id', 'orders.merchant_id')
+                ->unsettledReversals())
+            ->orWhereHas('gatewayRefunds', fn (Builder $refunds) => $refunds
+                ->whereColumn('gateway_refunds.merchant_id', 'orders.merchant_id')
+                ->unsettled()));
+    }
+
+    /** 财务核对还包含仅标记退款或拒付、没有出款拦截记录的历史订单。 */
     public function scopePendingReversalSettlement(Builder $query): Builder
     {
-        return $query->where(function (Builder $q) {
+        return $query->where(function (Builder $q): void {
             $q->where(fn (Builder $refunded) => $refunded
                 ->where('status', 'refunded')
                 ->whereColumn('refunded_amount', '<', 'amount')
                 ->whereDoesntHave('balanceTransactions', fn (Builder $ledger) => $ledger->withoutGlobalScopes()
                     ->where('type', MerchantBalanceTransaction::TYPE_CHARGEBACK)))
-                ->orWhereHas('gatewayRefunds', fn (Builder $receipts) => $receipts->withoutGlobalScopes()->unsettled())
-                ->orWhereHas('accountingTasks', fn (Builder $tasks) => $tasks->withoutGlobalScopes()->unsettledReversals())
+                ->orWhere(fn (Builder $orders) => $orders->blockingWithdrawals())
                 ->orWhere(fn (Builder $chargeback) => $chargeback
                     ->where('status', 'chargeback')
                     ->whereDoesntHave('balanceTransactions', fn (Builder $t) => $t

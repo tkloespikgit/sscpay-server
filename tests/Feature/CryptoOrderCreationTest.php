@@ -2,6 +2,8 @@
 
 namespace Tests\Feature;
 
+use App\Events\DesignatedOrderCreated;
+use App\Events\OrderStatusChanged;
 use App\Jobs\SendPaymentLinkJob;
 use App\Models\CheckoutLink;
 use App\Models\CryptoCheckout;
@@ -12,6 +14,7 @@ use App\Models\PaymentGroup;
 use App\Models\PaymentMethod;
 use App\Models\PaymentMethodConfigMap;
 use App\Models\SystemConfig;
+use App\Models\TelegramBot;
 use App\Models\User;
 use App\Services\Checkout\CheckoutLinkOrderService;
 use App\Services\CryptoAddressDerivationService;
@@ -27,6 +30,7 @@ use Database\Seeders\CryptoPaymentTemplatesSeeder;
 use Filament\Auth\MultiFactor\App\AppAuthentication;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
@@ -74,11 +78,36 @@ class CryptoOrderCreationTest extends TestCase
     {
         $method = $this->arrangeChannel();
         Http::preventStrayRequests();
+        Event::fake([DesignatedOrderCreated::class]);
         $this->sendOrder(['payment_method_key' => $method->method_code, 'return_url' => 'https://foreign.example/return'])
             ->assertStatus(422)->assertJsonPath('error_code', 'PAYMENT_METHOD_DOMAIN_MISMATCH');
         $this->assertDatabaseCount('orders', 0);
         $this->sendOrder(['payment_method_key' => $method->method_code])->assertOk()->assertJsonPath('data.payment_type', 'crypto');
+        $this->assertSame($method->method_code, Order::query()->sole()->designated_payment_method_key);
+        Event::assertNotDispatched(DesignatedOrderCreated::class);
         Http::assertNothingSent();
+    }
+
+    public function test_queued_crypto_creation_reminder_is_skipped_but_first_payment_still_notifies(): void
+    {
+        Http::preventStrayRequests();
+        Http::fake(['api.telegram.org/bottest-bot-token/sendMessage' => Http::response(['ok' => true])]);
+        $method = $this->arrangeChannel();
+        TelegramBot::create([
+            'merchant_id' => $this->merchant->id, 'bot_token' => 'test-bot-token',
+            'chat_id' => '111222333', 'is_enabled' => true,
+        ]);
+        $order = $this->makeOrder('SSC-CRYPTO', 'M-CRYPTO', [
+            'payment_type' => 'crypto', 'payment_method_id' => $method->id,
+            'payment_method' => $method->method_code, 'designated_payment_method_key' => $method->method_code,
+            'status' => 'paid', 'paid_at' => now(),
+        ]);
+
+        event(new DesignatedOrderCreated($order));
+        Http::assertNothingSent();
+
+        event(new OrderStatusChanged($order, 'pending', 'paid', firstPayment: true));
+        Http::assertSentCount(5);
     }
 
     public function test_unopened_order_uses_no_provider_calls_during_link_previews_status_queries_or_scheduled_work(): void

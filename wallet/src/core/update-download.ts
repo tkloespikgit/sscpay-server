@@ -2,9 +2,9 @@ import { createHash, createPublicKey, randomBytes, verify, type KeyObject } from
 import { constants, type Stats } from 'node:fs';
 import { link, lstat, mkdir, open, readdir, unlink, type FileHandle } from 'node:fs/promises';
 import type { IncomingHttpHeaders } from 'node:http';
-import { request } from 'node:https';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { fields, httpsTransport, signedRequest, type SyncRequest, type Transport } from './sync-protocol.js';
+import { fields, httpsTransport, signedRequest, siteResponse, type SyncRequest, type Transport } from './sync-protocol.js';
+import type { ProxyResolver } from './site-proxy.js';
 import { windowsFilePath } from './windows.js';
 
 export interface UpdateDevice {
@@ -133,15 +133,12 @@ type ArchiveTransport = (options: SyncRequest) => Promise<ArchiveResponse>;
 type Progress = (received: number, total: number) => void;
 
 // No cookies, redirects, renderer-controlled URLs or transparent decompression.
-const archiveTransport: ArchiveTransport = options => new Promise((resolveResponse, reject) => {
-    const req = request(options.origin + options.path, {
-        method: 'GET', signal: options.signal, agent: false, rejectUnauthorized: true,
+export function archiveTransport(options: SyncRequest, resolveProxy?: ProxyResolver): Promise<ArchiveResponse> {
+    return siteResponse({
+        ...options,
         headers: { ...options.headers, Accept: 'application/octet-stream', 'Accept-Encoding': 'identity' },
-    }, resolveResponse);
-    req.setTimeout(30_000, () => req.destroy(new Error('钱包更新下载超时。')));
-    req.on('error', reject);
-    req.end();
-});
+    }, 30_000, resolveProxy);
+}
 
 async function receive(file: FileHandle, response: ArchiveResponse, metadata: UpdateMetadata, signal: AbortSignal,
     progress?: Progress): Promise<void> {

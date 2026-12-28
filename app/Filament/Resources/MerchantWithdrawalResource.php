@@ -3,6 +3,7 @@
 namespace App\Filament\Resources;
 
 use App\Exceptions\BalanceOperationException;
+use App\Exceptions\UnsettledReversalException;
 use App\Filament\Resources\MerchantWithdrawalResource\Pages;
 use App\Filament\Support\FinanceSecurity;
 use App\Models\MerchantWithdrawal;
@@ -82,6 +83,25 @@ class MerchantWithdrawalResource extends Resource
             ->defaultSort('created_at', 'desc');
     }
 
+    public static function notifyWithdrawalFailure(BalanceOperationException $exception): void
+    {
+        $notification = Notification::make()->title($exception->getMessage())->danger();
+        $url = $exception instanceof UnsettledReversalException
+            ? OrderResource::getWithdrawalBlockersUrl($exception->merchantId)
+            : null;
+
+        if ($url !== null) {
+            $notification->persistent()->actions([
+                Action::make('viewRelatedOrders')
+                    ->label(__('settlement.withdrawal.view_related_orders'))
+                    ->button()
+                    ->url($url),
+            ]);
+        }
+
+        $notification->send();
+    }
+
     public static function approveAction(): Action
     {
         return Action::make('approve')
@@ -105,7 +125,7 @@ class MerchantWithdrawalResource extends Resource
                     FinanceSecurity::assertVerified($user, $data['mfa_code'] ?? null);
                     app(BalanceService::class)->approveWithdrawal($record, $user, $data['review_remark'] ?? null);
                 } catch (BalanceOperationException $e) {
-                    Notification::make()->title($e->getMessage())->danger()->send();
+                    static::notifyWithdrawalFailure($e);
 
                     return;
                 }

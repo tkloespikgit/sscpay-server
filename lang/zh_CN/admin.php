@@ -1092,7 +1092,7 @@ return [
             'logistics_anomaly_no' => '正常',
             'settlement_status' => '结算状态',
             'reversal_accounting_status' => '退款/拒付记账',
-            'settlement_pending' => '待入账（已标记退款/拒付但未扣款）',
+            'settlement_pending' => '待处理（阻止提现或放款）',
             'customer_email' => '客户邮箱',
             'customer_email_placeholder' => '支持模糊搜索',
             'order_no' => '系统订单号',
@@ -2160,7 +2160,7 @@ return [
             ],
             'designated_order_created' => [
                 'label' => '源网站订单已创建',
-                'description' => '指定渠道订单在本地保存后。',
+                'description' => '仅在指定法币渠道的订单保存到本地后提醒通道所属人。虚拟币订单不发送建单提醒。',
             ],
             'order_paid' => [
                 'label' => '源网站付款成功',

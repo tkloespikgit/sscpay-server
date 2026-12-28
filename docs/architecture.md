@@ -4,7 +4,7 @@
 
 ## 1. 系统职责与技术栈
 
-[SSCPay Wallet](sscpay-wallet-development-plan.md) 是独立的 Electron 桌面工程，当前[源码版本](../wallet/package.json)为 1.1.2，工作区未提交、未发布。[主进程](../wallet/src/main.ts)限制本地资源和文件选择，[会话](../wallet/src/core/session.ts)负责助记词核对、加密备份、锁定和公开配置导出。钱包离线派生五个分支，平台部署不安装桌面依赖。见 [D-102](decisions.md#d-102-钱包首版离线恢复与地址核对)。
+[SSCPay Wallet](sscpay-wallet-development-plan.md) 是独立的 Electron 桌面工程，当前[源码版本](../wallet/package.json)为 1.1.3，工作区未提交、未发布。[主进程](../wallet/src/main.ts)限制本地资源和文件选择，[会话](../wallet/src/core/session.ts)负责助记词核对、加密备份、锁定和公开配置导出。钱包离线派生五个分支，平台部署不安装桌面依赖。见 [D-102](decisions.md#d-102-钱包首版离线恢复与地址核对)。
 
 **钱包操作界面（1.1.1 工作区）**　[工作区](../wallet/src/workspace.ts)统一使用左侧导航和固定内容区。总览和币种页分别提供「扫描收款地址」与「手动归集」。配对管理仅在「钱包设置 → 地址与配对」。节点设置与归集地址只在币种名称和网络下方展示，只有 USDT-ERC20 和 USDT-TRC20 提供手续费账户。[本机设置](../wallet/src/core/profile.ts)独立保存显示名、目标地址和告警阈值，地址只作预填。
 
@@ -21,6 +21,8 @@
 **同一地址多次归集**　0.10.1 起，[归集记录](../wallet/src/core/sweep-journal.ts)按输入和到账事件区分每轮来款。[地址缓存](../wallet/src/core/sync-store.ts)筛选本轮新款。配对时[凭证核查](../wallet/src/core/sync.ts)先核对平台的累计证据，再匹配本次使用的事件。原转出未确认或发生冲突时，暂停该地址的新任务。详见 [D-131](decisions.md#d-131-同一地址的补款归集)。
 
 [钱包站点](../app/Support/CryptoMainnetRollout.php)由 `WALLET_BASE_URL` 指定，未配置时沿用 `APP_URL`。[设备授权服务](../app/Services/CryptoWalletAccessService.php)用同一站点签发配对码、导出离线清单和绑定设备。[钱包接口](../routes/wallet.php)按设备签名核对请求站点。收款与手填 BTC xpub 授权继续以 `APP_URL` 为准。见 [D-129](decisions.md#d-129-钱包独立站点)。
+
+**Windows 钱包站点连接（1.1.3 工作区）**　[主进程](../wallet/src/main.ts)按钱包站点解析[系统代理](../wallet/src/core/site-proxy.ts)。配对、查账、归集核查与回传、内置更新共用[独立 HTTPS 请求](../wallet/src/core/sync-protocol.ts)。链节点查询和广播保留原连接方式。见 [D-145](decisions.md#d-145-windows-钱包站点使用系统代理)。
 
 **主网边界（当前工作区）**　五资产共用 [CryptoNetworkPolicy](../app/Support/CryptoNetworkPolicy.php)，覆盖新单候选、组合拆分、指定渠道、锁定后的财务快照、初始收银台、新地址和新报价。先按 `forMerchant` 保留自有与共享渠道，再核对网络、原保管方、钱包绑定和历史公钥冲突。关闭新收款不撤销历史核验和入账。测试网新单仅允许 local、testing、staging。以下第 1～8 阶段记录保留历史范围。
 
@@ -293,7 +295,7 @@ API 文档页覆盖创建订单、查询订单、上传物流、商户网站物�
 3. 应用开启自动折扣时，首次建单随机减免原币种应付金额，保存原始金额及折扣快照；然后读取汇率及汇损，换算 USD。回跳域名校验的当前策略见 [D-05](decisions.md#d-05-下单域名策略)。
 4. 校验支付组归属且启用。普通路径经 `PaymentService` 筛选风控后，按当天渠道已成交金额除以组内权重升序排列，选择第一名。负载相同先选权重较大的渠道，仍相同则选 ID 较小的渠道。指定 `payment_method_key` 的路径跳过组内路由与限额检查，但仍检查渠道可用范围、启用状态和三个回跳 URL 的渠道域名，并且不自动切换渠道。
 5. 通过 `PaymentMethod::configurationForMerchant()` 优先使用商户与渠道的独立财务配置；手续费和保证金空值继承渠道默认值，结算模式/周期空值继承商户默认值。百分比手续费与 `settlement_amount` 保留两位小数并舍去千分位；手续费超过 USD 金额拒单。在数据库事务内写订单、原始商品明细，以及结算模式/周期、保证金比例/天数、退款与拒付手续费快照。旧订单的 `settlement_mode` 为 NULL，沿用原规则，不追溯重算。
-6. 指定渠道新单在本地落库后触发 `DesignatedOrderCreated`。随后准备匹配商品并调用插件 `/pay`，回填 `pay_url`、`wp_order_id`。网关建单或明确的商品准备失败（`OrderItemPreparationException`）后，当前请求立即停止，返回“建单失败，请重试”，不再尝试其他渠道；本地订单和已锁定的渠道、财务快照保留。同渠道的 HTTP 连接重试沿用原配置；若失败期间已取得付款链接或已收款，则返回最新订单，不覆盖已有结果。首次选渠道仍跳过手续费超过订单金额的候选。
+6. 仅指定法币渠道的新单在本地落库后触发 `DesignatedOrderCreated`。虚拟币订单跳过[源网站建单提醒](decisions.md#d-144-源网站建单提醒仅限指定法币渠道)，仍保留指定渠道的首次付款成功提醒。法币订单随后准备匹配商品并调用插件 `/pay`，回填 `pay_url`、`wp_order_id`。网关建单或明确的商品准备失败（`OrderItemPreparationException`）后，当前请求立即停止，返回“建单失败，请重试”，不再尝试其他渠道；本地订单和已锁定的渠道、财务快照保留。同渠道的 HTTP 连接重试沿用原配置；若失败期间已取得付款链接或已收款，则返回最新订单，不覆盖已有结果。首次选渠道仍跳过手续费超过订单金额的候选。
 7. 是否派发付款链接邮件由调用方决定，Service 仅保存意图。API 重试补单后的发信行为由 `OrderCreateRetryMailTest` 覆盖。
 
 付款链接邮件的发件人、驱动和凭证统一读取订单所属商户的 `Application`，由应用编辑页顶部“邮件发送”配置，受应用 `is_order_email_enabled` 开关控制。应用未配置完整时记录发送失败，不使用支付方式历史账号或平台默认账号。邮件正文在应用表单配置，留空使用系统默认模板；支付方式不再提供发信账号或正文配置，也不读取其历史邮件模板。已有仅配置在支付方式上的邮件设置需在对应应用重新配置，不自动跨应用复制，详见 [D-21](decisions.md#d-21-付款链接邮件统一使用应用发信配置)。
@@ -373,9 +375,13 @@ API 文档页覆盖创建订单、查询订单、上传物流、商户网站物�
 
 反向待办的本金尚未扣足时，暂停该商户的提现申请/确认放款及本单循环保证金释放，避免按旧余额出款；人工补录后按实际本金记录解除限制，调度再核销待办状态。候选扫描先排除暂停项，避免限量扫描被早期暂停记录占满。
 
+[订单列表](../app/Filament/Resources/OrderResource.php)的「退款/拒付记账 → 待处理（阻止提现或放款）」通过 [`Order::blockingWithdrawals()`](../app/Models/Order.php) 复用[出款检查](../app/Services/BalanceService.php)的两项条件。商户有未结清的退款或拒付记账任务，或有待处理、待核对的网关退款凭证，都会暂停出款。筛选不依赖订单主状态，仍显示「待发货」的订单也可能出现在结果中。列表只显示当前账号可见且未删除的订单，软删除不会解除账务限制。
+
+商户自助提现、平台代申请和确认放款被拦截时，[提现提示](../app/Filament/Resources/MerchantWithdrawalResource.php)根据[记账异常](../app/Exceptions/UnsettledReversalException.php)携带的商户 ID 生成「查看相关订单」按钮。仅有权查看该商户订单的账号能看到按钮。点击后在当前面板打开上述筛选，平台人员同时选中目标商户，商户账号沿用 `MerchantScope`。
+
 正常阶段和售后事实独立保存：已结算后退款/拒付不撤销原结算审计，部分退款可能耗尽本单净待结算额而使结算记录 `cancelled`，不能据此判定全额退款。人工“直接设为完成”被移除，完成必须来自真实结算；仍可对未支付订单人工标失败。新规则替代 [D-18](decisions.md#d-18-主动查询已支付结果优先于本地状态) 中“查询 `paid` 无条件改主状态”的行为，详见 [D-29](decisions.md#d-29-订单主状态由结算与售后事实统一推导)。
 
-API 创建、查询及上传物流统一保留兼容 `status`（待结算映射为 `paid`），新增 `order_status`、`settlement_status`、`shipping_status`。后台分别展示主状态、真实结算和物流；原反向待入账筛选明确为退款/拒付记账状态。物流导入与未发货提醒共用 `paidUnshipped()` 判断订单状态和有效物流。Telegram 每日提醒排除软删除订单和[支付后起算的订单](decisions.md#d-96-未发货提醒排除支付后起算的订单)。组合子单通过 `withCompletedCombinedPayment()` 核对[父单已付清](decisions.md#d-97-未发货提醒排除已删除订单并核对组合付款进度)。
+API 创建、查询及上传物流统一保留兼容 `status`（待结算映射为 `paid`），新增 `order_status`、`settlement_status`、`shipping_status`。后台分别展示主状态、真实结算和物流。物流导入与未发货提醒共用 `paidUnshipped()` 判断订单状态和有效物流。Telegram 每日提醒排除软删除订单和[支付后起算的订单](decisions.md#d-96-未发货提醒排除支付后起算的订单)。组合子单通过 `withCompletedCombinedPayment()` 核对[父单已付清](decisions.md#d-97-未发货提醒排除已删除订单并核对组合付款进度)。
 
 部署只增加字段与网关审计表，不批量回填状态、不全量查询网关、不重记历史资金。`settlement_mode=NULL` 的历史单继续原规则，旧人工完成阶段可在收到新事件时保存到 `normal_status` 供争议往返恢复；有真实结算记录的存量单随后续事件或到期结算逐步按新规则收敛。历史被忽略的退款/拒付需单独核对，不凭主状态推断或自动补账。
 

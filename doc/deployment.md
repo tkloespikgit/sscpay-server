@@ -410,6 +410,17 @@ BTC 和 LTC 的 [Tatum 连接测试](../wallet/src/core/probe-connection.ts)先�
 
 **已配对主网钱包须保留原站点。** 如果之前使用 `APP_URL` 配对，可让 `WALLET_BASE_URL` 留空或明确填入原地址。已有设备凭证绑定原站点，[桌面钱包](../wallet/src/core/sync-store.ts)也会保留主网站点和保管方身份。撤销授权、删除来源或重新签发配对码都不能直接迁移域名。切换前先安排专门的迁移和验证，勿删除本机数据。
 
+**Windows 系统代理（钱包 1.1.3）**
+
+- 旧版钱包直连站点。浏览器可访问而确认配对立即失败时，可在同一台电脑用下方只读命令检查代理。将代理地址、端口和钱包站点换成实际值。无需提供配对码，预期结果为 `401 application/json`，仅说明未携带设备凭证的请求到达了接口。
+
+  ```powershell
+  curl.exe -q --proxy "http://127.0.0.1:8080" -sS --max-time 20 -o NUL -w "%{http_code} %{content_type}" https://pay.example.com/wallet/v1/bindings
+  ```
+
+- [1.1.3 客户端](../wallet/src/core/site-proxy.ts)按 Windows 系统设置为该站点选择的首条线路连接。支持直连和无需登录的 HTTP、HTTPS 代理。代理须允许 CONNECT 到钱包站点，单独的 SOCKS 端口不可用。检查代理例外列表中是否排除了该站点。节点连接不受此改动影响。
+- 旧版无法联网检查更新时，通过后台下载[已签名的正式包](#3211-钱包本机打包与后台发布)。使用原 Windows 账户，保留钱包数据。配对码超时后重新生成并在 5 分钟内核对、确认。服务器无需为客户端代理新增环境变量。
+
 **授权与撤销**
 
 - 操作者须有「管理支付方式」。按需分别授予「导入钱包公开配置」`crypto_wallet.import`、「配对只读钱包设备」`crypto_wallet.pair`、「导出钱包地址清单」`crypto_wallet.export`、「核对 BTC 和 LTC 手动归集凭证」`crypto_wallet.sweep_check`、「核对 ETH 和 ERC20 手动归集凭证」`crypto_wallet.evm_sweep_check` 和「核对 USDT-TRC20 手动归集凭证」`crypto_wallet.tron_sweep_check`。商户默认角色和平台共享角色均不自动获得这六项权限。商户角色模板会同步至各商户同名默认角色。给代理单独授权时，超级管理员在「平台管理 → 管理员」选择目标商户级管理员的「钱包权限」，用本人动态验证码确认。

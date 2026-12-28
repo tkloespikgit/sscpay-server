@@ -5,14 +5,19 @@ namespace Tests\Feature\Filament;
 use App\Exceptions\BalanceOperationException;
 use App\Filament\Resources\MerchantResource\Pages\ListMerchants;
 use App\Filament\Resources\MerchantWithdrawalResource\Pages\ListMerchantWithdrawals;
+use App\Filament\Resources\OrderResource;
+use App\Filament\Resources\OrderResource\Pages\ListOrders;
 use App\Models\Merchant;
 use App\Models\MerchantWithdrawal;
+use App\Models\Order;
 use App\Models\User;
 use App\Services\BalanceService;
 use App\Support\Permissions;
 use Filament\Actions\Testing\TestAction;
 use Filament\Auth\MultiFactor\App\AppAuthentication;
 use Filament\Facades\Filament;
+use Filament\Notifications\Livewire\Notifications;
+use Filament\Notifications\Notification;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Livewire\Livewire;
 use Tests\Concerns\CreatesTestOrders;
@@ -74,6 +79,63 @@ class MerchantWithdrawalRequestTest extends TestCase
         $this->assertSame(1, MerchantWithdrawal::query()->withoutGlobalScopes()->count());
     }
 
+    public function test_blocked_platform_request_links_to_only_the_selected_merchants_blocking_orders(): void
+    {
+        $manager = $this->platformUser();
+        $manager->givePermissionTo(Permissions::ORDERS_VIEW);
+        $this->merchant->update(['owner_id' => $manager->id]);
+        $order = $this->blockingOrder($this->merchant);
+        $this->blockingOrder(Merchant::create(['name' => 'Other merchant', 'owner_id' => $manager->id]));
+        $this->makeOrder('CLEAR', 'M-CLEAR', ['status' => 'paid']);
+
+        $this->callWithdrawal($manager, $this->merchant, ['amount' => '100.00']);
+
+        $this->assertDatabaseCount('merchant_withdrawals', 0);
+        $this->assertBlockingOrdersLink($order, 'admin');
+    }
+
+    public function test_blocked_merchant_request_links_to_the_merchant_order_list(): void
+    {
+        $order = $this->blockingOrder($this->merchant);
+        $this->blockingOrder(Merchant::create(['name' => 'Other merchant']));
+        $this->makeOrder('CLEAR', 'M-CLEAR', ['status' => 'paid']);
+        $user = User::factory()->create(['merchant_id' => $this->merchant->id]);
+        $user->givePermissionTo([Permissions::FINANCE_VIEW, Permissions::WITHDRAWALS_REQUEST, Permissions::ORDERS_VIEW]);
+        $user->saveAppAuthenticationSecret(app(AppAuthentication::class)->generateSecret());
+        Filament::setCurrentPanel('merchant');
+
+        Livewire::actingAs($user)->test(ListMerchantWithdrawals::class)
+            ->callAction('requestWithdrawal', ['amount' => '100.00', 'mfa_code' => $this->currentMfaCode($user)]);
+
+        $this->assertDatabaseCount('merchant_withdrawals', 0);
+        $this->assertBlockingOrdersLink($order, 'merchant');
+    }
+
+    public function test_blocked_payout_links_to_the_withdrawal_merchant_and_keeps_the_request_pending(): void
+    {
+        $admin = $this->platformUser(superAdmin: true);
+        $withdrawal = app(BalanceService::class)->requestWithdrawal($this->merchant, '100.00', $admin);
+        $order = $this->blockingOrder($this->merchant);
+        $this->blockingOrder(Merchant::create(['name' => 'Other merchant']));
+
+        Livewire::actingAs($admin)->test(ListMerchantWithdrawals::class)
+            ->callAction(TestAction::make('approve')->table($withdrawal), ['mfa_code' => $this->currentMfaCode($admin)]);
+
+        $this->assertTrue($withdrawal->refresh()->isPending());
+        $this->assertSame('100.00', $this->merchant->refresh()->pending_withdrawal_balance);
+        $this->assertBlockingOrdersLink($order, 'admin');
+    }
+
+    public function test_blocked_request_does_not_link_to_orders_without_order_access(): void
+    {
+        $manager = $this->platformUser();
+        $this->merchant->update(['owner_id' => $manager->id]);
+        $this->blockingOrder($this->merchant);
+
+        $this->callWithdrawal($manager, $this->merchant, ['amount' => '100.00'])
+            ->assertNotified(Notification::make()->title(__('settlement.errors.unsettled_reversal'))->danger());
+    }
+
     public function test_merchant_manager_only_sees_merchants_they_own(): void
     {
         $manager = $this->platformUser();
@@ -128,7 +190,9 @@ class MerchantWithdrawalRequestTest extends TestCase
     {
         $admin = $this->platformUser(superAdmin: true);
 
-        $this->callWithdrawal($admin, $this->merchant, ['amount' => '100.00'], mfaCode: '000000');
+        $this->blockingOrder($this->merchant);
+        $this->callWithdrawal($admin, $this->merchant, ['amount' => '100.00'], mfaCode: '000000')
+            ->assertNotified(Notification::make()->title(__('admin.finance.security.invalid_code'))->danger());
 
         $this->assertSame(0, MerchantWithdrawal::query()->withoutGlobalScopes()->count());
         $this->assertSame('200.00', (string) $this->merchant->refresh()->frozen_balance);
@@ -165,6 +229,35 @@ class MerchantWithdrawalRequestTest extends TestCase
             ->test(ListMerchantWithdrawals::class)
             ->assertActionDisabled(TestAction::make('approve')->table($withdrawal))
             ->assertActionEnabled(TestAction::make('reject')->table($withdrawal));
+    }
+
+    private function blockingOrder(Merchant $merchant): Order
+    {
+        $order = $this->makeOrder('BLOCK-'.$merchant->id, 'M-BLOCK-'.$merchant->id, [
+            'merchant_id' => $merchant->id, 'status' => 'paid',
+        ]);
+        $order->accountingTasks()->create(['merchant_id' => $merchant->id, 'type' => 'refund', 'status' => 'manual_review']);
+
+        return $order;
+    }
+
+    private function assertBlockingOrdersLink(Order $order, string $panel): void
+    {
+        $notifications = Livewire::test(Notifications::class)
+            ->assertSee(__('settlement.errors.unsettled_reversal'))
+            ->assertSee(__('settlement.withdrawal.view_related_orders'));
+        $action = collect($notifications->instance()->notifications->sole()->getActions())->sole();
+        $this->assertTrue($action->isButton());
+        $url = $action->getUrl();
+        $this->assertNotNull($url);
+        $notifications->assertSeeHtml('href="'.e($url).'"');
+        $this->assertSame(OrderResource::getUrl('index', panel: $panel), explode('?', $url)[0]);
+        parse_str(parse_url($url, PHP_URL_QUERY), $params);
+
+        Livewire::withQueryParams($params)->test(ListOrders::class)
+            ->assertSet('tableFilters.pending_reversal_settlement.value', 'pending')
+            ->assertCountTableRecords(1)
+            ->assertCanSeeTableRecords([$order]);
     }
 
     /** 调用商户列表行上的「代发起提现」动作，默认带上一枚当前有效的 TOTP 验证码。 */

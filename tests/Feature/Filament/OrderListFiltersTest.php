@@ -11,6 +11,7 @@ use App\Models\Application;
 use App\Models\Merchant;
 use App\Models\Order;
 use App\Models\User;
+use App\Services\BalanceService;
 use App\Services\LogisticsImportService;
 use App\Support\Permissions;
 use DOMDocument;
@@ -182,6 +183,71 @@ class OrderListFiltersTest extends TestCase
             ->filterTable('status', ['paid', 'refunded'])
             ->assertCanSeeTableRecords([$paid, $refunded])
             ->assertCanNotSeeTableRecords([$pending]);
+    }
+
+    public function test_reversal_filter_only_shows_accounting_tasks_that_block_payouts(): void
+    {
+        $refund = $this->makeOrder('REFUND', 'M-REFUND', ['status' => 'paid', 'refunded_amount' => '20.00']);
+        $chargeback = $this->makeOrder('DISPUTED', 'M-DISPUTED', ['status' => 'chargeback']);
+        $settled = $this->makeOrder('SETTLED', 'M-SETTLED', ['status' => 'refunded', 'refunded_amount' => '100.00']);
+        $legacy = $this->makeOrder('LEGACY', 'M-LEGACY', ['status' => 'refunded']);
+        $income = $this->makeOrder('INCOME', 'M-INCOME', ['status' => 'paid']);
+        $refund->accountingTasks()->create(['merchant_id' => $refund->merchant_id, 'type' => 'refund', 'status' => 'manual_review']);
+        $chargeback->accountingTasks()->create(['merchant_id' => $chargeback->merchant_id, 'type' => 'chargeback']);
+        $settled->accountingTasks()->create(['merchant_id' => $settled->merchant_id, 'type' => 'refund']);
+        $income->accountingTasks()->create(['merchant_id' => $income->merchant_id, 'type' => 'paid']);
+
+        $page = Livewire::test(ListOrders::class)
+            ->assertTableFilterVisible('pending_reversal_settlement')
+            ->assertCanSeeTableRecords([$legacy, $income])
+            ->filterTable('pending_reversal_settlement', 'pending')
+            ->assertCanSeeTableRecords([$refund, $chargeback])
+            ->assertCanNotSeeTableRecords([$legacy, $settled, $income]);
+
+        app(BalanceService::class)->chargeback($chargeback, auth()->user());
+
+        $page->call('$refresh')
+            ->assertCanSeeTableRecords([$refund])
+            ->assertCanNotSeeTableRecords([$chargeback])
+            ->removeTableFilter('pending_reversal_settlement')
+            ->assertCanSeeTableRecords([$legacy, $settled, $income, $chargeback]);
+    }
+
+    public function test_reversal_filter_respects_merchant_scope_for_unbooked_gateway_refunds(): void
+    {
+        $method = $this->makePaymentMethod('receipt');
+        $channel = ['payment_method_id' => $method->id, 'payment_method' => $method->method_code];
+        $paid = $channel + ['status' => 'paid', 'paid_at' => now(), 'transaction_id' => 'txn_1', 'settlement_amount' => '95.00'];
+        $pending = $this->makeOrder('WAITING', 'M-WAITING', $channel);
+        $review = $this->makeOrder('REVIEW', 'M-REVIEW', $paid);
+        $booked = $this->makeOrder('BOOKED', 'M-BOOKED', $paid);
+        $outside = $this->makeOrder('OTHER', 'M-OTHER', ['merchant_id' => Merchant::create(['name' => 'Other'])->id]);
+        app(BalanceService::class)->creditForPaidOrder($booked);
+        $this->assertSame('pending', $this->receiveRefund($pending, '10.00', 're_pending')->status);
+        $this->assertSame('review', $this->receiveRefund($review, '15.00', 're_review')->status);
+        $this->receiveRefund($review, '20.00', 're_review_again');
+        $this->assertSame('booked', $this->receiveRefund($booked, '25.00', 're_booked')->status);
+        $booked->accountingTasks()->create(['merchant_id' => $booked->merchant_id, 'type' => 'refund', 'status' => 'completed']);
+        $this->receiveRefund($outside, '30.00', 're_other');
+
+        Livewire::test(ListOrders::class)
+            ->filterTable('pending_reversal_settlement', 'pending')
+            ->assertCountTableRecords(3)
+            ->assertCanSeeTableRecords([$pending, $review, $outside])
+            ->assertCanNotSeeTableRecords([$booked])
+            ->filterTable('merchant_id', [$this->merchant->id])
+            ->assertCanSeeTableRecords([$pending, $review])
+            ->assertCanNotSeeTableRecords([$outside]);
+
+        $reader = User::factory()->create(['merchant_id' => $this->merchant->id]);
+        $reader->givePermissionTo(Permissions::ORDERS_VIEW);
+        $this->actingAs($reader);
+        Filament::setCurrentPanel('merchant');
+
+        Livewire::test(ListOrders::class)
+            ->filterTable('pending_reversal_settlement', 'pending')
+            ->assertCanSeeTableRecords([$pending, $review])
+            ->assertCanNotSeeTableRecords([$booked, $outside]);
     }
 
     public function test_payment_method_filter_accepts_multiple_values(): void

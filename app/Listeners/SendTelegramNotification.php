@@ -51,6 +51,11 @@ class SendTelegramNotification implements ShouldQueue
     public function handleDesignatedOrderCreated(DesignatedOrderCreated $event): void
     {
         $order = $event->order;
+        // 升级前已入队的虚拟币建单事件也要跳过。
+        if (! DesignatedOrderCreated::shouldNotify($order)) {
+            return;
+        }
+
         $this->telegramRoutes->sendNotification(
             TelegramNotificationKind::DesignatedOrderCreated,
             [

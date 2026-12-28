@@ -23,8 +23,7 @@ use Tests\Concerns\CreatesTestOrders;
 use Tests\TestCase;
 
 /**
- * 验证：payment_method_key 指定渠道下单 -> 建单时发 1 条 Telegram 提醒；
- * 该订单首次变为 paid -> 连发 5 条支付成功提醒。
+ * 指定法币渠道的订单在建单时发 1 条 Telegram 提醒，首次支付成功时默认发 5 条。
  */
 class DesignatedOrderTelegramNotificationTest extends TestCase
 {

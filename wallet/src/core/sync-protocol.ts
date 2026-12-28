@@ -1,9 +1,11 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import type { IncomingMessage } from 'node:http';
 import { request } from 'node:https';
 import type { Scope } from '../contracts.js';
 import type { Environment } from './hd.js';
 import { derivePublicAddress } from './hd.js';
 import { contracts } from './payment-config.js';
+import { siteAgent, type ProxyResolver } from './site-proxy.js';
 import { InputError, type PublicWallet } from './wallet.js';
 
 export interface Binding {
@@ -241,39 +243,68 @@ export interface SyncRequest {
 
 export type Transport = (request: SyncRequest) => Promise<{ status: number; json: string }>;
 
-// Node HTTPS does not follow redirects. No renderer network access, cookies or shared session.
-export const httpsTransport: Transport = options => new Promise((resolve, reject) => {
+// Resolve a route only. Node retains end-to-end TLS, with no redirects, cookies or shared session.
+export async function siteResponse(options: SyncRequest, timeout: number, resolveProxy?: ProxyResolver): Promise<IncomingMessage> {
+    const { method, headers, signal, body } = options;
+    const origin = trustedOrigin(options.origin);
+    const agent = resolveProxy ? await siteAgent(origin, resolveProxy, signal) : false;
+    signal.throwIfAborted();
+    const response = Promise.withResolvers<IncomingMessage>();
+    const req = request(origin + options.path, { method, headers, signal, timeout, agent, rejectUnauthorized: true }, response.resolve);
+    // CONNECT may still be pending before the request has a socket.
+    const cancel = () => response.reject(signal.reason);
+    signal.addEventListener('abort', cancel, { once: true });
+    req.on('error', response.reject);
+    req.on('timeout', () => req.destroy(new InputError('钱包站点连接超时，请检查网络和系统代理。')));
+    try {
+        req.end(body);
+        return await response.promise;
+    } catch (error) {
+        signal.throwIfAborted();
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ECONNRESET') throw new InputError('钱包站点连接被重置，请检查网络和系统代理。');
+        if (code === 'ERR_PROXY_TUNNEL' || (agent && code === 'ECONNREFUSED')) {
+            throw new InputError('无法通过系统代理连接钱包站点，请检查代理服务、端口和访问权限。');
+        }
+        if (code?.includes('CERT') || code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE') {
+            throw new InputError('无法验证 HTTPS 证书，请检查站点、系统时间和代理设置。');
+        }
+        if (error instanceof InputError) throw error;
+        throw new InputError('无法连接钱包站点，请检查站点域名、网络和系统代理。');
+    } finally {
+        signal.removeEventListener('abort', cancel);
+    }
+}
+
+export async function httpsTransport(options: SyncRequest, resolveProxy?: ProxyResolver) {
     const signal = AbortSignal.any([options.signal, AbortSignal.timeout(20_000)]);
-    const req = request(trustedOrigin(options.origin) + options.path, {
-        method: options.method, headers: options.headers, signal, agent: false, rejectUnauthorized: true,
-    }, response => {
+    try {
+        const response = await siteResponse({ ...options, signal }, 20_000, resolveProxy);
         const status = response.statusCode ?? 0;
         if (status !== 200) {
             response.destroy();
-            return resolve({ status, json: '' });
+            return { status, json: '' };
         }
         if (!/^application\/json(?:;|$)/i.test(response.headers['content-type'] ?? '')) {
             response.destroy();
-            return reject(new Error());
+            throw new InputError('钱包站点未返回 JSON，请检查站点和代理是否要求网页验证。');
         }
         const chunks: Buffer[] = [];
         let size = 0;
-        response.on('data', (part: Buffer) => {
+        for await (const part of response) {
             size += part.length;
-            if (size > fileLimit) {
-                response.destroy();
-                reject(new Error());
-            } else chunks.push(part);
-        });
-        response.on('error', reject);
-        response.on('end', () => {
-            if (!response.complete) return reject(new Error());
-            resolve({ status, json: Buffer.concat(chunks).toString('utf8') });
-        });
-    });
-    req.on('error', reject);
-    req.end(options.body);
-});
+            if (size > fileLimit) throw new InputError('钱包站点返回的数据过大。');
+            chunks.push(part);
+        }
+        if (!response.complete) throw new Error();
+        return { status, json: Buffer.concat(chunks).toString('utf8') };
+    } catch (error) {
+        options.signal.throwIfAborted();
+        if (signal.aborted) throw new InputError('钱包站点连接超时，请检查网络和系统代理。');
+        if (error instanceof InputError) throw error;
+        throw new InputError('钱包站点响应中断，请检查网络和系统代理。');
+    }
+}
 
 export interface SweepReport {
     index: number;

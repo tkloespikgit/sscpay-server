@@ -90,6 +90,7 @@ return [
     'withdrawal' => [
         'request_for_merchant_desc' => '为商户「:merchant」发起提现申请。当前可提现余额 $:amount，提交后该金额立即转入待出款余额，仍需在「提现管理」中审核放款才会真正扣款。',
         'requested' => '提现申请已提交，相应金额已转入待出款余额，等待审核放款。',
+        'view_related_orders' => '查看相关订单',
         'approve_desc' => '确认放款 $:amount（USD）？待出款金额将转出，商户总余额相应扣除。',
         'rejected' => '已驳回，待出款金额已返还可提现余额。',
         'negative_balance' => '可提现余额为负数，暂停批准放款；可驳回提现返还可提现余额。',

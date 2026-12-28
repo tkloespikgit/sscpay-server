@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Exceptions\BalanceOperationException;
+use App\Exceptions\UnsettledReversalException;
 use App\Models\CombinedReceipt;
 use App\Models\GatewayRefund;
 use App\Models\Merchant;
@@ -1016,7 +1017,7 @@ class BalanceService
     private function assertReversalsAccounted(Merchant $merchant): void
     {
         if ($this->hasUnsettledReversals($merchant->id)) {
-            throw new BalanceOperationException(__('settlement.errors.unsettled_reversal'));
+            throw new UnsettledReversalException($merchant->id);
         }
     }
 

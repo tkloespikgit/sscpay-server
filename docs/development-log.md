@@ -2,6 +2,26 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策，本文不反推未核实的历史。
 
+## 2026-12-28 Windows 钱包 1.1.3 按系统代理连接配对站点（工作区未提交、未发布）
+
+- 浏览器能打开查账接口，Windows 直连测试在 TLS 握手时被重置，旧版钱包仅提示只读同步失败。[钱包站点请求](../wallet/src/core/sync-protocol.ts)和[更新下载](../wallet/src/core/update-download.ts)现按 [D-145](decisions.md#d-145-windows-钱包站点使用系统代理) 解析代理，分别提示代理、连接重置、证书与响应异常。见[代理排查](../doc/deployment.md#325-钱包只读同步与离线清单)。
+- 钱包构建、576 项钱包测试、25 项 Electron 桌面回归、30 组 PHP 8.3 SQLite 内存库联调（5,755 个断言）及 Windows x64 候选包构建和解包检查通过。另用 Electron 内置 Node 运行 [6 项本机代理回归](../wallet/test/site-proxy.test.ts)，覆盖直连、HTTP/HTTPS 隧道、证书拒绝、取消及连接重置。尚未在目标 Windows 代理环境或真实配对上验证，未生成或上传主网签名包。
+
+## 2026-12-28 提现和放款受阻时直达相关订单（工作区未提交）
+
+- 商户提现、平台代申请和确认放款遇到未结清的退款或拒付时，[提示](../app/Filament/Resources/MerchantWithdrawalResource.php)为有订单查看权限的操作人保留「查看相关订单」按钮。[订单列表链接](../app/Filament/Resources/OrderResource.php)按本次被拦截的商户和记账条件筛选，沿用当前面板及商户权限。其他资金错误提示不变。
+- [提现回归](../tests/Feature/Filament/MerchantWithdrawalRequestTest.php)核对三个入口渲染的按钮、链接参数对应的订单结果、权限和动态码。PHP 8.3 隔离 SQLite 回归共 172 项、1681 个断言通过，合并运行时仅将测试进程内存上限从 128 MB 调至 256 MB。Pint、PHP 语法、插件协议及差异检查通过。未部署。
+
+## 2026-12-28 订单列表恢复「退款/拒付记账」筛选（工作区未提交）
+
+- 恢复 `724e71e` 移除的[订单列表筛选](../app/Filament/Resources/OrderResource.php)，同步中英文选项。[订单查询](../app/Models/Order.php)按出款检查使用的记账任务和网关退款凭证筛选，排除仅有售后状态的历史订单。保留原有商户范围、软删除限制和资金处理逻辑。
+- PHP 8.3 下，[订单列表](../tests/Feature/Filament/OrderListFiltersTest.php)、订单操作、退款拒付、网关退款凭证和记账补偿回归在独立 MySQL 8.0.33 和 SQLite 内存库各通过 113 项、1008 个断言。Pint、PHP 语法、插件协议和差异检查通过。未部署。
+
+## 2026-12-28 虚拟币订单停发源网站建单提醒（工作区未提交）
+
+- [建单和队列处理](decisions.md#d-144-源网站建单提醒仅限指定法币渠道)均跳过虚拟币建单提醒，同步中英文后台说明。指定法币渠道建单和指定渠道首次付款成功提醒保持原有行为。
+- PHP 8.3 隔离 SQLite 内存库的[虚拟币建单](../tests/Feature/CryptoOrderCreationTest.php)、[指定渠道通知](../tests/Feature/DesignatedOrderTelegramNotificationTest.php)、通知路由、后台通知管理及订单地址回归共 116 项、582 个断言通过。Pint、PHP 语法和插件协议检查通过。未向 Telegram 发送真实消息，未部署。
+
 ## 2026-12-25 后台钱包图文教程同步 1.1.2（工作区未提交）
 
 - 管理后台和商户后台的[钱包图文教程](../app/Filament/Resources/PaymentMethodResource/Pages/WalletTutorial.php)共 6 章、61 个步骤，配有 [73 张演示截图](../public/images/wallet-tutorial)。[教程页面](../resources/views/filament/resources/payment-method-resource/pages/wallet-tutorial.blade.php)按币种切换设置截图和手动归集流程。移除旧版自动归集章节，保留 Sepolia 代付后的委托撤销说明。

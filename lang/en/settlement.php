@@ -90,6 +90,7 @@ return [
     'withdrawal' => [
         'request_for_merchant_desc' => 'Request a withdrawal on behalf of ":merchant". Available balance is $:amount; the amount moves to pending payout immediately on submit and is only paid out after approval under Withdrawals.',
         'requested' => 'Withdrawal requested; the amount has moved to pending payout awaiting review.',
+        'view_related_orders' => 'View related orders',
         'approve_desc' => 'Confirm payout of $:amount (USD)? The pending payout amount will be paid out and deducted from the total balance.',
         'rejected' => 'Rejected; the pending payout amount has been returned to the available balance.',
         'negative_balance' => 'Payout approval is paused while the available balance is negative. Rejection can return pending funds to the available balance.',

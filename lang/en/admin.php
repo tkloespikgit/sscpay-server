@@ -1094,7 +1094,7 @@ return [
             'logistics_anomaly_no' => 'Normal',
             'settlement_status' => 'Settlement Status',
             'reversal_accounting_status' => 'Refund / Chargeback Accounting',
-            'settlement_pending' => 'Pending accounting (marked refunded/charged back, not deducted)',
+            'settlement_pending' => 'Pending (blocks withdrawals and payouts)',
             'customer_email' => 'Customer Email',
             'customer_email_placeholder' => 'Fuzzy search supported',
             'order_no' => 'Order No.',
@@ -2159,7 +2159,7 @@ return [
             ],
             'designated_order_created' => [
                 'label' => 'Source-site order created',
-                'description' => 'A designated-channel order has been saved locally.',
+                'description' => 'Notify the channel owner when an order with a designated fiat channel is saved locally. Crypto orders are excluded.',
             ],
             'order_paid' => [
                 'label' => 'Source-site payment received',

@@ -10,13 +10,13 @@ import { LinuxSession } from './linux-session.js';
 import { restartAfterCrash, setUnattendedStartup, supportsLoginStartup } from './startup.js';
 import { Preferences } from './preferences.js';
 import { prepareInstallation } from './update-installer.js';
-import { UpdateDownload } from './core/update-download.js';
+import { archiveTransport, UpdateDownload } from './core/update-download.js';
 import { WalletUpdates } from './core/updates.js';
 import { WalletSession, type FilePicker } from './core/session.js';
 import { WalletMigration } from './core/migration.js';
 import { assertScopeAllowed, mainnetGrant } from './core/mainnet.js';
 import { WalletSync, type SecretStorage } from './core/sync.js';
-import type { Binding, Assignment } from './core/sync-protocol.js';
+import { httpsTransport, type Binding, type Assignment, type Transport } from './core/sync-protocol.js';
 import { ManualSweeps } from './core/manual-sweeps.js';
 import { EvmRevocations } from './core/evm-revocations.js';
 import type { RevokeGrantRequest, RevokeSignRequest } from './core/evm-revoke.js';
@@ -66,6 +66,10 @@ const selfTest = app.commandLine.hasSwitch('self-test');
 const mainnetEligible = installed?.releaseChannel === 'main' && installed.mainnetEligible === true &&
     installed.name === 'sscpay-wallet' && !selfTest;
 const windows = app.isPackaged && process.platform === 'win32';
+const resolveSiteProxy = process.platform === 'win32'
+    ? (url: string) => session.fromPartition('wallet-site', { cache: false }).resolveProxy(url)
+    : undefined;
+const siteTransport: Transport = options => httpsTransport(options, resolveSiteProxy);
 const unsafeLaunch = app.isPackaged && ((!dev && !candidate && !main) || ['no-sandbox', 'disable-web-security', 'user-data-dir',
     'remote-debugging-port', 'remote-debugging-pipe', 'inspect', 'inspect-brk', 'ignore-certificate-errors']
     .some(flag => app.commandLine.hasSwitch(flag)) ||
@@ -226,7 +230,7 @@ function createSync(window: BrowserWindow, checkSession: (automaticScope?: strin
             properties: ['openFile', 'noResolveAliases', 'dontAddToRecent'],
         });
         return result.canceled ? undefined : result.filePaths[0];
-    }, undefined, undefined, false, checkSession);
+    }, siteTransport, undefined, false, checkSession);
     const sweeps = new ManualSweeps(store, secrets, sync, async (plan, replay) => {
         const b = plan.scope.binding;
         const unit = b.asset === 'BTC' ? 'sat' : 'litoshi';
@@ -566,7 +570,7 @@ function createWindow(): void {
             feed = new UpdateDownload({
                 directory: join(app.getPath('userData'), 'updates-v1'), publicKey: installed.updatePublicKey,
                 version: installed.version, platform: process.platform + '-' + process.arch,
-            });
+            }, siteTransport, options => archiveTransport(options, resolveSiteProxy));
         } catch { /* An unusable release pin must not prevent local wallet recovery. */ }
     }
     if (feed && services) {

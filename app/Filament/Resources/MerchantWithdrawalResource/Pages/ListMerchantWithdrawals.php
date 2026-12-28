@@ -70,7 +70,7 @@ class ListMerchantWithdrawals extends ListRecords
                         $data['remark'] ?? null,
                     );
                 } catch (BalanceOperationException $e) {
-                    Notification::make()->title($e->getMessage())->danger()->send();
+                    MerchantWithdrawalResource::notifyWithdrawalFailure($e);
 
                     return;
                 }

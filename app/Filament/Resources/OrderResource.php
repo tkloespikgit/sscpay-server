@@ -59,6 +59,8 @@ class OrderResource extends Resource
 
     private const CREDITED_REVIEW_FILTER = 'crypto_credited_review';
 
+    private const WITHDRAWAL_BLOCKERS_FILTER = 'pending_reversal_settlement';
+
     protected static ?string $model = Order::class;
 
     protected static string|\BackedEnum|null $navigationIcon = 'heroicon-o-shopping-bag';
@@ -363,6 +365,14 @@ class OrderResource extends Resource
 
                 // 多选：如"争议中 + 争议审核中 + 已拒付"这类需要一起盯的状态组合。
                 static::statusFilter(includeCrypto: true),
+
+                SelectFilter::make(self::WITHDRAWAL_BLOCKERS_FILTER)
+                    ->label(__('admin.order.filters.reversal_accounting_status'))
+                    ->options(['pending' => __('admin.order.filters.settlement_pending')])
+                    ->query(fn (Builder $query, array $data): Builder => $query->when(
+                        ($data['value'] ?? null) === 'pending',
+                        fn (Builder $orders): Builder => $orders->blockingWithdrawals(),
+                    )),
 
                 // 发货状态：以是否存在物流记录（order_shippings）为准，
                 // 不按订单 status 字段判断（订单可能已完成但补录物流等）。
@@ -1041,6 +1051,26 @@ class OrderResource extends Resource
                     ),
                 ));
             });
+    }
+
+    public static function getWithdrawalBlockersUrl(int $merchantId): ?string
+    {
+        $user = auth()->user();
+        if (! $user instanceof User || ! static::canViewAny()) {
+            return null;
+        }
+
+        $merchantIds = $user->manageableMerchantIds();
+        if ($merchantIds !== null && ! in_array($merchantId, $merchantIds, true)) {
+            return null;
+        }
+
+        $filters = [self::WITHDRAWAL_BLOCKERS_FILTER => ['value' => 'pending']];
+        if ($user->isPlatformStaff()) {
+            $filters['merchant_id'] = ['values' => [$merchantId]];
+        }
+
+        return static::getUrl('index', ['filters' => $filters]);
     }
 
     public static function merchantFilter(): SelectFilter
