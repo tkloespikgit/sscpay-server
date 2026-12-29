@@ -34,6 +34,23 @@ class EditPaymentGroup extends EditRecord
             ]);
     }
 
+    /**
+     * @param  array<string, mixed>  $data
+     * @return array<string, mixed>
+     */
+    protected function mutateFormDataBeforeFill(array $data): array
+    {
+        $path = $data['logo_path'] ?? null;
+        if (isset(PaymentGroup::LOGO_PRESETS[$path])) {
+            $data['logo_choice'] = $path;
+            $data['logo_path'] = null;
+        } else {
+            $data['logo_choice'] = filled($path) ? 'upload' : 'none';
+        }
+
+        return $data;
+    }
+
     protected function handleRecordUpdate(Model $record, array $data): Model
     {
         return DB::transaction(function () use ($record, $data): Model {
@@ -65,12 +82,13 @@ class EditPaymentGroup extends EditRecord
             unset($data['merchant_id']);
             $this->record = $locked;
 
-            return parent::handleRecordUpdate($locked, $data);
+            return parent::handleRecordUpdate($locked, PaymentGroupResource::applyLogoChoice($data));
         }, 3);
     }
 
     protected function afterSave(): void
     {
+        $this->refreshFormData(['logo_choice', 'logo_path']);
         $this->dispatch('payment-group-updated')->to(PaymentMethodsRelationManager::class);
     }
 

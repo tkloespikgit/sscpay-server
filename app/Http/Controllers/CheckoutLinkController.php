@@ -9,6 +9,7 @@ use App\Models\Order;
 use App\Services\Checkout\CheckoutLinkOrderService;
 use App\Services\Checkout\TurnstileService;
 use App\Support\CheckoutCountryRecommendation;
+use App\Support\Countries;
 use Illuminate\Contracts\View\View;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -42,14 +43,18 @@ class CheckoutLinkController extends Controller
     {
         $link = $this->resolveLink($request, $slug);
         $countries = $link->availableCountries();
+        $phoneCountries = $link->allowedPhoneCountries() ?? array_keys(Countries::withPhoneCodes());
+        $recommendedCountry = CheckoutCountryRecommendation::forRequest($request, $countries)
+            ?? (count($countries) === 1 ? array_key_first($countries) : null);
 
         return view('checkout.show', [
             'link' => $link,
             // 落地页要展示给客户挑的支付组（已启用 + 属于本商户）。为空时视图不渲染选择区。
             'paymentGroups' => $link->availablePaymentGroups(),
             'countries' => $countries,
-            'recommendedCountry' => CheckoutCountryRecommendation::forRequest($request, $countries)
-                ?? (count($link->supported_countries ?? []) === 1 ? array_key_first($countries) : null),
+            'recommendedCountry' => $recommendedCountry,
+            'phoneCountries' => $phoneCountries,
+            'recommendedPhoneCountry' => in_array($recommendedCountry, $phoneCountries, true) ? $recommendedCountry : null,
             'turnstileSiteKey' => $this->turnstile->siteKey(),
             'googleMapsKey' => filled($link->google_maps_browser_key)
                 ? trim($link->google_maps_browser_key)

@@ -18,28 +18,26 @@
     @vite(['resources/css/app.css'])
     @stack('head')
 </head>
-<body class="checkout-page h-full bg-white text-slate-900 antialiased">
-    <div class="mx-auto flex min-h-full max-w-6xl flex-col px-5 py-6 sm:px-8 lg:px-10 lg:py-10">
-        <header class="checkout-header mb-10 flex items-center gap-4 border-b border-slate-200 pb-6 lg:mb-12">
-            @if ($link->logoUrl())
-                <img src="{{ $link->logoUrl() }}" alt="" class="h-10 w-auto max-w-[160px] object-contain">
-            @endif
-            <div class="min-w-0">
-                <p class="mb-0.5 text-xs font-medium uppercase tracking-[0.18em] text-slate-500">{{ __('checkout.sections.secure_checkout') }}</p>
-                <h1 class="truncate text-xl font-semibold tracking-tight sm:text-2xl">{{ $link->title }}</h1>
+<body class="checkout-page checkout-link antialiased">
+    <div class="checkout-frame">
+        <header class="checkout-header">
+            <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+                @if ($link->logoUrl())
+                    <img src="{{ $link->logoUrl() }}" alt="" class="max-h-9 max-w-36 object-contain">
+                @endif
+                <h1 class="min-w-0 text-lg leading-tight font-bold tracking-tight wrap-anywhere sm:text-xl">{{ $link->title }}</h1>
             </div>
+            <p class="flex shrink-0 items-center gap-1.5 text-xs text-slate-600">
+                <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                    <rect x="5" y="10" width="14" height="11" rx="2"/>
+                    <path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3" stroke-linecap="round"/>
+                </svg>
+                {{ __('checkout.sections.secure_checkout') }}
+            </p>
         </header>
-
-        <main class="flex-1">
+        <main>
             @yield('content')
         </main>
-
-        <footer class="mt-14 flex items-center justify-center gap-2 border-t border-slate-200 pt-6 text-xs text-slate-500">
-            <svg class="h-4 w-4" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
-                <path fill-rule="evenodd" d="M10 1a4.5 4.5 0 0 0-4.5 4.5V9H5a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2h-.5V5.5A4.5 4.5 0 0 0 10 1Zm3 8V5.5a3 3 0 1 0-6 0V9h6Z" clip-rule="evenodd" />
-            </svg>
-            {{ __('checkout.footer.secure') }}
-        </footer>
     </div>
 
     @stack('scripts')

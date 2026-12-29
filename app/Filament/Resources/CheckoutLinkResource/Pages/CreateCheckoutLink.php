@@ -14,6 +14,16 @@ class CreateCheckoutLink extends CreateRecord
 
     protected static string $resource = CheckoutLinkResource::class;
 
+    protected function getHeaderActions(): array
+    {
+        return [
+            $this->getCreateFormAction()
+                ->label(__('admin.checkout_link.actions.create'))
+                ->formId('form')
+                ->keyBindings([]),
+        ];
+    }
+
     /**
      * 创建后进编辑页而不是回列表：商户建完链接的下一步一定是复制地址，
      * 而 slug 是保存时才生成的（见 CheckoutLink::booted），列表页要多点一次才看得到。

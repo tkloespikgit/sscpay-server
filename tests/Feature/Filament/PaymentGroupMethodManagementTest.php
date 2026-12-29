@@ -15,8 +15,10 @@ use Database\Seeders\PermissionSeeder;
 use Filament\Actions\Testing\TestAction;
 use Filament\Facades\Filament;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
 use Livewire\Livewire;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -372,6 +374,120 @@ class PaymentGroupMethodManagementTest extends TestCase
         $this->assertSame($merchant->id, $group->fresh()->merchant_id);
         $this->assertSame('Updated group name', $group->fresh()->group_name);
         $this->assertDatabaseHas('payment_group_methods', ['group_id' => $group->id, 'method_id' => $method->id, 'priority' => 333]);
+    }
+
+    public function test_group_logo_presets_are_available_on_creation_and_can_be_changed_or_cleared_on_edit(): void
+    {
+        $this->actingAs($this->administrator());
+        $merchant = $this->merchant();
+        $page = Livewire::test(CreatePaymentGroup::class)
+            ->assertSchemaStateSet(['logo_choice' => 'none'])
+            ->assertFormFieldHidden('logo_path');
+
+        foreach (['paypal', 'creditcard', 'btc', 'ltc', 'eth', 'usdt-erc20', 'usdt-trc20'] as $name) {
+            $path = "images/payment-groups/{$name}.png";
+            $this->assertFileExists(public_path($path));
+            $page->assertSeeHtml('src="'.asset($path).'"');
+        }
+
+        $page->fillForm($this->creationData($merchant, []) + ['logo_choice' => 'images/payment-groups/paypal.png'])
+            ->call('create')
+            ->assertHasNoFormErrors();
+        $group = PaymentGroup::query()->sole();
+        $this->assertSame(asset('images/payment-groups/paypal.png'), $group->logoUrl());
+
+        $edit = Livewire::test(EditPaymentGroup::class, ['record' => $group->id])
+            ->assertSchemaStateSet(['logo_choice' => 'images/payment-groups/paypal.png'])
+            ->assertFormFieldHidden('logo_path')
+            ->fillForm(['logo_choice' => 'images/payment-groups/usdt-trc20.png'])
+            ->call('save')
+            ->assertHasNoFormErrors();
+        $this->assertSame(asset('images/payment-groups/usdt-trc20.png'), $group->refresh()->logoUrl());
+
+        $edit->fillForm(['logo_choice' => 'none'])->call('save')->assertHasNoFormErrors();
+        $this->assertNull($group->refresh()->logo_path);
+    }
+
+    public function test_group_logo_upload_survives_unrelated_edits_and_can_be_replaced_with_a_preset(): void
+    {
+        $this->actingAs($this->administrator());
+        config(['checkout.media_disk' => 'public']);
+        $storage = Storage::fake('public');
+
+        Livewire::test(CreatePaymentGroup::class)
+            ->fillForm($this->creationData($this->merchant(), []) + ['logo_choice' => 'upload'])
+            ->assertFormFieldVisible('logo_path')
+            ->fillForm(['logo_path' => UploadedFile::fake()->image('custom.png', 320, 120)])
+            ->call('create')
+            ->assertHasNoFormErrors();
+        $group = PaymentGroup::query()->sole();
+        $path = $group->logo_path;
+        $this->assertStringStartsWith('payment-groups/logos/', $path);
+        $this->assertSame($storage->url($path), $group->logoUrl());
+
+        $edit = Livewire::test(EditPaymentGroup::class, ['record' => $group->id])
+            ->assertSchemaStateSet(['logo_choice' => 'upload'])
+            ->fillForm(['group_name' => 'Renamed'])
+            ->call('save')
+            ->assertHasNoFormErrors();
+        $this->assertSame($path, $group->refresh()->logo_path);
+
+        $edit->fillForm(['logo_choice' => 'images/payment-groups/btc.png'])
+            ->call('save')
+            ->assertHasNoFormErrors();
+        $this->assertSame('images/payment-groups/btc.png', $group->refresh()->logo_path);
+        $storage->assertExists($path);
+
+        $edit->fillForm(['logo_choice' => 'upload'])
+            ->call('save')
+            ->assertHasFormErrors(['logo_path' => 'required'])
+            ->fillForm(['logo_path' => UploadedFile::fake()->image('replacement.png')])
+            ->call('save')
+            ->assertHasNoFormErrors();
+        $this->assertNotSame($path, $group->refresh()->logo_path);
+        $storage->assertExists($group->logo_path);
+    }
+
+    public function test_group_creation_can_retry_with_the_same_uploaded_logo_after_correcting_a_channel_weight(): void
+    {
+        $this->actingAs($this->administrator());
+        config(['checkout.media_disk' => 'public']);
+        $storage = Storage::fake('public');
+        $merchant = $this->merchant();
+        $method = $this->method('retry-with-logo', $merchant);
+
+        Livewire::test(CreatePaymentGroup::class)
+            ->fillForm($this->creationData($merchant, [
+                ['id' => $method->id, 'priority' => 0],
+            ]) + ['logo_choice' => 'upload'])
+            ->fillForm(['logo_path' => UploadedFile::fake()->image('retry.png')])
+            ->call('create')
+            ->assertHasFormErrors(['paymentMethods.0.priority'])
+            ->set('data.paymentMethods.0.priority', 100)
+            ->call('create')
+            ->assertHasNoFormErrors();
+
+        $this->assertSame([PaymentGroup::query()->sole()->logo_path], $storage->allFiles());
+    }
+
+    public function test_group_logo_rejects_unknown_presets_and_unrelated_upload_paths(): void
+    {
+        $this->actingAs($this->administrator());
+        config(['checkout.media_disk' => 'public']);
+        Storage::fake('public');
+        $group = $this->group($this->merchant(), 'logo-validation');
+        $group->update(['logo_path' => 'payment-groups/logos/original.png']);
+
+        Livewire::test(EditPaymentGroup::class, ['record' => $group->id])
+            ->set('data.logo_choice', 'images/payment-groups/unknown.png')
+            ->call('save')
+            ->assertHasFormErrors(['logo_choice' => 'in'])
+            ->set('data.logo_choice', 'upload')
+            ->set('data.logo_path', ['payment-groups/logos/other.png'])
+            ->call('save')
+            ->assertHasFormErrors(['logo_path']);
+
+        $this->assertSame('payment-groups/logos/original.png', $group->refresh()->logo_path);
     }
 
     public function test_group_keeps_the_prc_default_when_edited_after_the_system_timezone_changes(): void

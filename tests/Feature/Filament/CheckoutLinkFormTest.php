@@ -8,7 +8,10 @@ use App\Models\CheckoutLink;
 use App\Models\Merchant;
 use App\Models\PaymentGroup;
 use App\Models\User;
+use App\Support\Countries;
+use Filament\Actions\Testing\TestAction;
 use Filament\Facades\Filament;
+use Filament\Forms\Components\Select;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Validation\ValidationException;
 use Livewire\Livewire;
@@ -48,25 +51,49 @@ class CheckoutLinkFormTest extends TestCase
         $this->actingAs($this->merchantUser());
     }
 
-    public function test_items_that_add_up_to_the_fixed_amount_are_saved(): void
+    public function test_items_and_fees_determine_the_amount_without_a_manual_value(): void
     {
         Livewire::test(CreateCheckoutLink::class)
             ->fillForm($this->formData([
-                'fixed_amount' => '115.00',
+                'fixed_amount' => null,
                 'shipping_fee' => '10.00',
                 'tax' => '5.00',
+                'discount' => '0.15',
                 'items' => [
                     ['product_name' => 'TV Box', 'unit_price' => '50.00', 'quantity' => 2],
+                    ['product_name' => 'Cable', 'unit_price' => '0.10', 'quantity' => 3],
                 ],
             ]))
-            ->call('create');
+            ->assertFormFieldReadOnly('fixed_amount')
+            ->call('create')
+            ->assertHasNoFormErrors();
 
         $link = CheckoutLink::withoutGlobalScopes()->firstOrFail();
 
-        $this->assertSame('115.00', $link->fixed_amount);
-        $this->assertCount(1, $link->items);
+        $this->assertSame('115.15', $link->fixed_amount);
+        $this->assertCount(2, $link->items);
         // slug 是保存时生成的，必须足够长才猜不出来（落地页没有其他鉴权）。
         $this->assertSame(24, strlen($link->slug));
+    }
+
+    public function test_link_can_be_created_disabled_and_enabled_when_editing(): void
+    {
+        Livewire::test(CreateCheckoutLink::class)
+            ->assertFormSet(['is_active' => true])
+            ->fillForm($this->formData(['is_active' => false]))
+            ->call('create')
+            ->assertHasNoFormErrors();
+
+        $link = CheckoutLink::withoutGlobalScopes()->firstOrFail();
+        $this->assertFalse($link->is_active);
+
+        Livewire::test(EditCheckoutLink::class, ['record' => $link->id])
+            ->assertFormSet(['is_active' => false])
+            ->fillForm(['is_active' => true])
+            ->call('save')
+            ->assertHasNoFormErrors();
+
+        $this->assertTrue($link->fresh()->is_active);
     }
 
     public function test_auto_redirect_is_enabled_by_default_and_can_be_disabled(): void
@@ -94,6 +121,55 @@ class CheckoutLinkFormTest extends TestCase
         $this->assertSame('merchant-test-key', CheckoutLink::withoutGlobalScopes()->firstOrFail()->google_maps_browser_key);
     }
 
+    public function test_country_picker_shows_every_country_once_in_seven_continents(): void
+    {
+        app()->setLocale('zh_CN');
+
+        Livewire::test(CreateCheckoutLink::class)
+            ->assertSee('全选')
+            ->assertSee('取消全选')
+            ->assertSee('展开')
+            ->assertFormFieldExists('supported_countries', function (Select $field): bool {
+                $groups = $field->getOptions();
+                $codes = array_merge(...array_map('array_keys', array_values($groups)));
+
+                $this->assertCount(7, $groups);
+                $this->assertCount(249, $codes);
+                $this->assertEqualsCanonicalizing(array_keys(Countries::all()), $codes);
+                $this->assertSame('filament.resources.checkout-link-resource.country-picker', $field->getView());
+                $this->assertStringContainsString('日本 · Japan (JP)', $groups['亚洲']['JP']);
+                $this->assertArrayHasKey('GB', $groups['欧洲']);
+                $this->assertArrayHasKey('MX', $groups['北美洲']);
+                $this->assertArrayHasKey('BR', $groups['南美洲']);
+                $this->assertArrayHasKey('PN', $groups['大洋洲']);
+                $this->assertArrayHasKey('ZW', $groups['非洲']);
+                $this->assertArrayHasKey('AQ', $groups['南极洲']);
+
+                return true;
+            });
+    }
+
+    public function test_merchant_can_save_a_continent_then_exclude_individual_countries(): void
+    {
+        $europe = array_keys(Countries::byContinent()['europe']);
+        $selection = ['JP', ...$europe];
+
+        Livewire::test(CreateCheckoutLink::class)
+            ->fillForm($this->formData(['supported_countries' => $selection]))
+            ->call('create')->assertHasNoFormErrors();
+
+        $link = CheckoutLink::withoutGlobalScopes()->firstOrFail();
+        $withoutTwo = array_values(array_diff($selection, ['DE', 'FR']));
+
+        Livewire::test(EditCheckoutLink::class, ['record' => $link->id])
+            ->assertFormSet(['supported_countries' => $selection])
+            ->fillForm(['supported_countries' => $withoutTwo])
+            ->call('save')->assertHasNoFormErrors();
+
+        $this->assertSame($withoutTwo, $link->fresh()->supported_countries);
+        $this->assertEqualsCanonicalizing($withoutTwo, array_keys($link->fresh()->availableCountries()));
+    }
+
     public function test_merchant_can_limit_supported_countries(): void
     {
         Livewire::test(CreateCheckoutLink::class)
@@ -101,7 +177,36 @@ class CheckoutLinkFormTest extends TestCase
             ->call('create')
             ->assertHasNoFormErrors();
 
-        $this->assertSame(['DE', 'FR'], CheckoutLink::withoutGlobalScopes()->firstOrFail()->supported_countries);
+        $link = CheckoutLink::withoutGlobalScopes()->firstOrFail();
+        $this->assertSame(['DE', 'FR'], $link->supported_countries);
+
+        app()->setLocale('en');
+        Livewire::test(EditCheckoutLink::class, ['record' => $link->id])
+            ->assertSee('Select all')
+            ->assertSee('Collapse')
+            ->assertFormFieldExists('supported_countries', fn (Select $field): bool => $field->getOptions()['Europe']['DE'] === 'Germany (DE)')
+            ->assertFormSet(['supported_countries' => ['DE', 'FR']])
+            ->fillForm(['supported_countries' => ['JP', 'ZW', 'AQ', 'PN']])
+            ->call('save')->assertHasNoFormErrors();
+
+        $this->assertSame(['JP', 'ZW', 'AQ', 'PN'], $link->fresh()->supported_countries);
+
+        Livewire::test(EditCheckoutLink::class, ['record' => $link->id])
+            ->assertFormSet(['supported_countries' => ['JP', 'ZW', 'AQ', 'PN']])
+            ->fillForm(['supported_countries' => []])
+            ->call('save')->assertHasNoFormErrors();
+
+        $this->assertSame(Countries::all(), $link->fresh()->availableCountries());
+    }
+
+    public function test_country_picker_rejects_unknown_country_codes(): void
+    {
+        Livewire::test(CreateCheckoutLink::class)
+            ->fillForm($this->formData(['supported_countries' => ['DE', 'ZZ']]))
+            ->call('create')
+            ->assertHasFormErrors(['supported_countries.1']);
+
+        $this->assertDatabaseCount('checkout_links', 0);
     }
 
     public function test_merchant_can_add_a_customer_notice(): void
@@ -152,21 +257,150 @@ class CheckoutLinkFormTest extends TestCase
         $this->assertSame('USD', CheckoutLink::withoutGlobalScopes()->firstOrFail()->currency);
     }
 
-    public function test_items_that_do_not_add_up_are_rejected(): void
+    public function test_submitted_fixed_amount_is_replaced_by_the_item_total(): void
     {
         Livewire::test(CreateCheckoutLink::class)
             ->fillForm($this->formData([
-                // 商品合计 100 + 运费 10 = 110，和填的 999 对不上。
                 'fixed_amount' => '999.00',
                 'shipping_fee' => '10.00',
                 'items' => [
                     ['product_name' => 'TV Box', 'unit_price' => '50.00', 'quantity' => 2],
                 ],
             ]))
-            // 断言字段级校验全过——否则"没建出来"可能只是某个字段填错了，
-            // 而不是金额一致性规则真的生效了（这个假阳性实际发生过）。
             ->call('create')
             ->assertHasNoFormErrors();
+
+        $this->assertSame('110.00', CheckoutLink::withoutGlobalScopes()->firstOrFail()->fixed_amount);
+    }
+
+    public function test_editing_items_recalculates_the_amount_and_rejects_nonpositive_totals(): void
+    {
+        $link = $this->createLink();
+        $item = $link->items()->create(['product_name' => 'TV Box', 'unit_price' => '100.00', 'quantity' => 1]);
+        $path = 'data.items.record-'.$item->id;
+
+        $form = Livewire::test(EditCheckoutLink::class, ['record' => $link->id])
+            ->assertFormFieldReadOnly('fixed_amount')
+            ->set($path.'.unit_price', '3.33')
+            ->set($path.'.quantity', 3)
+            ->set('data.shipping_fee', '1.00')
+            ->set('data.tax', '0.01')
+            ->set('data.discount', '11.00')
+            ->call('save')
+            ->assertHasFormErrors(['fixed_amount' => 'min']);
+
+        $this->assertSame('100.00', $link->fresh()->fixed_amount);
+        $this->assertSame(1, $item->fresh()->quantity);
+
+        $form->set('data.discount', '0.50')
+            ->set('data.fixed_amount', '999.00')
+            ->call('save')
+            ->assertHasNoFormErrors();
+
+        $this->assertSame('10.50', $link->fresh()->fixed_amount);
+        $this->assertSame('9.99', $link->fresh()->itemsSubtotal());
+    }
+
+    public function test_invalid_amounts_and_fractional_quantities_are_not_silently_rounded(): void
+    {
+        Livewire::test(CreateCheckoutLink::class)
+            ->fillForm($this->formData([
+                'shipping_fee' => '1e2',
+                'tax' => '0.009',
+                'items' => [
+                    ['product_name' => 'Cable', 'unit_price' => '0.999', 'quantity' => '2.5'],
+                    ['product_name' => 'Box', 'unit_price' => '0.01', 'quantity' => '2147483648'],
+                ],
+            ]))
+            ->call('create')
+            ->assertHasFormErrors([
+                'shipping_fee' => 'decimal',
+                'tax' => 'decimal',
+                'items.0.unit_price' => 'decimal',
+                'items.0.quantity' => 'integer',
+                'items.1.quantity' => 'max',
+            ]);
+
+        $this->assertSame(0, CheckoutLink::withoutGlobalScopes()->count());
+    }
+
+    public function test_an_oversized_subtotal_is_rejected_even_when_the_discount_reduces_the_total(): void
+    {
+        Livewire::test(CreateCheckoutLink::class)
+            ->fillForm($this->formData([
+                'discount' => '1.00',
+                'items' => [['product_name' => 'Cable', 'unit_price' => '5000000000000.00', 'quantity' => 2]],
+            ]))
+            ->call('create')
+            ->assertHasFormErrors(['fixed_amount']);
+
+        $this->assertSame(0, CheckoutLink::withoutGlobalScopes()->count());
+    }
+
+    public function test_customer_amount_hides_items_and_fees_and_adding_an_item_locks_fixed_mode(): void
+    {
+        $rangeLabel = __('admin.checkout_link.amount_modes.range_short');
+        $addLabel = __('admin.checkout_link.actions.add_item');
+
+        Livewire::test(CreateCheckoutLink::class)
+            ->assertSeeText($rangeLabel)
+            ->set('data.amount_mode', CheckoutLink::MODE_RANGE)
+            ->assertFormFieldVisible('min_amount')
+            ->assertFormFieldVisible('max_amount')
+            ->assertFormFieldHidden('fixed_amount')
+            ->assertFormFieldHidden('items')
+            ->assertDontSeeText($addLabel)
+            ->assertFormFieldHidden('shipping_fee')
+            ->assertFormFieldHidden('tax')
+            ->assertFormFieldHidden('discount')
+            ->set('data.amount_mode', CheckoutLink::MODE_FIXED)
+            ->assertFormFieldVisible('items')
+            ->assertSeeText($addLabel)
+            ->callAction(TestAction::make('add')->schemaComponent('items'))
+            ->assertDontSeeText($rangeLabel)
+            ->assertFormSet(['amount_mode' => CheckoutLink::MODE_FIXED])
+            ->assertFormFieldVisible('fixed_amount')
+            ->assertFormFieldHidden('min_amount')
+            ->assertFormFieldHidden('max_amount');
+    }
+
+    public function test_removing_the_last_item_and_zeroing_fees_allows_switching_to_a_range_in_one_save(): void
+    {
+        $link = $this->createLink(['shipping_fee' => '10.00']);
+        $item = $link->items()->create(['product_name' => 'TV Box', 'unit_price' => '90.00', 'quantity' => 1]);
+        $rangeLabel = __('admin.checkout_link.amount_modes.range_short');
+
+        Livewire::test(EditCheckoutLink::class, ['record' => $link->id])
+            ->assertDontSeeText($rangeLabel)
+            ->callAction(TestAction::make('delete')->schemaComponent('items')->arguments(['item' => 'record-'.$item->id]))
+            ->assertDontSeeText($rangeLabel)
+            ->set('data.shipping_fee', '0.00')
+            ->assertSeeText($rangeLabel)
+            ->set('data.amount_mode', CheckoutLink::MODE_RANGE)
+            ->fillForm(['min_amount' => '2.50', 'max_amount' => '50.00'])
+            ->call('save')
+            ->assertHasNoFormErrors();
+
+        $link->refresh();
+        $this->assertSame(CheckoutLink::MODE_RANGE, $link->amount_mode);
+        $this->assertSame('0.00', $link->shipping_fee);
+        $this->assertCount(0, $link->items);
+
+        Livewire::test(EditCheckoutLink::class, ['record' => $link->id])
+            ->assertFormFieldHidden('items')
+            ->assertFormSet(['min_amount' => '2.50', 'max_amount' => '50.00']);
+    }
+
+    public function test_range_maximum_cannot_be_less_than_the_minimum(): void
+    {
+        Livewire::test(CreateCheckoutLink::class)
+            ->fillForm($this->formData([
+                'amount_mode' => CheckoutLink::MODE_RANGE,
+                'min_amount' => '50.00',
+                'max_amount' => '10.00',
+            ]))
+            ->call('create')
+            ->assertHasFormErrors(['max_amount' => 'gte']);
 
         $this->assertSame(0, CheckoutLink::withoutGlobalScopes()->count());
     }

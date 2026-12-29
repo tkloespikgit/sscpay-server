@@ -1,5 +1,6 @@
 import intlTelInput from 'intl-tel-input';
 import 'intl-tel-input/styles';
+import { installCheckoutValidation } from './checkout-validation.js';
 
 const phone = document.getElementById('phone');
 const form = document.getElementById('checkout-form');
@@ -155,15 +156,9 @@ if (phone && form) {
         countrySearch: true,
         placeholderNumberPolicy: 'AGGRESSIVE',
         placeholderNumberType: 'MOBILE',
+        allowedNumberTypes: null,
         loadUtils: () => import('intl-tel-input/utils'),
     });
 
-    form.addEventListener('submit', () => {
-        try {
-            const normalized = iti.getNumber();
-            if (normalized) phone.value = normalized;
-        } catch (_) {
-            // The utils bundle is still loading. Server validation handles the visible value.
-        }
-    }, { capture: true });
+    installCheckoutValidation(form, iti);
 }

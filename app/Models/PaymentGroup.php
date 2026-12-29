@@ -18,6 +18,17 @@ class PaymentGroup extends Model
     use HasFactory;
     use SoftDeletes;
 
+    /** @var array<string, string> 系统 Logo 的 public 相对路径与无障碍名称 */
+    public const LOGO_PRESETS = [
+        'images/payment-groups/paypal.png' => 'PayPal',
+        'images/payment-groups/creditcard.png' => 'Credit Card',
+        'images/payment-groups/btc.png' => 'BTC · Bitcoin',
+        'images/payment-groups/ltc.png' => 'LTC · Litecoin',
+        'images/payment-groups/eth.png' => 'ETH · Ethereum',
+        'images/payment-groups/usdt-erc20.png' => 'USDT · ERC20',
+        'images/payment-groups/usdt-trc20.png' => 'USDT · TRC20',
+    ];
+
     protected $fillable = [
         'merchant_id',
         'group_key',
@@ -92,9 +103,7 @@ class PaymentGroup extends Model
     /**
      * 落地页上展示的组 Logo 公开地址。
      *
-     * 和 CheckoutLink::logoUrl() 同一个前提：落地页访问者是未登录的终端客户，
-     * 必须走**公开可读**的盘，用不了争议附件那套 temporaryUrl() 签名地址
-     * （签名有有效期，而收款链接是长期挂在广告位上的）。
+     * 系统图随项目发布，商户上传图沿用收款链接的公开媒体盘。
      *
      * 返回 null 时落地页会回退展示链接自身的 Logo，见落地页视图的降级逻辑。
      */
@@ -102,6 +111,10 @@ class PaymentGroup extends Model
     {
         if (blank($this->logo_path)) {
             return null;
+        }
+
+        if (isset(self::LOGO_PRESETS[$this->logo_path])) {
+            return asset($this->logo_path);
         }
 
         return Storage::disk(config('checkout.media_disk', 'public'))->url($this->logo_path);

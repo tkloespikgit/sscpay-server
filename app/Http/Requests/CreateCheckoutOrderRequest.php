@@ -56,7 +56,7 @@ class CreateCheckoutOrderRequest extends FormRequest
             'first_name' => ['required', 'string', 'max:100'],
             'last_name' => ['required', 'string', 'max:100'],
             'email' => ['required', 'string', 'max:255', new CheckoutEmail],
-            'phone' => ['required', 'string', 'max:30', new InternationalPhone($link->supported_countries)],
+            'phone' => ['required', 'string', 'max:30', new InternationalPhone($link->allowedPhoneCountries())],
 
             'address_line1' => ['required', 'string', 'max:255'],
             'address_line2' => ['nullable', 'string', 'max:255'],

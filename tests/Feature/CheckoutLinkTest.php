@@ -15,6 +15,7 @@ use App\Models\SiteProduct;
 use App\Models\SiteProductVariation;
 use App\Rules\CheckoutEmail;
 use App\Services\Checkout\CheckoutLinkOrderService;
+use App\Support\Countries;
 use Database\Seeders\PermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Crypt;
@@ -140,6 +141,7 @@ class CheckoutLinkTest extends TestCase
             ->assertOk()
             ->assertSee('TV box - model 209343 checkout')
             ->assertSee('Order Summary')
+            ->assertDontSee('name="amount"', false)
             ->assertSee('TV Box model 209343');
     }
 
@@ -157,6 +159,9 @@ class CheckoutLinkTest extends TestCase
             ->assertOk()
             ->assertSee('checkout-shell--no-summary')
             ->assertDontSee('Order Summary')
+            ->assertSee('data-min="10.00"', false)
+            ->assertSee('data-max="50.00"', false)
+            ->assertSee('data-error-for="amount"', false)
             ->assertSee('Please review your details.')
             ->assertSee('&lt;script&gt;alert(&#039;x&#039;)&lt;/script&gt;', false)
             ->assertDontSee("<script>alert('x')</script>", false);
@@ -190,6 +195,55 @@ class CheckoutLinkTest extends TestCase
             ->assertSee('verifyCheckoutAddress')
             ->assertSee('id="checkout-address-error"', false)
             ->assertDontSee('state-select');
+    }
+
+    public function test_unrestricted_checkout_lists_all_shipping_countries_and_only_available_phone_regions(): void
+    {
+        $link = $this->createLink();
+
+        $this->get('/c/'.$link->slug)
+            ->assertOk()
+            ->assertViewHas('countries', Countries::all())
+            ->assertViewHas('phoneCountries', array_keys(Countries::withPhoneCodes()))
+            ->assertSee('<option value="PN"', false)
+            ->assertSee('<option value="ZW"', false);
+    }
+
+    public function test_country_without_a_phone_region_accepts_valid_international_numbers_and_still_limits_shipping(): void
+    {
+        $link = $this->createLink(['supported_countries' => ['AQ']]);
+
+        $this->get('/c/'.$link->slug)
+            ->assertOk()
+            ->assertSee('<option value="AQ" selected', false)
+            ->assertDontSee('<option value="DE"', false)
+            ->assertSee('data-recommended-country=""', false)
+            ->assertViewHas('phoneCountries', array_keys(Countries::withPhoneCodes()));
+
+        $this->post('/c/'.$link->slug, $this->validPayload())
+            ->assertSessionHasErrors('country');
+        $this->post('/c/'.$link->slug, $this->validPayload(['country' => 'AQ', 'phone' => '+123']))
+            ->assertSessionHasErrors('phone');
+        $this->assertDatabaseCount('orders', 0);
+
+        $this->post('/c/'.$link->slug, $this->validPayload(['country' => 'AQ']))
+            ->assertRedirect('https://gateway.example.com/pay/abc');
+        $this->assertDatabaseHas('orders', ['shipping_country' => 'AQ']);
+    }
+
+    public function test_mixed_countries_keep_the_selected_phone_region_restriction(): void
+    {
+        $link = $this->createLink(['supported_countries' => ['AQ', 'DE']]);
+
+        $this->get('/c/'.$link->slug)
+            ->assertOk()
+            ->assertSee('<option value="AQ"', false)
+            ->assertSee('<option value="DE"', false)
+            ->assertSee('data-allowed-countries=\'["DE"]\'', false);
+
+        $this->post('/c/'.$link->slug, $this->validPayload(['country' => 'AQ', 'phone' => '+14155552671']))
+            ->assertSessionHasErrors('phone');
+        $this->assertDatabaseCount('orders', 0);
     }
 
     public function test_configured_countries_limit_the_checkout_options_and_submissions(): void
@@ -772,6 +826,20 @@ class CheckoutLinkTest extends TestCase
             ->assertSee('payment-groups/logos/alt.png')
             // 没配 Logo 的组（默认组）回退到链接自身的 Logo
             ->assertSee('checkout-links/logos/link.png');
+    }
+
+    public function test_group_logo_preset_is_served_as_a_public_asset_without_using_the_media_disk(): void
+    {
+        $this->group->update(['logo_path' => 'images/payment-groups/usdt-erc20.png']);
+        $link = $this->createLink(['payment_group_ids' => [$this->group->id]]);
+        config(['checkout.media_disk' => 'unconfigured']);
+
+        $this->get('/c/'.$link->slug)
+            ->assertOk()
+            ->assertSee('for="payment_group_'.$this->group->id.'"', false)
+            ->assertSee('alt="USDT · ERC20"', false)
+            ->assertDontSeeText('Default Group')
+            ->assertSee('src="'.asset('images/payment-groups/usdt-erc20.png').'"', false);
     }
 
     /**

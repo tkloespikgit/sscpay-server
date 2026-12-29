@@ -2,6 +2,27 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策，本文不反推未核实的历史。
 
+## 2026-12-29 收款链接后台与客户结账页（工作区未提交、未发布）
+
+- [创建与编辑表单](../app/Filament/Resources/CheckoutLinkResource.php)将金额与商品放在一起，支付组支持弹窗搜索与多选，国家选择显示少量选中或排除项。添加商品后固定金额只读，[浏览器按分计算](../resources/views/filament/resources/checkout-link-resource/amount-check.blade.php)商品小计加运费、税费再减折扣。[保存前重算](../app/Filament/Resources/CheckoutLinkResource/Concerns/ValidatesCheckoutLinkAmounts.php)使用 BCMath，忽略客户端传来的固定金额，防止错误合计和超出字段范围的数据写入。无商品时保留原手填方式和费用校验。
+- [客户收款页](../resources/views/checkout/show.blade.php)在宽屏分栏展示，手机端可展开商品摘要。支付方式保留可聚焦的单选输入，图片选项去掉内边距，选中时显示绿色细边框和右上角对勾。操作说明见[收款链接手册](../doc/checkout-link.md)。
+- [提交前校验](../resources/js/checkout-validation.js)检查区间金额、联系信息、地址和支付方式，错误在字段旁提示。Google 核对地址期间若客户修改表单，需重新提交。原有服务端校验、支付组预选、建单和网关流程不变。
+- 后台按钮沿用系统主题。客户输入模式将上下限并排展示，隐藏商品和费用。有商品或非零费用时仅显示固定金额。[表单回归](../tests/Feature/Filament/CheckoutLinkFormTest.php)覆盖删除最后一项、费用归零、切换模式后一次保存和重新打开。
+- 既有边界情况，无商品时 [CheckoutLinkOrderService](../app/Services/Checkout/CheckoutLinkOrderService.php) 以固定金额生成兜底商品。若费用合计等于手填金额，后台校验可通过，下单时却可能因再次计入费用被拦截。表单改为提示风险，未改动建单口径。
+- PHP 8.3、SQLite 内存库下，收款链接、地址、订单状态颜色与支付组相关测试 142 项通过，收款页 JavaScript 测试 48 项通过。Pint 和前端构建通过。在隔离数据渲染的页面上检查了手机、平板及桌面布局、支付组添加、金额联动、按洲选择、支付方式选中样式和表单错误定位，未发起真实支付。
+
+## 2026-12-29 收款链接按七大洲选择国家和地区（工作区未提交、未发布）
+
+- [创建与编辑表单](../app/Filament/Resources/CheckoutLinkResource.php)共用[按洲选择控件](../resources/views/filament/resources/checkout-link-resource/country-picker.blade.php)，分组展示[完整的 249 项](../app/Support/Countries.php)，解决原下拉框默认只显示 50 项的问题。支持整洲全选、逐项取消、跨洲选择和搜索。各洲选中数由两位代码列表计算，原有选择不变，留空支持全部。
+- [收款链接](../app/Models/CheckoutLink.php)分开计算收货地区和可用电话地区。[收款页](../resources/views/checkout/show.blade.php)和[提交校验](../app/Http/Requests/CreateCheckoutOrderRequest.php)共用电话限制。仅选无电话选项地区时的规则见[收款链接手册](../doc/checkout-link.md)。
+- PHP 8.3、SQLite 内存库下，收款链接表单、收款页和地址测试 78 项通过，相关 JavaScript 测试 30 项通过。Pint 和前端构建通过。浏览器在隔离预览中验证整洲选择、半选、搜索、跨洲保留和清空。网关使用模拟响应。
+
+## 2026-12-29 支付组可选系统 Logo 或自定义上传（工作区未提交、未发布）
+
+- [创建与编辑表单](../app/Filament/Resources/PaymentGroupResource.php)共用[图片选项](../resources/views/filament/resources/payment-group-resource/logo-choice.blade.php)。[支付组](../app/Models/PaymentGroup.php)从项目静态目录读取七款预设，已有上传图沿用媒体盘，无需迁移。创建时渠道校验失败后可复用本次已上传的文件。
+- [收款链接手册](../doc/checkout-link.md)补充 Logo 显示顺序，按[当前校验](../app/Http/Requests/CreateCheckoutOrderRequest.php)更正原文中“多个组没选时回落到默认组”的描述。未改变选组或下单行为。
+- PHP 8.3、SQLite 内存库下支付组、收款链接和组合付款后台回归共 138 项通过。Pint、前端构建和差异检查通过。浏览器核对了测试渲染的控件布局，未在登录后的真实后台写入记录。
+
 ## 2026-12-28 全额退款后关联网关凭证并解除对应拦截（工作区未提交、未发布）
 
 - [订单详情](../app/Filament/Resources/OrderResource/Pages/ViewOrder.php)把原核对操作移至「待处理网关退款凭证」栏。全退时仅可关联已有退款，唯一匹配时预选，同额多笔时明确选择。保留部分退款核对、授权范围和动态码检查。见 [D-147](decisions.md#d-147-全额退款后核对网关凭证)。

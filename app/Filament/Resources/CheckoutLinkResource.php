@@ -5,6 +5,7 @@ namespace App\Filament\Resources;
 use App\Filament\Resources\CheckoutLinkResource\Pages;
 use App\Models\Application;
 use App\Models\CheckoutLink;
+use App\Models\CheckoutLinkItem;
 use App\Models\Merchant;
 use App\Models\MerchantDomain;
 use App\Models\PaymentGroup;
@@ -23,6 +24,7 @@ use Filament\Forms\Components\Select;
 use Filament\Forms\Components\Textarea;
 use Filament\Forms\Components\TextInput;
 use Filament\Forms\Components\Toggle;
+use Filament\Forms\Components\ToggleButtons;
 use Filament\Forms\Components\ViewField;
 use Filament\Infolists\Components\IconEntry;
 use Filament\Infolists\Components\RepeatableEntry;
@@ -33,13 +35,16 @@ use Filament\Schemas\Components\Group;
 use Filament\Schemas\Components\Section;
 use Filament\Schemas\Components\Utilities\Get;
 use Filament\Schemas\Components\Utilities\Set;
+use Filament\Schemas\Components\View;
 use Filament\Schemas\Schema;
+use Filament\Support\Icons\Heroicon;
 use Filament\Tables\Columns\IconColumn;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Filters\SelectFilter;
 use Filament\Tables\Filters\TernaryFilter;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Model;
+use Locale;
 
 /**
  * 收款链接（Checkout Link）。商户创建一条可反复使用的收银链接，客户打开后
@@ -49,13 +54,13 @@ use Illuminate\Database\Eloquent\Model;
  * 那个是订单级一次性链接、下单后邮件发给客户；这里是先于订单存在、
  * 可产生任意多笔订单的收银链接。
  *
- * 表单里最要紧的一条规则（需求 3）：配了商品明细或运费/税费，金额就必须是
- * 固定的，而且加起来要和固定金额严格相等。这里在保存时拦一次给出友好提示，
- * OrderCreationService 下单时还会按同一条公式再算一次（2.1 节铁律），
- * 两道都过不了不会建单。
+ * 有商品或费用时只允许固定金额。有商品时按明细和费用自动计算，
+ * 保存时由服务端重算，OrderCreationService 下单时仍会核对。
  */
 class CheckoutLinkResource extends Resource
 {
+    public const MAX_AMOUNT = '9999999999999.99';
+
     protected static ?string $model = CheckoutLink::class;
 
     protected static string|\BackedEnum|null $navigationIcon = 'heroicon-o-link';
@@ -87,97 +92,223 @@ class CheckoutLinkResource extends Resource
 
         $record = $schema->getRecord();
         $existingMerchantId = $record instanceof CheckoutLink ? (int) $record->merchant_id : null;
+        $isFixed = fn (Get $get): bool => $get('amount_mode') === CheckoutLink::MODE_FIXED;
+        $isRange = fn (Get $get): bool => $get('amount_mode') === CheckoutLink::MODE_RANGE;
+        $hasItems = fn (Get $get): bool => filled($get('items'));
 
         return $schema->columns(['default' => 1, 'xl' => 12])->components([
-            Section::make(__('admin.checkout_link.sections.basic_info'))->schema([
-                Select::make('merchant_id')
-                    ->label(__('admin.checkout_link.fields.merchant'))
-                    ->options(function () use ($isViewerMerchantManager, $viewer) {
-                        if ($isViewerMerchantManager) {
-                            return $viewer->ownedMerchants()->where('status', true)->pluck('name', 'id');
-                        }
+            Group::make([
+                Section::make(__('admin.checkout_link.sections.basic_info'))
+                    ->icon(Heroicon::OutlinedLink)
+                    ->iconColor('primary')
+                    ->compact()
+                    ->afterHeader([
+                        Toggle::make('is_active')
+                            ->label(__('admin.checkout_link.fields.is_active'))
+                            ->default(true),
+                    ])
+                    ->columns(['sm' => 2])
+                    ->schema([
+                        Select::make('merchant_id')
+                            ->label(__('admin.checkout_link.fields.merchant'))
+                            ->options(function () use ($isViewerMerchantManager, $viewer) {
+                                if ($isViewerMerchantManager) {
+                                    return $viewer->ownedMerchants()->where('status', true)->pluck('name', 'id');
+                                }
 
-                        return Merchant::query()->where('status', true)->pluck('name', 'id');
-                    })
-                    ->required()
-                    ->searchable()
-                    ->live()
-                    ->disabled($existingMerchantId !== null || ! $canPickMerchant)
-                    ->default(fn () => $canPickMerchant ? null : $viewer->merchant_id)
-                    ->dehydrated()
-                    ->helperText($existingMerchantId !== null ? __('admin.checkout_link.help.merchant_immutable') : null)
-                    ->rule(function () {
-                        return function (string $attribute, mixed $value, Closure $fail): void {
-                            $actor = auth()->user();
-                            $message = app(CheckoutLinkGroupSelection::class)->merchantMessage(
-                                $actor instanceof User ? $actor : null,
-                                (int) $value,
-                            );
+                                return Merchant::query()->where('status', true)->pluck('name', 'id');
+                            })
+                            ->required()
+                            ->searchable()
+                            ->live()
+                            ->disabled($existingMerchantId !== null || ! $canPickMerchant)
+                            ->default(fn () => $canPickMerchant ? null : $viewer->merchant_id)
+                            ->dehydrated()
+                            ->helperText($existingMerchantId !== null ? __('admin.checkout_link.help.merchant_immutable') : null)
+                            ->rule(function () {
+                                return function (string $attribute, mixed $value, Closure $fail): void {
+                                    $actor = auth()->user();
+                                    $message = app(CheckoutLinkGroupSelection::class)->merchantMessage(
+                                        $actor instanceof User ? $actor : null,
+                                        (int) $value,
+                                    );
 
-                            if ($message !== null) {
-                                $fail($message);
-                            }
-                        };
-                    }, $existingMerchantId === null)
-                    ->afterStateUpdated(function (Set $set) use ($existingMerchantId) {
-                        if ($existingMerchantId !== null) {
-                            return;
-                        }
+                                    if ($message !== null) {
+                                        $fail($message);
+                                    }
+                                };
+                            }, $existingMerchantId === null)
+                            ->afterStateUpdated(function (Set $set) use ($existingMerchantId) {
+                                if ($existingMerchantId !== null) {
+                                    return;
+                                }
 
-                        $set('application_id', null);
-                        $set('paymentGroups', []);
-                        $set('merchant_domain_id', null);
-                    }),
-                TextInput::make('link_name')
-                    ->label(__('admin.checkout_link.fields.link_name'))
-                    ->required()
-                    ->maxLength(255)
-                    ->placeholder('DE-TVBox-test'),
-                TextInput::make('title')
-                    ->label(__('admin.checkout_link.fields.title'))
-                    ->required()
-                    ->maxLength(255)
-                    ->placeholder('TV box - model 209343 checkout'),
-                Select::make('application_id')
-                    ->label(__('admin.checkout_link.fields.application'))
-                    ->options(fn (Get $get) => static::scopedOptions(Application::class, $get, 'name', null, $existingMerchantId))
-                    ->required()
-                    ->searchable(),
-                Select::make('merchant_domain_id')
-                    ->label(__('admin.checkout_link.fields.domain'))
-                    ->options(fn (Get $get) => static::domainOptions($get, $existingMerchantId))
-                    ->searchable()
-                    ->placeholder(__('admin.checkout_link.placeholders.platform_domain'))
-                    ->helperText(__('admin.checkout_link.help.domain')),
-                FileUpload::make('logo_path')
-                    ->label(__('admin.checkout_link.fields.logo'))
-                    ->image()
-                    ->disk(config('checkout.media_disk', 'public'))
-                    ->directory(config('checkout.logo_directory'))
-                    ->visibility('public')
-                    ->maxSize(2048),
-                TextInput::make('google_maps_browser_key')
-                    ->label(__('admin.checkout_link.fields.google_maps_browser_key'))
-                    ->maxLength(255)
-                    ->helperText(__('admin.checkout_link.help.google_maps_browser_key')),
-                Select::make('supported_countries')
-                    ->label(__('admin.checkout_link.fields.supported_countries'))
-                    ->options(Countries::withPhoneCodes())
-                    ->multiple()
-                    ->searchable()
-                    ->helperText(__('admin.checkout_link.help.supported_countries')),
-                Textarea::make('customer_notice')
-                    ->label(__('admin.checkout_link.fields.customer_notice'))
-                    ->rows(4)
-                    ->maxLength(2000),
-                Toggle::make('auto_redirect')
-                    ->label(__('admin.checkout_link.fields.auto_redirect'))
-                    ->default(true),
-                Toggle::make('is_active')
-                    ->label(__('admin.checkout_link.fields.is_active'))
-                    ->default(true)
-                    ->inline(false),
-            ])->columns(1)->columnSpan(['default' => 1, 'xl' => 5]),
+                                $set('application_id', null);
+                                $set('paymentGroups', []);
+                                $set('merchant_domain_id', null);
+                            }),
+                        Select::make('application_id')
+                            ->label(__('admin.checkout_link.fields.application'))
+                            ->options(fn (Get $get) => static::scopedOptions(Application::class, $get, 'name', null, $existingMerchantId))
+                            ->required()
+                            ->searchable(),
+                        TextInput::make('link_name')
+                            ->label(__('admin.checkout_link.fields.internal_name'))
+                            ->required()
+                            ->maxLength(255)
+                            ->placeholder(__('admin.checkout_link.placeholders.name')),
+                        TextInput::make('title')
+                            ->label(__('admin.checkout_link.fields.customer_title'))
+                            ->required()
+                            ->maxLength(255)
+                            ->placeholder(__('admin.checkout_link.placeholders.title')),
+                    ]),
+
+                Section::make(__('admin.checkout_link.sections.amount'))
+                    ->icon(Heroicon::OutlinedWallet)
+                    ->iconColor('primary')
+                    ->compact()
+                    ->afterHeader([
+                        ToggleButtons::make('amount_mode')
+                            ->hiddenLabel()
+                            ->grouped()
+                            ->label(__('admin.checkout_link.fields.amount_mode'))
+                            ->options(fn (Get $get): array => self::amountModeOptions($get))
+                            // 模式与明细的冲突仍由 ValidatesCheckoutLinkAmounts 统一提示。
+                            ->in([CheckoutLink::MODE_FIXED, CheckoutLink::MODE_RANGE])
+                            ->default(CheckoutLink::MODE_FIXED)
+                            ->required()
+                            ->live(),
+                    ])
+                    ->schema([
+                        Grid::make(null)
+                            ->columns(fn (Get $get): array => ['sm' => $isRange($get) ? 3 : 2])
+                            ->schema([
+                                // 币种单值、不可多选（需求 1）。客户不能在落地页上切币种，
+                                // 否则同一条链接会产生多币种订单，对账口径全乱。
+                                Select::make('currency')
+                                    ->label(__('admin.checkout_link.fields.currency'))
+                                    ->options(array_combine($currencies, $currencies))
+                                    ->required()
+                                    ->searchable(),
+                                self::amountInput('fixed_amount', '0.01')
+                                    ->visible($isFixed)
+                                    ->readOnly($hasItems)
+                                    ->helperText(fn (Get $get): ?string => $hasItems($get) ? __('admin.checkout_link.help.calculated_amount') : null)
+                                    ->validationMessages([
+                                        'required' => fn (Get $get): ?string => $hasItems($get) ? __('admin.checkout_link.amount_check.incomplete') : null,
+                                        'min' => fn (Get $get): ?string => $hasItems($get) ? __('admin.checkout_link.amount_check.nonpositive') : null,
+                                        'max' => __('admin.checkout_link.amount_check.overflow'),
+                                    ]),
+                                Grid::make(['default' => 2])
+                                    ->extraAttributes(['class' => 'cl-amount-range'])
+                                    ->columnSpan(['default' => 1, 'sm' => 2])
+                                    ->visible($isRange)
+                                    ->schema([
+                                        self::amountInput('min_amount', '0.01'),
+                                        self::amountInput('max_amount', '0.01')->gte('min_amount'),
+                                    ]),
+                            ]),
+
+                        Repeater::make('items')
+                            ->relationship()
+                            ->visible($isFixed)
+                            ->partiallyRenderAfterActionsCalled(false)
+                            // 删除最后一项后切换为区间金额，同一次保存仍需同步空明细。
+                            ->saveRelationshipsWhenHidden(fn (?array $state): bool => $state === [])
+                            ->label(__('admin.checkout_link.sections.items'))
+                            ->columns(['default' => 1, 'sm' => 12])
+                            ->schema([
+                                FileUpload::make('image_path')
+                                    ->label(__('admin.checkout_link.fields.product_image'))
+                                    ->image()
+                                    ->disk(config('checkout.media_disk', 'public'))
+                                    ->directory(config('checkout.item_image_directory'))
+                                    ->visibility('public')
+                                    ->maxSize(2048)
+                                    ->extraAttributes(['class' => 'cl-product-image'])
+                                    ->columnSpan(['default' => 1, 'sm' => 5]),
+                                Group::make([
+                                    TextInput::make('product_name')
+                                        ->label(__('admin.checkout_link.fields.product_name'))
+                                        ->required()->maxLength(255)->columnSpanFull(),
+                                    self::amountInput('unit_price'),
+                                    TextInput::make('quantity')
+                                        ->label(__('admin.checkout_link.fields.quantity'))
+                                        ->integer()->minValue(1)->maxValue(2147483647)->default(1)->required(),
+                                    TextInput::make('product_sku')
+                                        ->label(__('admin.checkout_link.fields.product_sku'))
+                                        ->maxLength(64)->columnSpanFull(),
+                                    TextInput::make('product_url')
+                                        ->label(__('admin.checkout_link.fields.product_url'))
+                                        ->url()->maxLength(500)->columnSpanFull(),
+                                ])->columns(['default' => 2])->columnSpan(['default' => 1, 'sm' => 7]),
+                            ])
+                            ->addActionLabel(__('admin.checkout_link.actions.add_item'))
+                            ->reorderable()
+                            ->orderColumn('sort_order')
+                            ->defaultItems(0)
+                            ->collapsible()
+                            ->collapsed(fn (?Schema $item): bool => $item?->getRecord() instanceof CheckoutLinkItem)
+                            ->itemLabel(function (array $state): ?string {
+                                $name = $state['product_name'] ?? null;
+                                if (blank($name) || ! is_numeric($state['quantity'] ?? null) || ! is_numeric($state['unit_price'] ?? null)) {
+                                    return $name;
+                                }
+
+                                return "{$name} · {$state['quantity']} × {$state['unit_price']}";
+                            }),
+
+                        Grid::make(['sm' => 3])
+                            ->visible($isFixed)
+                            ->dehydratedWhenHidden()
+                            ->schema([
+                                self::amountInput('shipping_fee')->default(0)->live(onBlur: true),
+                                self::amountInput('tax')->default(0)->live(onBlur: true),
+                                self::amountInput('discount')->default(0)->live(onBlur: true),
+                            ]),
+
+                        View::make('filament.resources.checkout-link-resource.amount-check'),
+                    ]),
+
+                Section::make(__('admin.checkout_link.sections.advanced'))
+                    ->icon(Heroicon::OutlinedAdjustmentsHorizontal)
+                    ->iconColor('primary')
+                    ->compact()
+                    ->description(__('admin.checkout_link.help.advanced'))
+                    ->collapsed()
+                    ->columns(['default' => 1, 'sm' => 12])
+                    ->schema([
+                        FileUpload::make('logo_path')
+                            ->label(__('admin.checkout_link.fields.logo'))
+                            ->image()
+                            ->disk(config('checkout.media_disk', 'public'))
+                            ->directory(config('checkout.logo_directory'))
+                            ->visibility('public')
+                            ->maxSize(2048)
+                            ->extraAttributes(['class' => 'cl-link-logo'])
+                            ->columnSpan(['default' => 1, 'sm' => 5]),
+                        Group::make([
+                            Select::make('merchant_domain_id')
+                                ->label(__('admin.checkout_link.fields.domain'))
+                                ->options(fn (Get $get) => static::domainOptions($get, $existingMerchantId))
+                                ->searchable()
+                                ->placeholder(__('admin.checkout_link.placeholders.platform_domain'))
+                                ->helperText(__('admin.checkout_link.help.domain')),
+                            TextInput::make('google_maps_browser_key')
+                                ->label(__('admin.checkout_link.fields.google_maps_browser_key'))
+                                ->maxLength(255)
+                                ->helperText(__('admin.checkout_link.help.google_maps_browser_key')),
+                            Textarea::make('customer_notice')
+                                ->label(__('admin.checkout_link.fields.customer_notice'))
+                                ->rows(4)
+                                ->maxLength(2000),
+                            Toggle::make('auto_redirect')
+                                ->label(__('admin.checkout_link.fields.auto_redirect'))
+                                ->default(true),
+                        ])->columnSpan(['default' => 1, 'sm' => 7]),
+                    ]),
+            ])->extraAttributes(['class' => 'cl-link-main'])->columnSpan(['default' => 1, 'xl' => 7]),
 
             Group::make([
                 ViewField::make('paymentGroups')
@@ -218,104 +349,67 @@ class CheckoutLinkResource extends Resource
                     })
                     ->columnSpanFull(),
 
-                Section::make(__('admin.checkout_link.sections.amount'))->schema([
-                    Grid::make(3)->schema([
-                        // 币种单值、不可多选（需求 1）。客户不能在落地页上切币种，
-                        // 否则同一条链接会产生多币种订单，对账口径全乱。
-                        Select::make('currency')
-                            ->label(__('admin.checkout_link.fields.currency'))
-                            ->options(array_combine($currencies, $currencies))
-                            ->required()
-                            ->searchable(),
-
-                        Select::make('amount_mode')
-                            ->label(__('admin.checkout_link.fields.amount_mode'))
-                            ->options([
-                                CheckoutLink::MODE_FIXED => __('admin.checkout_link.amount_modes.fixed'),
-                                CheckoutLink::MODE_RANGE => __('admin.checkout_link.amount_modes.range'),
-                            ])
-                            ->default(CheckoutLink::MODE_FIXED)
-                            ->required()
-                            ->live(),
-
-                        TextInput::make('fixed_amount')
-                            ->label(__('admin.checkout_link.fields.fixed_amount'))
-                            ->numeric()
-                            ->minValue(0.01)
-                            ->visible(fn (Get $get) => $get('amount_mode') === CheckoutLink::MODE_FIXED)
-                            ->required(fn (Get $get) => $get('amount_mode') === CheckoutLink::MODE_FIXED),
-                    ]),
-
-                    Grid::make(2)->schema([
-                        TextInput::make('min_amount')
-                            ->label(__('admin.checkout_link.fields.min_amount'))
-                            ->numeric()
-                            ->minValue(0.01)
-                            ->visible(fn (Get $get) => $get('amount_mode') === CheckoutLink::MODE_RANGE)
-                            ->required(fn (Get $get) => $get('amount_mode') === CheckoutLink::MODE_RANGE),
-
-                        TextInput::make('max_amount')
-                            ->label(__('admin.checkout_link.fields.max_amount'))
-                            ->numeric()
-                            ->minValue(0.01)
-                            ->visible(fn (Get $get) => $get('amount_mode') === CheckoutLink::MODE_RANGE)
-                            ->required(fn (Get $get) => $get('amount_mode') === CheckoutLink::MODE_RANGE)
-                            ->gte('min_amount'),
-                    ]),
-
-                    Grid::make(3)->schema([
-                        TextInput::make('shipping_fee')
-                            ->label(__('admin.checkout_link.fields.shipping_fee'))
-                            ->numeric()->minValue(0)->default(0)->required(),
-                        TextInput::make('tax')
-                            ->label(__('admin.checkout_link.fields.tax'))
-                            ->numeric()->minValue(0)->default(0)->required(),
-                        TextInput::make('discount')
-                            ->label(__('admin.checkout_link.fields.discount'))
-                            ->numeric()->minValue(0)->default(0)->required(),
-                    ]),
-                ]),
-
-                Section::make(__('admin.checkout_link.sections.items'))
-                    ->schema([
-                        Repeater::make('items')
-                            ->relationship()
-                            ->label('')
-                            ->schema([
-                                TextInput::make('product_name')
-                                    ->label(__('admin.checkout_link.fields.product_name'))
-                                    ->required()->maxLength(255)->columnSpan(2),
-                                TextInput::make('unit_price')
-                                    ->label(__('admin.checkout_link.fields.unit_price'))
-                                    ->numeric()->minValue(0)->required(),
-                                TextInput::make('quantity')
-                                    ->label(__('admin.checkout_link.fields.quantity'))
-                                    ->numeric()->minValue(1)->default(1)->required(),
-                                FileUpload::make('image_path')
-                                    ->label(__('admin.checkout_link.fields.product_image'))
-                                    ->image()
-                                    ->disk(config('checkout.media_disk', 'public'))
-                                    ->directory(config('checkout.item_image_directory'))
-                                    ->visibility('public')
-                                    ->maxSize(2048)
-                                    ->columnSpan(2),
-                                TextInput::make('product_sku')
-                                    ->label(__('admin.checkout_link.fields.product_sku'))
-                                    ->maxLength(64),
-                                TextInput::make('product_url')
-                                    ->label(__('admin.checkout_link.fields.product_url'))
-                                    ->url()->maxLength(500),
-                            ])
-                            ->columns(4)
-                            ->addActionLabel(__('admin.checkout_link.actions.add_item'))
-                            ->reorderable()
-                            ->orderColumn('sort_order')
-                            ->defaultItems(0)
-                            ->collapsible()
-                            ->itemLabel(fn (array $state) => $state['product_name'] ?? null),
-                    ]),
-            ])->columns(1)->columnSpan(['default' => 1, 'xl' => 7]),
+                Select::make('supported_countries')
+                    ->label(__('admin.checkout_link.fields.supported_countries'))
+                    ->options(self::countryOptions())
+                    ->multiple()
+                    ->hiddenLabel()
+                    ->view('filament.resources.checkout-link-resource.country-picker')
+                    ->placeholder(__('admin.checkout_link.placeholders.all_countries')),
+            ])->columnSpan(['default' => 1, 'xl' => 5]),
         ]);
+    }
+
+    /** 保留十进制字符串，避免 numeric() 将金额转为浮点数。 */
+    private static function amountInput(string $field, string $minimum = '0'): TextInput
+    {
+        return TextInput::make($field)
+            ->label(__('admin.checkout_link.fields.'.$field))
+            ->type('number')
+            ->inputMode('decimal')
+            ->step('0.01')
+            ->required()
+            ->rules(['bail', 'numeric', 'decimal:0,2'])
+            ->minValue($minimum)
+            ->maxValue(self::MAX_AMOUNT);
+    }
+
+    /** @return array<string, string> */
+    private static function amountModeOptions(Get $get): array
+    {
+        $options = [CheckoutLink::MODE_FIXED => __('admin.checkout_link.amount_modes.fixed')];
+        if (filled($get('items'))) {
+            return $options;
+        }
+
+        foreach (['shipping_fee', 'tax', 'discount'] as $field) {
+            $fee = $get($field);
+            if (! is_numeric($fee) || $fee != 0) {
+                return $options;
+            }
+        }
+
+        $options[CheckoutLink::MODE_RANGE] = __('admin.checkout_link.amount_modes.range_short');
+
+        return $options;
+    }
+
+    /** @return array<string, array<string, string>> */
+    private static function countryOptions(): array
+    {
+        $options = [];
+        $showChinese = app()->isLocale('zh_CN') && class_exists(Locale::class);
+
+        foreach (Countries::byContinent() as $continent => $countries) {
+            $group = __("admin.checkout_link.continents.{$continent}");
+
+            foreach ($countries as $code => $name) {
+                $chinese = $showChinese ? Locale::getDisplayRegion('und_'.$code, 'zh_CN') : null;
+                $options[$group][$code] = ($chinese ? $chinese.' · ' : '')."{$name} ({$code})";
+            }
+        }
+
+        return $options;
     }
 
     /**
@@ -391,7 +485,8 @@ class CheckoutLinkResource extends Resource
                 TextEntry::make('payment_groups')->label(__('admin.checkout_link.fields.payment_groups'))
                     ->state(fn (CheckoutLink $record): array => PaymentGroup::query()->forMerchant((int) $record->merchant_id)
                         ->withTrashed()->whereIn('id', $record->payment_group_ids ?? [])->pluck('group_name')->all()),
-                TextEntry::make('supported_countries')->label(__('admin.checkout_link.fields.supported_countries')),
+                TextEntry::make('supported_countries')->label(__('admin.checkout_link.fields.supported_countries'))
+                    ->placeholder(__('admin.checkout_link.placeholders.all_countries')),
                 TextEntry::make('customer_notice')->label(__('admin.checkout_link.fields.customer_notice'))->columnSpanFull(),
                 IconEntry::make('auto_redirect')->label(__('admin.checkout_link.fields.auto_redirect'))->boolean(),
                 IconEntry::make('is_active')->label(__('admin.checkout_link.fields.is_active'))->boolean(),

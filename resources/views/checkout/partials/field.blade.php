@@ -17,11 +17,12 @@
     $help ??= null;
 @endphp
 
-<div @class(['sm:col-span-2' => $span])>
-    <label for="{{ $name }}" class="block text-sm font-medium">
+<div @class(['min-w-0', 'col-span-full' => $span])>
+    <label for="{{ $name }}" @class(['checkout-label', 'sr-only' => $name === 'address_line2'])>
         {{ __('checkout.fields.'.$name) }}
         @if ($name === 'zip')
             <span id="zip-required" aria-hidden="true" @if (! $required) hidden @endif>*</span>
+            <span class="font-normal text-slate-500">{{ __('checkout.fields.optional') }}</span>
         @endif
     </label>
     <input
@@ -32,20 +33,15 @@
         @if ($required) required @endif
         @if ($autocomplete) autocomplete="{{ $autocomplete }}" @endif
         @if ($placeholder) placeholder="{{ $placeholder }}" @endif
-        @class([
-            'mt-1.5 block w-full rounded-lg border px-3 py-2 text-sm shadow-sm focus:outline-none focus:ring-1',
-            'border-slate-300 focus:border-slate-900 focus:ring-slate-900' => ! $errors->has($name),
-            'border-red-400 focus:border-red-500 focus:ring-red-500' => $errors->has($name),
-        ])>
-
-    @error($name)
-        <p class="mt-1.5 text-xs text-red-600">{{ $message }}</p>
-    @else
-        @if ($help)
-            <p class="mt-1.5 text-xs text-slate-500">{{ $help }}</p>
+        @if ($errors->has($name))
+            aria-invalid="true" aria-describedby="{{ $name }}-error"
+        @elseif ($help)
+            aria-describedby="{{ $name }}-help"
         @endif
-    @enderror
-    @if ($name === 'email')
-        <p id="checkout-email-error" class="mt-1.5 text-xs text-red-600" data-message="{{ __('checkout.validation.email_invalid') }}" hidden></p>
+        class="checkout-input">
+
+    @include('checkout.partials.error')
+    @if ($help)
+        <p id="{{ $name }}-help" class="mt-1.5 text-xs text-slate-600">{{ $help }}</p>
     @endif
 </div>

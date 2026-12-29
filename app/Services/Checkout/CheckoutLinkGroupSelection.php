@@ -44,7 +44,7 @@ class CheckoutLinkGroupSelection
             })
             ->orderBy('group_name')
             ->orderBy('id')
-            ->get(['id', 'group_name', 'group_key', 'is_active', 'deleted_at']);
+            ->get(['id', 'group_name', 'group_key', 'logo_path', 'is_active', 'deleted_at']);
     }
 
     /**

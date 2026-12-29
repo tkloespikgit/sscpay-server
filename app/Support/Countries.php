@@ -3,19 +3,69 @@
 namespace App\Support;
 
 /**
- * ISO 3166-1 alpha-2 国家/地区列表，收款链接落地页的国家下拉框用。
+ * ISO 3166-1 alpha-2 国家/地区列表，供收款链接配置和落地页共用。
  *
- * 为什么不用 PHP 的 Locale::getDisplayRegion()：那个函数来自 intl 扩展，
- * 而本项目的运行环境只要求 bcmath/openssl/curl/mbstring/pdo_mysql/zip
- * （见 doc/deployment.md），没有 intl 时会直接 fatal。这份静态表没有依赖。
- *
- * 名称固定英文：落地页面向海外买家，全站固定英文（见 lang/en/checkout.php 注释）。
+ * 英文名同时用于落地页和地区查询，不依赖 intl 扩展。后台另外添加本地化名称。
  *
  * 取值直接落到 orders.shipping_country（char(2)），与 /api/order/create 的
  * shipping_address.country 字段口径一致。
  */
 final class Countries
 {
+    /** 按 CLDR 地区归属分为七大洲，中美洲和加勒比地区归入北美洲。 */
+    private const CONTINENTS = [
+        'asia' => [
+            'AE', 'AF', 'AM', 'AZ', 'BD', 'BH', 'BN', 'BT', 'CN', 'CY', 'GE', 'HK',
+            'ID', 'IL', 'IN', 'IQ', 'IR', 'JO', 'JP', 'KG', 'KH', 'KP', 'KR', 'KW',
+            'KZ', 'LA', 'LB', 'LK', 'MM', 'MN', 'MO', 'MV', 'MY', 'NP', 'OM', 'PH',
+            'PK', 'PS', 'QA', 'SA', 'SG', 'SY', 'TH', 'TJ', 'TL', 'TM', 'TR', 'TW',
+            'UZ', 'VN', 'YE',
+        ],
+        'europe' => [
+            'AD', 'AL', 'AT', 'AX', 'BA', 'BE', 'BG', 'BY', 'CH', 'CZ', 'DE', 'DK',
+            'EE', 'ES', 'FI', 'FO', 'FR', 'GB', 'GG', 'GI', 'GR', 'HR', 'HU', 'IE',
+            'IM', 'IS', 'IT', 'JE', 'LI', 'LT', 'LU', 'LV', 'MC', 'MD', 'ME', 'MK',
+            'MT', 'NL', 'NO', 'PL', 'PT', 'RO', 'RS', 'RU', 'SE', 'SI', 'SJ', 'SK',
+            'SM', 'UA', 'VA',
+        ],
+        'north_america' => [
+            'AG', 'AI', 'AW', 'BB', 'BL', 'BM', 'BQ', 'BS', 'BZ', 'CA', 'CR', 'CU',
+            'CW', 'DM', 'DO', 'GD', 'GL', 'GP', 'GT', 'HN', 'HT', 'JM', 'KN', 'KY',
+            'LC', 'MF', 'MQ', 'MS', 'MX', 'NI', 'PA', 'PM', 'PR', 'SV', 'SX', 'TC',
+            'TT', 'US', 'VC', 'VG', 'VI',
+        ],
+        'south_america' => [
+            'AR', 'BO', 'BR', 'BV', 'CL', 'CO', 'EC', 'FK', 'GF', 'GS', 'GY', 'PE',
+            'PY', 'SR', 'UY', 'VE',
+        ],
+        'oceania' => [
+            'AS', 'AU', 'CC', 'CK', 'CX', 'FJ', 'FM', 'GU', 'HM', 'KI', 'MH', 'MP',
+            'NC', 'NF', 'NR', 'NU', 'NZ', 'PF', 'PG', 'PN', 'PW', 'SB', 'TK', 'TO',
+            'TV', 'UM', 'VU', 'WF', 'WS',
+        ],
+        'africa' => [
+            'AO', 'BF', 'BI', 'BJ', 'BW', 'CD', 'CF', 'CG', 'CI', 'CM', 'CV', 'DJ',
+            'DZ', 'EG', 'EH', 'ER', 'ET', 'GA', 'GH', 'GM', 'GN', 'GQ', 'GW', 'IO',
+            'KE', 'KM', 'LR', 'LS', 'LY', 'MA', 'MG', 'ML', 'MR', 'MU', 'MW', 'MZ',
+            'NA', 'NE', 'NG', 'RE', 'RW', 'SC', 'SD', 'SH', 'SL', 'SN', 'SO', 'SS',
+            'ST', 'SZ', 'TD', 'TF', 'TG', 'TN', 'TZ', 'UG', 'YT', 'ZA', 'ZM', 'ZW',
+        ],
+        'antarctica' => [
+            'AQ',
+        ],
+    ];
+
+    /** @return array<string, array<string, string>> 洲 => [alpha-2 => 英文名] */
+    public static function byContinent(): array
+    {
+        $countries = self::all();
+
+        return array_map(
+            static fn (array $codes): array => array_intersect_key($countries, array_flip($codes)),
+            self::CONTINENTS,
+        );
+    }
+
     /** Territories without an intl-tel-input phone country (v29). */
     public static function withPhoneCodes(): array
     {

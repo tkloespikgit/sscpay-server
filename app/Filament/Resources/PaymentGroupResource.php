@@ -12,6 +12,7 @@ use App\Support\Permissions;
 use Filament\Actions\DeleteAction;
 use Filament\Actions\EditAction;
 use Filament\Forms\Components\FileUpload;
+use Filament\Forms\Components\Radio;
 use Filament\Forms\Components\Select;
 use Filament\Forms\Components\Textarea;
 use Filament\Forms\Components\TextInput;
@@ -26,6 +27,7 @@ use Filament\Tables\Columns\IconColumn;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Filters\TernaryFilter;
 use Filament\Tables\Table;
+use Livewire\Component;
 
 /**
  * 支付组（3.6 节）。group_key 是商户下单接口里传的 group_key，
@@ -113,8 +115,29 @@ class PaymentGroupResource extends Resource
                     ->rules(['decimal:0,2', 'min:0.01', 'max:9999999999999.99'])
                     ->required(fn (Get $get): bool => (bool) $get('is_combine_payment_enabled'))
                     ->visible(fn (Get $get): bool => (bool) $get('is_combine_payment_enabled')),
-                FileUpload::make('logo_path')
+                Radio::make('logo_choice')
                     ->label(__('admin.payment_group.fields.logo'))
+                    ->options([
+                        'none' => __('admin.payment_group.fields.logo_none'),
+                        ...PaymentGroup::LOGO_PRESETS,
+                        'upload' => __('admin.payment_group.fields.logo_upload'),
+                    ])
+                    ->view('filament.resources.payment-group-resource.logo-choice')
+                    ->default('none')
+                    ->required()
+                    ->live()
+                    ->helperText(__('admin.payment_group.help.logo'))
+                    ->columnSpanFull(),
+                FileUpload::make('logo_path')
+                    ->label(__('admin.payment_group.fields.logo_upload'))
+                    ->visible(fn (Get $get): bool => $get('logo_choice') === 'upload')
+                    ->required()
+                    ->preventFilePathTampering(
+                        allowFilePathUsing: fn (string $file, Component $livewire): bool => $livewire instanceof Pages\CreatePaymentGroup
+                            && $file === $livewire->pendingLogoPath,
+                    )
+                    ->validationMessages(['tampered' => __('admin.payment_group.validation.logo_path')])
+                    ->fetchFileInformation(false)
                     ->image()
                     // 落地页访问者是未登录客户，必须走公开可读的盘（同收款链接 Logo）。
                     ->disk(config('checkout.media_disk', 'public'))
@@ -130,7 +153,7 @@ class PaymentGroupResource extends Resource
                     ->automaticallyResizeImagesMode('cover')
                     ->automaticallyResizeImagesToWidth('320')
                     ->automaticallyResizeImagesToHeight('120')
-                    ->helperText(__('admin.payment_group.help.logo'))
+                    ->helperText(__('admin.payment_group.help.logo_upload'))
                     ->columnSpanFull(),
                 Select::make('timezone')
                     ->label(__('admin.payment_group.fields.timezone'))
@@ -161,6 +184,22 @@ class PaymentGroupResource extends Resource
                 ->rules(['array', 'list'])
                 ->columnSpan(['default' => 1, 'xl' => 7])]),
         ]);
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     * @return array<string, mixed>
+     */
+    public static function applyLogoChoice(array $data): array
+    {
+        $choice = $data['logo_choice'];
+        unset($data['logo_choice']);
+
+        if ($choice !== 'upload') {
+            $data['logo_path'] = isset(PaymentGroup::LOGO_PRESETS[$choice]) ? $choice : null;
+        }
+
+        return $data;
     }
 
     public static function table(Table $table): Table

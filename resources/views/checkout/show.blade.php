@@ -4,351 +4,211 @@
 
 @section('content')
     @if (session('checkout_error'))
-        <div class="checkout-alert mb-6 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800">
+        <div role="alert" class="border-b border-red-200 bg-red-50 px-5 py-4 text-sm text-red-800">
             {{ session('checkout_error') }}
         </div>
     @endif
 
-<div @class(['checkout-shell', 'checkout-shell--no-summary' => ! $link->isFixedAmount()])>
-
-    {{-- 区间金额由客户自行输入，此时不展示订单摘要。 --}}
-    @if ($link->isFixedAmount())
-    <aside class="checkout-summary rounded-xl border border-slate-200 bg-slate-50 p-6">
-        <h2 class="mb-5 text-base font-semibold tracking-tight text-slate-900">
-            {{ __('checkout.sections.order_summary') }}
-        </h2>
-
-        @if ($link->items->isNotEmpty())
-            <ul class="mb-4 divide-y divide-slate-100">
-                @foreach ($link->items as $item)
-                    <li class="flex items-center gap-4 py-3">
-                        @if ($item->imageUrl())
-                            <img src="{{ $item->imageUrl() }}" alt=""
-                                 class="h-14 w-14 shrink-0 rounded-lg border border-slate-200 object-cover">
-                        @endif
-                        <div class="min-w-0 flex-1">
-                            <p class="truncate text-sm font-medium">{{ $item->product_name }}</p>
-                            <p class="text-xs text-slate-500">
-                                {{ __('checkout.summary.quantity', ['count' => $item->quantity]) }}
-                            </p>
-                        </div>
-                        <p class="shrink-0 text-sm font-medium tabular-nums">
-                            {{ $link->currency }} {{ number_format((float) $item->totalPrice(), 2) }}
-                        </p>
-                    </li>
-                @endforeach
-            </ul>
-
-            <dl class="space-y-1.5 border-t border-slate-100 pt-4 text-sm">
-                <div class="flex justify-between">
-                    <dt class="text-slate-600">{{ __('checkout.summary.subtotal') }}</dt>
-                    <dd class="tabular-nums">{{ $link->currency }} {{ number_format((float) $link->itemsSubtotal(), 2) }}</dd>
-                </div>
-                @if (bccomp((string) $link->shipping_fee, '0', 2) !== 0)
-                    <div class="flex justify-between">
-                        <dt class="text-slate-600">{{ __('checkout.summary.shipping') }}</dt>
-                        <dd class="tabular-nums">{{ $link->currency }} {{ number_format((float) $link->shipping_fee, 2) }}</dd>
-                    </div>
-                @endif
-                @if (bccomp((string) $link->tax, '0', 2) !== 0)
-                    <div class="flex justify-between">
-                        <dt class="text-slate-600">{{ __('checkout.summary.tax') }}</dt>
-                        <dd class="tabular-nums">{{ $link->currency }} {{ number_format((float) $link->tax, 2) }}</dd>
-                    </div>
-                @endif
-                @if (bccomp((string) $link->discount, '0', 2) !== 0)
-                    <div class="flex justify-between text-emerald-700">
-                        <dt>{{ __('checkout.summary.discount') }}</dt>
-                        <dd class="tabular-nums">−{{ $link->currency }} {{ number_format((float) $link->discount, 2) }}</dd>
-                    </div>
-                @endif
-            </dl>
-        @endif
-
-        <div class="mt-4 flex items-baseline justify-between border-t border-slate-200 pt-4">
-            <span class="text-sm font-semibold">{{ __('checkout.summary.total') }}</span>
-            <span class="text-2xl font-semibold tabular-nums">
-                {{ $link->currency }} {{ number_format((float) $link->fixed_amount, 2) }}
-            </span>
-        </div>
-    </aside>
-    @endif
-
     <form method="POST" action="{{ route('checkout.store', ['slug' => $link->slug]) }}" id="checkout-form"
-          class="checkout-form space-y-10" novalidate>
+          data-validation='@json(__("checkout.validation"))'
+          data-us-zip="{{ __('shipping_address.US.zip', [], 'en') }}"
+          data-ca-zip="{{ __('shipping_address.CA.zip', [], 'en') }}"
+          @class(['checkout-form checkout-shell', 'checkout-shell--no-summary' => ! $link->isFixedAmount()]) novalidate>
         @csrf
         <input type="hidden" name="form_token" value="{{ $formToken }}">
 
-        {{-- 蜜罐。真人看不到也 tab 不到（tabindex="-1" + aria-hidden），
-             脚本会把所有 input 填满，填了就直接判失败。
-             用 CSS 隐藏而不是 type="hidden"：后者稍微聪明点的脚本会跳过。 --}}
+        {{-- 保持蜜罐为普通文本输入，真人不可见且不会进入键盘焦点顺序。 --}}
         <div class="absolute left-[-9999px] h-0 w-0 overflow-hidden" aria-hidden="true">
             <label>Company website<input type="text" name="company_website" tabindex="-1" autocomplete="off"></label>
         </div>
 
-        @if (filled($link->customer_notice))
-            <div class="rounded-lg border border-slate-200 bg-slate-50 px-5 py-4" role="note">
-                <p class="whitespace-pre-line text-sm leading-6 text-slate-700">{{ $link->customer_notice }}</p>
-            </div>
-        @endif
+        <div class="checkout-fields">
+            <h2 class="checkout-title">{{ __('checkout.sections.checkout') }}</h2>
 
-        @if ($paymentGroups->isNotEmpty())
-            @php
-                // 预选：表单校验失败回填优先；其次，只有一个可选组时默认勾上
-                // —— 让客户不必为唯一的选项多点一次（仍可改）。
-                // ⚠️ 多个组时**故意不预选**：「客户必选」是既定决策 Q2-A，
-                // 无脑选中第一个会让这条规则形同虚设（有测试盯着）。
-                $preselectedGroupId = filled(old('payment_group_id'))
-                    ? (string) old('payment_group_id')
-                    : ($paymentGroups->count() === 1 ? (string) $paymentGroups->first()->id : null);
-            @endphp
-            {{-- 需求 3：把链接配置的支付组展示给客户点选。
-                 ⚠️ 客户只选到「组」这一层 —— 组内具体走哪条通道仍由
-                 PaymentService 的加权算法 + 风控决定（需求的硬约束），
-                 所以这里提交的是 payment_group_id，而不是 payment_method_id。
+            @if (filled($link->customer_notice))
+                <div class="mb-5 rounded-lg bg-slate-50 px-4 py-3 text-sm leading-6 wrap-anywhere whitespace-pre-line text-slate-700" role="note">{{ $link->customer_notice }}</div>
+            @endif
 
-                 交互：整块 <label> 就是一个 logo 按钮，**点 logo 图片本身即可选中**。
-                 图片由 .checkout-payment-option 设为 pointer-events:none，点击一律
-                 穿透到 <label>；顺带挡掉 Safari / 移动端把按下识别成图片拖拽、
-                 长按弹「存储图片」菜单。 --}}
             <section>
-                <h2 class="mb-5 text-xl font-semibold tracking-tight text-slate-900">
-                    {{ __('checkout.sections.payment_method') }}
-                </h2>
-                <div class="grid gap-3 sm:grid-cols-2">
-                    @foreach ($paymentGroups as $group)
-                        @php
-                            // 展示优先级（决策 Q3）：组自己的 Logo → 回退到链接自身的 Logo
-                            // （header 里那张）→ 都没有时退回组名兜底，保证卡片不会空着点不到。
-                            // 不首选用组名，是因为 group_name 是内部命名（如「pp支付」），
-                            // 直接给海外买家看很突兀。
-                            $groupLogo = $group->logoUrl() ?: $link->logoUrl();
-                            $groupId = 'payment_group_'.$group->id;
-                        @endphp
-                        <label for="{{ $groupId }}"
-                               class="checkout-payment-option group relative block cursor-pointer select-none">
-                            <input type="radio" id="{{ $groupId }}" name="payment_group_id"
-                                   value="{{ $group->id }}" class="peer sr-only" required
-                                   @checked($preselectedGroupId === (string) $group->id)>
-
-                            {{-- 按钮本体。边框恒为 2px、只换颜色，选中时不会有 1px 的跳动。
-                                 选中态的文字色写在这一层：里面的组名 span 是它的子节点，
-                                 显式设了颜色会盖掉继承，所以那边不设 color。 --}}
-                            <span class="flex min-h-[72px] items-center justify-center rounded-xl border-2 border-slate-200 bg-white px-4 py-3 text-slate-600 transition
-                                         group-hover:border-slate-400 group-hover:bg-slate-50 group-hover:text-slate-900
-                                         peer-checked:border-slate-900 peer-checked:bg-slate-50 peer-checked:text-slate-900
-                                         peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-slate-900">
-                                @if ($groupLogo)
-                                    <img src="{{ $groupLogo }}" alt="" draggable="false"
-                                         class="h-12 w-auto max-w-[160px] object-contain">
-                                @else
-                                    <span class="text-center text-sm font-semibold">{{ $group->group_name }}</span>
-                                @endif
-                            </span>
-
-                            {{-- 选中角标。⚠️ 必须是 <input> 的兄弟节点：Tailwind 的
-                                 peer-checked: 用的是 ~ 兄弟选择器，嵌套在按钮里会失效。 --}}
-                            <span aria-hidden="true"
-                                  class="absolute -right-2 -top-2 flex h-6 w-6 scale-75 items-center justify-center rounded-full bg-slate-900 text-white opacity-0 shadow-sm transition peer-checked:scale-100 peer-checked:opacity-100">
-                                <svg class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="3">
-                                    <path d="m4 10.5 4 4 8-9" stroke-linecap="round" stroke-linejoin="round" />
-                                </svg>
-                            </span>
-                        </label>
-                    @endforeach
-                </div>
-                <p class="mt-2 text-xs text-slate-500">{{ __('checkout.help.payment_method') }}</p>
-                @error('payment_group_id')
-                    <p class="mt-1.5 text-xs text-red-600">{{ $message }}</p>
-                @enderror
-            </section>
-        @endif
-
-        {{-- 金额区间模式：客户自己输金额。固定金额模式下这一段整个不渲染，
-             服务端也会忽略任何传上来的 amount（见 CheckoutLink::resolveAmount）。 --}}
-        @unless ($link->isFixedAmount())
-            <section>
-                <h2 class="mb-5 text-xl font-semibold tracking-tight text-slate-900">
-                    {{ __('checkout.fields.amount') }}
-                </h2>
-                <div>
-                    <label for="amount" class="block text-sm font-medium">{{ __('checkout.fields.amount') }}</label>
-                    <div class="mt-1.5 flex items-center gap-2">
-                        <span class="text-sm font-medium text-slate-500">{{ $link->currency }}</span>
-                        <input type="text" inputmode="decimal" id="amount" name="amount"
-                               value="{{ old('amount') }}"
-                               placeholder="{{ __('checkout.placeholders.amount') }}"
-                               class="block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm shadow-sm focus:border-slate-900 focus:outline-none focus:ring-1 focus:ring-slate-900">
+                <h3 class="checkout-heading">{{ __('checkout.sections.contact') }}</h3>
+                <div class="checkout-grid checkout-contact">
+                    @include('checkout.partials.field', ['name' => 'first_name', 'autocomplete' => 'given-name'])
+                    @include('checkout.partials.field', ['name' => 'last_name', 'autocomplete' => 'family-name'])
+                    @include('checkout.partials.field', [
+                        'name' => 'email',
+                        'type' => 'email',
+                        'autocomplete' => 'email',
+                        'placeholder' => __('checkout.placeholders.email'),
+                    ])
+                    <div class="min-w-0">
+                        <label for="phone" class="checkout-label">{{ __('checkout.fields.phone') }}</label>
+                        <input type="tel" id="phone" name="phone" autocomplete="tel" required
+                               value="{{ old('phone') }}" placeholder="{{ __('checkout.placeholders.phone') }}"
+                               data-recommended-country="{{ $recommendedPhoneCountry }}"
+                               data-allowed-countries='@json($phoneCountries)'
+                               @error('phone') aria-invalid="true" aria-describedby="phone-error" @enderror
+                               class="checkout-input">
+                        @include('checkout.partials.error', ['name' => 'phone'])
+                        <noscript><p class="mt-1.5 text-xs text-slate-600">{{ __('checkout.help.phone') }}</p></noscript>
                     </div>
-                    <p class="mt-1.5 text-xs text-slate-500">
-                        {{ __('checkout.help.amount_range', [
-                            'min' => $link->currency.' '.number_format((float) $link->min_amount, 2),
-                            'max' => $link->currency.' '.number_format((float) $link->max_amount, 2),
-                        ]) }}
-                    </p>
-                    @error('amount')
-                        <p class="mt-1.5 text-xs text-red-600">{{ $message }}</p>
-                    @enderror
                 </div>
             </section>
-        @endunless
 
-        <section>
-            <h2 class="mb-5 text-xl font-semibold tracking-tight text-slate-900">
-                {{ __('checkout.sections.contact') }}
-            </h2>
-            <div class="grid gap-4 sm:grid-cols-2">
-                @include('checkout.partials.field', ['name' => 'first_name', 'autocomplete' => 'given-name'])
-                @include('checkout.partials.field', ['name' => 'last_name', 'autocomplete' => 'family-name'])
-                @include('checkout.partials.field', ['name' => 'email', 'type' => 'email', 'autocomplete' => 'email', 'span' => true])
-                <div class="sm:col-span-2">
-                    <label for="phone" class="block text-sm font-medium">{{ __('checkout.fields.phone') }}</label>
-                    <input type="tel" id="phone" name="phone" autocomplete="tel" required
-                           value="{{ old('phone') }}" placeholder="{{ __('checkout.placeholders.phone') }}"
-                           data-recommended-country="{{ $recommendedCountry }}"
-                           data-allowed-countries='@json(array_keys($countries))'
-                           @class([
-                               'mt-1.5 block w-full rounded-lg border px-3 py-2 text-sm shadow-sm focus:outline-none focus:ring-1',
-                               'border-slate-300 focus:border-slate-900 focus:ring-slate-900' => ! $errors->has('phone'),
-                               'border-red-400 focus:border-red-500 focus:ring-red-500' => $errors->has('phone'),
-                           ])>
-                    @error('phone')
-                        <p class="mt-1.5 text-xs text-red-600">{{ $message }}</p>
+            <section>
+                <h3 class="checkout-heading">{{ __('checkout.sections.shipping') }}</h3>
+                <div class="checkout-grid">
+                    @include('checkout.partials.location', [
+                        'name' => 'country',
+                        'autocomplete' => 'country',
+                        'placeholderKey' => 'select_country',
+                        'emptyKey' => 'no_countries',
+                    ])
+                    @include('checkout.partials.field', [
+                        'name' => 'address_line1',
+                        'autocomplete' => 'address-line1',
+                        'span' => true,
+                        'placeholder' => __('checkout.placeholders.address_line1'),
+                        'help' => $googleMapsKey ? __('checkout.help.address_autocomplete') : null,
+                    ])
+                    <details class="checkout-apartment col-span-full" @if (filled(old('address_line2')) || $errors->has('address_line2')) open @endif>
+                        <summary>
+                            <svg class="size-4" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+                                <path d="M4 10h12M10 4v12"/>
+                            </svg>
+                            {{ __('checkout.actions.add_address_line') }}
+                        </summary>
+                        @include('checkout.partials.field', ['name' => 'address_line2', 'required' => false, 'autocomplete' => 'address-line2'])
+                    </details>
+                    @if ($googleMapsKey)
+                        @include('checkout.partials.field', ['name' => 'state', 'required' => false, 'autocomplete' => 'address-level1'])
+                        @include('checkout.partials.field', ['name' => 'city', 'autocomplete' => 'address-level2'])
                     @else
-                        <p class="mt-1.5 text-xs text-slate-500">{{ __('checkout.help.phone') }}</p>
-                    @enderror
+                        @include('checkout.partials.location', [
+                            'name' => 'state',
+                            'autocomplete' => 'address-level1',
+                            'placeholderKey' => 'select_country_first',
+                            'emptyKey' => 'no_states',
+                        ])
+                        @include('checkout.partials.location', [
+                            'name' => 'city',
+                            'autocomplete' => 'address-level2',
+                            'placeholderKey' => 'select_state_first',
+                            'emptyKey' => 'no_cities',
+                        ])
+                    @endif
+                    @include('checkout.partials.field', [
+                        'name' => 'zip',
+                        'required' => in_array(old('country', $recommendedCountry), ['US', 'CA'], true),
+                        'autocomplete' => 'postal-code',
+                        'span' => true,
+                    ])
                 </div>
-            </div>
-        </section>
+            </section>
+        </div>
 
-        <section>
-            <h2 class="mb-5 text-xl font-semibold tracking-tight text-slate-900">
-                {{ __('checkout.sections.shipping') }}
-            </h2>
-            <div class="grid gap-4 sm:grid-cols-2">
-                @include('checkout.partials.field', [
-                    'name' => 'address_line1',
-                    'autocomplete' => 'street-address',
-                    'span' => true,
-                    'placeholder' => __('checkout.placeholders.address_line1'),
-                    'help' => $googleMapsKey ? __('checkout.help.address_autocomplete') : null,
-                ])
-                @include('checkout.partials.field', ['name' => 'address_line2', 'required' => false, 'span' => true])
-                @if ($googleMapsKey)
-                    @include('checkout.partials.field', ['name' => 'city', 'autocomplete' => 'address-level2'])
-                    @include('checkout.partials.field', ['name' => 'state', 'required' => false, 'autocomplete' => 'address-level1'])
+        <div class="checkout-sidebar">
+            <div class="checkout-sidebar-content">
+                @if ($link->isFixedAmount())
+                    @include('checkout.partials.order-summary')
+                @else
+                    <section class="checkout-summary">
+                        <label for="amount" class="checkout-heading">{{ __('checkout.fields.amount') }}</label>
+                        <div class="relative mt-3">
+                            <input type="text" inputmode="decimal" id="amount" name="amount"
+                                   value="{{ old('amount') }}" required
+                                   data-min="{{ $link->min_amount }}" data-max="{{ $link->max_amount }}"
+                                   placeholder="{{ __('checkout.placeholders.amount') }}"
+                                   aria-describedby="amount-help @error('amount') amount-error @enderror"
+                                   @error('amount') aria-invalid="true" @enderror
+                                   class="checkout-input tabular-nums">
+                            <span class="pointer-events-none absolute inset-y-0 end-3 flex items-center text-sm font-medium text-slate-600">{{ $link->currency }}</span>
+                        </div>
+                        <p id="amount-help" class="mt-2 text-xs text-slate-600">
+                            {{ __('checkout.help.amount_range', [
+                                'min' => $link->currency.' '.number_format((float) $link->min_amount, 2),
+                                'max' => $link->currency.' '.number_format((float) $link->max_amount, 2),
+                            ]) }}
+                        </p>
+                        @include('checkout.partials.error', ['name' => 'amount'])
+                    </section>
                 @endif
 
-                <div id="country-picker" class="relative">
-                    <label for="country-search" class="block text-sm font-medium">{{ __('checkout.fields.country') }}</label>
-                    <div class="country-input-wrap">
-                        <input id="country-search" type="search" autocomplete="off" hidden
-                               placeholder="{{ __('checkout.placeholders.select_country') }}"
-                               role="combobox" aria-autocomplete="list" aria-expanded="false"
-                               aria-controls="country-options"
-                               class="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm shadow-sm focus:border-slate-900 focus:outline-none focus:ring-1">
-                        <svg class="country-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true" hidden><path d="m5 7.5 5 5 5-5" /></svg>
-                    </div>
-                    <select id="country" name="country" autocomplete="country"
-                            class="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm shadow-sm focus:border-slate-900 focus:outline-none focus:ring-1 focus:ring-slate-900">
-                        <option value="">—</option>
-                        @foreach ($countries as $code => $name)
-                            <option value="{{ $code }}" @selected(old('country', $recommendedCountry) === $code)>{{ $name }}</option>
-                        @endforeach
-                    </select>
-                    <div id="country-options" role="listbox" hidden
-                         data-empty-label="{{ __('checkout.placeholders.no_countries') }}"
-                         class="country-options"></div>
-                    @error('country')
-                        <p class="mt-1.5 text-xs text-red-600">{{ $message }}</p>
+                <div class="checkout-payment">
+                    @if ($paymentGroups->isNotEmpty())
+                        @php
+                            // 回填原选择，仅剩一个可选组时预选，多个组必须由客户自己选择。
+                            $preselectedGroupId = filled(old('payment_group_id'))
+                                ? (string) old('payment_group_id')
+                                : ($paymentGroups->count() === 1 ? (string) $paymentGroups->first()->id : null);
+                        @endphp
+                        <fieldset aria-describedby="payment_group_id-error">
+                            <legend class="checkout-heading">{{ __('checkout.sections.payment_method') }}</legend>
+                            <div @class(['checkout-choices', 'grid-cols-2' => $paymentGroups->count() < 3, 'grid-cols-3' => $paymentGroups->count() >= 3])>
+                                @foreach ($paymentGroups as $group)
+                                    @php
+                                        $groupLogo = $group->logoUrl() ?: $link->logoUrl();
+                                        $groupId = 'payment_group_'.$group->id;
+                                    @endphp
+                                    <label for="{{ $groupId }}" class="checkout-payment-option">
+                                        <input type="radio" id="{{ $groupId }}" name="payment_group_id"
+                                               value="{{ $group->id }}" class="sr-only" required
+                                               @checked($preselectedGroupId === (string) $group->id)>
+                                        @if ($groupLogo)
+                                            <img src="{{ $groupLogo }}" draggable="false"
+                                                 alt="{{ \App\Models\PaymentGroup::LOGO_PRESETS[$group->logo_path] ?? $group->group_name }}">
+                                        @else
+                                            <span class="px-1 py-2 text-center text-sm font-semibold wrap-anywhere">{{ $group->group_name }}</span>
+                                        @endif
+                                        <svg class="checkout-payment-check" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                                            <path d="m5.5 10 3 3 6-6" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+                                        </svg>
+                                    </label>
+                                @endforeach
+                            </div>
+                            @include('checkout.partials.error', ['name' => 'payment_group_id'])
+                        </fieldset>
+                    @endif
+
+                    @if ($turnstileSiteKey)
+                        <div class="cf-turnstile" data-sitekey="{{ $turnstileSiteKey }}" data-theme="light"></div>
+                        @error('cf-turnstile-response')
+                            <p class="checkout-error">{{ $message }}</p>
+                        @enderror
+                    @endif
+
+                    @error('form_token')
+                        <p class="checkout-error">{{ $message }}</p>
                     @enderror
+
+                    @if ($googleMapsKey)
+                        <p id="checkout-address-error" class="checkout-error" role="alert"
+                           data-message="{{ __('checkout.validation.address_unconfirmed') }}"
+                           data-changed="{{ __('checkout.validation.form_changed') }}" hidden></p>
+                    @endif
+
+                    <button type="submit" id="checkout-submit"
+                            data-pay-label="{{ __('checkout.actions.pay') }}"
+                            data-submitting-label="{{ __('checkout.actions.submitting') }}"
+                            class="checkout-primary">
+                        {{ __('checkout.actions.pay') }}
+                    </button>
                 </div>
-
-                @unless ($googleMapsKey)
-                    <div id="state-picker" class="relative">
-                        <label for="state-select" class="block text-sm font-medium">{{ __('checkout.fields.state') }}</label>
-                        <div class="country-input-wrap">
-                            <input id="state-search" type="search" autocomplete="off" hidden
-                                   placeholder="{{ __('checkout.placeholders.select_country_first') }}"
-                                   role="combobox" aria-autocomplete="list" aria-expanded="false"
-                                   aria-controls="state-options"
-                                   class="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm shadow-sm focus:border-slate-900 focus:outline-none focus:ring-1">
-                            <svg class="country-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true" hidden><path d="m5 7.5 5 5 5-5" /></svg>
-                        </div>
-                        <select id="state-select" name="state" autocomplete="address-level1"
-                                class="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm shadow-sm">
-                            <option value="">{{ __('checkout.placeholders.select_country_first') }}</option>
-                        </select>
-                        <div id="state-options" role="listbox" hidden
-                             data-empty-label="{{ __('checkout.placeholders.no_states') }}"
-                             class="country-options"></div>
-                        <input id="state-manual" name="state" type="text" maxlength="100" autocomplete="address-level1"
-                               value="{{ old('state') }}" hidden disabled
-                               class="mt-1.5 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm shadow-sm"
-                               placeholder="{{ __('checkout.placeholders.enter_state') }}">
-                        @error('state') <p class="mt-1.5 text-xs text-red-600">{{ $message }}</p> @enderror
-                    </div>
-                    <div id="city-picker" class="relative">
-                        <label for="city-select" class="block text-sm font-medium">{{ __('checkout.fields.city') }}</label>
-                        <div class="country-input-wrap">
-                            <input id="city-search" type="search" autocomplete="off" hidden
-                                   placeholder="{{ __('checkout.placeholders.select_state_first') }}"
-                                   role="combobox" aria-autocomplete="list" aria-expanded="false"
-                                   aria-controls="city-options"
-                                   class="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm shadow-sm focus:border-slate-900 focus:outline-none focus:ring-1">
-                            <svg class="country-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true" hidden><path d="m5 7.5 5 5 5-5" /></svg>
-                        </div>
-                        <select id="city-select" name="city" autocomplete="address-level2" disabled required
-                                class="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm shadow-sm">
-                            <option value="">{{ __('checkout.placeholders.select_state_first') }}</option>
-                        </select>
-                        <div id="city-options" role="listbox" hidden
-                             data-empty-label="{{ __('checkout.placeholders.no_cities') }}"
-                             class="country-options"></div>
-                        <input id="city-manual" name="city" type="text" maxlength="100" autocomplete="address-level2"
-                               value="{{ old('city') }}" hidden disabled required
-                               class="mt-1.5 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm shadow-sm"
-                               placeholder="{{ __('checkout.placeholders.enter_city') }}">
-                        @error('city') <p class="mt-1.5 text-xs text-red-600">{{ $message }}</p> @enderror
-                    </div>
-                @endunless
-
-                @include('checkout.partials.field', [
-                    'name' => 'zip',
-                    'required' => in_array(old('country', $recommendedCountry), ['US', 'CA'], true),
-                    'autocomplete' => 'postal-code',
-                ])
             </div>
-        </section>
-
-        <section class="space-y-4">
-            @if ($turnstileSiteKey)
-                <div class="cf-turnstile" data-sitekey="{{ $turnstileSiteKey }}" data-theme="light"></div>
-                @error('cf-turnstile-response')
-                    <p class="text-xs text-red-600">{{ $message }}</p>
-                @enderror
-            @endif
-
-            @error('form_token')
-                <p class="text-xs text-red-600">{{ $message }}</p>
-            @enderror
-
-            @if ($googleMapsKey)
-                <p id="checkout-address-error" class="text-xs text-red-600" data-message="{{ __('checkout.validation.address_unconfirmed') }}" hidden></p>
-            @endif
-
-            <button type="submit" id="checkout-submit"
-                    data-pay-label="{{ __('checkout.actions.pay') }}"
-                    data-submitting-label="{{ __('checkout.actions.submitting') }}"
-                    class="w-full rounded-lg bg-slate-900 px-4 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60">
-                {{ __('checkout.actions.pay') }}
-            </button>
-        </section>
+        </div>
     </form>
-</div>
 @endsection
 
 @push('scripts')
+    <script>
+        (() => {
+            const details = document.getElementById('checkout-order-details');
+            if (!details) return;
+            const desktop = window.matchMedia('(min-width: 48rem)');
+            const update = () => { details.open = desktop.matches; };
+            update();
+            desktop.addEventListener('change', update);
+        })();
+    </script>
     @vite('resources/js/checkout.js')
     @if ($turnstileSiteKey)
         <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
@@ -359,49 +219,6 @@
             const button = document.getElementById('checkout-submit');
             button.disabled = true;
             button.textContent = button.dataset.submittingLabel;
-        });
-    </script>
-
-    <script data-checkout-email>
-        function checkoutEmailTrim(value, mask) {
-            let start = 0;
-            let end = value.length;
-            while (start < end && mask.includes(value[start])) start += 1;
-            while (end > start && mask.includes(value[end - 1])) end -= 1;
-            return value.slice(start, end);
-        }
-
-        function checkoutEmailAccepted(email) {
-            const byteLength = typeof TextEncoder === 'function' ? new TextEncoder().encode(email).length : email.length;
-            if (typeof email !== 'string' || byteLength < 6 || email.indexOf('@', 1) === -1) return false;
-            const at = email.indexOf('@');
-            const local = email.slice(0, at);
-            const domain = email.slice(at + 1);
-            if (!/^[a-zA-Z0-9!#$%&'*+\/=?^_`{|}~.\-]+$/.test(local)) return false;
-            if (/\.{2,}/.test(domain) || checkoutEmailTrim(domain, ' \t\n\r\0\v.') !== domain) return false;
-            const labels = domain.split('.');
-            if (labels.length < 2) return false;
-            return labels.every((label) => checkoutEmailTrim(label, ' \t\n\r\0\v-') === label && /^[a-z0-9-]+$/i.test(label));
-        }
-
-        document.getElementById('checkout-form').addEventListener('submit', function (event) {
-            const error = document.getElementById('checkout-email-error');
-            if (checkoutEmailAccepted(document.getElementById('email').value)) {
-                if (error) {
-                    error.hidden = true;
-                    error.textContent = '';
-                }
-                return;
-            }
-            event.preventDefault();
-            event.stopImmediatePropagation();
-            const button = document.getElementById('checkout-submit');
-            button.disabled = false;
-            button.textContent = button.dataset.payLabel;
-            if (error) {
-                error.hidden = false;
-                error.textContent = error.dataset.message || '';
-            }
         });
     </script>
 
@@ -437,7 +254,7 @@
                     .map((option) => option.value).filter(Boolean);
                 if (!allowedCountries.length) return;
 
-                const stateRules = @json(\App\Support\CheckoutAddress::stateRules());
+                const stateRules = JSON.parse(countrySelect.dataset.stateRules);
                 const normalizeName = (value) => (value || '').normalize('NFD')
                     .replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
                 const normalizeState = (country, longName, shortName) => {
@@ -555,6 +372,10 @@
 
             const checkoutForm = document.getElementById('checkout-form');
             if (checkoutForm) {
+                let revision = 0;
+                const markChanged = () => { revision += 1; };
+                checkoutForm.addEventListener('input', markChanged);
+                checkoutForm.addEventListener('change', markChanged);
                 checkoutForm.addEventListener('submit', function (event) {
                     if (checkoutForm.dataset.addressChecking === '1') {
                         event.preventDefault();
@@ -570,14 +391,15 @@
                         error.hidden = true;
                         error.textContent = '';
                     }
+                    const submittedRevision = revision;
                     verifyCheckoutAddress().catch(() => false).then((confirmed) => {
                         checkoutForm.dataset.addressChecking = '';
-                        if (!confirmed) {
+                        if (!confirmed || submittedRevision !== revision) {
                             button.disabled = false;
                             button.textContent = button.dataset.payLabel;
                             if (error) {
                                 error.hidden = false;
-                                error.textContent = error.dataset.message || '';
+                                error.textContent = submittedRevision !== revision ? error.dataset.changed : error.dataset.message;
                             }
                             return;
                         }

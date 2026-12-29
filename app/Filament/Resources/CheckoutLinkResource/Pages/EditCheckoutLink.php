@@ -18,7 +18,10 @@ class EditCheckoutLink extends EditRecord
 
     protected function getHeaderActions(): array
     {
-        return [DeleteAction::make()->authorize(fn (): bool => CheckoutLinkResource::canDelete($this->getRecord()))];
+        return [
+            DeleteAction::make()->authorize(fn (): bool => CheckoutLinkResource::canDelete($this->getRecord())),
+            $this->getSaveFormAction()->formId('form')->keyBindings([]),
+        ];
     }
 
     /**

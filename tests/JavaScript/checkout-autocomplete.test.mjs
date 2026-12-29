@@ -6,8 +6,7 @@ import vm from 'node:vm';
 // 执行页面实际使用的脚本，以 Google 桩验证检索参数和表单值，不调用真实 API。
 const blade = readFileSync(new URL('../../resources/views/checkout/show.blade.php', import.meta.url), 'utf8');
 const stateRules = readFileSync(new URL('../../resources/data/paypal-address-states.json', import.meta.url), 'utf8');
-const script = blade.slice(blade.indexOf('function initCheckoutAutocomplete()'), blade.indexOf('</script>', blade.indexOf('function initCheckoutAutocomplete()')))
-    .replace('@json(\\App\\Support\\CheckoutAddress::stateRules())', stateRules);
+const script = blade.slice(blade.indexOf('function initCheckoutAutocomplete()'), blade.indexOf('</script>', blade.indexOf('function initCheckoutAutocomplete()')));
 const postcodeScript = blade.match(/<script data-checkout-postcode>([\s\S]*?)<\/script>/)[1];
 
 function setup(countries, selected = countries[0], useGoogle = true) {
@@ -17,6 +16,7 @@ function setup(countries, selected = countries[0], useGoogle = true) {
         addEventListener(name, callback) { (this.listeners[name] ??= []).push(callback); },
         dispatchEvent(event) { this.listeners[event.type]?.forEach(callback => callback(event)); },
     }]));
+    elements.country.dataset = { stateRules };
     elements.country.options = [{ value: '' }, ...countries.map(value => ({ value }))];
     elements.country.value = selected;
     let autocomplete;
@@ -197,7 +197,7 @@ function verificationContext(geocode) {
     elements.state.value = 'CA';
     elements.zip.value = '94043';
     elements.country.value = 'US';
-    const error = { hidden: true, textContent: '', dataset: { message: 'Address was not confirmed' } };
+    const error = { hidden: true, textContent: '', dataset: { message: 'Address was not confirmed', changed: 'Details changed' } };
     const button = { disabled: false, textContent: 'Pay', dataset: { payLabel: 'Pay', submittingLabel: 'Processing' } };
     const form = {
         dataset: {},
@@ -273,6 +273,19 @@ test('地址核对失败时停在页面并恢复付款按钮，成功时只提�
     assert.equal(confirmed.form.submitted, 1);
     assert.equal(confirmed.button.disabled, true);
     assert.equal(confirmed.error.hidden, true);
+});
+
+test('地址核对期间改动表单，停止本次提交，允许重新核对', async () => {
+    const { form, button, error } = verificationContext({ status: 'OK', results: [streetResult] });
+    form.listeners.submit({ preventDefault() {} });
+    form.listeners.input();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(form.submitted, 0);
+    assert.equal(button.disabled, false);
+    assert.equal(error.textContent, 'Details changed');
+    form.listeners.submit({ preventDefault() {} });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(form.submitted, 1);
 });
 
 test('新地址缺少州或邮编时清空旧值；地址框回车不提交表单', () => {

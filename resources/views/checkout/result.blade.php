@@ -12,7 +12,7 @@
         status，而不是无条件写"支付成功"——否则客户会拿着一张写着"成功"
         的页面来质问为什么货没发。
     --}}
-    <div class="rounded-xl border border-slate-200 bg-white p-8 text-center shadow-sm">
+    <div class="checkout-message">
         @if ($outcome === 'success')
             <div class="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-emerald-50">
                 <svg class="h-6 w-6 text-emerald-600" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
@@ -45,8 +45,7 @@
         @endif
 
         @if ($outcome !== 'success')
-            <a href="{{ route('checkout.show', ['slug' => $link->slug]) }}"
-               class="mt-6 inline-block rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-800">
+            <a href="{{ route('checkout.show', ['slug' => $link->slug]) }}" class="checkout-primary">
                 {{ __('checkout.result.back') }}
             </a>
         @endif

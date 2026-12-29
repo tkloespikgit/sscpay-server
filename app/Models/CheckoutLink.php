@@ -150,16 +150,28 @@ class CheckoutLink extends Model
         return $this->amount_mode === self::MODE_FIXED;
     }
 
-    /** Empty means that the merchant has not restricted countries. */
+    /** @return array<string, string> 可用收货国家和地区，未指定时全部开放。 */
     public function availableCountries(): array
     {
-        $countries = Countries::withPhoneCodes();
+        $countries = Countries::all();
 
         if (empty($this->supported_countries)) {
             return $countries;
         }
 
         return array_intersect_key($countries, array_flip($this->supported_countries));
+    }
+
+    /** @return list<string>|null 未限制国家或所选地区全部没有电话选项时，接受有效国际号码。 */
+    public function allowedPhoneCountries(): ?array
+    {
+        if (empty($this->supported_countries)) {
+            return null;
+        }
+
+        $countries = array_intersect_key(Countries::withPhoneCodes(), $this->availableCountries());
+
+        return array_keys($countries) ?: null;
     }
 
     /**

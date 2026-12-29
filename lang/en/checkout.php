@@ -19,10 +19,11 @@ return [
 
     'sections' => [
         'secure_checkout' => 'Secure checkout',
+        'checkout' => 'Checkout',
         'order_summary' => 'Order Summary',
         'payment_method' => 'Payment Method',
-        'contact' => 'Contact Information',
-        'shipping' => 'Shipping Address',
+        'contact' => 'Contact information',
+        'shipping' => 'Shipping address',
         'payment' => 'Payment',
     ],
 
@@ -31,18 +32,20 @@ return [
         'last_name' => 'Last name',
         'email' => 'Email address',
         'phone' => 'Phone number',
-        'address_line1' => 'Address',
+        'address_line1' => 'Street address',
         'address_line2' => 'Apartment, suite, etc. (optional)',
         'city' => 'City',
         'state' => 'State / Province',
-        'country' => 'Country',
-        'zip' => 'ZIP / Postal code',
+        'country' => 'Country or region',
+        'zip' => 'Postal code',
+        'optional' => '(optional)',
         'amount' => 'Amount',
         'payment_method' => 'Payment method',
     ],
 
     'placeholders' => [
-        'address_line1' => 'Start typing your address…',
+        'email' => 'you@example.com',
+        'address_line1' => 'House number and street',
         'select_country_first' => 'Select a country first',
         'select_state_first' => 'Select a state / province first',
         'select_state' => 'Select a state / province',
@@ -76,11 +79,19 @@ return [
     ],
 
     'actions' => [
+        'add_address_line' => 'Add apartment, suite, etc.',
         'pay' => 'Continue to payment',
         'submitting' => 'Processing…',
     ],
 
     'validation' => [
+        'required' => 'Please complete this field.',
+        'too_long' => 'Use no more than :max characters.',
+        'amount_invalid' => 'Enter a positive amount with up to two decimal places, for example 12.50.',
+        'amount_range' => 'Choose an amount within the range shown above.',
+        'country_required' => 'Select a country or region from the list.',
+        'city_required' => 'Select a city or enter it manually.',
+        'form_changed' => 'Your details changed while we checked the address. Review them and try again.',
         'state_invalid' => 'Please enter a valid state or province for the selected country.',
         'phone_needs_country_code' => 'Please include your country code, starting with +.',
         'phone_invalid' => 'This phone number does not look valid. Please check and try again.',
