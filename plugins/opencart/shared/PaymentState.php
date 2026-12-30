@@ -5,31 +5,59 @@ use RuntimeException;
 
 /** Pure protocol reducer; OpenCart history and storage are applied under one order lock. */
 final class PaymentState {
-    public static function apply(array $record, array $body, string $source): array {
-        $previous = $record['state'];
+    /** The store total is immutable. Only a verified automatic discount can reduce the amount payable. */
+    public static function payableCents(array $record, array $body): string {
         if (($body['merchant_order_no'] ?? '') !== $record['merchant_order_no']
             || !is_string($body['order_no'] ?? null) || $body['order_no'] === '' || strlen($body['order_no']) > 80
             || (!empty($record['remote_order_no']) && $body['order_no'] !== $record['remote_order_no'])
-            || ($body['currency'] ?? '') !== $record['currency']
-            || Decimal::cents($body['amount'] ?? null) !== Decimal::cents($record['amount'])) {
+            || ($body['currency'] ?? '') !== $record['currency']) {
             throw new RuntimeException('Order identity or amount mismatch.');
         }
+        $total = Decimal::cents($record['amount']);
+        $payable = Decimal::cents($body['amount'] ?? null);
+        if (array_key_exists('original_amount', $body) || array_key_exists('auto_discount_amount', $body)) {
+            $discount = Decimal::cents($body['auto_discount_amount'] ?? null);
+            $maximum = Decimal::compare($total, '20000') <= 0 ? '10' : '50';
+            if (($body['original_amount'] ?? null) !== Decimal::format($total)
+                || $body['auto_discount_amount'] !== Decimal::format($discount)
+                || $discount === '0' || Decimal::compare($discount, $maximum) > 0
+                || $payable === '0' || Decimal::add($payable, $discount) !== $total) {
+                throw new RuntimeException('Invalid automatic discount.');
+            }
+        } elseif ($payable !== $total) {
+            throw new RuntimeException('Order identity or amount mismatch.');
+        }
+        if (isset($record['state']['payable_amount']) && $record['state']['payable_amount'] !== Decimal::format($payable)) {
+            throw new RuntimeException('The payable amount changed after payment was started.');
+        }
+        return $payable;
+    }
+
+    public static function apply(array $record, array $body, string $source): array {
+        $previous = $record['state'];
+        $payable = self::payableCents($record, $body);
         $v2 = isset($body['paid_amount']) || isset($body['version']) || ($body['order_type'] ?? '') === 'combine';
         $type = $body['order_type'] ?? 'single';
         if (!in_array($type, ['single', 'combine'], true) || (isset($previous['type']) && $previous['type'] !== $type)) {
             throw new RuntimeException('Invalid order type.');
         }
+        $status = (string)($body['status'] ?? '');
+        $orderStatus = (string)($body['order_status'] ?? $status);
+        if ($source === 'query' && $type === 'single' && ($body['payment_status'] ?? '') === 'paid'
+            && in_array($status, ['shipped', 'completed'], true)) {
+            $status = 'paid';
+        }
         $version = $previous['version'] ?? -1;
         $event = '';
-        $paid = ($body['status'] ?? '') === 'paid' || !empty($previous['paid_once']) ? Decimal::cents($body['amount']) : '0';
-        $remaining = Decimal::subtract(Decimal::cents($body['amount']), $paid);
+        $paid = $status === 'paid' || !empty($previous['paid_once']) ? $payable : '0';
+        $remaining = Decimal::subtract($payable, $paid);
         $children = [];
         if ($v2) {
             $paid = Decimal::cents($body['paid_amount'] ?? null);
             $remaining = Decimal::cents($body['remaining_amount'] ?? null);
             $version = $body['version'] ?? null;
             if (!is_int($version) || $version < ($source === 'notify' ? 1 : 0)
-                || Decimal::add($paid, $remaining) !== Decimal::cents($record['amount'])
+                || Decimal::add($paid, $remaining) !== $payable
                 || !is_array($body['children'] ?? null)) {
                 throw new RuntimeException('Invalid v2 payment progress.');
             }
@@ -69,8 +97,6 @@ final class PaymentState {
         } elseif (isset($previous['version']) && $previous['version'] >= 0 && ($source !== 'query' || ($previous['type'] ?? '') !== 'single')) {
             return $previous;
         }
-        $status = (string)($body['status'] ?? '');
-        $orderStatus = (string)($body['order_status'] ?? $status);
         $fullyPaid = $status === 'paid' && $remaining === '0' && $paid !== '0';
         if ($status === 'paid' && !$fullyPaid) {
             throw new RuntimeException('A paid order must be fully collected.');
@@ -100,6 +126,7 @@ final class PaymentState {
         return array_merge($previous, [
             'type' => $type, 'stage' => $stage, 'order_status' => $orderStatus,
             'paid_once' => !empty($previous['paid_once']) || $fullyPaid,
+            'payable_amount' => Decimal::format($payable),
             'paid_amount' => Decimal::format($paid), 'remaining_amount' => Decimal::format($remaining),
             'version' => $version, 'events' => array_slice($events, -128), 'children' => $children,
         ]);

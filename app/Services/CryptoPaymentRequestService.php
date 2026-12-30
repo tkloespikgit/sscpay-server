@@ -14,10 +14,12 @@ use App\Models\SystemConfig;
 use App\Support\CryptoAssetRegistry;
 use App\Support\CryptoCheckoutGuard;
 use App\Support\CryptoNetworkPolicy;
+use App\Support\CryptoSettings;
 use App\Support\CryptoVerificationPolicy;
 use Carbon\CarbonImmutable;
 use DomainException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
 
 /** Persists prepared requests only. Address derivation and monitor readiness belong to the chain integration. */
@@ -132,6 +134,12 @@ final class CryptoPaymentRequestService
             $markup = SystemConfig::get('crypto.quote_markup_percent');
             if (! is_string($markup)) {
                 throw new DomainException('Crypto quote markup has not been configured.');
+            }
+            if ($order->currency === 'USD' && $asset['asset'] === 'USDT') {
+                Validator::make(['markup' => $markup], [
+                    'markup' => ['required', ...CryptoSettings::numberRules('crypto.quote_markup_percent')],
+                ])->validate();
+                $markup = '0';
             }
             $checkout = CryptoCheckout::query()->forMerchant($merchantId)->where('order_id', $orderId)->lockForUpdate()->first();
             $settings = $checkout?->fee_snapshot ?? $method->configurationForMerchant($merchant);

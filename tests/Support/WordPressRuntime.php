@@ -331,7 +331,7 @@ if (! defined('HOUR_IN_SECONDS')) {
 (static function (): void {
     foreach (['paypal', 'creditcard'] as $channel) {
         define('SSCPAY_'.strtoupper($channel).'_GATEWAY_ID', 'sscpay_'.$channel);
-        define('SSCPAY_'.strtoupper($channel).'_VERSION', '1.3.3');
+        define('SSCPAY_'.strtoupper($channel).'_VERSION', '1.4.0');
         foreach (['logger', 'signature', 'api-client', 'order-helper', 'order-state', 'gateway', 'webhook', 'updater', 'ad-tracking'] as $module) {
             require_once dirname(__DIR__, 2).'/plugins/wordpress/sscpay-payment-'.$channel.'/includes/class-sscpay-'.$channel.'-'.$module.'.php';
         }

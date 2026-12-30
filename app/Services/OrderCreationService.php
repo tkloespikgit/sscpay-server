@@ -86,7 +86,7 @@ class OrderCreationService
      * @param  array  $data  已经过 FormRequest / 手工建单表单校验和字段展平的数据，
      *                       形如：merchant_order_no, platform, currency, group_key,
      *                       payment_method_key（可选，API 指定支付渠道）, subtotal,
-     *                       shipping_fee, discount, tax, amount, customer_* ,
+     *                       shipping_fee, discount, auto_discount_enabled（API 可选开关）, tax, amount, customer_* ,
      *                       shipping_* , notify_url, return_url, cancel_url,
      *                       items（数组，每项含 product_sku/product_id/product_url/product_name/unit_price/quantity 等）
      *
@@ -330,7 +330,9 @@ class OrderCreationService
         // 原始金额用于幂等校验；自动折扣仅在首次建单时生成，先于汇率和费用快照。
         $originalAmount = (string) $data['amount'];
         $autoDiscount = '0.00';
-        if ($parent === null && $application->is_auto_discount_enabled && bccomp($originalAmount, '0.01', 2) > 0) {
+        $autoDiscountEnabled = $source === 'api' && isset($data['auto_discount_enabled'])
+            ? $data['auto_discount_enabled'] : $application->is_auto_discount_enabled;
+        if ($parent === null && $autoDiscountEnabled && bccomp($originalAmount, '0.01', 2) > 0) {
             $maxCents = bccomp($originalAmount, '200.00', 2) <= 0 ? 10 : 50;
             if (bccomp($originalAmount, '0.51', 2) < 0) {
                 $maxCents = min($maxCents, (int) bcmul($originalAmount, '100', 0) - 1);

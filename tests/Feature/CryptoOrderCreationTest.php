@@ -35,6 +35,8 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
+use Illuminate\Validation\ValidationException;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Concerns\ApprovesWalletRollout;
 use Tests\Concerns\CreatesTestOrders;
 use Tests\TestCase;
@@ -72,6 +74,73 @@ class CryptoOrderCreationTest extends TestCase
         $this->assertDatabaseCount('crypto_payment_requests', 0);
         $this->assertDatabaseCount('order_matched_items', 0);
         Http::assertNothingSent();
+    }
+
+    #[TestWith(['crypto_ethereum_usdt'])]
+    #[TestWith(['crypto_tron_usdt'])]
+    public function test_usd_orders_waive_usdt_markup_but_keep_market_prices_and_merchant_fees_on_requote(string $template): void
+    {
+        $method = $this->arrangeUsdtChannel($template);
+        $this->sendOrder()->assertOk();
+        $order = Order::query()->sole();
+        $service = app(CryptoPaymentRequestService::class);
+
+        $first = $service->prepareAllocated($order->merchant_id, $order->id, $method->id, 'usdt-first-quote', 100);
+
+        $this->assertSame('0', $first->quote_snapshot['markup_percent']);
+        $this->assertSame('0.99', $first->quote_snapshot['price_usd']);
+        $this->assertSame('101010102', $first->due_units);
+        $this->assertSame('1313132', $first->fee_units);
+        $this->assertSame('99696970', $first->net_units);
+        $this->sendOrder()->assertOk()
+            ->assertJsonPath('data.crypto_payment.markup_percent', '0')
+            ->assertJsonPath('data.crypto_payment.due_amount', '101.010102');
+
+        $method->update(['fee_percent' => '9', 'fee_fixed' => '1']);
+        SystemConfig::set('crypto.quote_markup_percent', '5');
+        $this->travelTo($first->expires_at->addSecond());
+        $first->update(['status' => 'expired', 'history_to_block' => 120, 'history_to_hash' => str_repeat('a', 64),
+            'history_to_time' => now(), 'history_checked_at' => now()]);
+
+        $next = $service->prepareAllocated($order->merchant_id, $order->id, $method->id, 'usdt-replacement-quote', 121, $first->id);
+
+        $this->assertSame('0', $next->quote_snapshot['markup_percent']);
+        $this->assertSame('1.0000', $next->quote_snapshot['fee_percent']);
+        $this->assertSame('0.30', $next->quote_snapshot['fee_fixed_usd']);
+        $this->assertSame('101010102', $next->due_units);
+        $this->assertSame('1313132', $next->fee_units);
+        $this->assertSame('5', SystemConfig::get('crypto.quote_markup_percent'));
+        Http::assertSentCount(2);
+    }
+
+    public function test_non_usd_orders_keep_the_usdt_markup_after_conversion_to_usd(): void
+    {
+        $method = $this->arrangeUsdtChannel('crypto_ethereum_usdt');
+        ExchangeRate::create(['base_currency' => 'USD', 'target_currency' => 'AUD', 'rate' => '0.650000', 'fetched_at' => now()]);
+        $this->sendOrder(['currency' => 'AUD', 'payment_method_key' => $method->method_code])->assertOk();
+        $order = Order::query()->sole();
+
+        $request = app(CryptoPaymentRequestService::class)->prepareAllocated($order->merchant_id, $order->id, $method->id, 'usdt-aud-order-quote', 100);
+
+        $this->assertSame('2', $request->quote_snapshot['markup_percent']);
+        $this->assertSame('66969697', $request->due_units);
+        Http::assertSentCount(1);
+    }
+
+    public function test_usd_usdt_waiver_still_rejects_invalid_markup_configuration(): void
+    {
+        $method = $this->arrangeUsdtChannel('crypto_ethereum_usdt');
+        SystemConfig::set('crypto.quote_markup_percent', '101');
+        $this->sendOrder()->assertOk();
+        $order = Order::query()->sole();
+
+        $this->expectException(ValidationException::class);
+        try {
+            app(CryptoPaymentRequestService::class)->prepareAllocated($order->merchant_id, $order->id, $method->id, 'usdt-invalid-markup', 100);
+        } finally {
+            $this->assertDatabaseCount('crypto_payment_requests', 0);
+            Http::assertSentCount(1);
+        }
     }
 
     public function test_designated_crypto_channel_uses_application_domain_and_preserves_authorization(): void
@@ -472,6 +541,26 @@ class CryptoOrderCreationTest extends TestCase
             'payment_type' => 'crypto', 'is_active' => true, 'config_map_id' => $map->id, 'config' => CryptoConfigurationTest::publicConfig(),
             'fee_percent' => '1', 'fee_fixed' => '0']);
         $this->addToCryptoGroup($method);
+
+        return $method;
+    }
+
+    private function arrangeUsdtChannel(string $template): PaymentMethod
+    {
+        $this->freezeTime();
+        $method = $this->arrangeChannel();
+        $package = json_decode(file_get_contents(base_path('wallet/test/fixtures/testnet.json')), true, flags: JSON_THROW_ON_ERROR);
+        $config = collect($package['entries'])->sole('template_tag', $template)['config'];
+        $this->setCryptoSettings([
+            'crypto.test_tokens.'.$config['network'] => $config['contract_address'],
+            'crypto.quote_markup_percent' => '2', 'crypto.quote_ttl_seconds' => '60',
+            'crypto.history_max_head_age_seconds' => '3600', 'crypto.api_key' => 'price-key',
+        ]);
+        $method->update(['config' => $config, 'fee_fixed' => '0.30']);
+        Http::preventStrayRequests();
+        Http::fake(['https://api.tatum.io/v4/data/rate/symbol*' => fn () => Http::response([
+            'value' => '0.99', 'symbol' => 'USDT', 'basePair' => 'USD', 'timestamp' => now()->getTimestampMs(),
+        ])]);
 
         return $method;
     }

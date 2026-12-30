@@ -10,6 +10,7 @@ defined( 'ABSPATH' ) || exit;
 final class SSCPay_Creditcard_Order_State {
 	const META_PROGRESS = '_sscpay_payment_progress';
 	const META_EVENTS = '_sscpay_payment_events';
+	const META_PAYABLE_CENTS = '_sscpay_payable_cents';
 
 	/** @return string|null 精确的整数分字符串，不依赖浮点或 bcmath 扩展。 */
 	public static function cents( $amount ) {
@@ -30,6 +31,34 @@ final class SSCPay_Creditcard_Order_State {
 			$carry = intdiv( $sum, 10 );
 		}
 		return ltrim( $result, '0' ) ?: '0';
+	}
+
+	/** 核对商城原价、币种与自动折扣快照，返回以分为单位的应付金额。 */
+	public static function payable_cents( WC_Order $order, array $payload ): ?string {
+		$expected = self::cents( (string) $order->get_total() );
+		$total    = self::cents( $payload['amount'] ?? null );
+		$saved    = (string) $order->get_meta( self::META_PAYABLE_CENTS );
+		if ( null === $expected || null === $total || ( '' !== $saved && $saved !== $total )
+			|| ( $payload['currency'] ?? '' ) !== strtoupper( (string) $order->get_currency() ) ) {
+			return null;
+		}
+		if ( ! array_key_exists( 'original_amount', $payload ) && ! array_key_exists( 'auto_discount_amount', $payload ) ) {
+			return $total === $expected ? $total : null;
+		}
+
+		$original = $payload['original_amount'] ?? null;
+		$discount = $payload['auto_discount_amount'] ?? null;
+		if ( '0' === $total || ! is_string( $original ) || ! preg_match( '/^(?:0|[1-9][0-9]*)\.[0-9]{2}$/D', $original )
+			|| self::cents( $original ) !== $expected || ! is_string( $discount ) || ! preg_match( '/^0\.([0-9]{2})$/D', $discount, $matches ) ) {
+			return null;
+		}
+		$maximum = ( strlen( $expected ) > 5 || (int) $expected > 20000 ) ? 50 : 10;
+		$cents   = (int) $matches[1];
+		if ( $cents < 1 || $cents > $maximum || self::add( $total, (string) $cents ) !== $expected ) {
+			return null;
+		}
+
+		return $total;
 	}
 
 	/**
@@ -70,13 +99,21 @@ final class SSCPay_Creditcard_Order_State {
 		$merchant_no = (string) $order->get_meta( $helper::META_MERCHANT_ORDER_NO );
 		$system_no = (string) $order->get_meta( $helper::META_ORDER_NO );
 		if ( '' === $merchant_no || ( $payload['merchant_order_no'] ?? '' ) !== $merchant_no
-			|| empty( $payload['order_no'] ) || ( '' !== $system_no && $payload['order_no'] !== $system_no ) ) {
+			|| ! is_string( $payload['order_no'] ?? null ) || '' === $payload['order_no'] || strlen( $payload['order_no'] ) > 80
+			|| ( '' !== $system_no && $payload['order_no'] !== $system_no ) ) {
 			return new WP_Error( 'sscpay_identity_mismatch', 'Order references do not match.' );
 		}
-		$expected = self::cents( (string) $order->get_total() );
-		$total = self::cents( $payload['amount'] ?? null );
-		if ( null === $total || null === $expected || $total !== $expected
-			|| ( $payload['currency'] ?? '' ) !== strtoupper( (string) $order->get_currency() ) ) {
+		$type = $payload['order_type'] ?? 'single';
+		if ( 'create' === $source && 'single' === $type && ! array_key_exists( 'amount', $payload )
+			&& ! array_key_exists( 'currency', $payload ) && ! array_key_exists( 'original_amount', $payload )
+			&& ! array_key_exists( 'auto_discount_amount', $payload ) ) {
+			// 旧版普通单建单响应只含折算金额，等待查单或通知提供原币金额。
+			$order->update_meta_data( $helper::META_ORDER_NO, $payload['order_no'] );
+			$order->save();
+			return false;
+		}
+		$total = self::payable_cents( $order, $payload );
+		if ( null === $total ) {
 			$order->update_meta_data( $helper::META_NEEDS_REVIEW, 'yes' );
 			if ( ! $order->is_paid() ) {
 				$order->update_status( 'on-hold', 'SSCPay 金额或币种不一致，请人工核对。' );
@@ -84,11 +121,10 @@ final class SSCPay_Creditcard_Order_State {
 			$order->save();
 			return new WP_Error( 'sscpay_amount_mismatch', 'Amount or currency mismatch.' );
 		}
-		$type = $payload['order_type'] ?? 'single';
 		if ( ! in_array( $type, array( 'single', 'combine' ), true ) ) {
 			return new WP_Error( 'sscpay_bad_type', 'Invalid order type.' );
 		}
-		$is_v2 = 'combine' === $type || isset( $payload['event_id'] );
+		$is_v2 = 'combine' === $type || isset( $payload['event_id'] ) || isset( $payload['paid_amount'] ) || isset( $payload['version'] );
 		$version = $payload['version'] ?? null;
 		$event = $payload['event_id'] ?? '';
 		if ( $is_v2 && ( ! is_int( $version ) || $version < 0 || ( 'webhook' === $source && ( $version < 1 || ! is_string( $event ) || '' === $event || strlen( $event ) > 128 ) ) ) ) {
@@ -102,12 +138,13 @@ final class SSCPay_Creditcard_Order_State {
 			return false;
 		}
 		$status = $payload['status'] ?? '';
+		$is_paid = 'paid' === $status || ( 'single' === $type && in_array( $status, array( 'shipped', 'completed' ), true ) );
 		if ( $is_v2 ) {
 			$paid = self::cents( $payload['paid_amount'] ?? null );
 			$remaining = self::cents( $payload['remaining_amount'] ?? null );
 			if ( null === $paid || null === $remaining || self::add( $paid, $remaining ) !== $total
 				|| ! is_array( $payload['children'] ?? null )
-				|| ( 'paid' === $status && ( '0' !== $remaining || $paid !== $total ) ) ) {
+				|| ( $is_paid && ( '0' !== $remaining || $paid !== $total ) ) ) {
 				return new WP_Error( 'sscpay_bad_progress', 'Invalid v2 payment totals.' );
 			}
 			if ( $order->is_paid() && 'paid' !== $status ) {
@@ -125,7 +162,8 @@ final class SSCPay_Creditcard_Order_State {
 			}
 		}
 		$order->update_meta_data( $helper::META_ORDER_NO, $payload['order_no'] );
-		if ( 'paid' === $status || ( 'single' === $type && in_array( $status, array( 'shipped', 'completed' ), true ) ) ) {
+		$order->update_meta_data( self::META_PAYABLE_CENTS, $total );
+		if ( $is_paid ) {
 			$changed = $gateway->mark_order_paid( $order, $payload, $source );
 		} elseif ( 'combine' === $type && in_array( $status, array( 'pending', 'review', 'expired' ), true ) ) {
 			$partial = '0' !== self::cents( $payload['paid_amount'] );

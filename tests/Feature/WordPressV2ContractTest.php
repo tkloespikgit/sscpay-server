@@ -9,6 +9,7 @@ use App\Models\OrderNotificationAttempt;
 use App\Models\OrderShipmentSync;
 use App\Services\MerchantShipmentSyncService;
 use App\Services\OrderNotificationService;
+use App\Services\OrderPaymentStatusService;
 use App\Support\ShipmentSyncEndpoint;
 use Illuminate\Container\Container;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -186,6 +187,47 @@ class WordPressV2ContractTest extends TestCase
     }
 
     #[DataProvider('channels')]
+    public function test_checkout_query_and_signed_notification_use_the_applications_discount(string $channel): void
+    {
+        $gateway = $this->setupStorefront($channel);
+        $GLOBALS['wordpress_gateways'][$gateway->id] = $gateway;
+        $this->application->update(['is_auto_discount_enabled' => true]);
+        $this->fakeCombinedGateway();
+        Http::fake([$gateway->get_notify_url() => Http::response('', 200)]);
+
+        [$result, $response, $body] = $this->processStorefrontPayment($gateway);
+
+        $this->assertArrayNotHasKey('auto_discount', $body);
+        $this->assertSame('success', $result['result']);
+        $order = Order::sole();
+        $response->assertOk()->assertJsonPath('data.original_amount', '100.00')
+            ->assertJsonPath('data.auto_discount_amount', $order->auto_discount)
+            ->assertJsonPath('data.amount', $order->amount);
+        $this->assertSame('pending', wc_get_order(42)->status);
+
+        $prefix = 'SSCPay_'.ucfirst($channel);
+        $state = $prefix.'_Order_State';
+        $query = $this->signedCombinedRequest('/api/order/query', ['order_no' => $order->order_no])->assertOk()->json('data');
+        $this->assertNotInstanceOf(\WP_Error::class, $this->pluginCall(fn () => $state::apply($gateway, wc_get_order(42), $query, 'query')));
+        $this->assertSame(0, wc_get_order(42)->paidCalls);
+
+        app(OrderPaymentStatusService::class)->handle([
+            's_order_id' => $order->gatewayOrderReference(), 'status' => 'paid',
+            'amount' => $order->amount, 'currency' => $order->currency,
+            'paid_at' => now()->toIso8601String(), 'updated_at' => now()->toIso8601String(),
+        ]);
+        $attempt = OrderNotificationAttempt::sole();
+        app(OrderNotificationService::class)->attempt($attempt);
+        $headers = $attempt->refresh()->request_headers;
+        $webhook = $prefix.'_Webhook';
+        $this->assertTrue($this->pluginCall(fn () => $webhook::instance()->process_notification(
+            $attempt->request_payload, $headers['App-ID'], $headers['Timestamp'], $headers['X-Nonce'],
+        )));
+        $this->assertSame(1, wc_get_order(42)->paidCalls);
+        $this->assertSame('100.00', wc_get_order(42)->get_total());
+    }
+
+    #[DataProvider('channels')]
     public function test_checkout_omits_a_blank_postcode_and_starts_payment(string $channel): void
     {
         $gateway = $this->setupStorefront($channel);
@@ -199,6 +241,7 @@ class WordPressV2ContractTest extends TestCase
         $this->assertArrayNotHasKey('zip', $body['shipping_address']);
         $response->assertOk();
         $this->assertSame('success', $result['result']);
+        $this->assertSame('pending', wc_get_order(42)->status);
         $this->assertNull(Order::sole()->shipping_zip);
         Http::assertSent(fn (Request $request): bool => $request['shipping_address']['zip'] === null);
     }
@@ -278,19 +321,26 @@ class WordPressV2ContractTest extends TestCase
             'Credit card with manual receipt' => ['creditcard', true],
             'PayPal with cancelled tail' => ['paypal', true, true],
             'Credit card with cancelled tail' => ['creditcard', true, true],
+            'PayPal with automatic discount' => ['paypal', false, false, true],
+            'Credit card with automatic discount' => ['creditcard', false, false, true],
         ];
     }
 
     #[DataProvider('paymentScenarios')]
-    public function test_actual_server_create_notifications_query_and_shipping_match_the_shipped_plugin(string $channel, bool $manualTail = false, bool $pendingTail = false): void
-    {
+    public function test_actual_server_create_notifications_query_and_shipping_match_the_shipped_plugin(
+        string $channel, bool $manualTail = false, bool $pendingTail = false, bool $autoDiscount = false,
+    ): void {
         $this->setupCombinedPayments();
         $this->combinedMethod(overrides: ['max_amount_per_day' => '4000.00']);
         $this->fakeCombinedGateway();
         $this->createCombined(['merchant_order_no' => 'OTHER-UNPAID', 'subtotal' => '800.00', 'amount' => '800.00'])
             ->assertOk()->assertJsonPath('data.status', 'pending');
-        $created = $this->createCombined()->assertOk()->json('data');
+        $created = $this->createCombined($autoDiscount ? ['auto_discount' => true] : [])->assertOk()->json('data');
         $parent = CombinedOrder::sole();
+        if ($autoDiscount) {
+            $this->assertSame('4000.00', $created['original_amount']);
+            $this->assertSame($parent->auto_discount, $created['auto_discount_amount']);
+        }
         require_once dirname(__DIR__).'/Support/WordPressRuntime.php';
         $GLOBALS['wordpress_orders'] = $GLOBALS['wordpress_transients'] = $GLOBALS['wordpress_gateways'] = [];
         $GLOBALS['wpdb'] = new \WordPressTestDatabase;

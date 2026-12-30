@@ -164,7 +164,7 @@ php artisan db:seed --class=PaymentFailureSettingsSeeder --force --no-interactio
 
 ### 应用自动折扣（2026-09-30，当前工作区）
 
-`applications.is_auto_discount_enabled` 默认关闭，仅影响新订单。按折扣前应付金额、订单原币种计算：不超过 200 随机减 0.01～0.10，超过 200 随机减 0.01～0.50，以 0.01 为步长。极小金额缩小随机范围，至少保留 0.01 应付；金额不超过 0.01 时跳过。
+`applications.is_auto_discount_enabled` 默认关闭，仅影响新订单。商户 API 可用 `auto_discount` 覆盖单笔开关，未传、`null` 或空串继承应用设置。开关不写入订单金额列。按折扣前应付金额、订单原币种计算：不超过 200 随机减 0.01～0.10，超过 200 随机减 0.01～0.50，以 0.01 为步长。极小金额缩小随机范围，至少保留 0.01 应付；金额不超过 0.01 时跳过。
 
 `applications.is_logistics_tracking_enabled` 默认关闭，仅影响新订单。建单时拷贝到 `orders.logistics_tracking_enabled` 快照；补单与开关变化不回写旧单。轨迹启用门闩：系统 `logistics_tracking.available_drivers` 非空 ∧ 订单快照 true ∧ 商户已选可用 `driver` 且凭证齐全。快照 false 时跳过 register / Webhook 写入 / 异常边沿主动查；**无历史运单回填**，仅上线后新发货 register。超期未发货 TG 不看此开关。无独立商户「启用」开关。
 
@@ -396,6 +396,8 @@ MATCH / VIRTUAL 的商品保留站点原价（折算为订单币种的两位小�
 `crypto_checkouts.preparation_failures` 按订单累计准备失败次数。第 4 次失败时写入 `status=failed`、`error_code=preparation_exhausted` 并清空 `next_attempt_at`。旧表只保存最近一次失败标记，[计数迁移](../database/migrations/2026_12_09_165930_add_preparation_failures_to_crypto_checkouts_table.php) 将带 `preparation_retry` 标记的订单记为 1 次，其余从 0 次起算。
 
 链上订单继续保存原币种 `amount/original_amount`，折扣幂等不变；`exchange_rate` 等于 `original_exchange_rate`，汇损百分比／每单位汇损／总汇损均为零，`converted_amount` 仅为原始汇率 USD 参考值。现有 `fee_percent_amount/fee_fixed_amount/settlement_amount` 写零，`settlement_mode=NULL`，不表示商户净入账为零；币数量应读当前请求的 `due_units/fee_units/net_units`，已入账读独立账本。第八批提供独立余额、入账凭证和链上明细；第九批订单列表及详情已按资产展示，筛选汇总读取原凭证或最新接受／调整记录。
+
+`crypto_payment_requests.quote_snapshot.markup_percent` 保存本次实际应用的上浮比例。USD 原币订单通过 ERC20 或 TRC20 支付 USDT 时，新报价写入 `"0"`。不改写旧报价、全局上浮配置或 `crypto_checkouts.fee_snapshot`。
 
 第七批 webhook 持久化也按商户 → 订单 → 请求锁序执行，与重新报价、地址发布及资金入账串行核对。跨请求正常入账先检查同单其他请求的款项线索与新鲜完整覆盖，不能把两笔请求的数量合并配单。所有新增结构只在隔离 SQLite 测试库验证，生产 MySQL 迁移／锁竞争尚未实测；带审计数据的 `down()` 仍是破坏性操作。
 

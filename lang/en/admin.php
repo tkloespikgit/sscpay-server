@@ -203,7 +203,7 @@ return [
             'created_at' => 'Created At',
         ],
         'help' => [
-            'auto_discount' => 'Random discount in the order currency: 0.01–0.10 for original payable amounts up to 200, or 0.01–0.50 above 200. Keeps at least 0.01 payable; skips amounts too small to discount. Applies to new orders only.',
+            'auto_discount' => 'Random discount in the order currency: 0.01–0.10 for original payable amounts up to 200, or 0.01–0.50 above 200. Keeps at least 0.01 payable; skips amounts too small to discount. Applies to new orders only. The order API can override this setting per order with auto_discount.',
             'mail_settings' => 'Configure the sending account using the Mail Sending action at the top of the application edit page. API orders that request a payment link email use this application\'s sender, mail driver, and credentials. All required settings must be configured to send email.',
             'logistics_tracking' => 'When enabled, only newly created orders register for logistics tracking and anomaly checks. Existing orders are unchanged.',
             'shipment_sync' => 'When enabled, shipment entries and edits are sent to the merchant website using this application\'s API credentials. Existing shipments are not sent automatically; push them from the order details page.',

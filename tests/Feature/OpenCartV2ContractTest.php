@@ -9,6 +9,7 @@ use App\Models\OrderNotificationAttempt;
 use App\Models\OrderShipmentSync;
 use App\Services\MerchantShipmentSyncService;
 use App\Services\OrderNotificationService;
+use App\Services\OrderPaymentStatusService;
 use App\Support\ShipmentSyncEndpoint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
@@ -102,9 +103,67 @@ class OpenCartV2ContractTest extends TestCase
         $this->assertCount(1, $model->histories);
     }
 
+    public static function discountedOrders(): array
+    {
+        return [
+            '3 PayPal V1' => [3, 'paypal', false],
+            '3 credit card V2' => [3, 'creditcard', true],
+            '4 PayPal V2' => [4, 'paypal', true],
+            '4 credit card V1' => [4, 'creditcard', false],
+        ];
+    }
+
+    #[DataProvider('discountedOrders')]
+    public function test_store_keeps_original_total_and_accepts_a_discounted_payment_once(int $major, string $channel, bool $v2): void
+    {
+        $this->setupCombinedPayments();
+        $this->group->update(['is_combine_payment_enabled' => $v2]);
+        $this->application->update(['is_auto_discount_enabled' => true]);
+        $this->combinedMethod();
+        $this->fakeCombinedGateway();
+        URL::forceScheme('https');
+        $registry = OpenCartRuntime::registry($channel, $major);
+        $registry->get('config')->values['payment_sscpay'.$channel.'_app_id'] = $this->application->app_id;
+        $registry->get('config')->values['payment_sscpay'.$channel.'_api_key'] = $this->application->api_key;
+        $repository = new OpenCartRepository;
+        $gateway = new Gateway($registry, $major, $channel, $repository, function (string $url, array $headers, string $json): array {
+            $response = $this->forwardToApi($url, $headers, $json)->assertOk();
+
+            return ['status' => $response->getStatusCode(), 'body' => $response->getContent()];
+        });
+        Http::fake([$gateway->url('notify') => Http::response('', 200)]);
+
+        $gateway->confirm();
+        $order = Order::sole();
+        $this->assertNotSame('0.00', $order->auto_discount);
+        $this->assertSame($order->amount, $repository->find(0, 42)['state']['payable_amount']);
+        $gateway->confirm();
+        $this->assertSame($order->amount, $repository->find(0, 42)['state']['remaining_amount']);
+        app(OrderPaymentStatusService::class)->handle([
+            's_order_id' => $order->gatewayOrderReference(), 'status' => 'paid',
+            'amount' => $order->amount, 'currency' => $order->currency,
+            'paid_at' => now()->toIso8601String(), 'updated_at' => now()->toIso8601String(),
+        ]);
+        $attempt = OrderNotificationAttempt::sole();
+        app(OrderNotificationService::class)->attempt($attempt);
+        $attempt->refresh();
+        $this->assertSame($v2, isset($attempt->request_payload['event_id']));
+        $gateway->notification('notify', $attempt->request_payload, $attempt->request_headers);
+        $gateway->notification('notify', $attempt->request_payload, $attempt->request_headers);
+
+        $record = $gateway->query($repository->find(0, 42));
+        $this->assertSame('100.00', $record['amount']);
+        $this->assertSame($order->amount, $record['state']['paid_amount']);
+        $this->assertSame('completed', $record['state']['order_status']);
+        $this->assertSame('paid', $record['state']['stage']);
+        $this->assertCount(1, array_filter($registry->get('model_checkout_order')->histories, fn (array $history): bool => $history['status'] === 2));
+    }
+
     public static function gateways(): array
     {
         return OpenCartGatewayTest::gateways() + [
+            '3 PayPal with automatic discount' => [3, 'paypal', false, false, false, true],
+            '4 credit card with automatic discount' => [4, 'creditcard', false, false, false, true],
             '3 PayPal with manual receipt' => [3, 'paypal', false, true],
             '3 credit card with manual receipt' => [3, 'creditcard', false, true],
             '4 PayPal with manual receipt' => [4, 'paypal', false, true],
@@ -156,7 +215,7 @@ class OpenCartV2ContractTest extends TestCase
     }
 
     #[DataProvider('gateways')]
-    public function test_the_shipped_client_creates_and_retries_an_actual_api_order_then_consumes_notifications_query_and_shipping(int $major, string $channel, bool $legacy = false, bool $manualTail = false, bool $pendingTail = false): void
+    public function test_the_shipped_client_creates_and_retries_an_actual_api_order_then_consumes_notifications_query_and_shipping(int $major, string $channel, bool $legacy = false, bool $manualTail = false, bool $pendingTail = false, bool $autoDiscount = false): void
     {
         $this->setupCombinedPayments();
         URL::forceScheme('https');
@@ -164,6 +223,7 @@ class OpenCartV2ContractTest extends TestCase
         $this->fakeCombinedGateway();
         $this->createCombined(['merchant_order_no' => 'OTHER-UNPAID', 'subtotal' => '800.00', 'amount' => '800.00'])
             ->assertOk()->assertJsonPath('data.status', 'pending');
+        $this->application->update(['is_auto_discount_enabled' => $autoDiscount]);
         $registry = OpenCartRuntime::registry($channel, $major);
         $customerIp = $major === 3 ? '198.51.100.25' : '2001:db8::25';
         $registry->get('request')->server += ['REMOTE_ADDR' => $customerIp, 'HTTP_X_FORWARDED_FOR' => '203.0.113.25'];
@@ -185,6 +245,7 @@ class OpenCartV2ContractTest extends TestCase
         Http::fake([$gateway->url('notify') => Http::response('', 200)]);
         $gateway->confirm();
         $parent = CombinedOrder::sole();
+        $this->assertSame($autoDiscount, $parent->auto_discount !== '0.00');
         $this->assertSame($customerIp, $parent->order_snapshot['checkout_customer_ip']);
         $this->assertSame('OC'.$major.'-0-42', $parent->merchant_order_no);
         $this->assertSame('opencart', $parent->platform);
@@ -208,6 +269,7 @@ class OpenCartV2ContractTest extends TestCase
             $this->assertSame($parent->receipt->order->order_no, $attempt->request_payload['paid_order_no']);
         }
         $record = $gateway->query($repository->find(0, 42));
+        $this->assertSame($parent->amount, $record['state']['paid_amount']);
         $this->assertSame('paid', $record['state']['stage']);
         $paidHistories = array_filter($registry->get('model_checkout_order')->histories, fn ($history) => $history['status'] === 2);
         $this->assertCount(1, $paidHistories);

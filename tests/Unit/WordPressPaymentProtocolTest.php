@@ -126,6 +126,119 @@ class WordPressPaymentProtocolTest extends TestCase
     }
 
     #[DataProvider('channels')]
+    public function test_signed_discounts_respect_the_order_threshold_and_keep_at_least_one_cent(string $channel): void
+    {
+        $this->gateway($channel);
+        foreach ([['0.02', '0.01', '0.01'], ['200.00', '0.10', '199.90'], ['200.01', '0.50', '199.51']] as [$original, $discount, $due]) {
+            $order = new \WC_Order(42, 'sscpay_'.$channel, $original);
+            $order->meta = ['_sscpay_merchant_order_no' => 'WC42', '_sscpay_order_no' => 'ORD42'];
+            $order->save();
+            $body = [
+                'merchant_order_no' => 'WC42', 'order_no' => 'ORD42', 'status' => 'paid', 'currency' => 'USD',
+                'original_amount' => $original, 'auto_discount_amount' => $discount, 'amount' => $due,
+            ];
+
+            $this->assertTrue($this->notify($channel, $body, 'discount-'.$original));
+            $this->assertSame(1, wc_get_order(42)->paidCalls);
+            $this->assertSame($original, wc_get_order(42)->get_total());
+        }
+    }
+
+    public static function invalidDiscounts(): iterable
+    {
+        foreach (self::channels() as $label => [$channel]) {
+            foreach ([
+                'missing original' => ['100.00', ['auto_discount_amount' => '0.01', 'amount' => '99.99']],
+                'missing discount' => ['100.00', ['original_amount' => '100.00', 'amount' => '100.00']],
+                'wrong store total' => ['100.00', ['original_amount' => '100.01', 'auto_discount_amount' => '0.02', 'amount' => '99.99']],
+                'wrong due' => ['100.00', ['original_amount' => '100.00', 'auto_discount_amount' => '0.02', 'amount' => '99.99']],
+                'wrong currency' => ['100.00', ['original_amount' => '100.00', 'auto_discount_amount' => '0.01', 'amount' => '99.99', 'currency' => 'EUR']],
+                'unformatted discount' => ['100.00', ['original_amount' => '100.00', 'auto_discount_amount' => '0.1', 'amount' => '99.90']],
+                'zero discount' => ['100.00', ['original_amount' => '100.00', 'auto_discount_amount' => '0.00', 'amount' => '100.00']],
+                'zero due' => ['0.01', ['original_amount' => '0.01', 'auto_discount_amount' => '0.01', 'amount' => '0.00']],
+                'too large at 200' => ['200.00', ['original_amount' => '200.00', 'auto_discount_amount' => '0.11', 'amount' => '199.89']],
+                'too large above 200' => ['200.01', ['original_amount' => '200.01', 'auto_discount_amount' => '0.51', 'amount' => '199.50']],
+            ] as $case => [$original, $fields]) {
+                yield $label.' '.$case => [$channel, $original, $fields];
+            }
+        }
+    }
+
+    #[DataProvider('invalidDiscounts')]
+    public function test_rejects_invalid_signed_discount_snapshots(string $channel, string $original, array $fields): void
+    {
+        $this->gateway($channel);
+        $order = new \WC_Order(42, 'sscpay_'.$channel, $original);
+        $order->meta = ['_sscpay_merchant_order_no' => 'WC42', '_sscpay_order_no' => 'ORD42'];
+        $order->save();
+        $body = $fields + ['merchant_order_no' => 'WC42', 'order_no' => 'ORD42', 'status' => 'paid', 'currency' => 'USD'];
+
+        $result = $this->notify($channel, $body);
+
+        $this->assertSame('sscpay_amount_mismatch', $result->get_error_code());
+        $this->assertSame('on-hold', wc_get_order(42)->status);
+        $this->assertSame(0, wc_get_order(42)->paidCalls);
+    }
+
+    #[DataProvider('channels')]
+    public function test_checkout_rejects_an_incomplete_discount_snapshot_before_saving_the_payment_link(string $channel): void
+    {
+        $gateway = $this->gateway($channel);
+        $this->order($channel);
+        $GLOBALS['wordpress_http'] = static fn (): array => [
+            'response' => ['code' => 200],
+            'body' => json_encode(['code' => 0, 'data' => [
+                'merchant_order_no' => 'WC42', 'order_no' => 'CMB42', 'order_type' => 'single',
+                'status' => 'pending', 'payment_url' => 'https://pay.example/session', 'original_amount' => '100.00',
+            ]]),
+        ];
+
+        $this->assertSame(['result' => 'failure'], $gateway->process_payment(42));
+        $this->assertSame('', wc_get_order(42)->get_meta('_sscpay_payment_url'));
+        $this->assertSame(0, wc_get_order(42)->paidCalls);
+    }
+
+    #[DataProvider('channels')]
+    public function test_a_valid_new_discount_cannot_change_the_payable_amount_after_checkout(string $channel): void
+    {
+        $gateway = $this->gateway($channel);
+        $order = $this->order($channel);
+        $state = 'SSCPay_'.ucfirst($channel).'_Order_State';
+        $body = [
+            'merchant_order_no' => 'WC42', 'order_no' => 'CMB42', 'status' => 'pending', 'currency' => 'USD',
+            'original_amount' => '100.00', 'auto_discount_amount' => '0.01', 'amount' => '99.99',
+        ];
+        $this->assertNotInstanceOf(\WP_Error::class, $state::apply($gateway, $order, $body, 'create'));
+        $body['status'] = 'paid';
+        $body['auto_discount_amount'] = '0.02';
+        $body['amount'] = '99.98';
+
+        $result = $this->notify($channel, $body);
+
+        $this->assertInstanceOf(\WP_Error::class, $result);
+        $this->assertSame('sscpay_amount_mismatch', $result->get_error_code());
+        $this->assertSame(0, wc_get_order(42)->paidCalls);
+    }
+
+    #[DataProvider('channels')]
+    public function test_combined_payment_progress_must_balance_to_the_discounted_total(string $channel): void
+    {
+        $this->gateway($channel);
+        $this->order($channel);
+        $body = $this->payload(true);
+        $body['original_amount'] = '100.00';
+        $body['auto_discount_amount'] = '0.02';
+        $body['amount'] = '99.98';
+
+        $this->assertSame('sscpay_bad_progress', $this->notify($channel, $body)->get_error_code());
+        $this->assertSame(0, wc_get_order(42)->paidCalls);
+        $body['paid_amount'] = '99.98';
+        $body['children'][1]['amount'] = '59.98';
+        $this->assertTrue($this->notify($channel, $body, 'corrected'));
+        $this->assertSame(1, wc_get_order(42)->paidCalls);
+    }
+
+    #[DataProvider('channels')]
     public function test_full_body_signature_and_fresh_timestamp_are_required(string $channel): void
     {
         $this->gateway($channel);

@@ -113,6 +113,7 @@ class OrderController extends Controller
                 'payment_url' => $order->payment_type === 'crypto' ? $order->pay_url : route('payment.show', $order->payment_link_token),
                 // 支付网关插件渲染的收银台地址（远程创建支付订单成功后回填）
                 'pay_url' => $order->pay_url,
+                ...$this->payloads->amounts($order, onlyIfDiscounted: true),
                 'converted_currency' => $order->converted_currency,
                 'converted_amount' => (string) $order->converted_amount,
                 'exchange_rate' => (string) $order->exchange_rate,
@@ -159,10 +160,6 @@ class OrderController extends Controller
                 ...$this->payloads->identity($order),
                 ...$this->payloads->child($order),
                 'platform' => $order->platform,
-                'currency' => $order->currency,
-                'amount' => (string) $order->amount,
-                'converted_amount' => (string) $order->converted_amount,
-                'payment_method' => $order->payment_method,
                 'created_at' => $order->created_at->toIso8601String(),
             ],
         ]);

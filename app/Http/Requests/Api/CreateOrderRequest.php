@@ -49,6 +49,7 @@ class CreateOrderRequest extends FormRequest
             'subtotal' => ['required', 'numeric', 'min:0'],
             'shipping_fee' => ['required', 'numeric', 'min:0'],
             'discount' => ['required', 'numeric', 'min:0'],
+            'auto_discount' => ['nullable', 'boolean'],
             'tax' => ['required', 'numeric', 'min:0'],
             'amount' => ['required', 'numeric', 'min:0'],
 
@@ -98,6 +99,7 @@ class CreateOrderRequest extends FormRequest
     public function validationData(): array
     {
         return array_replace(parent::validationData(), [
+            'auto_discount' => $this->json('auto_discount'),
             'customer_ip' => $this->json('customer_ip'),
             'shipping_address' => $this->json('shipping_address'),
         ]);
@@ -128,8 +130,11 @@ class CreateOrderRequest extends FormRequest
     {
         $validated = $this->validated();
         $address = ShippingAddress::normalize($validated['shipping_address']);
+        $autoDiscountEnabled = isset($validated['auto_discount']) ? (bool) $validated['auto_discount'] : null;
+        unset($validated['auto_discount']);
 
         return array_merge($validated, [
+            'auto_discount_enabled' => $autoDiscountEnabled,
             'customer_first_name' => $validated['customer']['first_name'],
             'customer_last_name' => $validated['customer']['last_name'],
             'customer_email' => $validated['customer']['email'],

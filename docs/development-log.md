@@ -2,6 +2,13 @@
 
 仅记录影响后续开发判断的重要变化，最新记录放在前面。历史提交的简短标题不足以证明具体业务决策，本文不反推未核实的历史。
 
+## 2026-12-30 单笔自动折扣与 USD 订单使用 USDT 免报价上浮（工作区未提交、未发布）
+
+- [商户下单](../app/Http/Requests/Api/CreateOrderRequest.php)支持签名字段 `auto_discount`。未传、空值继承应用开关，明确关闭按本单处理。[建单服务](../app/Services/OrderCreationService.php)保留首次折扣，重试和组合子单不重复减免。[建单、查询与通知](../app/Services/OrderApiPayload.php)按实际减免提供金额快照，见 [D-148](decisions.md#d-148-商户下单按笔覆盖自动折扣)。
+- [链上报价](../app/Services/CryptoPaymentRequestService.php)仅对 USD 原币订单使用 USDT 的新报价免客户上浮，行情、商户比例费与固定费保持原规则，见 [D-149](decisions.md#d-149-美元订单用-usdt-付款免报价上浮)。无数据库迁移。
+- WordPress PayPal、信用卡 1.4.0 和 OpenCart 3、4 1.3.0 均默认沿用应用设置，核对折扣后应付金额。修正 WordPress 对旧普通单建单响应缺少原币金额的处理。OpenCart 主动查单收到已发货或已完成的单笔订单时，需要明确的已付状态才确认付款。[更新顺序与兼容说明](../doc/deployment.md#插件开发与-api-同步规范)。
+- PHP 8.3 下验证 702 项。SQLite 内存库及非数据库回归通过 701 项，跳过的 OpenCart 并发回调测试在独立临时 MySQL 8.0 实例通过。Pint、PHP 语法、协议指纹、相对 HEAD 版本递增、四包构建和 SHA-256 校验通过。未执行真实支付、链上转账、真实商城安装升级或生产发布。
+
 ## 2026-12-29 收款链接后台与客户结账页（工作区未提交、未发布）
 
 - [创建与编辑表单](../app/Filament/Resources/CheckoutLinkResource.php)将金额与商品放在一起，支付组支持弹窗搜索与多选，国家选择显示少量选中或排除项。添加商品后固定金额只读，[浏览器按分计算](../resources/views/filament/resources/checkout-link-resource/amount-check.blade.php)商品小计加运费、税费再减折扣。[保存前重算](../app/Filament/Resources/CheckoutLinkResource/Concerns/ValidatesCheckoutLinkAmounts.php)使用 BCMath，忽略客户端传来的固定金额，防止错误合计和超出字段范围的数据写入。无商品时保留原手填方式和费用校验。

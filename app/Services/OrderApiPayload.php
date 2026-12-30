@@ -7,6 +7,20 @@ use App\Models\Order;
 
 class OrderApiPayload
 {
+    /** @return array{currency?: string, amount?: string, original_amount?: string, auto_discount_amount?: string} */
+    public function amounts(Order|CombinedOrder $order, bool $onlyIfDiscounted = false): array
+    {
+        $amounts = ['currency' => $order->currency, 'amount' => (string) $order->amount];
+        if ($order->original_amount === null || bccomp($order->auto_discount ?? '0', '0', 2) <= 0) {
+            return $onlyIfDiscounted ? [] : $amounts;
+        }
+
+        return $amounts + [
+            'original_amount' => (string) $order->original_amount,
+            'auto_discount_amount' => (string) $order->auto_discount,
+        ];
+    }
+
     /** @return array<string, mixed> */
     public function parent(CombinedOrder $parent): array
     {
@@ -20,8 +34,8 @@ class OrderApiPayload
         return [
             'order_type' => 'combine', 'order_no' => $parent->order_no, 'merchant_order_no' => $parent->merchant_order_no,
             'status' => $status === 'partially_paid' ? 'pending' : $status,
-            'order_status' => $status, 'platform' => $parent->platform, 'currency' => $parent->currency,
-            'amount' => $parent->amount, 'converted_currency' => 'USD', 'converted_amount' => $parent->converted_amount,
+            'order_status' => $status, 'platform' => $parent->platform, ...$this->amounts($parent),
+            'converted_currency' => 'USD', 'converted_amount' => $parent->converted_amount,
             'exchange_rate' => $parent->exchange_rate, 'paid_amount' => $parent->paid_amount,
             'paid_converted_amount' => $parent->paid_converted_amount,
             'remaining_amount' => $parent->remaining_amount, 'remaining_converted_amount' => $parent->remaining_converted_amount,
@@ -57,7 +71,7 @@ class OrderApiPayload
             'sequence' => $order->combined_sequence, 'order_no' => $order->order_no,
             'merchant_order_no' => $order->merchant_order_no, ...$status,
             'payment_status' => $order->paid_at !== null ? 'paid' : $status['order_status'],
-            'currency' => $order->currency, 'amount' => (string) $order->amount,
+            ...$this->amounts($order),
             'converted_currency' => $order->converted_currency, 'converted_amount' => (string) $order->converted_amount,
             'payment_method' => $order->payment_method, 'paid_at' => $order->paid_at?->toIso8601String(),
             'logistics' => $shipping ? [

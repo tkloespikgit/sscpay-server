@@ -230,7 +230,7 @@ BTC 测试需在独立数据库／Redis 环境填写以下后台键；这里的 
 | `crypto.utxo_min_confirmations.bitcoin-testnet` | `2` |
 | `crypto.genesis_hashes.bitcoin-testnet` | 与实际 Tatum 测试 RPC 核对的 64 位创世块哈希 |
 | `crypto.history_max_head_age_seconds` | `3600` |
-| `crypto.quote_markup_percent` | `0`，首轮不加报价上浮 |
+| `crypto.quote_markup_percent` | 默认 `0`。订单原币种为 USD 且以 USDT 付款时，客户报价上浮固定为零，商户交易服务费照常计算 |
 | `crypto.quote_ttl_seconds` | `3600`，报价有效一小时 |
 | `crypto.max_market_price_age_seconds` | `300`，行情最多五分钟旧 |
 | `crypto.subscription_ttl_seconds` | `7200`，订阅两小时，实际期限至少覆盖报价 |
@@ -1237,7 +1237,9 @@ CI 另在独立 MySQL 8 临时库验证建表、事务回滚、nonce 防篡改�
 
 商户 API 的美加地址仍需两位州省或地区代码。邮编选填，填写时只要求字符串且不超过 20 个字符。请先部署服务端，再允许商城提交非标准格式的邮编。商城自身的结账表单、公开收款页和后台手工下单保留各自的校验规则。自接 API 的商户按[美加收货地址校验](api.md#美加收货地址校验)核对请求。
 
-本次配套的 WordPress PayPal 和信用卡插件均为 1.3.3，OpenCart 3 和 4 插件均为 1.2.3。四个包沿用服务端返回的付款状态，无需根据订单年龄推算链接是否到期。V1 / V2 字段与签名规则保持不变，服务端沿用 `deploy.sh` 调用的 `plugins:sync` 分发。
+WordPress PayPal 和信用卡插件均为 1.4.0，OpenCart 3 和 4 插件均为 1.3.0。服务端继续由 `deploy.sh` 调用 `plugins:sync` 分发。先部署服务端，再更新商城插件。插件默认省略 `auto_discount`，继承应用配置。开启自动折扣前请确保商城已升级，旧版可能因折后金额与商城总额不同而挂起或拒绝确认。已有折扣订单可在升级后重新查单核对，历史通知重试仍使用原报文。
+
+新包兼容没有自动减免的旧报文。发生自动减免时，按[商户 API](api.md)核对折前金额、减免金额和实际应付金额。V1 / V2 签名算法不变，新增字段参与完整报文验签。
 
 WordPress 两个插件从 1.3.0 起显示地址纠错提示。OpenCart 从 1.2.0 起优先发送 `zone_code` 并提示错误。旧版 OpenCart 如发送州省全称会收到 422，请同步升级商城端。
 

@@ -211,6 +211,7 @@ POST {BASE_URL}/api/order/create
 | `subtotal` | string(数字) | ✅ | 商品小计，须等于 `items[].unit_price × quantity` 之和                                                |
 | `shipping_fee` | string(数字) | ✅ | 运费                                                                                         |
 | `discount` | string(数字) | ✅ | 折扣（正数表示减免）                                                                                 |
+| `auto_discount` | boolean / 0 / 1 / null | 否 | 仅本单生效。`true`、`1`、`"1"` 开启，`false`、`0`、`"0"` 关闭。省略、`null` 或空字符串沿用应用设置。仅接受签名 JSON 请求体中的值，其他值返回 422 |
 | `tax` | string(数字) | ✅ | 税金                                                                                         |
 | `amount` | string(数字) | ✅ | 应付总额，必须严格等于 `subtotal + shipping_fee - discount + tax`，误差超过 0.01 直接拒单                      |
 | `customer.first_name`/`last_name`/`email` | string | ✅ | 客户信息                                                                                       |
@@ -292,6 +293,8 @@ POST {BASE_URL}/api/order/create
 |---|---|
 | `order_no` | 系统订单号 |
 | `payment_link_token` / `payment_url` | 托管收银页地址，把用户导向 `payment_url` 即可完成支付引导 |
+| `currency` / `amount` | 普通单发生自动减免时返回原币种与实际应付金额，组合父单始终返回 |
+| `original_amount` / `auto_discount_amount` | 仅发生自动减免时返回折前请求金额和实际自动减免金额，均为两位小数字符串 |
 | `pay_url` | 法币渠道为支付网关插件返回的收银台地址；链上渠道为平台本地付款页。新单正常建单成功后返回；历史单可能为空，应结合 `status` 处理 |
 | `converted_currency` / `converted_amount` | USD 金额；法币渠道含汇损，链上渠道为原始汇率的 USD 参考值，不代表 USD 余额入账 |
 | `exchange_rate` | 下单时刻锁定的汇率；法币渠道含汇损，链上渠道等于原始汇率 |
@@ -303,11 +306,19 @@ POST {BASE_URL}/api/order/create
 | `settlement_status` | 本单真实结算记录状态：`waiting_shipment` / `pending` / `settled` / `cancelled`；尚无记录或历史订单为 `null` |
 | `shipping_status` | 是否存在有效物流记录：`shipped` / `unshipped`；与结算状态独立 |
 
-应用可在后台开启自动折扣（默认关闭）：按请求 `amount` 的原币种金额，不超过 200 随机减 0.01～0.10，超过 200 随机减 0.01～0.50；极小金额至少保留 0.01，不足减免时跳过。请求仍提交原始金额与原始折扣，服务端首次建单时增加折扣并减少实际应付金额。响应中的折算金额、订单查询及支付通知中的金额反映折扣后的实际付款金额。重试仍提交原始请求金额，服务端复用首次折扣，不重新随机。
+**自动折扣**由应用配置提供默认值（默认关闭）。可在签名前加入 `"auto_discount": true` 或 `"auto_discount": false` 单独控制本单。该字段是开关，实际减免金额由服务端计算。保留 JSON 原类型参与签名，包括 `false`、`0`、空串和 `null`。请求中的 `amount` 和 `discount` 仍填自动减免前的值。
 
-### 幂等性
+首次建单按原币种计算。应付金额不超过 200 时随机减 0.01～0.10，超过 200 时随机减 0.01～0.50，至少保留 0.01，不足减免时跳过。相同商户单号重试仍提交原始请求金额，变更开关不会重新计算。组合付款仅在父单计算一次。
+
+建单、查单和支付通知使用相同的折扣快照。例如商城应付 100.00 USD，自动减免 0.06 USD 时，`original_amount` 为 `"100.00"`，`auto_discount_amount` 为 `"0.06"`，`amount` 为 `"99.94"`。先核对订单身份、币种和商城原价，再精确核对 `amount + auto_discount_amount = original_amount`。付款进度按折后应付金额计算。未发生减免时不返回这两个快照字段。
+
+### 链上报价
 
 链上扩展（默认关闭，测试链与生产验收后才启用）：请求金额、签名和商户单号语义不变。由支付组或已授权的 `payment_method_key` 锁定网络／资产；指定链上渠道时，三个回跳 URL 必须与本次应用的 `website` 同域。`crypto_payment` 包括 `state/message/request_id/can_requote/network/asset/due_amount/expires_at/markup_percent/price_usd/price_at/address`，已有报价时另含 `received_amount/confirmed_amount/remaining_amount`。币数量均为十进制字符串，不能转浮点参与账务。仅 `state=ready` 时 `address` 可用，其余状态为 null；初次响应通常为 `checking`，代表后台准备中，不代表付款已成功。其他状态包括 `expired/confirming/partial/review/paid/unavailable`。应始终引导客户使用 `payment_url`，不要永久缓存地址或将过期报价继续显示为可支付；重提建单接口不会自动重新报价。
+
+订单原币种为 `USD` 且实际支付资产为 `USDT`（ERC20 或 TRC20）时，首次报价和显式重新报价的 `markup_percent` 均为 `"0"`。仍按折后应付金额和有效市场价换算，不固定美元与 USDT 的比价。商户比例费和固定服务费照常计算。其他币种或资产沿用配置，已有报价不变。
+
+### 幂等性
 
 `merchant_order_no` 是商户内的幂等键。同一 `merchant_order_no` 重复提交时先核对币种和原始请求应付金额；不一致返回 `409 ORDER_DETAILS_CONFLICT`，不修改原订单或请求远端。已有支付链接、已收款或已离开 `pending/failed` 时返回订单当前结果。只有无支付链接、未收款的 `pending/failed` 订单会补建：
 
@@ -499,6 +510,8 @@ POST {BASE_URL}/api/order/query
 }
 ```
 
+发生自动减免时，查询同时返回 `original_amount` 和 `auto_discount_amount`，`amount` 是折后实际应付金额。
+
 创建、查询及上传物流三个成功响应均包含 `status`、`order_status`、`settlement_status`、`shipping_status`，含义与创建订单响应一致。`status` 保留旧客户端可识别的值，新增待结算仅通过 `order_status` 精确表达。查询不返回 `pay_url` 或付款 token；物流明细位于 `logistics` 或组合父单的 `children[].logistics`。需要保存的付款链接以建单响应为准；物流字段以 `/order/ship` 成功响应为准。
 
 ### 失败响应
@@ -554,7 +567,8 @@ POST {BASE_URL}/api/order/query
 |---|---|
 | `order_no` / `merchant_order_no` | 系统订单号 / 商户订单号 |
 | `status` | 目前恒为 `paid`（见上方触发条件说明） |
-| `currency` / `amount` | 订单币种与实际应付金额（字符串，应用自动折扣已扣除） |
+| `currency` / `amount` | 订单币种与实际应付金额（字符串，已扣除自动折扣） |
+| `original_amount` / `auto_discount_amount` | 仅发生自动减免的普通单和组合父单提供，两个字段均参与通知签名 |
 | `converted_currency` / `converted_amount` | 折算为 USD 后的币种与金额（字符串） |
 | `payment_method` | 实际收款渠道 |
 | `occurred_at` | 本次通知触发的时刻（ISO 8601），不是订单支付的原始时刻 |

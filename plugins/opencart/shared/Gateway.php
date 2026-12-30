@@ -207,6 +207,10 @@ final class Gateway {
                 || parse_url($payUrl, PHP_URL_USER) !== null || parse_url($payUrl, PHP_URL_PASS) !== null) {
                 throw new RuntimeException('Invalid payment creation response.');
             }
+            if (array_key_exists('amount', $created) || array_key_exists('original_amount', $created)
+                || array_key_exists('auto_discount_amount', $created)) {
+                $record['state']['payable_amount'] = Decimal::format(PaymentState::payableCents($record, $created));
+            }
             $record['remote_order_no'] = $remote;
             $record['pay_url'] = $payUrl;
             $this->repository->save($record);

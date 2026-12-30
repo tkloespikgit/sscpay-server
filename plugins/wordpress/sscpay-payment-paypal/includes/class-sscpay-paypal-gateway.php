@@ -717,7 +717,15 @@ class SSCPay_Paypal_Gateway extends WC_Payment_Gateway {
 			return array( 'result' => 'failure' );
 		}
 
-		$order->update_meta_data( SSCPay_Paypal_Order_Helper::META_ORDER_NO, isset( $result['order_no'] ) ? (string) $result['order_no'] : '' );
+		$applied = SSCPay_Paypal_Order_State::apply( $this, $order, $result, 'create' );
+		$order = wc_get_order( $order->get_id() );
+		if ( is_wp_error( $applied ) || ! $order instanceof WC_Order ) {
+			SSCPay_Paypal_Logger::log( is_wp_error( $applied ) ? $applied->get_error_message() : 'Order not found.', 'warning' );
+			wc_add_notice( __( '支付订单核对失败，请联系商店客服。', 'sscpay-payment-paypal' ), 'error' );
+
+			return array( 'result' => 'failure' );
+		}
+
 		$order->update_meta_data( SSCPay_Paypal_Order_Helper::META_PAYMENT_URL, $pay_url );
 		$order->update_meta_data( SSCPay_Paypal_Order_Helper::META_PAYMENT_METHOD, isset( $result['payment_method'] ) ? (string) $result['payment_method'] : '' );
 
@@ -752,10 +760,6 @@ class SSCPay_Paypal_Gateway extends WC_Payment_Gateway {
 
 		$order->add_order_note( $note );
 		$order->save();
-		$applied = SSCPay_Paypal_Order_State::apply( $this, $order, $result, 'create' );
-		if ( is_wp_error( $applied ) ) {
-			SSCPay_Paypal_Logger::log( $applied->get_error_message(), 'warning' );
-		}
 
 		return array(
 			'result'   => 'success',
@@ -834,8 +838,7 @@ class SSCPay_Paypal_Gateway extends WC_Payment_Gateway {
 	 * @return string 有问题时返回描述，正常返回空串。
 	 */
 	protected function detect_amount_mismatch( WC_Order $order, array $payload ) {
-		if ( SSCPay_Paypal_Order_State::cents( $payload['amount'] ?? null ) !== SSCPay_Paypal_Order_State::cents( (string) $order->get_total() )
-			|| ( $payload['currency'] ?? '' ) !== strtoupper( (string) $order->get_currency() ) ) {
+		if ( null === SSCPay_Paypal_Order_State::payable_cents( $order, $payload ) ) {
 			return __( 'SSCPay 金额或币种与商城订单不符，请人工核对。', 'sscpay-payment-paypal' );
 		}
 		return '';
